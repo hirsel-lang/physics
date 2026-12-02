@@ -131,8 +131,8 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
     let chunks = list.len(grid.chunks)
     let dt: f32 = 1.0 / 120.0
     let no_vehicles: List[physics.vehicle.VehicleInput] = list.new()
-    let mut inputs: List[physics.character.CharacterInput] = list.with_capacity(int.widen(
-        CHARACTERS))
+    let mut inputs: List[physics.character.CharacterInput] = list.with_capacity(
+        int.widen(CHARACTERS))
     list.fill(mut inputs, int.widen(CHARACTERS), physics.character.CHARACTER_INPUT_ZERO)
     // Serial arm: the whole tick in one call.
     let mut w = new_char_world(0u32, CHARACTERS)

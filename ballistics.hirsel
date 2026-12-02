@@ -441,10 +441,10 @@ type BodyRayHit {
 fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyRayHit noalloc {
     let mut best = BodyRayHit(hit: false, fraction: 2.0, normal: math.VEC3_AXIS_Y, body_id: 0u32)
     let seg_box = math3d.Aabb(
-        min: math3d.Vec3(x: math.min_f32(p0.x, p1.x), y: math.min_f32(p0.y, p1.y), z: math.min_f32(
-            p0.z, p1.z)),
-        max: math3d.Vec3(x: math.max_f32(p0.x, p1.x), y: math.max_f32(p0.y, p1.y), z: math.max_f32(
-            p0.z, p1.z)),
+        min: math3d.Vec3(x: math.min_f32(p0.x, p1.x), y: math.min_f32(p0.y, p1.y),
+            z: math.min_f32(p0.z, p1.z)),
+        max: math3d.Vec3(x: math.max_f32(p0.x, p1.x), y: math.max_f32(p0.y, p1.y),
+            z: math.max_f32(p0.z, p1.z)),
     )
     let mut bi: u32 = 0u32
     while bi < bodies.count {
@@ -491,7 +491,7 @@ pub fn trace_ballistic_segment(
     let mut energy = start_energy_j
     let mut bounces = start_bounces
     let mut rem_dist = math.v3_dist(start_pos, end_pos)
-    let mut events: Inline[BallisticEvent, 4] =[
+    let mut events: Inline[BallisticEvent, 4] = [
         BALLISTIC_EVENT_NONE,
         BALLISTIC_EVENT_NONE,
         BALLISTIC_EVENT_NONE,
@@ -830,8 +830,8 @@ pub fn record_pose_frame(mut ring: PoseRing, tick: u32, frame: PoseFrame) noallo
 
 pub fn make_capsule_hitbox(entity_id: u32, zone: u8, cap: math.Capsule) -> HitboxPose noalloc {
     let r = math3d.Vec3(x: cap.radius, y: cap.radius, z: cap.radius)
-    let aabb = math3d.Aabb(min: math.v3_sub(math.v3_min(cap.a, cap.b), r), max: math.v3_add(
-        math.v3_max(cap.a, cap.b), r))
+    let aabb = math3d.Aabb(min: math.v3_sub(math.v3_min(cap.a, cap.b), r),
+        max: math.v3_add(math.v3_max(cap.a, cap.b), r))
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitCapsule(cap))
 }
 

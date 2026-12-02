@@ -238,8 +238,8 @@ pub fn warm_start_tire_joint(j: TireJoint, mut bodies: body.BodyStore) noalloc {
     fric_imp = math.v3_mul_add(fric_imp, j.rolling_impulse, j.rolling_axis)
     let lin_imp = math.v3_add(normal_imp, fric_imp)
     let ang_a = math.v3_cross(j.anchor_a, lin_imp)
-    let ang_b = math.v3_add(math.v3_cross(j.anchor_b, normal_imp), math.v3_cross(
-        j.friction_anchor_b, fric_imp))
+    let ang_b = math.v3_add(math.v3_cross(j.anchor_b, normal_imp),
+        math.v3_cross(j.friction_anchor_b, fric_imp))
     if j.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, j.body_a) {
         bodies.states.linear_velocity[j.body_a] = math.v3_mul_sub(
             bodies.states.linear_velocity[j.body_a],
@@ -561,8 +561,8 @@ pub fn solve_distance_joint(
     let sep = math.v3_add(j.delta_center, ds)
     let len = math.v3_len(sep)
     let axis = math.v3_normalize(sep)
-    let vr = math.v3_add(math.v3_sub(v_b, v_a), math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(
-        w_a, r_a)))
+    let vr = math.v3_add(math.v3_sub(v_b, v_a),
+        math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)))
     let cdot = math.v3_dot(axis, vr)
     let c = len - j.length
     let soft: math.Softness = if j.enable_spring && float.gt(j.hertz, 0.0) {
@@ -590,8 +590,8 @@ pub fn solve_distance_joint(
         } else {
             0.0
         }
-        let vr2 = math.v3_add(math.v3_sub(v_b, v_a), math.v3_sub(math.v3_cross(w_b, r_b),
-            math.v3_cross(w_a, r_a)))
+        let vr2 = math.v3_add(math.v3_sub(v_b, v_a),
+            math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)))
         let imp_lo = -j.axial_mass * (math.v3_dot(axis, vr2) + b_lo)
         let new_lo = math.max_f32(0.0, j.lower_impulse + imp_lo)
         let d_lo = new_lo - j.lower_impulse
@@ -729,8 +729,8 @@ pub fn solve_weld_joint(mut j: WeldJoint, mut bodies: body.BodyStore, use_bias: 
     }
     let r_a = math.q_rotate(dq_a, j.frame_a.p)
     let r_b = math.q_rotate(dq_b, j.frame_b.p)
-    let cdot_lin = math.v3_sub(math.v3_add(v_b, math.v3_cross(w_b, r_b)), math.v3_add(v_a,
-        math.v3_cross(w_a, r_a)))
+    let cdot_lin = math.v3_sub(math.v3_add(v_b, math.v3_cross(w_b, r_b)),
+        math.v3_add(v_a, math.v3_cross(w_a, r_a)))
     let mut lin_bias = math.VEC3_ZERO
     let mut lms: f32 = 1.0
     let mut lis: f32 = 0.0
@@ -747,8 +747,8 @@ pub fn solve_weld_joint(mut j: WeldJoint, mut bodies: body.BodyStore, use_bias: 
         lms = j.linear_spring.mass_scale
         lis = j.linear_spring.impulse_scale
     }
-    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b, math.v3_add(cdot_lin,
-        lin_bias))
+    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b,
+        math.v3_add(cdot_lin, lin_bias))
     let lin_imp = math.v3_mul_sub(math.v3_scale(-lms, b_sol), lis, j.linear_impulse)
     j.linear_impulse = math.v3_add(j.linear_impulse, lin_imp)
     v_a = math.v3_mul_sub(v_a, m_a, lin_imp)
@@ -928,8 +928,8 @@ pub fn solve_revolute_joint(
         let mut ms: f32 = 1.0
         let mut is_v: f32 = 0.0
         if use_bias {
-            bias = math.v2_scale(j.constraint_softness.bias_rate, math3d.Vec2(x: rel_q.x,
-                y: rel_q.y))
+            bias = math.v2_scale(j.constraint_softness.bias_rate,
+                math3d.Vec2(x: rel_q.x, y: rel_q.y))
             ms = j.constraint_softness.mass_scale
             is_v = j.constraint_softness.impulse_scale
         }
@@ -979,8 +979,8 @@ pub fn solve_revolute_joint(
         lms = j.constraint_softness.mass_scale
         lis = j.constraint_softness.impulse_scale
     }
-    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b, math.v3_add(cdot_lin,
-        lin_bias))
+    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b,
+        math.v3_add(cdot_lin, lin_bias))
     let lin_imp = math.v3_sub(math.v3_scale(-lms, b_sol), math.v3_scale(lis, j.linear_impulse))
     j.linear_impulse = math.v3_add(j.linear_impulse, lin_imp)
     v_a = math.v3_mul_sub(v_a, m_a, lin_imp)

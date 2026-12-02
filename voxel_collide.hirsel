@@ -203,7 +203,7 @@ fn fallback_exposed_face(
     kind: shape.ShapeKind,
     xf: math.Transform,
 ) -> Option[(math.Vec3, f32, math.Vec3)] noalloc {
-    let dirs: Inline[math.Vec3, 6] =[
+    let dirs: Inline[math.Vec3, 6] = [
         math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
         math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
         math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
@@ -299,7 +299,7 @@ pub const VOXEL_MANIFOLD_SET_EMPTY: VoxelManifoldSet = VoxelManifoldSet(
     ],
 )
 
-const GROUP_POINTS_ZERO: Inline[narrowphase.LocalManifoldPoint, 16] =[
+const GROUP_POINTS_ZERO: Inline[narrowphase.LocalManifoldPoint, 16] = [
     narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
     narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
     narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
@@ -439,8 +439,8 @@ pub fn add_voxel_contacts(
     if solid_neighbors == NEIGHBORS_ALL_SOLID {
         return
     }
-    let vox_kind: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: voxel_half, y: voxel_half,
-        z: voxel_half))
+    let vox_kind: shape.ShapeKind = Box(
+        half_extents: math3d.Vec3(x: voxel_half, y: voxel_half, z: voxel_half))
     let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
     let wm = narrowphase.collide_shapes(vox_kind, vxf, vc, kind, xf, body_center)
     if wm.point_count == 0u32 {

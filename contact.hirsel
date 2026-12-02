@@ -366,7 +366,7 @@ pub fn match_warm_start(
     mut contact: ActiveContact,
     entry: WarmStartEntry,
 ) -> ActiveContact noalloc {
-    let mut used: Inline[bool, 4] =[false, false, false, false]
+    let mut used: Inline[bool, 4] = [false, false, false, false]
     let mut i: u32 = 0u32
     while i < contact.point_count {
         let fid = contact.points[i].feature_id
@@ -467,7 +467,7 @@ fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     if n <= 1u32 {
         return
     }
-    let gaps: Inline[u32, 8] =[701u32, 301u32, 132u32, 57u32, 23u32, 10u32, 4u32, 1u32]
+    let gaps: Inline[u32, 8] = [701u32, 301u32, 132u32, 57u32, 23u32, 10u32, 4u32, 1u32]
     let mut g_idx: u32 = 0u32
     while g_idx < 8u32 {
         let gap = gaps[g_idx]
@@ -510,15 +510,15 @@ pub fn pack_wide4_bundles(mut pool: ContactPool) -> u32 noalloc {
         } else {
             rem
         }
-        let mut normal_x: Inline[f32, 4] =[0.0f32; 4]
-        let mut normal_y: Inline[f32, 4] =[1.0f32; 4]
-        let mut normal_z: Inline[f32, 4] =[0.0f32; 4]
-        let mut base_sep: Inline[f32, 4] =[0.0f32; 4]
-        let mut normal_mass: Inline[f32, 4] =[0.0f32; 4]
-        let mut normal_impulse: Inline[f32, 4] =[0.0f32; 4]
-        let mut bias_rate: Inline[f32, 4] =[0.0f32; 4]
-        let mut mass_scale: Inline[f32, 4] =[0.0f32; 4]
-        let mut impulse_scale: Inline[f32, 4] =[0.0f32; 4]
+        let mut normal_x: Inline[f32, 4] = [0.0f32; 4]
+        let mut normal_y: Inline[f32, 4] = [1.0f32; 4]
+        let mut normal_z: Inline[f32, 4] = [0.0f32; 4]
+        let mut base_sep: Inline[f32, 4] = [0.0f32; 4]
+        let mut normal_mass: Inline[f32, 4] = [0.0f32; 4]
+        let mut normal_impulse: Inline[f32, 4] = [0.0f32; 4]
+        let mut bias_rate: Inline[f32, 4] = [0.0f32; 4]
+        let mut mass_scale: Inline[f32, 4] = [0.0f32; 4]
+        let mut impulse_scale: Inline[f32, 4] = [0.0f32; 4]
         let mut k: u32 = 0u32
         while k < lanes {
             let ci = i + k
@@ -577,7 +577,7 @@ pub fn eval_wide4_push_impulse(
     let term1 = simd.mul(simd.neg(b.normal_mass), simd.add(simd.mul(ms, vn), v_bias))
     let delta = simd.sub(term1, simd.mul(is_v, b.normal_impulse))
     let new_imp = simd.max(simd.add(b.normal_impulse, delta), zero)
-    let mut out: Inline[f32, 4] =[0.0, 0.0, 0.0, 0.0]
+    let mut out: Inline[f32, 4] = [0.0, 0.0, 0.0, 0.0]
     inline.set_lanes(mut out, 0u64, new_imp)
     out
 }

@@ -478,8 +478,8 @@ fn find_incident_face(hull: shape.SmallHull, ref_normal: math.Vec3, vertex_idx: 
     let min_t = hull.edges[min_e.twin]
     let f1: u32 = int.widen(min_e.face)
     let f2: u32 = int.widen(min_t.face)
-    if float.lt(math.v3_dot(hull.planes[f1].normal, ref_normal), math.v3_dot(hull.planes[f2].normal,
-        ref_normal)) {
+    if float.lt(math.v3_dot(hull.planes[f1].normal, ref_normal),
+        math.v3_dot(hull.planes[f2].normal, ref_normal)) {
         f1
     } else {
         f2
@@ -494,7 +494,7 @@ fn clip_polygon(
     edge_id: u8,
     ref_plane: math.Plane,
 ) -> (Inline[ClipVertex, 16], u32) noalloc {
-    let mut out: Inline[ClipVertex, 16] =[
+    let mut out: Inline[ClipVertex, 16] = [
         CLIP_VERTEX_ZERO,
         CLIP_VERTEX_ZERO,
         CLIP_VERTEX_ZERO,
@@ -577,7 +577,7 @@ fn build_face_a_contact(
     let ref_plane = hull_a.planes[ref_face]
     let ref_normal_in_b = math.q_inv_rotate(xf_b_to_a.q, ref_plane.normal)
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, support_b)
-    let mut poly: Inline[ClipVertex, 16] =[
+    let mut poly: Inline[ClipVertex, 16] = [
         CLIP_VERTEX_ZERO,
         CLIP_VERTEX_ZERO,
         CLIP_VERTEX_ZERO,
@@ -647,7 +647,7 @@ fn build_face_a_contact(
             break
         }
     }
-    let mut pts: Inline[LocalManifoldPoint, 16] =[
+    let mut pts: Inline[LocalManifoldPoint, 16] = [
         LOCAL_MANIFOLD_POINT_ZERO,
         LOCAL_MANIFOLD_POINT_ZERO,
         LOCAL_MANIFOLD_POINT_ZERO,
@@ -840,8 +840,8 @@ pub fn collide_hulls(
                 manifold.points[0] = LocalManifoldPoint(
                     point: pt,
                     separation: sep,
-                    feature_id: pack_feature(0u8, int.truncate(best_edge_a), 1u8, int.truncate(
-                        best_edge_b)),
+                    feature_id: pack_feature(0u8, int.truncate(best_edge_a), 1u8,
+                        int.truncate(best_edge_b)),
                 )
             }
         }
@@ -1032,8 +1032,8 @@ pub fn collide_hull_capsule(
                 } else {
                     ref_plane.normal
                 }
-                best_p = math.v3_scale(0.5, math.v3_add(sres.point1, math.v3_mul_sub(sres.point2, r,
-                    best_n)))
+                best_p = math.v3_scale(0.5,
+                    math.v3_add(sres.point1, math.v3_mul_sub(sres.point2, r, best_n)))
             }
             ei += 2u32
         }
@@ -1230,7 +1230,7 @@ pub fn shape_distance(
     kind_b: shape.ShapeKind,
     xf_b: math.Transform,
 ) -> DistanceOutput noalloc {
-    let mut simplex: Inline[GjkVertex, 4] =[GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO,
+    let mut simplex: Inline[GjkVertex, 4] = [GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO,
         GJK_VERTEX_ZERO]
     let mut dir = math.v3_sub(xf_a.p, xf_b.p)
     if float.le(math.v3_len_sq(dir), 1.0e-8) {
@@ -1310,8 +1310,8 @@ pub fn shape_distance(
             let w1 = simplex[1].w
             let w2 = simplex[2].w
             let w3 = simplex[3].w
-            let vol = math.v3_dot(math.v3_sub(w1, w0), math.v3_cross(math.v3_sub(w2, w0),
-                math.v3_sub(w3, w0)))
+            let vol = math.v3_dot(math.v3_sub(w1, w0),
+                math.v3_cross(math.v3_sub(w2, w0), math.v3_sub(w3, w0)))
             let sgn: f32 = if float.ge(vol, 0.0) {
                 1.0
             } else {
@@ -1462,8 +1462,8 @@ pub fn shape_cast_toi(
     let mut t: f32 = 0.0
     let mut iter: u32 = 0u32
     while iter < 32u32 {
-        let cur_xf = math.Transform(p: math.v3_lerp(xf0.p, xf1.p, t), q: math.q_nlerp(xf0.q, xf1.q,
-            t))
+        let cur_xf = math.Transform(p: math.v3_lerp(xf0.p, xf1.p, t),
+            q: math.q_nlerp(xf0.q, xf1.q, t))
         let dist = shape_distance(moving_kind, cur_xf, static_kind, static_xf)
         if float.le(dist.distance, target_sep) {
             return ToiOutput(hit: true, fraction: t, normal: math.v3_neg(dist.normal),

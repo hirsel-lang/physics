@@ -266,7 +266,7 @@ pub fn make_tracked_vehicle(
     v.anti_roll_count = 2u32
     v.anti_roll_bars[0] = AntiRollBar(left_wheel: 0u8, right_wheel: 4u8, stiffness: 12000.0)
     v.anti_roll_bars[1] = AntiRollBar(left_wheel: 3u8, right_wheel: 7u8, stiffness: 12000.0)
-    let z_offsets: Inline[f32, 4] =[half_len, half_len * 0.3333, -half_len * 0.3333, -half_len]
+    let z_offsets: Inline[f32, 4] = [half_len, half_len * 0.3333, -half_len * 0.3333, -half_len]
     let mut i: u32 = 0u32
     while i < 4u32 {
         let mut wl = WHEEL_CONFIG_ZERO
@@ -393,16 +393,16 @@ pub fn pre_step_vehicle(
             } else {
                 veh.heli.rotor_radius
             }
-            let ground_eff = 1.0 + 0.18 * math.max_f32(0.0, 1.0 - h_agl / math.max_f32(0.1,
-                veh.heli.rotor_radius))
+            let ground_eff = 1.0 + 0.18 * math.max_f32(0.0,
+                1.0 - h_agl / math.max_f32(0.1, veh.heli.rotor_radius))
             let lift_mag = mass * g_mag * (1.0 + veh.heli.collective_gain * math.clamp_f32(
                 input.collective, -1.0, 1.0)) * rho * ground_eff
             let lift_force = math.v3_scale(lift_mag, up)
             // Quadratic aerodynamic drag
             let speed = math.v3_len(lin_vel)
             let drag_force = math.v3_scale(-veh.heli.air_drag * mass * speed, lin_vel)
-            body.apply_force(mut bodies, body.BodyId(index: bid, generation: 1u32), math.v3_add(
-                lift_force, drag_force))
+            body.apply_force(mut bodies, body.BodyId(index: bid, generation: 1u32),
+                math.v3_add(lift_force, drag_force))
             // Cyclic pitch/roll with auto-leveling assist
             let cur_pitch = math.b3_atan2(-fwd.y, float.sqrt(fwd.x * fwd.x + fwd.z * fwd.z))
             let cur_roll = math.b3_atan2(right.y, math.max_f32(0.01, up.y))

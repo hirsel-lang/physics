@@ -45,8 +45,8 @@ pub fn capture_snapshot(
         list.push(mut body_snaps, BodySnapshot(sim, state, meta))
         bi += 1u32
     }
-    let mut warm_entries: List[contact.WarmStartEntry] = list.with_capacity(int.widen(
-        contact.WARM_START_CAP))
+    let mut warm_entries: List[contact.WarmStartEntry] = list.with_capacity(
+        int.widen(contact.WARM_START_CAP))
     let mut wi: u32 = 0u32
     while wi < contact.WARM_START_CAP {
         if let Some(e) = columns.get(pool.warm_start.entries, int.widen(wi)) {
@@ -141,7 +141,7 @@ pub fn restore_snapshot(
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {
-    let mut word: Inline[u8, 4] =[0; 4]
+    let mut word: Inline[u8, 4] = [0; 4]
     inline.set_word_le(mut word, 0, v)
     for i in 0u64 .. 4u64 {
         std.sha256.add_byte(mut h, word[i])

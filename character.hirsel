@@ -311,7 +311,7 @@ fn gather_capsule_contacts(
     bodies: body.BodyStore,
     ignore_body: u32,
 ) -> (Inline[CollisionPlane, 16], Inline[u32, 16], u32, f32) noalloc {
-    let mut planes: Inline[CollisionPlane, 16] =[
+    let mut planes: Inline[CollisionPlane, 16] = [
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
@@ -329,7 +329,7 @@ fn gather_capsule_contacts(
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
     ]
-    let mut hit_bodies: Inline[u32, 16] =[
+    let mut hit_bodies: Inline[u32, 16] = [
         contact.BODY_INDEX_STATIC,
         contact.BODY_INDEX_STATIC,
         contact.BODY_INDEX_STATIC,
@@ -530,8 +530,8 @@ fn sweep_capsule(
                 let mut blocking = false
                 let mut k: u32 = 0u32
                 while k < mcnt {
-                    if float.lt(-mp[k].plane.offset, -0.0005) && float.lt(math.v3_dot(
-                        mp[k].plane.normal, disp), 0.0) {
+                    if float.lt(-mp[k].plane.offset, -0.0005) && float.lt(
+                        math.v3_dot(mp[k].plane.normal, disp), 0.0) {
                         blocking = true
                         best_n = mp[k].plane.normal
                         best_body = mb[k]
@@ -567,7 +567,7 @@ fn slide_move(
     let mut pos = start_pos
     let mut vel = start_vel
     let mut time_left = dt
-    let mut clip_planes: Inline[math.Vec3, 5] =[
+    let mut clip_planes: Inline[math.Vec3, 5] = [
         math.VEC3_AXIS_Y,
         math.VEC3_AXIS_Y,
         math.VEC3_AXIS_Y,
@@ -625,8 +625,8 @@ fn slide_move(
                 while j < num_planes {
                     if j != i && float.lt(math.v3_dot(clipped, clip_planes[j]), 0.0) {
                         // 2-plane crease projection
-                        let crease = math.v3_normalize(math.v3_cross(clip_planes[i],
-                            clip_planes[j]))
+                        let crease = math.v3_normalize(
+                            math.v3_cross(clip_planes[i], clip_planes[j]))
                         let d = math.v3_dot(crease, vel)
                         clipped = math.v3_scale(d, crease)
                         // Check third plane -> corner lock
@@ -851,8 +851,8 @@ pub fn step_character(
         // Steep-slope velocity cancellation (Jolt CharacterVirtual.cpp:1357-1388)
         match ch.ground_state {
             OnSteepGround => {
-                let steep_horiz = math.v3_normalize(math3d.Vec3(x: ch.ground_normal.x, y: 0.0,
-                    z: ch.ground_normal.z))
+                let steep_horiz = math.v3_normalize(
+                    math3d.Vec3(x: ch.ground_normal.x, y: 0.0, z: ch.ground_normal.z))
                 let into = vel.x * steep_horiz.x + vel.z * steep_horiz.z
                 if float.lt(into, 0.0) {
                     vel.x = vel.x - into * steep_horiz.x
