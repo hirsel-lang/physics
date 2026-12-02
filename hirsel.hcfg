@@ -24,10 +24,10 @@ pkg_v1.Package(
         ("math3d", Published(
             package: "hirsel.ai/math3d",
             major: 1,
-            root: "sha256:d43d319113f93924b1dea9b8eede6f45c82c7d839e5b1454c7469b2d54d593d1",
+            root: "sha256:ce0b1fa72f5ac4ca8fe4d39c47cb15dc090b562eb2d14783adcd2dee587d23bf",
             locator: Git(
                 url: "https://github.com/hirsel-lang/math3d",
-                rev: "3f059e6e01061cc726992f9609763afcb9698d21",
+                rev: "fa6f71e9dc3c883495fc387c3946d68236fed9e3",
                 reference: Some("refs/heads/main"),
                 dir: None,
             ),
@@ -36,10 +36,10 @@ pkg_v1.Package(
         ("voxel", Published(
             package: "hirsel.ai/voxel",
             major: 1,
-            root: "sha256:d1868bcf682abf0495c3f1fd24030b5a42c9236984312ce8c27684b1aca379d4",
+            root: "sha256:83d28288615f440597bda58bd86ba15802cc6ca861d8ae51d7a8881db2f175a6",
             locator: Git(
                 url: "https://github.com/hirsel-lang/voxel",
-                rev: "99c745eb5d7f082e4285a4c02bd13830c09af5d1",
+                rev: "16eff833172bdc83bebd3f2314138813b21ea1fc",
                 reference: Some("refs/heads/main"),
                 dir: None,
             ),

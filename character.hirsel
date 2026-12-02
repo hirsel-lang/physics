@@ -1,6 +1,6 @@
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Kinematic swept-capsule character controller combining Box3D b3SolvePlanes, Jolt CharacterVirtual
-// stair/slope/stance/moving-platform mechanics, and clean-room Quake movement mathematics.
+// stair/slope/stance/moving-platform mechanics, and directional ground movement.
 // Caller-configurable character kinematics and capsule geometry parameters.
 pub type CharacterConfig {
     radius: f32,
@@ -745,7 +745,7 @@ pub fn step_character(
     } else {
         ch.stance = input.desired_stance
     }
-    // 3. Input normalization (eliminate sqrt(2) diagonal boost) + Quake-style friction & acceleration
+    // 3. Input normalization (eliminate sqrt(2) diagonal boost) before applying friction and acceleration
     let mx_raw: f32 = float.from_int(input.move_x)
     let my_raw: f32 = float.from_int(input.move_y)
     let mx_f: f32 = mx_raw / 127.0

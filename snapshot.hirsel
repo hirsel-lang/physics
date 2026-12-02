@@ -141,10 +141,11 @@ pub fn restore_snapshot(
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {
-    std.sha256.add_byte(mut h, int.truncate(v & 0xffu32))
-    std.sha256.add_byte(mut h, int.truncate((v >> 8u32) & 0xffu32))
-    std.sha256.add_byte(mut h, int.truncate((v >> 16u32) & 0xffu32))
-    std.sha256.add_byte(mut h, int.truncate((v >> 24u32) & 0xffu32))
+    let mut word: Inline[u8, 4] =[0; 4]
+    inline.set_word_le(mut word, 0, v)
+    for i in 0u64 .. 4u64 {
+        std.sha256.add_byte(mut h, word[i])
+    }
 }
 
 fn sha_add_f32(mut h: std.sha256.Sha256, x: f32) noalloc {

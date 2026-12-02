@@ -32,6 +32,27 @@ fn build_flat_voxel_floor(x0: i32, x1: i32, z0: i32, z1: i32, mat: u8) -> voxel_
     grid
 }
 
+@test
+fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
+    let output = result.unwrap(bound bytes 0 {
+        let mut bundle = contact.CONTACT_WIDE4_ZERO
+        bundle.lane_count = 4
+        bundle.normal_mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
+        bundle.normal_impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
+        bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
+        bundle.mass_scale = simd.splat(0.5f32)
+        bundle.impulse_scale = simd.splat(0.25f32)
+        contact.eval_wide4_push_impulse(bundle,[1.0f32, -1.0, 0.0, 2.0],[-3.0f32, -4.0, 1.0, -1.0],
+            2.0f32, 3.0f32)
+    })
+    // Speculative bias, soft overlap, zero separation, and clamped impulse.
+    let expected: Inline[f32, 4] =[3.0, 10.5, 0.25, 0.0]
+    for lane in 0u64 .. 4u64 {
+        assert(float.to_bits32(output[lane]) == float.to_bits32(expected[lane]))
+    }
+    Ok(())
+}
+
 /// P0 — Differential oracle against Erin Catto's Box3D@c49bcc6 (-ffp-contract=off).
 /// Catches operation-order drift, wrong softness/matrix/quaternion equations, and solver divergence.
 /// Pure solver primitives must match at 0 ULP; 300-tick multi-body scenes must match Box3D

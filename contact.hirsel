@@ -97,28 +97,28 @@ pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
 // Locked to logical width 4 across all targets (x86-64 & ARM64).
 pub type ContactWide4 {
     lane_count: u32,
-    normal_x: Inline[f32, 4],
-    normal_y: Inline[f32, 4],
-    normal_z: Inline[f32, 4],
-    base_sep: Inline[f32, 4],
-    normal_mass: Inline[f32, 4],
-    normal_impulse: Inline[f32, 4],
-    bias_rate: Inline[f32, 4],
-    mass_scale: Inline[f32, 4],
-    impulse_scale: Inline[f32, 4],
+    normal_x: Simd[f32, 4],
+    normal_y: Simd[f32, 4],
+    normal_z: Simd[f32, 4],
+    base_sep: Simd[f32, 4],
+    normal_mass: Simd[f32, 4],
+    normal_impulse: Simd[f32, 4],
+    bias_rate: Simd[f32, 4],
+    mass_scale: Simd[f32, 4],
+    impulse_scale: Simd[f32, 4],
 }
 
 pub const CONTACT_WIDE4_ZERO: ContactWide4 = ContactWide4(
     lane_count: 0u32,
-    normal_x: [0.0, 0.0, 0.0, 0.0],
-    normal_y: [1.0, 1.0, 1.0, 1.0],
-    normal_z: [0.0, 0.0, 0.0, 0.0],
-    base_sep: [0.0, 0.0, 0.0, 0.0],
-    normal_mass: [0.0, 0.0, 0.0, 0.0],
-    normal_impulse: [0.0, 0.0, 0.0, 0.0],
-    bias_rate: [0.0, 0.0, 0.0, 0.0],
-    mass_scale: [0.0, 0.0, 0.0, 0.0],
-    impulse_scale: [0.0, 0.0, 0.0, 0.0],
+    normal_x: simd.splat(0.0),
+    normal_y: simd.splat(1.0),
+    normal_z: simd.splat(0.0),
+    base_sep: simd.splat(0.0),
+    normal_mass: simd.splat(0.0),
+    normal_impulse: simd.splat(0.0),
+    bias_rate: simd.splat(0.0),
+    mass_scale: simd.splat(0.0),
+    impulse_scale: simd.splat(0.0),
 )
 
 // Persistent warm-start cache entry (64 bytes logical, fixed capacity open-addressing map).
@@ -510,26 +510,44 @@ pub fn pack_wide4_bundles(mut pool: ContactPool) -> u32 noalloc {
         } else {
             rem
         }
-        let mut b = CONTACT_WIDE4_ZERO
-        b.lane_count = lanes
+        let mut normal_x: Inline[f32, 4] =[0.0f32; 4]
+        let mut normal_y: Inline[f32, 4] =[1.0f32; 4]
+        let mut normal_z: Inline[f32, 4] =[0.0f32; 4]
+        let mut base_sep: Inline[f32, 4] =[0.0f32; 4]
+        let mut normal_mass: Inline[f32, 4] =[0.0f32; 4]
+        let mut normal_impulse: Inline[f32, 4] =[0.0f32; 4]
+        let mut bias_rate: Inline[f32, 4] =[0.0f32; 4]
+        let mut mass_scale: Inline[f32, 4] =[0.0f32; 4]
+        let mut impulse_scale: Inline[f32, 4] =[0.0f32; 4]
         let mut k: u32 = 0u32
         while k < lanes {
             let ci = i + k
             let normal = pool.contacts.normal[ci]
             let pts = pool.contacts.points[ci]
             let soft = pool.contacts.softness[ci]
-            b.normal_x[k] = normal.x
-            b.normal_y[k] = normal.y
-            b.normal_z[k] = normal.z
-            b.base_sep[k] = pts[0].base_separation
-            b.normal_mass[k] = pts[0].normal_mass
-            b.normal_impulse[k] = pts[0].normal_impulse
-            b.bias_rate[k] = soft.bias_rate
-            b.mass_scale[k] = soft.mass_scale
-            b.impulse_scale[k] = soft.impulse_scale
+            normal_x[k] = normal.x
+            normal_y[k] = normal.y
+            normal_z[k] = normal.z
+            base_sep[k] = pts[0].base_separation
+            normal_mass[k] = pts[0].normal_mass
+            normal_impulse[k] = pts[0].normal_impulse
+            bias_rate[k] = soft.bias_rate
+            mass_scale[k] = soft.mass_scale
+            impulse_scale[k] = soft.impulse_scale
             k += 1u32
         }
-        set_wide4(mut pool.wide4, bundle_idx, b)
+        set_wide4(mut pool.wide4, bundle_idx, ContactWide4(
+            lane_count: lanes,
+            normal_x: simd.from(normal_x),
+            normal_y: simd.from(normal_y),
+            normal_z: simd.from(normal_z),
+            base_sep: simd.from(base_sep),
+            normal_mass: simd.from(normal_mass),
+            normal_impulse: simd.from(normal_impulse),
+            bias_rate: simd.from(bias_rate),
+            mass_scale: simd.from(mass_scale),
+            impulse_scale: simd.from(impulse_scale),
+        ))
         bundle_idx += 1u32
         i += 4u32
     }
@@ -550,20 +568,15 @@ pub fn eval_wide4_push_impulse(
     let one: Simd[f32, 4] = simd.splat(1.0)
     let inv_h_v: Simd[f32, 4] = simd.splat(inv_h)
     let neg_cs: Simd[f32, 4] = simd.splat(-contact_speed)
-    let nm: Simd[f32, 4] = inline.lanes(b.normal_mass, 0u64)
-    let imp: Simd[f32, 4] = inline.lanes(b.normal_impulse, 0u64)
-    let br: Simd[f32, 4] = inline.lanes(b.bias_rate, 0u64)
-    let ms_soft: Simd[f32, 4] = inline.lanes(b.mass_scale, 0u64)
-    let is_soft: Simd[f32, 4] = inline.lanes(b.impulse_scale, 0u64)
     let spec_mask: Simd[u32, 4] = simd.gt(s, zero)
     let spec_bias = simd.mul(s, inv_h_v)
-    let ov_bias = simd.max(simd.mul(simd.mul(ms_soft, br), s), neg_cs)
+    let ov_bias = simd.max(simd.mul(simd.mul(b.mass_scale, b.bias_rate), s), neg_cs)
     let v_bias = simd.select(spec_mask, spec_bias, ov_bias)
-    let ms = simd.select(spec_mask, one, ms_soft)
-    let is_v = simd.select(spec_mask, zero, is_soft)
-    let term1 = simd.mul(simd.neg(nm), simd.add(simd.mul(ms, vn), v_bias))
-    let delta = simd.sub(term1, simd.mul(is_v, imp))
-    let new_imp = simd.max(simd.add(imp, delta), zero)
+    let ms = simd.select(spec_mask, one, b.mass_scale)
+    let is_v = simd.select(spec_mask, zero, b.impulse_scale)
+    let term1 = simd.mul(simd.neg(b.normal_mass), simd.add(simd.mul(ms, vn), v_bias))
+    let delta = simd.sub(term1, simd.mul(is_v, b.normal_impulse))
+    let new_imp = simd.max(simd.add(b.normal_impulse, delta), zero)
     let mut out: Inline[f32, 4] =[0.0, 0.0, 0.0, 0.0]
     inline.set_lanes(mut out, 0u64, new_imp)
     out
