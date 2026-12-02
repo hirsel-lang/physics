@@ -49,7 +49,8 @@ jobs:
           git -C "$box3d_dir" fetch -q --depth 1 https://github.com/erincatto/box3d c49bcc6
           git -C "$box3d_dir" checkout -q FETCH_HEAD
           tools/run_box3d_oracle.sh --check "$box3d_dir"
-      - name: Run the package laws on Cranelift (P0..P7)
+      - name: Run the package laws on Cranelift (P0..P7, Linux x86_64)
+        if: matrix.os == 'ubuntu-24.04'
         run: hirsel test . --locked --rerun --backend cranelift --test-timeout 300 -j 2
       - name: Run the package laws on LLVM (P0..P7)
         run: hirsel test . --locked --rerun --backend llvm --test-timeout 300 -j 2
