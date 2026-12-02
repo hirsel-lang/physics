@@ -16,16 +16,19 @@ pub type WorldConfig {
     character_capacity: u32,
     vehicle_capacity: u32,
     projectile_capacity: u32,
+    // Edge length of one voxel of the grids this world steps against, in metres.
+    voxel_size_m: f32,
     solver: solver.SolverConfig,
 }
 
-pub fn default_world_config() -> WorldConfig noalloc {
+pub fn default_world_config(voxel_size_m: f32) -> WorldConfig noalloc {
     WorldConfig(
         body_capacity: DEFAULT_BODY_CAP,
         contact_capacity: DEFAULT_CONTACT_CAP,
         character_capacity: DEFAULT_CHAR_CAP,
         vehicle_capacity: DEFAULT_VEHICLE_CAP,
         projectile_capacity: DEFAULT_PROJECTILE_CAP,
+        voxel_size_m,
         solver: solver.default_solver_config(),
     )
 }
@@ -42,6 +45,10 @@ pub type World {
     veh_count: u32,
     veh_capacity: u32,
     projectiles: ballistics.ProjectilePool,
+    // The last tick's projectile impacts: `projectile_hits[0 .. projectile_hit_count]`, one per shot
+    // that struck something, in pool order.
+    projectile_hits: List[ballistics.ProjectileHit],
+    projectile_hit_count: u32,
     pose_ring: ballistics.PoseRing,
     distance_joints: List[joint.DistanceJoint],
     weld_joints: List[joint.WeldJoint],
@@ -56,6 +63,9 @@ pub fn new_world(cfg: WorldConfig) -> World {
     let veh_cap64: u64 = int.widen(cfg.vehicle_capacity)
     let mut vehicles: Columns[vehicle.Vehicle] = columns.with_capacity(veh_cap64)
     columns.fill(mut vehicles, veh_cap64, vehicle.VEHICLE_DEFAULT)
+    let proj_cap64: u64 = int.widen(cfg.projectile_capacity)
+    let mut projectile_hits: List[ballistics.ProjectileHit] = list.with_capacity(proj_cap64)
+    list.fill(mut projectile_hits, proj_cap64, ballistics.PROJECTILE_HIT_NONE)
     World(
         tick: 0u32,
         config: cfg,
@@ -68,12 +78,20 @@ pub fn new_world(cfg: WorldConfig) -> World {
         veh_count: 0u32,
         veh_capacity: cfg.vehicle_capacity,
         projectiles: ballistics.new_projectile_pool(cfg.projectile_capacity),
+        projectile_hits,
+        projectile_hit_count: 0u32,
         pose_ring: ballistics.new_pose_ring(),
         distance_joints: list.new(),
         weld_joints: list.new(),
         revolute_joints: list.new(),
         tire_joints: list.new(),
     )
+}
+
+// The voxel space of `grid` at this world's voxel size. Build it again whenever a chunk is added to
+// or removed from the grid; the step refuses a space that no longer matches its grid.
+pub fn index_voxels(w: World, grid: voxel_collide.VoxelGrid) -> voxel_collide.VoxelSpace {
+    voxel_collide.voxel_space(grid, w.config.voxel_size_m)
 }
 
 pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
@@ -147,9 +165,8 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
 // Broadphase + narrowphase contact generation (body-body + body-voxel) — 100% noalloc!
 fn generate_contacts(
     mut w: World,
-    static_world: shape.StaticWorld,
-    use_voxels: bool,
     grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace,
     mut ctx: solver.StepContext,
 ) -> solver.StepContext noalloc {
     contact.reset_contacts(mut w.contacts)
@@ -228,7 +245,7 @@ fn generate_contacts(
         i += 1u32
     }
     // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
-    if use_voxels && list.len(grid.chunks) > 0u64 {
+    if space.chunk_count > 0u64 {
         let mut bi: u32 = 0u32
         while bi < n {
             if w.bodies.metas.alive[bi] && body.is_dynamic(w.bodies, bi) && !body.is_sleeping(
@@ -236,6 +253,7 @@ fn generate_contacts(
                 let sh = w.bodies.metas.shape[bi]
                 let mset = voxel_collide.collide_shape_with_voxels(
                     grid,
+                    space,
                     sh.kind,
                     w.bodies.sims.transform[bi],
                     w.bodies.sims.center[bi],
@@ -276,64 +294,96 @@ fn generate_contacts(
     ctx
 }
 
-// Execute one complete deterministic fixed-step physics tick — 100% noalloc (runs inside `bound bytes 0`)!
-fn step_world_internal(
-    mut w: World,
-    use_voxels: bool,
-    grid: voxel_collide.VoxelGrid,
+fn check_voxel_space(w: World, grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace) noalloc {
+    assert(voxel_collide.voxel_space_is_current(grid, space))
+    assert(float.to_bits32(space.voxel_size_m) == float.to_bits32(w.config.voxel_size_m))
+}
+
+fn step_character_at(
+    w: World,
+    static_world: shape.StaticWorld,
     char_inputs: List[character.CharacterInput],
+    ci: u32,
+    dt: f32,
+) -> character.Character noalloc {
+    let ci64: u64 = int.widen(ci)
+    let inp: character.CharacterInput = if ci64 < list.len(char_inputs) {
+        char_inputs[ci64]
+    } else {
+        character.CHARACTER_INPUT_ZERO
+    }
+    let mut ch = character.get_character(w.characters, ci)
+    character.step_character(mut ch, inp, static_world, w.bodies, w.config.solver.gravity, dt)
+}
+
+// The character stage of a tick for characters `first .. end`, as one shard. It reads the world
+// and writes only `out[0 .. end - first]`, so shards over disjoint ranges may run in any order or
+// at once. Characters do not collide with each other, so the stepped characters do not depend on
+// how the caller splits the ranges. Merge every shard with `merge_character_shard`, then finish
+// the tick with `step_world_after_characters`.
+pub fn step_character_shard(
+    w: World,
+    grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace,
+    char_inputs: List[character.CharacterInput],
+    first: u32,
+    end: u32,
+    dt: f32,
+    mut out: List[character.Character],
+) noalloc {
+    check_voxel_space(w, grid, space)
+    assert(first <= end && end <= w.char_count)
+    assert(list.len(out) >= int.widen(end - first))
+    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
+        let mut ci = first
+        while ci < end {
+            out[int.widen(ci - first)] = step_character_at(w, static_world, char_inputs, ci, dt)
+            ci += 1u32
+        }
+    })
+}
+
+// Store a shard's stepped characters `first .. end` in the world.
+pub fn merge_character_shard(
+    mut w: World,
+    first: u32,
+    end: u32,
+    shard: List[character.Character],
+) noalloc {
+    assert(first <= end && end <= w.char_count)
+    let mut ci = first
+    while ci < end {
+        character.set_character(mut w.characters, ci, shard[int.widen(ci - first)])
+        ci += 1u32
+    }
+}
+
+// Everything in a tick after the character stage: vehicles, joints, contacts, the solver substeps,
+// projectiles and body finalization — 100% noalloc (runs inside `bound bytes 0`)!
+pub fn step_world_after_characters(
+    mut w: World,
+    grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    let static_world = shape.StaticWorld(
-        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
-            if use_voxels {
-                voxel_collide.voxel_is_solid(grid, vx, vy, vz)
-            } else {
-                false
-            }
-        },
-        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
-            if use_voxels {
-                voxel_collide.voxel_material(grid, vx, vy, vz)
-            } else {
-                0u8
-            }
-        },
-        raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
-            if use_voxels {
-                voxel_collide.raycast_voxels(grid, r, max_dist)
-            } else {
-                shape.STATIC_RAY_MISS
-            }
-        },
-        collide_shape: fn(
-            k: shape.ShapeKind,
-            xf: math.Transform,
-            c: math.Vec3,
-            mut out: shape.StaticContactBatch,
-        ) noalloc {
-            if use_voxels {
-                voxel_collide.collide_shape_into_batch(grid, k, xf, c, mut out)
-            }
-        },
-    )
+    check_voxel_space(w, grid, space)
+    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
+        step_after_characters(mut w, static_world, grid, space, veh_inputs, dt)
+    })
+}
+
+fn step_after_characters(
+    mut w: World,
+    static_world: shape.StaticWorld,
+    grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace,
+    veh_inputs: List[vehicle.VehicleInput],
+    dt: f32,
+) noalloc {
     let cfg = w.config.solver
     let mut ctx = solver.make_step_context(cfg, dt)
-    // Stage 1: Kinematic Character Controllers
-    let n_char_in: u32 = int.truncate(list.len(char_inputs))
-    let mut ci: u32 = 0u32
-    while ci < w.char_count {
-        let inp: character.CharacterInput = if ci < n_char_in {
-            char_inputs[ci]
-        } else {
-            character.CHARACTER_INPUT_ZERO
-        }
-        let mut ch = character.get_character(w.characters, ci)
-        let next_ch = character.step_character(mut ch, inp, static_world, w.bodies, cfg.gravity, dt)
-        character.set_character(mut w.characters, ci, next_ch)
-        ci += 1u32
-    }
     // Stage 2: Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces)
     let n_veh_in: u32 = int.truncate(list.len(veh_inputs))
     let mut vi: u32 = 0u32
@@ -405,7 +455,7 @@ fn step_world_internal(
         rji += 1u64
     }
     // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
-    let next_ctx = generate_contacts(mut w, static_world, use_voxels, grid, mut ctx)
+    let next_ctx = generate_contacts(mut w, grid, space, mut ctx)
     ctx = next_ctx
     // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
@@ -557,21 +607,40 @@ fn step_world_internal(
     // Store warm-start impulses
     solver.store_impulses(mut w.contacts)
     // Stage 5: Ballistics
-    let _ = ballistics.step_projectiles(mut w.projectiles, static_world, cfg.gravity, dt)
+    w.projectile_hit_count = ballistics.step_projectiles(
+        mut w.projectiles,
+        static_world,
+        w.bodies,
+        cfg.gravity,
+        dt,
+        mut w.projectile_hits,
+    )
     // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
     solver.finalize_bodies(mut w.bodies, w.contacts, static_world, cfg, ctx)
     w.tick = w.tick + 1u32
 }
 
 // Execute one complete deterministic fixed-step physics tick against a voxel grid — 100% noalloc!
+// `space` comes from `index_voxels`.
 pub fn step_world_with_voxels(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
+    space: voxel_collide.VoxelSpace,
     char_inputs: List[character.CharacterInput],
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    step_world_internal(mut w, true, grid, char_inputs, veh_inputs, dt)
+    check_voxel_space(w, grid, space)
+    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
+        // Stage 1: Kinematic Character Controllers
+        let mut ci: u32 = 0u32
+        while ci < w.char_count {
+            let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
+            character.set_character(mut w.characters, ci, next_ch)
+            ci += 1u32
+        }
+        step_after_characters(mut w, static_world, grid, space, veh_inputs, dt)
+    })
 }
 
 // Execute one complete deterministic fixed-step physics tick without voxel terrain — 100% noalloc!
@@ -582,7 +651,8 @@ pub fn step_world_with_inputs(
     dt: f32,
 ) noalloc {
     let empty_grid = voxel_collide.empty_voxel_grid()
-    step_world_internal(mut w, false, empty_grid, char_inputs, veh_inputs, dt)
+    let empty_space = voxel_collide.empty_voxel_space(w.config.voxel_size_m)
+    step_world_with_voxels(mut w, empty_grid, empty_space, char_inputs, veh_inputs, dt)
 }
 
 // Convenience wrapper when stepping a rigid-body-only world (no voxel terrain).

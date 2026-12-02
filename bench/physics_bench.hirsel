@@ -1,0 +1,216 @@
+// Character-step budget bench: 254 characters wandering a 256-chunk terraced voxel map at 120 Hz.
+// Reports the serial tick, the per-character cost, and the 8-shard tick: the slowest shard's
+// character stage plus the merge and the rest of the tick. Shards are timed one after another on
+// one core, so the 8-shard figure is what 8 free cores would give, not a threaded measurement.
+const CHARACTERS: u32 = 254u32
+
+const SHARDS: u32 = 8u32
+
+const WARMUP_TICKS: u32 = 120u32
+
+const TICKS: u32 = 600u32
+
+const MAP_VOXELS: i32 = 512i32
+
+const VOXEL_SIZE_M: f32 = 0.25
+
+fn write_line(out: Stdout, s: String) waits {
+    let _ = result.unwrap(stdout.write(out, s))
+}
+
+fn terrain_height(x: i32, z: i32) -> i32 noalloc {
+    6i32 + ((x / 8i32 + z / 12i32) % 4i32)
+}
+
+fn build_map() -> physics.voxel_collide.VoxelGrid {
+    let mut grid = physics.voxel_collide.empty_voxel_grid()
+    let mut z: i32 = 0i32
+    while z < MAP_VOXELS {
+        let mut x: i32 = 0i32
+        while x < MAP_VOXELS {
+            let mut h = terrain_height(x, z)
+            let edge = x < 4i32 || z < 4i32 || x >= MAP_VOXELS - 4i32 || z >= MAP_VOXELS - 4i32
+            let wall = (x % 40i32) < 2i32 && (z % 24i32) >= 6i32
+            let pillar = (x % 28i32) >= 13i32 && (x % 28i32) < 15i32 && (z % 28i32) >= 13i32 && (z %
+                28i32) < 15i32
+            if edge || wall || pillar {
+                h = h + 14i32
+            }
+            let mut y: i32 = 0i32
+            while y < h {
+                physics.voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
+                y += 1i32
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    physics.voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+fn spawn_position(i: u32) -> physics.math.Vec3 noalloc {
+    let col: f32 = float.from_int(i % 16u32)
+    let row: f32 = float.from_int(i / 16u32)
+    let x = 9.1 + col * 7.0
+    let z = 9.3 + row * 7.0
+    let vx = physics.math.floor_to_i32(x / VOXEL_SIZE_M)
+    let vz = physics.math.floor_to_i32(z / VOXEL_SIZE_M)
+    let top: f32 = float.from_int(terrain_height(vx, vz) + 2i32)
+    math3d.Vec3(x: x, y: top * VOXEL_SIZE_M, z: z)
+}
+
+fn lcg(s: u32) -> u32 noalloc {
+    int.wrapping_add(int.wrapping_mul(s, 1664525u32), 1013904223u32)
+}
+
+fn make_input(seed: u32) -> physics.character.CharacterInput noalloc {
+    let a = lcg(seed)
+    let b = lcg(a)
+    let mx: i32 = int.truncate((a >> 8u32) % 255u32)
+    let my: i32 = int.truncate((a >> 16u32) % 255u32)
+    let yaw_step: f32 = float.from_int((b >> 8u32) % 6283u32)
+    physics.character.CharacterInput(
+        move_x: int.truncate(mx - 127i32),
+        move_y: int.truncate(my - 127i32),
+        yaw: yaw_step * 0.001,
+        jump: (b % 50u32) == 0u32,
+        sprint: (b % 3u32) == 0u32,
+        desired_stance: if (b % 11u32) == 0u32 {
+            Crouch
+        } else {
+            Stand
+        },
+    )
+}
+
+// Inputs change every 30 ticks per character so characters hold a heading long enough to travel.
+fn fill_inputs(mut inputs: List[physics.character.CharacterInput], first: u32, tick: u32) {
+    let n: u32 = int.truncate(list.len(inputs))
+    let mut i: u32 = 0u32
+    while i < n {
+        let id = first + i
+        let phase = (tick + id * 7u32) / 30u32
+        inputs[int.widen(i)] = make_input(int.wrapping_add(int.wrapping_mul(id, 2654435761u32),
+            int.wrapping_mul(phase, 40503u32)))
+        i += 1u32
+    }
+}
+
+fn new_char_world(first: u32, count: u32) -> physics.World {
+    let mut cfg = physics.default_world_config(VOXEL_SIZE_M)
+    cfg.character_capacity = CHARACTERS
+    cfg.body_capacity = 8u32
+    cfg.projectile_capacity = 8u32
+    cfg.vehicle_capacity = 1u32
+    let mut w = physics.new_world(cfg)
+    let mut i: u32 = 0u32
+    while i < count {
+        let _ = physics.add_character(mut w, spawn_position(first + i))
+        i += 1u32
+    }
+    w
+}
+
+fn report(out: Stdout, label: String, mut samples: List[u64]) waits {
+    let mut sum: u64 = 0
+    for t in samples {
+        sum += t
+    }
+    let n = list.len(samples)
+    list.sort_ordered(mut samples)
+    let mean_us = sum / n / 1000
+    let p50_us = samples[n / 2] / 1000
+    let p99_us = samples[(n * 99) / 100] / 1000
+    let max_us = samples[n - 1] / 1000
+    write_line(out, "\(label): mean=\(mean_us)us p50=\(p50_us)us p99=\(p99_us)us max=\(max_us)us\n")
+}
+
+pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let grid = build_map()
+    let chunks = list.len(grid.chunks)
+    let dt: f32 = 1.0 / 120.0
+    let no_vehicles: List[physics.vehicle.VehicleInput] = list.new()
+    let mut inputs: List[physics.character.CharacterInput] = list.with_capacity(int.widen(
+        CHARACTERS))
+    list.fill(mut inputs, int.widen(CHARACTERS), physics.character.CHARACTER_INPUT_ZERO)
+    // Serial arm: the whole tick in one call.
+    let mut w = new_char_world(0u32, CHARACTERS)
+    let space = physics.index_voxels(w, grid)
+    let mut serial: List[u64] = list.with_capacity(int.widen(TICKS))
+    let mut tick: u32 = 0u32
+    while tick < WARMUP_TICKS + TICKS {
+        fill_inputs(mut inputs, 0u32, tick)
+        let t0 = host.mono_ns(clock)
+        physics.step_world_with_voxels(mut w, grid, space, inputs, no_vehicles, dt)
+        let t1 = host.mono_ns(clock)
+        if tick >= WARMUP_TICKS {
+            list.push(mut serial, t1 - t0)
+        }
+        tick += 1u32
+    }
+    let mut serial_sum: u64 = 0
+    for t in serial {
+        serial_sum += t
+    }
+    let per_char_ns = serial_sum / int.widen(TICKS) / int.widen(CHARACTERS)
+    let mut grounded: u32 = 0u32
+    let mut ci: u32 = 0u32
+    while ci < CHARACTERS {
+        match w.characters.ground_state[ci] {
+            OnGround => {
+                grounded += 1u32
+            },
+            _ => {},
+        }
+        ci += 1u32
+    }
+    write_line(out,
+        "map: chunks=\(chunks) characters=\(CHARACTERS) hz=120 ticks=\(TICKS) grounded_at_end=\(grounded)\n")
+    report(out, "serial full tick", mut serial)
+    write_line(out, "per-character step: \(per_char_ns)ns\n")
+    // 8-shard arm: the character stage in contiguous shards of one world.
+    let mut ws = new_char_world(0u32, CHARACTERS)
+    let mut shard_out: List[List[physics.character.Character]] = list.new()
+    let mut s: u32 = 0u32
+    while s < SHARDS {
+        let mut so: List[physics.character.Character] = list.with_capacity(int.widen(CHARACTERS))
+        list.fill(mut so, int.widen(CHARACTERS), physics.character.CHARACTER_DEFAULT)
+        list.push(mut shard_out, take so)
+        s += 1u32
+    }
+    let mut sharded: List[u64] = list.with_capacity(int.widen(TICKS))
+    tick = 0u32
+    while tick < WARMUP_TICKS + TICKS {
+        fill_inputs(mut inputs, 0u32, tick)
+        let mut slowest: u64 = 0
+        s = 0u32
+        while s < SHARDS {
+            let s64: u64 = int.widen(s)
+            let t0 = host.mono_ns(clock)
+            physics.step_character_shard(ws, grid, space, inputs, (CHARACTERS * s) / SHARDS,
+                (CHARACTERS * (s + 1u32)) / SHARDS, dt, mut shard_out[s64])
+            let t1 = host.mono_ns(clock)
+            if t1 - t0 > slowest {
+                slowest = t1 - t0
+            }
+            s += 1u32
+        }
+        let t2 = host.mono_ns(clock)
+        s = 0u32
+        while s < SHARDS {
+            let s64: u64 = int.widen(s)
+            physics.merge_character_shard(mut ws, (CHARACTERS * s) / SHARDS, (CHARACTERS * (s +
+                1u32)) / SHARDS, shard_out[s64])
+            s += 1u32
+        }
+        physics.step_world_after_characters(mut ws, grid, space, no_vehicles, dt)
+        let t3 = host.mono_ns(clock)
+        if tick >= WARMUP_TICKS {
+            list.push(mut sharded, slowest + (t3 - t2))
+        }
+        tick += 1u32
+    }
+    report(out, "8-shard full tick (slowest shard + merge + rest)", mut sharded)
+    Ok(())
+}

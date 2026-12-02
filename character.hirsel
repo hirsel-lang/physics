@@ -352,43 +352,7 @@ fn gather_capsule_contacts(
     let kind = local_capsule_shape(radius, st)
     let xf = math.Transform(p: pos, q: math.QUAT_IDENTITY)
     // 1. StaticWorld contacts
-    let mut batch = shape.StaticContactBatch(
-        count: 0u32,
-        contacts: [
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-            shape.STATIC_CONTACT_ZERO,
-        ],
-    )
+    let mut batch = shape.STATIC_CONTACT_BATCH_EMPTY
     static_world.collide_shape(kind, xf, pos, mut batch)
     let mut i: u32 = 0u32
     while i < batch.count {
@@ -449,6 +413,10 @@ fn gather_capsule_contacts(
     (planes, hit_bodies, count, min_sep)
 }
 
+// Slack, in metres, added to a sweep's broad-phase box over the contact range of its sub-steps, so
+// float rounding of the sub-step positions cannot put a contact outside the box.
+const SWEPT_BOX_MARGIN: f32 = 0.005
+
 type SweepHit {
     hit: bool,
     fraction: f32,
@@ -469,6 +437,32 @@ fn sweep_capsule(
     if float.le(dist, 1.0e-6) {
         return SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
             body_id: contact.BODY_INDEX_STATIC)
+    }
+    // Broad phase over the swept box: with no solid voxel and no body inside it, no sub-step below
+    // can find a contact.
+    let kind = local_capsule_shape(radius, st)
+    let swept = math.aabb_inflate(
+        math.aabb_union(
+            shape.shape_aabb(kind, math.Transform(p: pos, q: math.QUAT_IDENTITY)),
+            shape.shape_aabb(kind, math.Transform(p: math.v3_add(pos, disp),
+                q: math.QUAT_IDENTITY)),
+        ),
+        CHAR_PADDING + math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET + SWEPT_BOX_MARGIN,
+    )
+    if !static_world.box_has_solid(swept) {
+        let mut body_near = false
+        let mut sbi: u32 = 0u32
+        while sbi < bodies.count {
+            if bodies.metas.alive[sbi] && math.aabb_overlaps(swept, bodies.metas.aabb[sbi]) {
+                body_near = true
+                break
+            }
+            sbi += 1u32
+        }
+        if !body_near {
+            return SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
+                body_id: contact.BODY_INDEX_STATIC)
+        }
     }
     // Sub-step along displacement in increments <= 0.5 * radius, then bisect to 1e-4 precision.
     let step_len = math.max_f32(0.05, 0.45 * radius)

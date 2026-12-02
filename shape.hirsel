@@ -32,8 +32,11 @@ pub type SmallHull {
     edges: Inline[HullHalfEdge, 48],
 }
 
-pub type ShapeKind = Sphere(center: math.Vec3, radius: f32) | Capsule(math.Capsule) | Box(
-    half_extents: math.Vec3) | Hull(SmallHull)
+pub type ShapeKind =
+    Sphere(center: math.Vec3, radius: f32)
+    | Capsule(math.Capsule)
+    | Box(half_extents: math.Vec3)
+    | Hull(SmallHull)
 
 pub type ShapeMaterial {
     friction: f32,
@@ -99,11 +102,55 @@ pub type StaticContactBatch {
     contacts: Inline[StaticContact, 32],
 }
 
+pub const STATIC_CONTACT_BATCH_EMPTY: StaticContactBatch = StaticContactBatch(
+    count: 0u32,
+    contacts: [
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+        STATIC_CONTACT_ZERO,
+    ],
+)
+
 pub scoped type StaticWorld {
+    // Edge length of one voxel: `is_solid` and `material_at` take world position / voxel_size_m,
+    // floored.
+    voxel_size_m: f32,
     is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
     material_at: scoped fn(i32, i32, i32) -> u8 noalloc,
     raycast: scoped fn(math.Ray, f32) -> StaticRayHit noalloc,
     collide_shape: scoped fn(ShapeKind, math.Transform, math.Vec3, mut StaticContactBatch) noalloc,
+    // Whether anything solid overlaps the world-space box; may report true for an empty box, never
+    // false for an occupied one.
+    box_has_solid: scoped fn(math.Aabb) -> bool noalloc,
 }
 
 pub fn default_material() -> ShapeMaterial noalloc {

@@ -17,15 +17,23 @@ Additional algorithmic mechanisms studied from:
 - `shape` — `Sphere`, `Capsule`, `Box` (OBB), `SmallHull` half-edge polyhedra, and the pluggable `StaticWorld` query interface.
 - `body` — `Columns[BodySim]`, `Columns[BodyState]`, `Columns[BodyMeta]` SoA rigid-body storage, forces/impulses, islands, and sleeping.
 - `narrowphase` — Sphere/Capsule/Box/SmallHull narrowphase, SAT + Sutherland-Hodgman + Box3D 4-point manifold reduction, GJK distance, and Conservative Advancement TOI sweep.
-- `voxel_collide` — `VoxelWorldCollider` directly over `hirsel.ai/voxel`'s `32^3` L2→L1→L0 occupancy pyramids, O(1) 6-neighbor internal-edge normal clamping, coplanar 4-point manifold merging, and Amanatides-Woo DDA raycasting.
+- `voxel_collide` — Shape, box and ray queries directly over `hirsel.ai/voxel`'s `32^3` L2→L1→L0 occupancy pyramids at a caller-chosen voxel size (`VoxelSpace`): an O(1) chunk index, a cheap capsule reject ahead of the exact narrow phase, O(1) 6-neighbor internal-edge normal clamping, coplanar 4-point manifold merging that keeps the deepest point, and Amanatides-Woo DDA raycasting. `with_static_world` hands out the `StaticWorld` queries the character, vehicle and projectile steps collide against.
 - `contact` — Canonical `u64` contact ordering, fixed-capacity open-addressing warm-start cache, and 4-wide SoA `ContactWide4` bundles with `Simd[f32, 4]` inner kernels.
 - `joint` — Box3D `TireJoint`, `RevoluteJoint`, `WeldJoint`, and `DistanceJoint`.
 - `solver` — Box3D Soft Step substep pipeline (`IntegrateVelocities` → `WarmStart` → `Push` → `IntegratePositions` → `Relax` → `Restitution` → `Finalize` + TOI continuous sweep + island sleeping).
 - `character` — Kinematic swept-capsule controller (`b3SolvePlanes`, 4-bump/5-plane slide, 0.50 m stairs with progress check, slope limit, stance clearance, vaulting, moving-platform tracking).
 - `vehicle` — Wheeled (`TireJoint` + anti-roll + pitch/roll guard), Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model with ground effect).
-- `ballistics` — Fixed-step gravity + quadratic drag, multi-segment DDA material penetration & ricochet, and 64-tick `PoseRing` hitbox rewind queries.
+- `ballistics` — Fixed-step gravity + quadratic drag, multi-segment DDA material penetration & ricochet, one `ProjectileHit` per shot per tick (shot, point, normal, voxel or body struck), and 64-tick `PoseRing` hitbox rewind queries.
 - `snapshot` — Rollback-exact flat `PhysicsSnapshot` and bit-identical cross-architecture `SHA-256` state hashing.
 - `physics` — Pre-allocated `World` and zero-allocation fixed-tick orchestrator (`bound bytes 0`).
+
+## Stepping
+
+`default_world_config(voxel_size_m)` sets the edge length of one voxel; every voxel-to-world conversion reads it. `index_voxels(w, grid)` builds the `VoxelSpace` a tick queries the grid through; build it again after adding or removing a chunk (carving voxels inside existing chunks keeps it current).
+
+`step_world_with_voxels` runs a whole tick. To spread the character stage over cores, call `step_character_shard` for disjoint character ranges (each reads the world and writes only its own output list), then `merge_character_shard` for every range and `step_world_after_characters` for the rest of the tick. The result does not depend on how the ranges are split. After a tick, `World.projectile_hits[0 .. projectile_hit_count]` holds that tick's projectile hits in pool order.
+
+`bench/run.sh` runs the character-step bench in release mode: 254 characters on a 256-chunk terraced map at 120 Hz, reporting the serial tick, the per-character cost and the 8-shard tick.
 
 ## Verification Laws (`P0–P7`)
 
@@ -33,7 +41,7 @@ Additional algorithmic mechanisms studied from:
 - `P1` (`p1_resting_stack_energy_and_sleep`) — Resting 10-box stack + rubble pile energy decay, `< 5 mm` sinkage, sleep within 300 ticks, zero post-sleep jitter.
 - `P2` (`p2_zero_tunneling_120ms_thin_wall`) — Zero tunneling up to 120 m/s straight and oblique into a 0.25 m voxel wall.
 - `P3` (`p3_zero_internal_edge_seam_snags`) — Zero ghost-seam vertical kicks across 100 consecutive 0.25 m voxel floor seams for character, box, and vehicle.
-- `P4` (`p4_character_stairs_slopes_and_moving_vehicle`) — 0.25 m / 0.50 m stairs at 60/120 Hz, 55° slope rejection, low-lintel crouch/stand block, moving vehicle tracking.
-- `P5` (`p5_ballistics_dda_penetration_and_rewind`) — Wood penetration with energy attenuation, concrete stop, 82° steel ricochet, and 64-tick `PoseRing` rewind acceptance/rejection.
-- `P6` (`p6_cross_arch_sha256_and_rollback_determinism`) — Pinned cross-architecture `SHA-256` (x86_64 Linux & aarch64 Darwin, Cranelift & LLVM) and bit-exact rollback-and-replay identity.
+- `P4` (`p4_character_stairs_slopes_and_moving_vehicle`) — 0.25 m / 0.50 m stairs at 60/120 Hz, 55° slope rejection, low-lintel crouch/stand block, moving vehicle tracking; the voxel query against a brute-force per-voxel oracle in 400 random scenes (bit-identical contacts and walked characters); one voxel layout at 0.25 m and 0.5 m voxels with hand-derived rest height, wall stop, contact depth and ray hit.
+- `P5` (`p5_ballistics_dda_penetration_and_rewind`) — Wood penetration with energy attenuation, concrete stop, 82° steel ricochet, 64-tick `PoseRing` rewind acceptance/rejection, and hand-placed shots against a voxel wall and bodies that each report exactly their derived hit or none.
+- `P6` (`p6_cross_arch_sha256_and_rollback_determinism`) — Pinned cross-architecture `SHA-256` (x86_64 Linux & aarch64 Darwin, Cranelift & LLVM) bit-exact rollback-and-replay identity, and a byte-identical world with the character stage split into 1, 2 or 8 shards.
 - `P7` (`p7_zero_alloc_and_tick_budget`) — Strict `bound bytes 0` zero-allocation gate on a large-scale combined workload (254 characters, 40 vehicles, 256 rigid bodies, 2,500 projectiles, live voxel carves) with tick latency reporting.

@@ -121,6 +121,25 @@ pub const BALLISTIC_EVENT_NONE: BallisticEvent = BallisticEvent(
     vz: 0i32,
 )
 
+// What a shot struck: a voxel of the static world, or a rigid body by its index.
+pub type HitTarget = HitVoxel(vx: i32, vy: i32, vz: i32, material_id: u8) | HitBody(body_id: u32)
+
+// One shot's impact in one tick. `shot` is the projectile's pool index. A shot that strikes more
+// than one surface in a tick reports the one that stopped it, or the first one if it flies on.
+pub type ProjectileHit {
+    shot: u32,
+    point: math.Vec3,
+    normal: math.Vec3,
+    target: HitTarget,
+}
+
+pub const PROJECTILE_HIT_NONE: ProjectileHit = ProjectileHit(
+    shot: 0u32,
+    point: math.VEC3_ZERO,
+    normal: math.VEC3_AXIS_Y,
+    target: HitBody(body_id: 0u32),
+)
+
 pub type ProjectilePool {
     items: Columns[Projectile],
     capacity: u32,
@@ -372,6 +391,89 @@ pub type SegmentResult {
     bounces_left: u8,
     event_count: u32,
     events: Inline[BallisticEvent, 4],
+    struck: bool,
+    strike: ProjectileHit,
+}
+
+// Ray vs convex hull (plane clipping in hull local space).
+pub fn ray_vs_hull(p0: math.Vec3, p1: math.Vec3, xf: math.Transform, hull: shape.SmallHull) ->
+    Option[(f32, math.Vec3)] noalloc {
+    let lp0 = math.tf_inv_point(xf, p0)
+    let ld = math.v3_sub(math.tf_inv_point(xf, p1), lp0)
+    let mut tmin: f32 = 0.0
+    let mut tmax: f32 = 1.0
+    let mut local_n = math.v3_neg(math.v3_normalize(ld))
+    let mut fi: u32 = 0u32
+    let nf: u32 = int.widen(hull.face_count)
+    while fi < nf {
+        let pl = hull.planes[fi]
+        let dist0 = math.v3_dot(pl.normal, lp0) - pl.offset
+        let denom = math.v3_dot(pl.normal, ld)
+        if float.lt(math.abs_f32(denom), 1.0e-8) {
+            if float.gt(dist0, 0.0) {
+                return None
+            }
+        } else {
+            let t = -dist0 / denom
+            if float.lt(denom, 0.0) {
+                if float.gt(t, tmin) {
+                    tmin = t
+                    local_n = pl.normal
+                }
+            } else if float.lt(t, tmax) {
+                tmax = t
+            }
+            if float.gt(tmin, tmax) {
+                return None
+            }
+        }
+        fi += 1u32
+    }
+    Some((tmin, math.q_rotate(xf.q, local_n)))
+}
+
+type BodyRayHit {
+    hit: bool,
+    fraction: f32,
+    normal: math.Vec3,
+    body_id: u32,
+}
+
+// Nearest rigid body the segment p0 -> p1 enters; ties go to the lower body index.
+fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyRayHit noalloc {
+    let mut best = BodyRayHit(hit: false, fraction: 2.0, normal: math.VEC3_AXIS_Y, body_id: 0u32)
+    let seg_box = math3d.Aabb(
+        min: math3d.Vec3(x: math.min_f32(p0.x, p1.x), y: math.min_f32(p0.y, p1.y), z: math.min_f32(
+            p0.z, p1.z)),
+        max: math3d.Vec3(x: math.max_f32(p0.x, p1.x), y: math.max_f32(p0.y, p1.y), z: math.max_f32(
+            p0.z, p1.z)),
+    )
+    let mut bi: u32 = 0u32
+    while bi < bodies.count {
+        if bodies.metas.alive[bi] && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
+            let xf = bodies.sims.transform[bi]
+            let found = match bodies.metas.shape[bi].kind {
+                Sphere(center: c, radius: r) => {
+                    let wc = math.tf_point(xf, c)
+                    ray_vs_capsule(p0, p1, math3d.Capsule(a: wc, b: wc, radius: r))
+                },
+                Capsule(cap) => ray_vs_capsule(p0, p1, math3d.Capsule(
+                    a: math.tf_point(xf, cap.a),
+                    b: math.tf_point(xf, cap.b),
+                    radius: cap.radius,
+                )),
+                Box(half_extents: half) => ray_vs_obb(p0, p1, xf, half),
+                Hull(hull) => ray_vs_hull(p0, p1, xf, hull),
+            }
+            if let Some((t, n)) = found {
+                if float.lt(t, best.fraction) {
+                    best = BodyRayHit(hit: true, fraction: t, normal: n, body_id: bi)
+                }
+            }
+        }
+        bi += 1u32
+    }
+    best
 }
 
 pub fn trace_ballistic_segment(
@@ -383,6 +485,9 @@ pub fn trace_ballistic_segment(
     static_world: shape.StaticWorld,
     materials: Inline[MaterialBallistics, 16],
 ) -> SegmentResult noalloc {
+    let inv_voxel_size = 1.0 / static_world.voxel_size_m
+    let mut struck = false
+    let mut strike = PROJECTILE_HIT_NONE
     let mut cur_pos = start_pos
     let mut cur_vel = start_vel
     let mut energy = start_energy_j
@@ -407,6 +512,8 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                struck,
+                strike,
             )
         }
         let hit = static_world.raycast(math3d.Ray(origin: cur_pos, dir), rem_dist)
@@ -420,10 +527,22 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                struck,
+                strike,
             )
         }
         let traveled = hit.fraction * rem_dist
         let entry_pos = hit.point
+        let voxel_strike = ProjectileHit(
+            shot: 0u32,
+            point: entry_pos,
+            normal: hit.normal,
+            target: HitVoxel(vx: hit.vx, vy: hit.vy, vz: hit.vz, material_id: hit.material_id),
+        )
+        if !struck {
+            struck = true
+            strike = voxel_strike
+        }
         rem_dist = math.max_f32(0.0, rem_dist - traveled)
         let mat_id_u32: u32 = int.widen(hit.material_id)
         let mat_idx: u32 = mat_id_u32 & 15u32
@@ -463,9 +582,9 @@ pub fn trace_ballistic_segment(
         let mut exited = false
         let mut p_steps: u32 = 0u32
         while p_steps < 64u32 && float.gt(energy, 0.0) {
-            let vx = math.floor_to_i32(inside_pos.x * voxel_collide.INV_VOXEL_SIZE)
-            let vy = math.floor_to_i32(inside_pos.y * voxel_collide.INV_VOXEL_SIZE)
-            let vz = math.floor_to_i32(inside_pos.z * voxel_collide.INV_VOXEL_SIZE)
+            let vx = math.floor_to_i32(inside_pos.x * inv_voxel_size)
+            let vy = math.floor_to_i32(inside_pos.y * inv_voxel_size)
+            let vz = math.floor_to_i32(inside_pos.z * inv_voxel_size)
             if !static_world.is_solid(vx, vy, vz) {
                 exited = true
                 break
@@ -484,6 +603,7 @@ pub fn trace_ballistic_segment(
             p_steps += 1u32
         }
         if !exited || float.le(energy, 0.0) {
+            strike = voxel_strike
             if event_count < 4u32 {
                 events[event_count] = BallisticEvent(
                     kind: ImpactVoxel,
@@ -507,6 +627,8 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                struck,
+                strike,
             )
         }
         // Exited into air with remaining energy: attenuate velocity by sqrt(E' / E)
@@ -539,17 +661,24 @@ pub fn trace_ballistic_segment(
         bounces_left: bounces,
         event_count,
         events,
+        struck,
+        strike,
     )
 }
 
-// Step all active projectiles in ProjectilePool under zero allocation.
+// Step all active projectiles in ProjectilePool under zero allocation. Writes one hit per shot that
+// struck something this tick to `hits[0 .. n]`, in pool order, and returns n. `hits` holds at least
+// `pool.capacity` entries.
 pub fn step_projectiles(
     mut pool: ProjectilePool,
     static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
     gravity: math.Vec3,
     dt: f32,
+    mut hits: List[ProjectileHit],
 ) -> u32 noalloc {
-    let mut hits: u32 = 0u32
+    assert(list.len(hits) >= int.widen(pool.capacity))
+    let mut hit_count: u32 = 0u32
     let mut i: u32 = 0u32
     while i < pool.capacity {
         if (pool.items.flags[i] & PROJ_FLAG_ACTIVE) != 0u8 {
@@ -561,17 +690,42 @@ pub fn step_projectiles(
             let age = pool.items.age_ticks[i] + 1u16
             let max_age = pool.items.max_age_ticks[i]
             let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, dt)
-            let seg = trace_ballistic_segment(
+            // A body on the straight path ends this tick's trace at its surface. If the static
+            // world is struck first, the shot keeps what that leaves it and meets the body on a
+            // later tick.
+            let body_hit = raycast_bodies(bodies, pos, next_pos)
+            let trace_end = if body_hit.hit {
+                math.v3_lerp(pos, next_pos, body_hit.fraction)
+            } else {
+                next_pos
+            }
+            let mut seg = trace_ballistic_segment(
                 pos,
-                next_pos,
+                trace_end,
                 next_vel,
                 energy,
                 bounces,
                 static_world,
                 pool.materials,
             )
-            if seg.event_count > 0u32 {
-                hits += seg.event_count
+            if body_hit.hit && !seg.struck && !seg.stopped {
+                seg.stopped = true
+                seg.final_pos = trace_end
+                seg.final_vel = math.VEC3_ZERO
+                seg.final_energy_j = 0.0
+                seg.struck = true
+                seg.strike = ProjectileHit(
+                    shot: i,
+                    point: trace_end,
+                    normal: body_hit.normal,
+                    target: HitBody(body_id: body_hit.body_id),
+                )
+            }
+            if seg.struck {
+                let mut h = seg.strike
+                h.shot = i
+                hits[int.widen(hit_count)] = h
+                hit_count += 1u32
             }
             if seg.stopped || age >= max_age {
                 pool.items.flags[i] = 0u8
@@ -591,12 +745,13 @@ pub fn step_projectiles(
         }
         i += 1u32
     }
-    hits
+    hit_count
 }
 
 // 64-tick PoseRing for lag-compensated hitbox rewind queries (PROSPECT-PHYSICS §6.3).
-pub type HitboxShape = HitCapsule(math.Capsule) | HitObb(xf: math.Transform,
-    half_extents: math.Vec3)
+pub type HitboxShape =
+    HitCapsule(math.Capsule)
+    | HitObb(xf: math.Transform, half_extents: math.Vec3)
 
 pub type HitboxPose {
     active: bool,
