@@ -136,13 +136,12 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
     list.fill(mut inputs, int.widen(CHARACTERS), physics.character.CHARACTER_INPUT_ZERO)
     // Serial arm: the whole tick in one call.
     let mut w = new_char_world(0u32, CHARACTERS)
-    let space = physics.index_voxels(w, grid)
     let mut serial: List[u64] = list.with_capacity(int.widen(TICKS))
     let mut tick: u32 = 0u32
     while tick < WARMUP_TICKS + TICKS {
         fill_inputs(mut inputs, 0u32, tick)
         let t0 = host.mono_ns(clock)
-        physics.step_world_with_voxels(mut w, grid, space, inputs, no_vehicles, dt)
+        physics.step_world_with_voxels(mut w, grid, inputs, no_vehicles, dt)
         let t1 = host.mono_ns(clock)
         if tick >= WARMUP_TICKS {
             list.push(mut serial, t1 - t0)
@@ -188,8 +187,8 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
         while s < SHARDS {
             let s64: u64 = int.widen(s)
             let t0 = host.mono_ns(clock)
-            physics.step_character_shard(ws, grid, space, inputs, (CHARACTERS * s) / SHARDS,
-                (CHARACTERS * (s + 1u32)) / SHARDS, dt, mut shard_out[s64])
+            physics.step_character_shard(ws, grid, inputs, (CHARACTERS * s) / SHARDS, (CHARACTERS *
+                (s + 1u32)) / SHARDS, dt, mut shard_out[s64])
             let t1 = host.mono_ns(clock)
             if t1 - t0 > slowest {
                 slowest = t1 - t0
@@ -204,7 +203,7 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
                 1u32)) / SHARDS, shard_out[s64])
             s += 1u32
         }
-        physics.step_world_after_characters(mut ws, grid, space, no_vehicles, dt)
+        physics.step_world_after_characters(mut ws, grid, no_vehicles, dt)
         let t3 = host.mono_ns(clock)
         if tick >= WARMUP_TICKS {
             list.push(mut sharded, slowest + (t3 - t2))

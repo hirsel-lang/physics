@@ -12,97 +12,8 @@ const DEEPEST_POINT_SLACK: f32 = 0.0005
 // Transparent alias to hirsel.ai/voxel's 32^3 chunk world.
 pub type VoxelGrid = voxel.World
 
-// How a voxel world maps into physics space: the edge length of one voxel, and an index from chunk
-// coordinate to chunk slot that the tick reads without allocating. Build it with `voxel_space`
-// whenever a chunk is added to or removed from the grid; edits inside existing chunks keep it valid.
-pub type VoxelSpace {
-    voxel_size_m: f32,
-    inv_voxel_size: f32,
-    voxel_half: f32,
-    chunk_count: u64,
-    slot_mask: u64,
-    slots: List[u32],
-}
-
 pub fn empty_voxel_grid() -> voxel.World noalloc {
     voxel.world_new()
-}
-
-// The space of a grid with no chunks.
-pub fn empty_voxel_space(voxel_size_m: f32) -> VoxelSpace noalloc {
-    assert(float.gt(voxel_size_m, 0.0))
-    VoxelSpace(
-        voxel_size_m,
-        inv_voxel_size: 1.0 / voxel_size_m,
-        voxel_half: 0.5 * voxel_size_m,
-        chunk_count: 0u64,
-        slot_mask: 0u64,
-        slots: list.new(),
-    )
-}
-
-fn chunk_hash(cx: i32, cy: i32, cz: i32) -> u64 noalloc {
-    let x: u32 = int.truncate(cx & 0x3ffi32)
-    let y: u32 = int.truncate(cy & 0x3ffi32)
-    let z: u32 = int.truncate(cz & 0x3ffi32)
-    let key = x | (y << 10u32) | (z << 20u32)
-    int.widen(int.wrapping_mul(key, 0x9e37_79b1u32) >> 8u32)
-}
-
-// Index every chunk of `grid` (open addressing, load factor <= 1/2).
-pub fn voxel_space(grid: voxel.World, voxel_size_m: f32) -> VoxelSpace {
-    let mut space = empty_voxel_space(voxel_size_m)
-    let n = list.len(grid.coords)
-    if n == 0u64 {
-        return space
-    }
-    let mut cap: u64 = 16u64
-    while cap < n * 2u64 {
-        cap = cap * 2u64
-    }
-    let mask = cap - 1u64
-    let mut slots: List[u32] = list.with_capacity(cap)
-    list.fill(mut slots, cap, 0u32)
-    let mut i: u64 = 0u64
-    while i < n {
-        let cc = grid.coords[i]
-        let mut s = chunk_hash(cc.x, cc.y, cc.z) & mask
-        while slots[s] != 0u32 {
-            s = (s + 1u64) & mask
-        }
-        slots[s] = int.truncate(i + 1u64)
-        i += 1u64
-    }
-    space.chunk_count = n
-    space.slot_mask = mask
-    space.slots = take slots
-    space
-}
-
-// Whether `space` indexes the chunks `grid` holds now.
-pub fn voxel_space_is_current(grid: voxel.World, space: VoxelSpace) -> bool noalloc {
-    space.chunk_count == list.len(grid.chunks)
-}
-
-fn chunk_slot(grid: voxel.World, space: VoxelSpace, cx: i32, cy: i32, cz: i32) -> Option[
-    u64] noalloc {
-    if space.chunk_count == 0u64 {
-        return None
-    }
-    let mut s = chunk_hash(cx, cy, cz) & space.slot_mask
-    while true {
-        let entry = space.slots[s]
-        if entry == 0u32 {
-            return None
-        }
-        let ci: u64 = int.widen(entry - 1u32)
-        let cc = grid.coords[ci]
-        if cc.x == cx && cc.y == cy && cc.z == cz {
-            return Some(ci)
-        }
-        s = (s + 1u64) & space.slot_mask
-    }
-    None
 }
 
 pub fn set_voxel(mut grid: voxel.World, vx: i32, vy: i32, vz: i32, mat: u8) {
@@ -110,10 +21,8 @@ pub fn set_voxel(mut grid: voxel.World, vx: i32, vy: i32, vz: i32, mat: u8) {
 }
 
 // Zero-alloc carve on existing mixed chunks via hirsel.ai/voxel (updates L0/L1/L2 OR+AND pyramids in O(1)).
-pub fn carve_voxel_noalloc(mut grid: voxel.World, space: VoxelSpace, vx: i32, vy: i32,
-    vz: i32) noalloc {
-    let Some(ci) = chunk_slot(grid, space, voxel.floor_div32(vx), voxel.floor_div32(vy),
-        voxel.floor_div32(vz)) else {
+pub fn carve_voxel_noalloc(mut grid: voxel.World, vx: i32, vy: i32, vz: i32) noalloc {
+    let Some(ci) = voxel.world_chunk_slot(grid, voxel.voxel_to_chunk(vx, vy, vz)) else {
         return
     }
     if grid.chunks[ci].homogeneous_mat != voxel.HOMO_MIXED {
@@ -134,54 +43,27 @@ pub fn rebuild_all_pyramids(mut grid: voxel.World) noalloc {
     }
 }
 
-pub fn voxel_is_solid(grid: voxel.World, space: VoxelSpace, vx: i32, vy: i32, vz: i32) ->
-    bool noalloc {
-    let Some(ci) = chunk_slot(grid, space, voxel.floor_div32(vx), voxel.floor_div32(vy),
-        voxel.floor_div32(vz)) else {
-        return false
-    }
-    if grid.chunks[ci].homogeneous_mat == voxel.HOMO_AIR || grid.chunks[ci].occ_l2 == 0u8 {
-        return false
-    }
-    voxel.chunk_is_solid(grid.chunks[ci], voxel.local_mod32(vx), voxel.local_mod32(vy),
-        voxel.local_mod32(vz))
-}
-
-pub fn voxel_material(grid: voxel.World, space: VoxelSpace, vx: i32, vy: i32, vz: i32) ->
-    u8 noalloc {
-    let Some(ci) = chunk_slot(grid, space, voxel.floor_div32(vx), voxel.floor_div32(vy),
-        voxel.floor_div32(vz)) else {
-        return 0u8
-    }
-    if grid.chunks[ci].homogeneous_mat == voxel.HOMO_AIR || grid.chunks[ci].occ_l2 == 0u8 {
-        return 0u8
-    }
-    voxel.chunk_material(grid.chunks[ci], voxel.local_mod32(vx), voxel.local_mod32(vy),
-        voxel.local_mod32(vz))
-}
-
 // Which of a voxel's six face neighbours are solid: bit 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
 pub const NEIGHBORS_ALL_SOLID: u32 = 63u32
 
-pub fn solid_neighbor_mask(grid: VoxelGrid, space: VoxelSpace, vx: i32, vy: i32, vz: i32) ->
-    u32 noalloc {
+pub fn solid_neighbor_mask(grid: VoxelGrid, vx: i32, vy: i32, vz: i32) -> u32 noalloc {
     let mut m: u32 = 0u32
-    if voxel_is_solid(grid, space, vx + 1i32, vy, vz) {
+    if voxel.world_is_solid(grid, vx + 1i32, vy, vz) {
         m = m | 1u32
     }
-    if voxel_is_solid(grid, space, vx - 1i32, vy, vz) {
+    if voxel.world_is_solid(grid, vx - 1i32, vy, vz) {
         m = m | 2u32
     }
-    if voxel_is_solid(grid, space, vx, vy + 1i32, vz) {
+    if voxel.world_is_solid(grid, vx, vy + 1i32, vz) {
         m = m | 4u32
     }
-    if voxel_is_solid(grid, space, vx, vy - 1i32, vz) {
+    if voxel.world_is_solid(grid, vx, vy - 1i32, vz) {
         m = m | 8u32
     }
-    if voxel_is_solid(grid, space, vx, vy, vz + 1i32) {
+    if voxel.world_is_solid(grid, vx, vy, vz + 1i32) {
         m = m | 16u32
     }
-    if voxel_is_solid(grid, space, vx, vy, vz - 1i32) {
+    if voxel.world_is_solid(grid, vx, vy, vz - 1i32) {
         m = m | 32u32
     }
     m
@@ -191,7 +73,6 @@ pub fn solid_neighbor_mask(grid: VoxelGrid, space: VoxelSpace, vx: i32, vy: i32,
 // own column words; only a voxel on a chunk face looks another chunk up.
 fn chunk_neighbor_mask(
     grid: VoxelGrid,
-    space: VoxelSpace,
     ci: u64,
     vx: i32,
     vy: i32,
@@ -208,55 +89,56 @@ fn chunk_neighbor_mask(
         if ((voxel.chunk_col_occ(grid.chunks[ci], x + 1u64, y) >> lz) & 1u32) != 0u32 {
             m = m | 1u32
         }
-    } else if voxel_is_solid(grid, space, vx + 1i32, vy, vz) {
+    } else if voxel.world_is_solid(grid, vx + 1i32, vy, vz) {
         m = m | 1u32
     }
     if lx > 0u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x - 1u64, y) >> lz) & 1u32) != 0u32 {
             m = m | 2u32
         }
-    } else if voxel_is_solid(grid, space, vx - 1i32, vy, vz) {
+    } else if voxel.world_is_solid(grid, vx - 1i32, vy, vz) {
         m = m | 2u32
     }
     if ly < 31u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x, y + 1u64) >> lz) & 1u32) != 0u32 {
             m = m | 4u32
         }
-    } else if voxel_is_solid(grid, space, vx, vy + 1i32, vz) {
+    } else if voxel.world_is_solid(grid, vx, vy + 1i32, vz) {
         m = m | 4u32
     }
     if ly > 0u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x, y - 1u64) >> lz) & 1u32) != 0u32 {
             m = m | 8u32
         }
-    } else if voxel_is_solid(grid, space, vx, vy - 1i32, vz) {
+    } else if voxel.world_is_solid(grid, vx, vy - 1i32, vz) {
         m = m | 8u32
     }
     if lz < 31u32 {
         if ((col >> (lz + 1u32)) & 1u32) != 0u32 {
             m = m | 16u32
         }
-    } else if voxel_is_solid(grid, space, vx, vy, vz + 1i32) {
+    } else if voxel.world_is_solid(grid, vx, vy, vz + 1i32) {
         m = m | 16u32
     }
     if lz > 0u32 {
         if ((col >> (lz - 1u32)) & 1u32) != 0u32 {
             m = m | 32u32
         }
-    } else if voxel_is_solid(grid, space, vx, vy, vz - 1i32) {
+    } else if voxel.world_is_solid(grid, vx, vy, vz - 1i32) {
         m = m | 32u32
     }
     m
 }
 
-pub fn voxel_center(space: VoxelSpace, vx: i32, vy: i32, vz: i32) -> math.Vec3 noalloc {
+pub fn voxel_center(voxel_size_m: f32, vx: i32, vy: i32, vz: i32) -> math.Vec3 noalloc {
     let fx: f32 = float.from_int(vx)
     let fy: f32 = float.from_int(vy)
     let fz: f32 = float.from_int(vz)
+    let half = 0.5 * voxel_size_m
     math3d.Vec3(
-        x: fx * space.voxel_size_m + space.voxel_half,
-        y: fy * space.voxel_size_m + space.voxel_half,
-        z: fz * space.voxel_size_m + space.voxel_half,
+        x: fx * voxel_size_m + half,
+        y: fy * voxel_size_m + half,
+        z: fz * voxel_size_m + half,
     )
 }
 
@@ -747,23 +629,25 @@ fn clamp_local(v: i32, base: i32) -> u32 noalloc {
 // touch. Zero-alloc hot path!
 pub fn collide_shape_with_voxels(
     grid: VoxelGrid,
-    space: VoxelSpace,
+    voxel_size_m: f32,
     kind: shape.ShapeKind,
     xf: math.Transform,
     body_center: math.Vec3,
 ) -> VoxelManifoldSet noalloc {
-    if space.chunk_count == 0u64 {
+    if voxel.world_chunk_count(grid) == 0u64 {
         return VOXEL_MANIFOLD_SET_EMPTY
     }
-    let size = space.voxel_size_m
+    let size = voxel_size_m
+    let inv_voxel_size = 1.0 / size
+    let voxel_half = 0.5 * size
     let raw_aabb = shape.shape_aabb(kind, xf)
     let aabb = math.aabb_inflate(raw_aabb, math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET)
-    let min_vx = math.floor_to_i32(aabb.min.x * space.inv_voxel_size)
-    let min_vy = math.floor_to_i32(aabb.min.y * space.inv_voxel_size)
-    let min_vz = math.floor_to_i32(aabb.min.z * space.inv_voxel_size)
-    let max_vx = math.floor_to_i32(aabb.max.x * space.inv_voxel_size)
-    let max_vy = math.floor_to_i32(aabb.max.y * space.inv_voxel_size)
-    let max_vz = math.floor_to_i32(aabb.max.z * space.inv_voxel_size)
+    let min_vx = math.floor_to_i32(aabb.min.x * inv_voxel_size)
+    let min_vy = math.floor_to_i32(aabb.min.y * inv_voxel_size)
+    let min_vz = math.floor_to_i32(aabb.min.z * inv_voxel_size)
+    let max_vx = math.floor_to_i32(aabb.max.x * inv_voxel_size)
+    let max_vy = math.floor_to_i32(aabb.max.y * inv_voxel_size)
+    let max_vz = math.floor_to_i32(aabb.max.z * inv_voxel_size)
     let min_cx = voxel.floor_div32(min_vx)
     let min_cy = voxel.floor_div32(min_vy)
     let min_cz = voxel.floor_div32(min_vz)
@@ -796,7 +680,8 @@ pub fn collide_shape_with_voxels(
         while cz <= max_cz {
             let mut cx = min_cx
             while cx <= max_cx {
-                let Some(ci) = chunk_slot(grid, space, cx, cy, cz) else {
+                let Some(ci) = voxel.world_chunk_slot(grid, voxel.ChunkCoord(x: cx, y: cy,
+                    z: cz)) else {
                     cx += 1i32
                     continue
                 }
@@ -905,18 +790,18 @@ pub fn collide_shape_with_voxels(
                                                 continue
                                             }
                                         }
-                                        let neighbors = chunk_neighbor_mask(grid, space, ci, vx, vy,
-                                            vz, lx, ly, lz, col)
+                                        let neighbors = chunk_neighbor_mask(grid, ci, vx, vy, vz,
+                                            lx, ly, lz, col)
                                         if neighbors == NEIGHBORS_ALL_SOLID {
                                             continue
                                         }
                                         add_voxel_contacts(
                                             mut groups,
-                                            space.voxel_half,
+                                            voxel_half,
                                             vx,
                                             vy,
                                             vz,
-                                            voxel_center(space, vx, vy, vz),
+                                            voxel_center(size, vx, vy, vz),
                                             neighbors,
                                             voxel.chunk_material(grid.chunks[ci], int.widen(lx),
                                                 int.widen(ly), int.widen(lz)),
@@ -941,71 +826,49 @@ pub fn collide_shape_with_voxels(
         }
         cy += 1i32
     }
-    finish_voxel_contacts(groups, space.inv_voxel_size, body_center)
+    finish_voxel_contacts(groups, inv_voxel_size, body_center)
 }
 
-// Whether any solid voxel overlaps the world-space box. Reads only chunk occupancy pyramids.
-pub fn box_has_solid(grid: VoxelGrid, space: VoxelSpace, box: math.Aabb) -> bool noalloc {
-    if space.chunk_count == 0u64 {
+// Whether any solid voxel overlaps the world-space box, including its high face.
+pub fn box_has_solid(grid: VoxelGrid, voxel_size_m: f32, box: math.Aabb) -> bool noalloc {
+    if voxel.world_chunk_count(grid) == 0u64 {
         return false
     }
-    let min_vx = math.floor_to_i32(box.min.x * space.inv_voxel_size)
-    let min_vy = math.floor_to_i32(box.min.y * space.inv_voxel_size)
-    let min_vz = math.floor_to_i32(box.min.z * space.inv_voxel_size)
-    let max_vx = math.floor_to_i32(box.max.x * space.inv_voxel_size)
-    let max_vy = math.floor_to_i32(box.max.y * space.inv_voxel_size)
-    let max_vz = math.floor_to_i32(box.max.z * space.inv_voxel_size)
-    let max_cx = voxel.floor_div32(max_vx)
-    let max_cy = voxel.floor_div32(max_vy)
-    let max_cz = voxel.floor_div32(max_vz)
-    let mut cy = voxel.floor_div32(min_vy)
-    while cy <= max_cy {
-        let mut cz = voxel.floor_div32(min_vz)
-        while cz <= max_cz {
-            let mut cx = voxel.floor_div32(min_vx)
-            while cx <= max_cx {
-                if let Some(ci) = chunk_slot(grid, space, cx, cy, cz) {
-                    if voxel.chunk_box_has_solid(
-                        grid.chunks[ci],
-                        int.widen(clamp_local(min_vx, cx * 32i32)),
-                        int.widen(clamp_local(min_vy, cy * 32i32)),
-                        int.widen(clamp_local(min_vz, cz * 32i32)),
-                        int.widen(clamp_local(max_vx, cx * 32i32) + 1u32),
-                        int.widen(clamp_local(max_vy, cy * 32i32) + 1u32),
-                        int.widen(clamp_local(max_vz, cz * 32i32) + 1u32),
-                    ) {
-                        return true
-                    }
-                }
-                cx += 1i32
-            }
-            cz += 1i32
-        }
-        cy += 1i32
-    }
-    false
+    let inv_voxel_size = 1.0 / voxel_size_m
+    let min = voxel.VoxelCoord(
+        x: math.floor_to_i32(box.min.x * inv_voxel_size),
+        y: math.floor_to_i32(box.min.y * inv_voxel_size),
+        z: math.floor_to_i32(box.min.z * inv_voxel_size),
+    )
+    let max = voxel.VoxelCoord(
+        x: math.floor_to_i32(box.max.x * inv_voxel_size) + 1i32,
+        y: math.floor_to_i32(box.max.y * inv_voxel_size) + 1i32,
+        z: math.floor_to_i32(box.max.z * inv_voxel_size) + 1i32,
+    )
+    voxel.world_box_has_solid(grid, min, max)
 }
 
 // Deterministic Amanatides-Woo DDA raycast over VoxelGrid with strict X -> Y -> Z tie-break.
 // Uses chunk/L1 skipping for air regions and O(1) internal-edge normal clamping on hit.
-pub fn raycast_voxels(grid: VoxelGrid, space: VoxelSpace, ray: math.Ray, max_dist: f32) ->
+pub fn raycast_voxels(grid: VoxelGrid, voxel_size_m: f32, ray: math.Ray, max_dist: f32) ->
     shape.StaticRayHit noalloc {
     let dir = math.v3_normalize(ray.dir)
-    if space.chunk_count == 0u64 || float.le(math.v3_len_sq(dir), 1.0e-8) || float.le(max_dist,
-        0.0) {
+    if voxel.world_chunk_count(grid) == 0u64 || float.le(math.v3_len_sq(dir), 1.0e-8) || float.le(
+        max_dist, 0.0) {
         return shape.STATIC_RAY_MISS
     }
-    let mut vx = math.floor_to_i32(ray.origin.x * space.inv_voxel_size)
-    let mut vy = math.floor_to_i32(ray.origin.y * space.inv_voxel_size)
-    let mut vz = math.floor_to_i32(ray.origin.z * space.inv_voxel_size)
+    let inv_voxel_size = 1.0 / voxel_size_m
+    let mut vx = math.floor_to_i32(ray.origin.x * inv_voxel_size)
+    let mut vy = math.floor_to_i32(ray.origin.y * inv_voxel_size)
+    let mut vz = math.floor_to_i32(ray.origin.z * inv_voxel_size)
     // Starting inside solid voxel
-    if voxel_is_solid(grid, space, vx, vy, vz) {
+    if voxel.world_is_solid(grid, vx, vy, vz) {
         return shape.StaticRayHit(
             hit: true,
             fraction: 0.0,
             point: ray.origin,
             normal: math.v3_neg(dir),
-            material_id: voxel_material(grid, space, vx, vy, vz),
+            material_id: voxel.world_material(grid, vx, vy, vz),
             vx,
             vy,
             vz,
@@ -1027,17 +890,17 @@ pub fn raycast_voxels(grid: VoxelGrid, space: VoxelSpace, ray: math.Ray, max_dis
         -1i32
     }
     let t_delta_x: f32 = if float.gt(math.abs_f32(dir.x), 1.0e-8) {
-        space.voxel_size_m / math.abs_f32(dir.x)
+        voxel_size_m / math.abs_f32(dir.x)
     } else {
         math.FLT_MAX
     }
     let t_delta_y: f32 = if float.gt(math.abs_f32(dir.y), 1.0e-8) {
-        space.voxel_size_m / math.abs_f32(dir.y)
+        voxel_size_m / math.abs_f32(dir.y)
     } else {
         math.FLT_MAX
     }
     let t_delta_z: f32 = if float.gt(math.abs_f32(dir.z), 1.0e-8) {
-        space.voxel_size_m / math.abs_f32(dir.z)
+        voxel_size_m / math.abs_f32(dir.z)
     } else {
         math.FLT_MAX
     }
@@ -1059,9 +922,9 @@ pub fn raycast_voxels(grid: VoxelGrid, space: VoxelSpace, ray: math.Ray, max_dis
     let bx_f: f32 = float.from_int(bx_i)
     let by_f: f32 = float.from_int(by_i)
     let bz_f: f32 = float.from_int(bz_i)
-    let next_bx: f32 = bx_f * space.voxel_size_m
-    let next_by: f32 = by_f * space.voxel_size_m
-    let next_bz: f32 = bz_f * space.voxel_size_m
+    let next_bx: f32 = bx_f * voxel_size_m
+    let next_by: f32 = by_f * voxel_size_m
+    let next_bz: f32 = bz_f * voxel_size_m
     let mut t_max_x: f32 = if float.gt(math.abs_f32(dir.x), 1.0e-8) {
         (next_bx - ray.origin.x) / dir.x
     } else {
@@ -1114,14 +977,14 @@ pub fn raycast_voxels(grid: VoxelGrid, space: VoxelSpace, ray: math.Ray, max_dis
         if float.gt(t, max_dist) {
             return shape.STATIC_RAY_MISS
         }
-        if voxel_is_solid(grid, space, vx, vy, vz) {
+        if voxel.world_is_solid(grid, vx, vy, vz) {
             let hit_pt = math.v3_mul_add(ray.origin, t, dir)
             return shape.StaticRayHit(
                 hit: true,
                 fraction: t / max_dist,
                 point: hit_pt,
                 normal,
-                material_id: voxel_material(grid, space, vx, vy, vz),
+                material_id: voxel.world_material(grid, vx, vy, vz),
                 vx,
                 vy,
                 vz,
@@ -1135,13 +998,13 @@ pub fn raycast_voxels(grid: VoxelGrid, space: VoxelSpace, ray: math.Ray, max_dis
 // Populate a StaticContactBatch from a VoxelGrid collision query (0-alloc callback helper).
 pub fn collide_shape_into_batch(
     grid: VoxelGrid,
-    space: VoxelSpace,
+    voxel_size_m: f32,
     kind: shape.ShapeKind,
     xf: math.Transform,
     center: math.Vec3,
     mut out: shape.StaticContactBatch,
 ) noalloc {
-    push_manifold_contacts(collide_shape_with_voxels(grid, space, kind, xf, center), mut out)
+    push_manifold_contacts(collide_shape_with_voxels(grid, voxel_size_m, kind, xf, center), mut out)
 }
 
 // Append the points of every merged manifold to `out`, up to its 32 contacts.
@@ -1172,19 +1035,20 @@ pub fn push_manifold_contacts(set: VoxelManifoldSet, mut out: shape.StaticContac
 // projectile steps collide against.
 pub fn with_static_world[R](
     grid: VoxelGrid,
-    space: VoxelSpace,
+    voxel_size_m: f32,
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
+    assert(float.gt(voxel_size_m, 0.0))
     f(shape.StaticWorld(
-        voxel_size_m: space.voxel_size_m,
+        voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
-            voxel_is_solid(grid, space, vx, vy, vz)
+            voxel.world_is_solid(grid, vx, vy, vz)
         },
         material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
-            voxel_material(grid, space, vx, vy, vz)
+            voxel.world_material(grid, vx, vy, vz)
         },
         raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
-            raycast_voxels(grid, space, r, max_dist)
+            raycast_voxels(grid, voxel_size_m, r, max_dist)
         },
         collide_shape: fn(
             k: shape.ShapeKind,
@@ -1192,10 +1056,10 @@ pub fn with_static_world[R](
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            collide_shape_into_batch(grid, space, k, xf, c, mut out)
+            collide_shape_into_batch(grid, voxel_size_m, k, xf, c, mut out)
         },
         box_has_solid: fn(box: math.Aabb) -> bool noalloc {
-            box_has_solid(grid, space, box)
+            box_has_solid(grid, voxel_size_m, box)
         },
     ))
 }

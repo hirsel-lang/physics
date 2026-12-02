@@ -453,7 +453,6 @@ fn recycled_slot_matches_fresh_world() {
 @test
 fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(-8i32, 32i32, -8i32, 32i32, 2u8)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let mut w = new_world(default_world_config(0.25))
     let dt: f32 = 1.0 / 60.0
     let mat = shape.ShapeMaterial(friction: 0.7, restitution: 0.0, rolling_resistance: 0.05,
@@ -494,7 +493,7 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     let mut spike_count: u32 = 0u32
     let mut step: u32 = 1u32
     while step <= 300u32 {
-        step_world_with_voxels(mut w, grid, space, empty_c, empty_v, dt)
+        step_world_with_voxels(mut w, grid, empty_c, empty_v, dt)
         let mut ke: f32 = 0.0
         let mut bi: u32 = 0u32
         while bi < w.bodies.count {
@@ -525,7 +524,7 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     let saved_y = body.get_transform(w.bodies, stack_ids[9]).p.y
     step = 0u32
     while step < 30u32 {
-        step_world_with_voxels(mut w, grid, space, empty_c, empty_v, dt)
+        step_world_with_voxels(mut w, grid, empty_c, empty_v, dt)
         step += 1u32
     }
     let after_y = body.get_transform(w.bodies, stack_ids[9]).p.y
@@ -550,7 +549,6 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
         vy += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let dt: f32 = 1.0 / 60.0
     let speeds: Inline[f32, 4] =[10.0, 40.0, 80.0, 120.0]
     let angles: Inline[f32, 3] =[0.0, 30.0 * math.DEG_TO_RAD, 45.0 * math.DEG_TO_RAD]
@@ -578,7 +576,7 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
             let bid = create_body(mut w, def)
             let mut step: u32 = 0u32
             while step < 20u32 {
-                step_world_with_voxels(mut w, grid, space, empty_c, empty_v, dt)
+                step_world_with_voxels(mut w, grid, empty_c, empty_v, dt)
                 let p = body.get_transform(w.bodies, bid).p
                 let v = body.get_linear_velocity(w.bodies, bid)
                 assert(math.is_valid_vec3(p))
@@ -620,7 +618,6 @@ fn wheel_on_riser_is_no_ground() {
         vz += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let mut w = new_world(default_world_config(0.25))
     let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
         density: 200.0)
@@ -636,7 +633,7 @@ fn wheel_on_riser_is_no_ground() {
     let xf = body.get_transform(w.bodies, ch)
     let mount = math.tf_point(xf, math3d.Vec3(x: -0.85, y: -0.1, z: 1.35))
     let down = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
-    let probe = voxel_collide.raycast_voxels(grid, space, math3d.Ray(origin: mount, dir: down), 1.0)
+    let probe = voxel_collide.raycast_voxels(grid, 0.25, math3d.Ray(origin: mount, dir: down), 1.0)
     assert(probe.hit && probe.vx == -4i32 && probe.vy == 1i32 && probe.vz == 6i32)
     assert(float.eq(probe.normal.z, -1.0))
     let no_chars: List[character.CharacterInput] = list.new()
@@ -644,7 +641,7 @@ fn wheel_on_riser_is_no_ground() {
     let mut drive = vehicle.VEHICLE_INPUT_ZERO
     drive.throttle = 0.8
     list.push(mut vin, drive)
-    step_world_with_voxels(mut w, grid, space, no_chars, vin, 1.0 / 60.0)
+    step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
     let tires = w.vehicles.tires[0u32]
     assert(!tires[0u32].grounded && !tires[1u32].grounded)
     let v = body.get_linear_velocity(w.bodies, ch)
@@ -659,17 +656,16 @@ fn wheel_on_riser_is_no_ground() {
 fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     // 120 voxels long along +X (30 m), solid floor at vy = -1 (top at y = 0.0)
     let grid = build_flat_voxel_floor(-4i32, 120i32, -8i32, 8i32, 2u8)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let dt: f32 = 1.0 / 60.0
     // (a) Direct O(1) internal-edge clamp unit oracle across interior floor voxel seam
     let mut seam_x: i32 = 0i32
     while seam_x < 100i32 {
-        let vc = voxel_collide.voxel_center(space, seam_x, -1i32, 0i32)
+        let vc = voxel_collide.voxel_center(0.25, seam_x, -1i32, 0i32)
         let raw_n = math.v3_normalize(math3d.Vec3(x: -0.35, y: 0.9367, z: 0.0))
         let supp = math3d.Vec3(x: vc.x - 0.12, y: 0.002, z: vc.z)
         let clamped_opt = voxel_collide.clamp_voxel_contact_normal(
-            space.voxel_half,
-            voxel_collide.solid_neighbor_mask(grid, space, seam_x, -1i32, 0i32),
+            0.5 * 0.25,
+            voxel_collide.solid_neighbor_mask(grid, seam_x, -1i32, 0i32),
             raw_n,
             vc,
             supp,
@@ -700,7 +696,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     let empty_v: List[vehicle.VehicleInput] = list.new()
     let mut step: u32 = 0u32
     while step < 180u32 {
-        step_world_with_voxels(mut w_char, grid, space, ch_in, empty_v, dt)
+        step_world_with_voxels(mut w_char, grid, ch_in, empty_v, dt)
         let vy = w_char.characters.velocity[cid].y
         assert(float.lt(math.abs_f32(vy), 1.0e-4))
         step += 1u32
@@ -719,7 +715,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     let empty_c: List[character.CharacterInput] = list.new()
     step = 0u32
     while step < 90u32 {
-        step_world_with_voxels(mut w_box, grid, space, empty_c, empty_v, dt)
+        step_world_with_voxels(mut w_box, grid, empty_c, empty_v, dt)
         let v = body.get_linear_velocity(w_box.bodies, bid)
         if step >= 5u32 {
             assert(float.lt(math.abs_f32(v.y), 0.05))
@@ -745,7 +741,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     list.push(mut vin, drive)
     step = 0u32
     while step < 120u32 {
-        step_world_with_voxels(mut w_veh, grid, space, empty_c, vin, dt)
+        step_world_with_voxels(mut w_veh, grid, empty_c, vin, dt)
         let up = math.q_rotate(body.get_transform(w_veh.bodies, ch_id).q, math.VEC3_AXIS_Y)
         assert(float.gt(up.y, 0.95))
         step += 1u32
@@ -1043,7 +1039,6 @@ fn character_query_matches_brute_force() {
         }
         let cells = eq_scene(scene)
         let grid = eq_grid(cells)
-        let space = voxel_collide.voxel_space(grid, size)
         let vox = eq_voxels(cells)
         let r_pose = eq_rand(scene, 0x1001u32)
         let r_move = eq_rand(scene, 0x1002u32)
@@ -1076,7 +1071,7 @@ fn character_query_matches_brute_force() {
         while qi < 3u32 {
             let xf = math.Transform(p: pos, q: turns[qi])
             let mut got = shape.STATIC_CONTACT_BATCH_EMPTY
-            voxel_collide.collide_shape_into_batch(grid, space, kinds[qi], xf, pos, mut got)
+            voxel_collide.collide_shape_into_batch(grid, size, kinds[qi], xf, pos, mut got)
             let mut want = shape.STATIC_CONTACT_BATCH_EMPTY
             eq_oracle_contacts(vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
             assert(batches_same(got, want))
@@ -1108,7 +1103,7 @@ fn character_query_matches_brute_force() {
                 Stand
             },
         )
-        let got_ch = voxel_collide.with_static_world(grid, space, fn(
+        let got_ch = voxel_collide.with_static_world(grid, size, fn(
             sw: shape.StaticWorld,
         ) -> character.Character noalloc {
             eq_walk(start, input, sw, free.bodies, gravity)
@@ -1124,7 +1119,7 @@ fn character_query_matches_brute_force() {
                 eq_material(cells, x, y, z)
             },
             raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
-                voxel_collide.raycast_voxels(grid, space, r, max_dist)
+                voxel_collide.raycast_voxels(grid, size, r, max_dist)
             },
             collide_shape: fn(
                 k: shape.ShapeKind,
@@ -1177,7 +1172,6 @@ fn voxel_scene_scales_with_size(size: f32) {
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
     let mut w = new_world(default_world_config(size))
-    let space = index_voxels(w, grid)
     let top = 2.0 * size
     let face = 10.0 * size
     let dt: f32 = 1.0 / 60.0
@@ -1188,7 +1182,7 @@ fn voxel_scene_scales_with_size(size: f32) {
     list.push(mut idle, character.CHARACTER_INPUT_ZERO)
     let mut k: u32 = 0u32
     while k < 90u32 {
-        step_world_with_voxels(mut w, grid, space, idle, empty_v, dt)
+        step_world_with_voxels(mut w, grid, idle, empty_v, dt)
         k += 1u32
     }
     assert(ground_ordinal(w.characters.ground_state[ch]) == 0u32)
@@ -1208,7 +1202,7 @@ fn voxel_scene_scales_with_size(size: f32) {
     )
     k = 0u32
     while k < 300u32 {
-        step_world_with_voxels(mut w, grid, space, walk, empty_v, dt)
+        step_world_with_voxels(mut w, grid, walk, empty_v, dt)
         k += 1u32
     }
     let stopped = w.characters.position[ch]
@@ -1223,7 +1217,7 @@ fn voxel_scene_scales_with_size(size: f32) {
         radius: character.CHAR_RADIUS,
     ))
     let mut batch = shape.STATIC_CONTACT_BATCH_EMPTY
-    voxel_collide.collide_shape_into_batch(grid, space, kind, math.Transform(p: foot,
+    voxel_collide.collide_shape_into_batch(grid, size, kind, math.Transform(p: foot,
         q: math.QUAT_IDENTITY), foot, mut batch)
     let mut deepest_found = false
     let mut i: u32 = 0u32
@@ -1241,7 +1235,7 @@ fn voxel_scene_scales_with_size(size: f32) {
     // A ray straight down from 1 m above the same voxel ends on its top face.
     let hit = voxel_collide.raycast_voxels(
         grid,
-        space,
+        size,
         math3d.Ray(origin: math3d.Vec3(x: foot.x, y: top + 1.0, z: foot.z), dir: math3d.Vec3(x: 0.0,
             y: -1.0, z: 0.0)),
         5.0,
@@ -1285,7 +1279,6 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
         vz += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     // Test low-lintel stand-up block: crouched at x=0, y=0 under lintel bottom y=1.25 m
     let mut w_lintel = new_world(default_world_config(0.25))
     let lc = add_character(mut w_lintel, math3d.Vec3(x: 0.0, y: 0.0, z: 0.5))
@@ -1304,7 +1297,7 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
         ),
     )
     let empty_v: List[vehicle.VehicleInput] = list.new()
-    step_world_with_voxels(mut w_lintel, grid, space, stand_in, empty_v, 1.0 / 60.0)
+    step_world_with_voxels(mut w_lintel, grid, stand_in, empty_v, 1.0 / 60.0)
     // Standing up under 1.25 m lintel must be rejected (stays Crouch)!
     let stayed_crouch = match w_lintel.characters.stance[lc] {
         Crouch => true,
@@ -1333,7 +1326,7 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
         )
         let mut k: u32 = 0u32
         while k < step_counts[ri] {
-            step_world_with_voxels(mut w_st, grid, space, walk_in, empty_v, dts[ri])
+            step_world_with_voxels(mut w_st, grid, walk_in, empty_v, dts[ri])
             k += 1u32
         }
         // Must have climbed onto the top step (y >= 0.70 m, x >= 4.0 m)
@@ -1491,7 +1484,6 @@ fn projectile_hits_match_hand_placed_shots() {
     cfg.solver.gravity = math.VEC3_ZERO
     let mut w = new_world(cfg)
     w.projectiles.materials = test_ballistic_materials()
-    let space = index_voxels(w, grid)
     let mat = shape.default_material()
     // Box A spans x 2.5..3.5, y 0.5..1.5, z 4.5..5.5, clear of both walls.
     let mut a_def = body.default_body_def(Static, shape.make_box(math3d.Vec3(x: 0.5, y: 0.5,
@@ -1536,7 +1528,7 @@ fn projectile_hits_match_hand_placed_shots() {
     }
     let no_chars: List[character.CharacterInput] = list.new()
     let no_vehicles: List[vehicle.VehicleInput] = list.new()
-    step_world_with_voxels(mut w, grid, space, no_chars, no_vehicles, 1.0 / 60.0)
+    step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
     assert(w.projectile_hit_count == 4u32)
     let h0 = w.projectile_hits[0u64]
     assert(hit_at(h0, 0u32, 4.0, 1.125, 0.1) && hit_is_voxel(h0, 16i32, 4i32, 0i32, 2u8))
@@ -1550,7 +1542,7 @@ fn projectile_hits_match_hand_placed_shots() {
     assert(!shot_is_active(w, 0u32) && !shot_is_active(w, 1u32) && !shot_is_active(w, 4u32))
     assert(shot_is_active(w, 2u32) && shot_is_active(w, 3u32) && shot_is_active(w, 5u32))
     // Next tick the three in flight are past x = 7 m with nothing ahead: no further hit.
-    step_world_with_voxels(mut w, grid, space, no_chars, no_vehicles, 1.0 / 60.0)
+    step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
     assert(w.projectile_hit_count == 0u32)
 }
 
@@ -1593,8 +1585,7 @@ fn pose_frame_holds_caller_capacity() {
     }
     let mats = test_ballistic_materials()
     let grid = voxel_collide.empty_voxel_grid()
-    let space = voxel_collide.empty_voxel_space(0.25)
-    let shot = voxel_collide.with_static_world(grid, space, fn(
+    let shot = voxel_collide.with_static_world(grid, 0.25, fn(
         sw: shape.StaticWorld,
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
@@ -1636,9 +1627,8 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         vy += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut wood_grid)
-    let wood_space = voxel_collide.voxel_space(wood_grid, 0.25)
-    let wood_seg = voxel_collide.with_static_world(wood_grid, wood_space, fn(
-        sw: shape.StaticWorld) -> ballistics.SegmentResult noalloc {
+    let wood_seg = voxel_collide.with_static_world(wood_grid, 0.25, fn(sw: shape.StaticWorld) ->
+        ballistics.SegmentResult noalloc {
         ballistics.trace_ballistic_segment(
             math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
             math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
@@ -1667,9 +1657,8 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         vy += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut conc_grid)
-    let conc_space = voxel_collide.voxel_space(conc_grid, 0.25)
-    let conc_seg = voxel_collide.with_static_world(conc_grid, conc_space, fn(
-        sw: shape.StaticWorld) -> ballistics.SegmentResult noalloc {
+    let conc_seg = voxel_collide.with_static_world(conc_grid, 0.25, fn(sw: shape.StaticWorld) ->
+        ballistics.SegmentResult noalloc {
         ballistics.trace_ballistic_segment(
             math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
             math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
@@ -1695,10 +1684,9 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         vx += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut steel_grid)
-    let steel_space = voxel_collide.voxel_space(steel_grid, 0.25)
     // Incidence 82 deg from normal (+Y) => angle to floor = 8 deg (sin 8 = 0.13917 < 0.21)
     let graze_dir = math.v3_normalize(math3d.Vec3(x: 0.990268, y: -0.139173, z: 0.0))
-    let steel_seg = voxel_collide.with_static_world(steel_grid, steel_space, fn(
+    let steel_seg = voxel_collide.with_static_world(steel_grid, 0.25, fn(
         sw: shape.StaticWorld,
     ) -> ballistics.SegmentResult noalloc {
         ballistics.trace_ballistic_segment(
@@ -1737,7 +1725,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     }
     // Shoot at tick 21 (9 ticks = 150 ms rewind from server_tick = 30, within max_rewind_ticks = 11):
     // Target was at z = 2.1 at tick 21; bullet punches through wood wall (vx=10 -> x=2.5..2.75) and hits!
-    let hit_150ms = voxel_collide.with_static_world(wood_grid, wood_space, fn(
+    let hit_150ms = voxel_collide.with_static_world(wood_grid, 0.25, fn(
         sw: shape.StaticWorld,
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
@@ -1762,7 +1750,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     assert(hit_150ms.entity_id == 42u32)
     // Shoot at tick 15 (15 ticks = 250 ms rewind from server_tick = 30, EXCEEDS max_rewind_ticks = 11):
     // Must be strictly rejected!
-    let rej_250ms = voxel_collide.with_static_world(wood_grid, wood_space, fn(
+    let rej_250ms = voxel_collide.with_static_world(wood_grid, 0.25, fn(
         sw: shape.StaticWorld,
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
@@ -1829,7 +1817,6 @@ const P6_PINNED_SHA256: Inline[u8, 32] =[
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
     vehicle.VehicleInput]) {
     let grid = build_flat_voxel_floor(-8i32, 32i32, -8i32, 32i32, 2u8)
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let mut w = new_world(default_world_config(0.25))
     let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.1, rolling_resistance: 0.04,
         density: 1.5)
@@ -1924,7 +1911,6 @@ fn p6_sharded_hash(shards: u32) -> Inline[u8, 32] {
     let (w0, grid0, c_in, v_in) = build_p6_world()
     let mut w = w0
     let mut grid = grid0
-    let space = voxel_collide.voxel_space(grid, 0.25)
     let dt: f32 = 1.0 / 60.0
     let n = w.char_count
     let mut outs: List[List[character.Character]] = list.new()
@@ -1938,21 +1924,21 @@ fn p6_sharded_hash(shards: u32) -> Inline[u8, 32] {
     let mut tick: u32 = 0u32
     while tick < 120u32 {
         if tick == 48u32 {
-            voxel_collide.carve_voxel_noalloc(mut grid, space, 4i32, -1i32, 4i32)
+            voxel_collide.carve_voxel_noalloc(mut grid, 4i32, -1i32, 4i32)
         }
         s = shards
         while s > 0u32 {
             s -= 1u32
             let s64: u64 = int.widen(s)
-            step_character_shard(w, grid, space, c_in, (n * s) / shards, (n * (s + 1u32)) / shards,
-                dt, mut outs[s64])
+            step_character_shard(w, grid, c_in, (n * s) / shards, (n * (s + 1u32)) / shards, dt,
+                mut outs[s64])
         }
         while s < shards {
             let s64: u64 = int.widen(s)
             merge_character_shard(mut w, (n * s) / shards, (n * (s + 1u32)) / shards, outs[s64])
             s += 1u32
         }
-        step_world_after_characters(mut w, grid, space, v_in, dt)
+        step_world_after_characters(mut w, grid, v_in, dt)
         tick += 1u32
     }
     hash_world_sha256(w)
@@ -1967,18 +1953,16 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
     let (w_cont0, grid_cont0, c_in, v_in) = build_p6_world()
     let mut w_cont = w_cont0
     let mut grid_cont = grid_cont0
-    let space_cont = voxel_collide.voxel_space(grid_cont, 0.25)
     let (w_rb0, grid_rb0, c_in2, v_in2) = build_p6_world()
     let mut w_rb = w_rb0
     let mut grid_rb = grid_rb0
-    let space_rb = voxel_collide.voxel_space(grid_rb, 0.25)
     // Continuous 120-tick run
     let mut tick: u32 = 0u32
     while tick < 120u32 {
         if tick == 48u32 {
-            voxel_collide.carve_voxel_noalloc(mut grid_cont, space_cont, 4i32, -1i32, 4i32)
+            voxel_collide.carve_voxel_noalloc(mut grid_cont, 4i32, -1i32, 4i32)
         }
-        step_world_with_voxels(mut w_cont, grid_cont, space_cont, c_in, v_in, dt)
+        step_world_with_voxels(mut w_cont, grid_cont, c_in, v_in, dt)
         tick += 1u32
     }
     let hash_cont = hash_world_sha256(w_cont)
@@ -1989,16 +1973,16 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
             let snap = capture_world_snapshot(w_rb)
             let mut k: u32 = 0u32
             while k < 12u32 {
-                step_world_with_voxels(mut w_rb, grid_rb, space_rb, c_in2, v_in2, dt)
+                step_world_with_voxels(mut w_rb, grid_rb, c_in2, v_in2, dt)
                 k += 1u32
             }
             // Rollback to snapshot and replay identically
             restore_world_snapshot(mut w_rb, snap)
         }
         if tick == 48u32 {
-            voxel_collide.carve_voxel_noalloc(mut grid_rb, space_rb, 4i32, -1i32, 4i32)
+            voxel_collide.carve_voxel_noalloc(mut grid_rb, 4i32, -1i32, 4i32)
         }
-        step_world_with_voxels(mut w_rb, grid_rb, space_rb, c_in2, v_in2, dt)
+        step_world_with_voxels(mut w_rb, grid_rb, c_in2, v_in2, dt)
         tick += 1u32
     }
     let hash_rb = hash_world_sha256(w_rb)
@@ -2114,11 +2098,10 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         let _ = ballistics.spawn_projectile(mut w.projectiles, p)
         i += 1u32
     }
-    let space = voxel_collide.voxel_space(grid, 0.25)
     // Warm up 2 ticks, then run 20 consecutive ticks inside strict `bound bytes 0`!
     let mut step: u32 = 0u32
     while step < 2u32 {
-        step_world_with_voxels(mut w, grid, space, c_in, v_in, dt)
+        step_world_with_voxels(mut w, grid, c_in, v_in, dt)
         step += 1u32
     }
     let t0 = std.clock.boot_ns(clk)
@@ -2127,9 +2110,9 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         while s < 20u32 {
             if s < 5u32 {
                 let s64: i64 = int.widen(s + 2u32)
-                voxel_collide.carve_voxel_noalloc(mut grid, space, int.truncate(s64), -1i32, 2i32)
+                voxel_collide.carve_voxel_noalloc(mut grid, int.truncate(s64), -1i32, 2i32)
             }
-            step_world_with_voxels(mut w, grid, space, c_in, v_in, dt)
+            step_world_with_voxels(mut w, grid, c_in, v_in, dt)
             s += 1u32
         }
     }

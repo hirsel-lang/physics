@@ -86,12 +86,6 @@ pub fn new_world(cfg: WorldConfig) -> World {
     )
 }
 
-// The voxel space of `grid` at this world's voxel size. Build it again whenever a chunk is added to
-// or removed from the grid; the step refuses a space that no longer matches its grid.
-pub fn index_voxels(w: World, grid: voxel_collide.VoxelGrid) -> voxel_collide.VoxelSpace {
-    voxel_collide.voxel_space(grid, w.config.voxel_size_m)
-}
-
 pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
     body.add_body(mut w.bodies, def)
 }
@@ -250,7 +244,6 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
 fn generate_contacts(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace,
     mut ctx: solver.StepContext,
 ) -> solver.StepContext noalloc {
     contact.reset_contacts(mut w.contacts)
@@ -329,14 +322,14 @@ fn generate_contacts(
         i += 1u32
     }
     // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
-    if space.chunk_count > 0u64 {
+    if voxel.world_chunk_count(grid) > 0u64 {
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {
                 let sh = w.bodies.metas.shape[bi]
                 let mset = voxel_collide.collide_shape_with_voxels(
                     grid,
-                    space,
+                    w.config.voxel_size_m,
                     sh.kind,
                     w.bodies.sims.transform[bi],
                     w.bodies.sims.center[bi],
@@ -377,12 +370,6 @@ fn generate_contacts(
     ctx
 }
 
-fn check_voxel_space(w: World, grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace) noalloc {
-    assert(voxel_collide.voxel_space_is_current(grid, space))
-    assert(float.to_bits32(space.voxel_size_m) == float.to_bits32(w.config.voxel_size_m))
-}
-
 fn step_character_at(
     w: World,
     static_world: shape.StaticWorld,
@@ -408,17 +395,16 @@ fn step_character_at(
 pub fn step_character_shard(
     w: World,
     grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace,
     char_inputs: List[character.CharacterInput],
     first: u32,
     end: u32,
     dt: f32,
     mut out: List[character.Character],
 ) noalloc {
-    check_voxel_space(w, grid, space)
     assert(first <= end && end <= w.char_count)
     assert(list.len(out) >= int.widen(end - first))
-    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
+    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
+        static_world: shape.StaticWorld) noalloc {
         let mut ci = first
         while ci < end {
             out[int.widen(ci - first)] = step_character_at(w, static_world, char_inputs, ci, dt)
@@ -447,13 +433,12 @@ pub fn merge_character_shard(
 pub fn step_world_after_characters(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    check_voxel_space(w, grid, space)
-    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
-        step_after_characters(mut w, static_world, grid, space, veh_inputs, dt)
+    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
+        static_world: shape.StaticWorld) noalloc {
+        step_after_characters(mut w, static_world, grid, veh_inputs, dt)
     })
 }
 
@@ -461,7 +446,6 @@ fn step_after_characters(
     mut w: World,
     static_world: shape.StaticWorld,
     grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
@@ -538,7 +522,7 @@ fn step_after_characters(
         rji += 1u64
     }
     // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
-    let next_ctx = generate_contacts(mut w, grid, space, mut ctx)
+    let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
     // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
@@ -704,17 +688,15 @@ fn step_after_characters(
 }
 
 // Execute one complete deterministic fixed-step physics tick against a voxel grid — 100% noalloc!
-// `space` comes from `index_voxels`.
 pub fn step_world_with_voxels(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
-    space: voxel_collide.VoxelSpace,
     char_inputs: List[character.CharacterInput],
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    check_voxel_space(w, grid, space)
-    voxel_collide.with_static_world(grid, space, fn(static_world: shape.StaticWorld) noalloc {
+    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
+        static_world: shape.StaticWorld) noalloc {
         // Stage 1: Kinematic Character Controllers
         let mut ci: u32 = 0u32
         while ci < w.char_count {
@@ -722,7 +704,7 @@ pub fn step_world_with_voxels(
             character.set_character(mut w.characters, ci, next_ch)
             ci += 1u32
         }
-        step_after_characters(mut w, static_world, grid, space, veh_inputs, dt)
+        step_after_characters(mut w, static_world, grid, veh_inputs, dt)
     })
 }
 
@@ -734,8 +716,7 @@ pub fn step_world_with_inputs(
     dt: f32,
 ) noalloc {
     let empty_grid = voxel_collide.empty_voxel_grid()
-    let empty_space = voxel_collide.empty_voxel_space(w.config.voxel_size_m)
-    step_world_with_voxels(mut w, empty_grid, empty_space, char_inputs, veh_inputs, dt)
+    step_world_with_voxels(mut w, empty_grid, char_inputs, veh_inputs, dt)
 }
 
 // Convenience wrapper when stepping a rigid-body-only world (no voxel terrain).

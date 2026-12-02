@@ -17,7 +17,7 @@ Additional algorithmic mechanisms studied from:
 - `shape` — `Sphere`, `Capsule`, `Box` (OBB), `SmallHull` half-edge polyhedra, and the pluggable `StaticWorld` query interface.
 - `body` — `Columns[BodySim]`, `Columns[BodyState]`, `Columns[BodyMeta]` SoA rigid-body storage, forces/impulses, islands, and sleeping. A body's lifecycle (free, disabled, awake, sleeping, generation, island) is private; `physics` changes it only through `disable_body`, `enable_body`, `sleep_body`, `wake_body` and `recycle_body`, which keep the broad phase, contact cache and islands consistent. A recycled slot is reused by the next `create_body` with a bumped generation, and `is_current` tells a stale `BodyId` apart.
 - `narrowphase` — Sphere/Capsule/Box/SmallHull narrowphase, SAT + Sutherland-Hodgman + Box3D 4-point manifold reduction, GJK distance, and Conservative Advancement TOI sweep.
-- `voxel_collide` — Shape, box and ray queries directly over `hirsel.ai/voxel`'s `32^3` L2→L1→L0 occupancy pyramids at a caller-chosen voxel size (`VoxelSpace`): an O(1) chunk index, a cheap capsule reject ahead of the exact narrow phase, O(1) 6-neighbor internal-edge normal clamping, coplanar 4-point manifold merging that keeps the deepest point, and Amanatides-Woo DDA raycasting. `with_static_world` hands out the `StaticWorld` queries the character, vehicle and projectile steps collide against.
+- `voxel_collide` — Shape, box and ray queries directly over `hirsel.ai/voxel`'s `32^3` L2→L1→L0 occupancy pyramids at a caller-chosen voxel size: direct chunk lookup in the voxel world, a cheap capsule reject ahead of the exact narrow phase, O(1) 6-neighbor internal-edge normal clamping, coplanar 4-point manifold merging that keeps the deepest point, and Amanatides-Woo DDA raycasting. `with_static_world` hands out the `StaticWorld` queries the character, vehicle and projectile steps collide against.
 - `contact` — Canonical `u64` contact ordering, fixed-capacity open-addressing warm-start cache, and 4-wide SoA `ContactWide4` bundles with `Simd[f32, 4]` inner kernels.
 - `joint` — Box3D `TireJoint`, `RevoluteJoint`, `WeldJoint`, and `DistanceJoint`.
 - `solver` — Box3D Soft Step substep pipeline (`IntegrateVelocities` → `WarmStart` → `Push` → `IntegratePositions` → `Relax` → `Restitution` → `Finalize` + TOI continuous sweep + island sleeping).
@@ -29,7 +29,7 @@ Additional algorithmic mechanisms studied from:
 
 ## Stepping
 
-`default_world_config(voxel_size_m)` sets the edge length of one voxel; every voxel-to-world conversion reads it. `index_voxels(w, grid)` builds the `VoxelSpace` a tick queries the grid through; build it again after adding or removing a chunk (carving voxels inside existing chunks keeps it current).
+`default_world_config(voxel_size_m)` sets the edge length of one voxel. Each tick reads the current voxel grid at that scale.
 
 `step_world_with_voxels` runs a whole tick. To spread the character stage over cores, call `step_character_shard` for disjoint character ranges (each reads the world and writes only its own output list), then `merge_character_shard` for every range and `step_world_after_characters` for the rest of the tick. The result does not depend on how the ranges are split. After a tick, `World.projectile_hits[0 .. projectile_hit_count]` holds that tick's projectile hits in pool order.
 
