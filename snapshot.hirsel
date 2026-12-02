@@ -9,6 +9,7 @@ pub type PhysicsSnapshot {
     tick: u32,
     body_count: u32,
     bodies: List[BodySnapshot],
+    body_life: body.BodyLife,
     warm_stamp: u32,
     warm_entries: List[contact.WarmStartEntry],
     char_count: u32,
@@ -81,6 +82,7 @@ pub fn capture_snapshot(
         tick,
         body_count: bodies.count,
         bodies: body_snaps,
+        body_life: body.capture_life(bodies),
         warm_stamp: pool.warm_start.stamp,
         warm_entries,
         char_count,
@@ -109,6 +111,7 @@ pub fn restore_snapshot(
         body.set_body_meta(mut bodies.metas, bi, bs.meta)
         bi += 1u32
     }
+    body.restore_life(mut bodies, snap.body_life)
     pool.warm_start.stamp = snap.warm_stamp
     pool.count = 0u32
     let wn: u32 = int.truncate(list.len(snap.warm_entries))
@@ -179,7 +182,7 @@ pub fn hash_state_sha256(
         sha_add_quat(mut h, xf.q)
         sha_add_v3(mut h, bodies.states.linear_velocity[bi])
         sha_add_v3(mut h, bodies.states.angular_velocity[bi])
-        sha_add_u32(mut h, bodies.sims.flags[bi])
+        sha_add_u32(mut h, body.state_word(bodies, bi))
         bi += 1u32
     }
     sha_add_u32(mut h, char_count)

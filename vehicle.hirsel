@@ -43,6 +43,9 @@ pub type WheelConfig {
     driven: bool,
     rear_handbrake: bool,
     is_left: bool,
+    // The least world-up component (`normal.y`) of a hit normal the wheel stands on. A ray hit on a
+    // steeper face, such as a stair riser or an overhang, is no ground.
+    min_ground_ny: f32,
 }
 
 pub const WHEEL_CONFIG_ZERO: WheelConfig = WheelConfig(
@@ -62,6 +65,7 @@ pub const WHEEL_CONFIG_ZERO: WheelConfig = WheelConfig(
     driven: true,
     rear_handbrake: false,
     is_left: true,
+    min_ground_ny: 0.0,
 )
 
 pub type AntiRollBar {
@@ -160,7 +164,8 @@ pub const VEHICLE_DEFAULT: Vehicle = Vehicle(
     heli: HELI_CONFIG_DEFAULT,
 )
 
-// Helper: construct a standard 4-wheel jeep/APC vehicle attached to chassis body_id.
+// Helper: construct a standard 4-wheel vehicle attached to chassis body_id; its wheels stand only
+// on faces with `normal.y >= min_ground_ny`.
 pub fn get_vehicle(cols: Columns[Vehicle], idx: u32) -> Vehicle noalloc {
     Vehicle(
         active: cols.active[idx],
@@ -199,8 +204,13 @@ pub fn set_vehicle(mut cols: Columns[Vehicle], idx: u32, v: Vehicle) noalloc {
     cols.heli[idx] = v.heli
 }
 
-pub fn make_wheeled_vehicle(body_id: u32, half_track: f32, half_wheelbase: f32, mount_y: f32) ->
-    Vehicle noalloc {
+pub fn make_wheeled_vehicle(
+    body_id: u32,
+    half_track: f32,
+    half_wheelbase: f32,
+    mount_y: f32,
+    min_ground_ny: f32,
+) -> Vehicle noalloc {
     let mut v = VEHICLE_DEFAULT
     v.active = true
     v.kind = Wheeled
@@ -210,6 +220,7 @@ pub fn make_wheeled_vehicle(body_id: u32, half_track: f32, half_wheelbase: f32, 
     v.anti_roll_bars[0] = AntiRollBar(left_wheel: 0u8, right_wheel: 1u8, stiffness: 6000.0)
     v.anti_roll_bars[1] = AntiRollBar(left_wheel: 2u8, right_wheel: 3u8, stiffness: 6000.0)
     let mut fl = WHEEL_CONFIG_ZERO
+    fl.min_ground_ny = min_ground_ny
     fl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: half_wheelbase)
     fl.steered = true
     fl.driven = true
@@ -218,6 +229,7 @@ pub fn make_wheeled_vehicle(body_id: u32, half_track: f32, half_wheelbase: f32, 
     fr.mount_local = math3d.Vec3(x: half_track, y: mount_y, z: half_wheelbase)
     fr.is_left = false
     let mut rl = WHEEL_CONFIG_ZERO
+    rl.min_ground_ny = min_ground_ny
     rl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: -half_wheelbase)
     rl.steered = false
     rl.driven = true
@@ -233,9 +245,15 @@ pub fn make_wheeled_vehicle(body_id: u32, half_track: f32, half_wheelbase: f32, 
     v
 }
 
-// Helper: construct an 8-wheel tracked tank/IFV (4 left track, 4 right track).
-pub fn make_tracked_vehicle(body_id: u32, half_track: f32, half_len: f32, mount_y: f32) ->
-    Vehicle noalloc {
+// Helper: construct an 8-wheel tracked vehicle (4 left track, 4 right track); its wheels stand only
+// on faces with `normal.y >= min_ground_ny`.
+pub fn make_tracked_vehicle(
+    body_id: u32,
+    half_track: f32,
+    half_len: f32,
+    mount_y: f32,
+    min_ground_ny: f32,
+) -> Vehicle noalloc {
     let mut v = VEHICLE_DEFAULT
     v.active = true
     v.kind = Tracked
@@ -252,6 +270,7 @@ pub fn make_tracked_vehicle(body_id: u32, half_track: f32, half_len: f32, mount_
     let mut i: u32 = 0u32
     while i < 4u32 {
         let mut wl = WHEEL_CONFIG_ZERO
+        wl.min_ground_ny = min_ground_ny
         wl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: z_offsets[i])
         wl.radius = 0.45
         wl.rest_length = 0.50
@@ -295,6 +314,46 @@ fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc
     let base_q = math3d.Quat(x: -0.5, y: -0.5, z: 0.5, w: 0.5)
     let steer_q = math.q_from_axis_angle(math.VEC3_AXIS_Y, steer_rad)
     math.Transform(p: mount, q: math.q_mul(steer_q, base_q))
+}
+
+// The normal a wheel stands on for ray hit `hit`, or None when the hit is no ground: a miss, or a
+// face whose normal (after the seam clamp) has `y < min_ground_ny`.
+fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld,
+    min_ground_ny: f32) -> Option[math.Vec3] noalloc {
+    if !hit.hit {
+        return None
+    }
+    // Clamp the raw voxel hit normal via an O(1) 6-neighbor solid check to avoid seam kicks
+    let mut n = hit.normal
+    if float.gt(n.x, 0.0) && static_world.is_solid(hit.vx + 1i32, hit.vy, hit.vz) {
+        n.x = 0.0
+    }
+    if float.lt(n.x, 0.0) && static_world.is_solid(hit.vx - 1i32, hit.vy, hit.vz) {
+        n.x = 0.0
+    }
+    if float.gt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy + 1i32, hit.vz) {
+        n.y = 0.0
+    }
+    if float.lt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy - 1i32, hit.vz) {
+        n.y = 0.0
+    }
+    if float.gt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz + 1i32) {
+        n.z = 0.0
+    }
+    if float.lt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz - 1i32) {
+        n.z = 0.0
+    }
+    let n_norm = math.v3_normalize(n)
+    let ground = if float.gt(math.v3_len_sq(n_norm), 0.5) {
+        n_norm
+    } else {
+        hit.normal
+    }
+    if float.ge(ground.y, min_ground_ny) {
+        Some(ground)
+    } else {
+        None
+    }
 }
 
 // Pre-solver vehicle step: raycast wheels, configure TireJoints + AntiRollBars, or apply Helicopter forces.
@@ -492,35 +551,11 @@ pub fn pre_step_vehicle(
             tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
                 inv_driven + hb_force
         }
-        if hit.hit {
+        let ground = wheel_ground_normal(hit, static_world, wc.min_ground_ny)
+        if let Some(n) = ground {
             tj.grounded = true
             tj.local_point_a = hit.point
-            // Clamp raw voxel hit normal via O(1) 6-neighbor solid check to avoid seam kicks
-            let mut n = hit.normal
-            if float.gt(n.x, 0.0) && static_world.is_solid(hit.vx + 1i32, hit.vy, hit.vz) {
-                n.x = 0.0
-            }
-            if float.lt(n.x, 0.0) && static_world.is_solid(hit.vx - 1i32, hit.vy, hit.vz) {
-                n.x = 0.0
-            }
-            if float.gt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy + 1i32, hit.vz) {
-                n.y = 0.0
-            }
-            if float.lt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy - 1i32, hit.vz) {
-                n.y = 0.0
-            }
-            if float.gt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz + 1i32) {
-                n.z = 0.0
-            }
-            if float.lt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz - 1i32) {
-                n.z = 0.0
-            }
-            let n_norm = math.v3_normalize(n)
-            tj.local_normal = if float.gt(math.v3_len_sq(n_norm), 0.5) {
-                n_norm
-            } else {
-                hit.normal
-            }
+            tj.local_normal = n
         } else {
             tj.grounded = false
             tj.last_length = wc.max_length

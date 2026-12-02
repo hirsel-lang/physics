@@ -1,13 +1,11 @@
 // Fixed-step ballistics, hierarchical voxel DDA penetration/ricochet, and 64-tick PoseRing rewind.
 // Policy note: this package owns the 64-tick PoseRing and rewind query; the caller supplies
-// rewind_tick and max_rewind_ticks (the 180 ms cap and interpolation delay are netcode policy).
+// rewind_tick, max_rewind_ticks and the hitbox capacity of each frame.
 pub const MAX_PROJECTILES: u32 = 2500u32
 
 pub const POSE_RING_TICKS: u32 = 64u32
 
 pub const POSE_RING_MASK: u32 = 63u32
-
-pub const MAX_POSE_ENTITIES: u32 = 64u32
 
 pub const MAX_MATERIALS: u32 = 16u32
 
@@ -450,7 +448,7 @@ fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyR
     )
     let mut bi: u32 = 0u32
     while bi < bodies.count {
-        if bodies.metas.alive[bi] && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
+        if body.is_enabled(bodies, bi) && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
             let xf = bodies.sims.transform[bi]
             let found = match bodies.metas.shape[bi].kind {
                 Sphere(center: c, radius: r) => {
@@ -769,80 +767,33 @@ pub const HITBOX_POSE_EMPTY: HitboxPose = HitboxPose(
     shape: HitCapsule(math3d.Capsule(a: math.VEC3_ZERO, b: math.VEC3_ZERO, radius: 0.3)),
 )
 
+// One tick's hitboxes: `poses[0 .. count]`. The frame holds as many as its creator asked for.
 pub type PoseFrame {
     tick: u32,
     count: u32,
-    poses: Inline[HitboxPose, 64],
+    poses: List[HitboxPose],
 }
 
-pub fn empty_pose_frame() -> PoseFrame noalloc {
-    let mut poses: Inline[HitboxPose, 64] =[
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-        HITBOX_POSE_EMPTY,
-    ]
+pub fn new_pose_frame(hitbox_capacity: u32) -> PoseFrame {
+    let cap: u64 = int.widen(hitbox_capacity)
+    let mut poses: List[HitboxPose] = list.with_capacity(cap)
+    list.fill(mut poses, cap, HITBOX_POSE_EMPTY)
     PoseFrame(tick: 0u32, count: 0u32, poses)
+}
+
+pub fn pose_frame_capacity(frame: PoseFrame) -> u32 noalloc {
+    int.truncate(list.len(frame.poses))
+}
+
+// Append a hitbox; refuses one past the frame's capacity.
+pub fn push_hitbox(mut frame: PoseFrame, pose: HitboxPose) noalloc {
+    assert(frame.count < pose_frame_capacity(frame))
+    frame.poses[int.widen(frame.count)] = pose
+    frame.count += 1u32
+}
+
+pub fn clear_pose_frame(mut frame: PoseFrame) noalloc {
+    frame.count = 0u32
 }
 
 pub type PoseRing {
@@ -850,17 +801,30 @@ pub type PoseRing {
     latest_tick: u32,
 }
 
-pub fn new_pose_ring() -> PoseRing {
-    let mut frames: List[PoseFrame] = list.with_capacity(64u64)
-    list.fill(mut frames, 64u64, empty_pose_frame())
+// A ring of POSE_RING_TICKS frames of `hitbox_capacity` hitboxes each.
+pub fn new_pose_ring(hitbox_capacity: u32) -> PoseRing {
+    let ticks: u64 = int.widen(POSE_RING_TICKS)
+    let mut frames: List[PoseFrame] = list.with_capacity(ticks)
+    let mut i: u64 = 0u64
+    while i < ticks {
+        list.push(mut frames, new_pose_frame(hitbox_capacity))
+        i += 1u64
+    }
     PoseRing(frames, latest_tick: 0u32)
 }
 
+// Copy `frame`'s hitboxes into the ring's slot for `tick`; refuses a frame holding more hitboxes
+// than the ring's frames do.
 pub fn record_pose_frame(mut ring: PoseRing, tick: u32, frame: PoseFrame) noalloc {
     let slot: u64 = int.widen(tick & POSE_RING_MASK)
-    let mut f = frame
-    f.tick = tick
-    ring.frames[slot] = f
+    assert(frame.count <= pose_frame_capacity(ring.frames[slot]))
+    let mut i: u32 = 0u32
+    while i < frame.count {
+        ring.frames[slot].poses[int.widen(i)] = frame.poses[int.widen(i)]
+        i += 1u32
+    }
+    ring.frames[slot].count = frame.count
+    ring.frames[slot].tick = tick
     ring.latest_tick = tick
 }
 
@@ -963,7 +927,7 @@ pub fn rewind_ballistic_query(
             let mut best_n = math.VEC3_AXIS_Y
             let mut ei: u32 = 0u32
             while ei < cnt {
-                let hp = ring.frames[slot].poses[ei]
+                let hp = ring.frames[slot].poses[int.widen(ei)]
                 if hp.active && hp.entity_id != ignore_entity_id && math.aabb_overlaps(seg_aabb,
                     hp.aabb) {
                     let hit_opt: Option[(f32, math.Vec3)] = match hp.shape {

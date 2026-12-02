@@ -49,7 +49,6 @@ pub type World {
     // that struck something, in pool order.
     projectile_hits: List[ballistics.ProjectileHit],
     projectile_hit_count: u32,
-    pose_ring: ballistics.PoseRing,
     distance_joints: List[joint.DistanceJoint],
     weld_joints: List[joint.WeldJoint],
     revolute_joints: List[joint.RevoluteJoint],
@@ -80,7 +79,6 @@ pub fn new_world(cfg: WorldConfig) -> World {
         projectiles: ballistics.new_projectile_pool(cfg.projectile_capacity),
         projectile_hits,
         projectile_hit_count: 0u32,
-        pose_ring: ballistics.new_pose_ring(),
         distance_joints: list.new(),
         weld_joints: list.new(),
         revolute_joints: list.new(),
@@ -96,6 +94,92 @@ pub fn index_voxels(w: World, grid: voxel_collide.VoxelGrid) -> voxel_collide.Vo
 
 pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
     body.add_body(mut w.bodies, def)
+}
+
+// Body lifecycle. Each takes a current id (`body.is_current`) and keeps the broad phase, the contact
+// cache and the islands consistent; nothing else writes a body's lifecycle.
+// Take an enabled body out of the broad phase, the solver and every query, keeping its pose and
+// velocity. Its contacts are dropped and the rest of its island wakes.
+pub fn disable_body(mut w: World, id: body.BodyId) noalloc {
+    assert(body.is_current(w.bodies, id))
+    if body.is_enabled(w.bodies, id.index) {
+        body.disable_index(mut w.bodies, id.index)
+        contact.forget_body(mut w.contacts, id.index)
+    }
+}
+
+// Put a disabled body back, awake, with no contact history.
+pub fn enable_body(mut w: World, id: body.BodyId) noalloc {
+    assert(body.is_current(w.bodies, id))
+    if !body.is_enabled(w.bodies, id.index) {
+        body.enable_index(mut w.bodies, id.index)
+    }
+}
+
+// Put a dynamic body's island to sleep now, as if it had rested for the sleep time.
+pub fn sleep_body(mut w: World, id: body.BodyId) noalloc {
+    assert(body.is_current(w.bodies, id))
+    body.sleep_island(mut w.bodies, id.index)
+}
+
+// Wake a sleeping body; the bodies it touches wake on the next step.
+pub fn wake_body(mut w: World, id: body.BodyId) noalloc {
+    assert(body.is_current(w.bodies, id))
+    body.wake_index(mut w.bodies, id.index)
+}
+
+// Free a body's slot for the next `create_body`, which returns an id of a new generation. Refuses a
+// body a vehicle or joint still uses; characters standing on it stop riding it.
+pub fn recycle_body(mut w: World, id: body.BodyId) noalloc {
+    assert(body.is_current(w.bodies, id))
+    let idx = id.index
+    let mut vi: u32 = 0u32
+    while vi < w.veh_count {
+        assert(!w.vehicles.active[vi] || w.vehicles.body_id[vi] != idx)
+        vi += 1u32
+    }
+    assert(!joints_name_body(w, idx))
+    let mut ci: u32 = 0u32
+    while ci < w.char_count {
+        if w.characters.ground_body_id[ci] == idx {
+            w.characters.ground_body_id[ci] = contact.BODY_INDEX_STATIC
+        }
+        ci += 1u32
+    }
+    contact.forget_body(mut w.contacts, idx)
+    body.free_index(mut w.bodies, idx)
+}
+
+fn joints_name_body(w: World, idx: u32) -> bool noalloc {
+    let mut i: u64 = 0u64
+    while i < list.len(w.tire_joints) {
+        if w.tire_joints[i].body_a == idx || w.tire_joints[i].body_b == idx {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < list.len(w.distance_joints) {
+        if w.distance_joints[i].body_a == idx || w.distance_joints[i].body_b == idx {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < list.len(w.weld_joints) {
+        if w.weld_joints[i].body_a == idx || w.weld_joints[i].body_b == idx {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < list.len(w.revolute_joints) {
+        if w.revolute_joints[i].body_a == idx || w.revolute_joints[i].body_b == idx {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 pub fn add_character(mut w: World, pos: math.Vec3) -> u32 noalloc {
@@ -175,7 +259,7 @@ fn generate_contacts(
     // 1. Body vs Body pairs (deterministic O(n^2) AABB broadphase with sleeping skip)
     let mut i: u32 = 0u32
     while i < n {
-        if !w.bodies.metas.alive[i] {
+        if !body.is_enabled(w.bodies, i) {
             i += 1u32
             continue
         }
@@ -184,7 +268,7 @@ fn generate_contacts(
         let aabb_i = w.bodies.metas.aabb[i]
         let mut j = i + 1u32
         while j < n {
-            if w.bodies.metas.alive[j] {
+            if body.is_enabled(w.bodies, j) {
                 let dyn_j = body.is_dynamic(w.bodies, j)
                 let sleep_j = body.is_sleeping(w.bodies, j)
                 // Skip static-static and sleeping-sleeping/static pairs
@@ -203,10 +287,10 @@ fn generate_contacts(
                         if wm.point_count > 0u32 {
                             // Wake sleeping dynamic partner on awake impact
                             if dyn_i && sleep_i {
-                                body.wake_body(mut w.bodies, i)
+                                body.wake_index(mut w.bodies, i)
                             }
                             if dyn_j && sleep_j {
-                                body.wake_body(mut w.bodies, j)
+                                body.wake_index(mut w.bodies, j)
                             }
                             let is_stat = !dyn_i || !dyn_j
                             let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
@@ -248,8 +332,7 @@ fn generate_contacts(
     if space.chunk_count > 0u64 {
         let mut bi: u32 = 0u32
         while bi < n {
-            if w.bodies.metas.alive[bi] && body.is_dynamic(w.bodies, bi) && !body.is_sleeping(
-                w.bodies, bi) {
+            if body.is_awake_dynamic(w.bodies, bi) {
                 let sh = w.bodies.metas.shape[bi]
                 let mset = voxel_collide.collide_shape_with_voxels(
                     grid,

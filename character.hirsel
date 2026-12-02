@@ -379,7 +379,7 @@ fn gather_capsule_contacts(
     let nb = bodies.count
     let mut bi: u32 = 0u32
     while bi < nb {
-        if bi != ignore_body && bodies.metas.alive[bi] && math.aabb_overlaps(cap_aabb,
+        if bi != ignore_body && body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb,
             bodies.metas.aabb[bi]) {
             let wm = narrowphase.collide_shapes(
                 bodies.metas.shape[bi].kind,
@@ -453,7 +453,7 @@ fn sweep_capsule(
         let mut body_near = false
         let mut sbi: u32 = 0u32
         while sbi < bodies.count {
-            if bodies.metas.alive[sbi] && math.aabb_overlaps(swept, bodies.metas.aabb[sbi]) {
+            if body.is_enabled(bodies, sbi) && math.aabb_overlaps(swept, bodies.metas.aabb[sbi]) {
                 body_near = true
                 break
             }
@@ -714,7 +714,7 @@ pub fn step_character(
     }
     if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
         let bid = ch.ground_body_id
-        if bodies.metas.alive[bid] {
+        if body.is_enabled(bodies, bid) {
             let v_body = bodies.states.linear_velocity[bid]
             let w_body = bodies.states.angular_velocity[bid]
             let c_body = bodies.sims.center[bid]

@@ -223,8 +223,8 @@ pub fn integrate_velocities(mut bodies: body.BodyStore, gravity: math.Vec3, h: f
     let n = bodies.count
     let mut i: u32 = 0u32
     while i < n {
-        let flags = bodies.sims.flags[i]
-        if (flags & body.BODY_FLAG_DYNAMIC) != 0u32 && (flags & body.BODY_FLAG_SLEEPING) == 0u32 {
+        if body.is_awake_dynamic(bodies, i) {
+            let flags = bodies.sims.flags[i]
             let mut v = bodies.states.linear_velocity[i]
             let mut w = bodies.states.angular_velocity[i]
             let lin_damp = 1.0 / (1.0 + h * bodies.sims.linear_damping[i])
@@ -442,8 +442,7 @@ pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
     let n = bodies.count
     let mut i: u32 = 0u32
     while i < n {
-        let flags = bodies.sims.flags[i]
-        if (flags & body.BODY_FLAG_DYNAMIC) != 0u32 && (flags & body.BODY_FLAG_SLEEPING) == 0u32 {
+        if body.is_awake_dynamic(bodies, i) {
             let mut v = bodies.states.linear_velocity[i]
             let mut w = bodies.states.angular_velocity[i]
             let mut st_flags = bodies.states.flags[i]
@@ -750,11 +749,11 @@ pub fn finalize_bodies(
     let n = bodies.count
     let mut i: u32 = 0u32
     while i < n {
-        let flags = bodies.sims.flags[i]
-        if (flags & body.BODY_FLAG_DYNAMIC) == 0u32 || (flags & body.BODY_FLAG_SLEEPING) != 0u32 {
+        if !body.is_awake_dynamic(bodies, i) {
             i += 1u32
             continue
         }
+        let flags = bodies.sims.flags[i]
         let v = bodies.states.linear_velocity[i]
         let w = bodies.states.angular_velocity[i]
         let old_q = bodies.sims.transform[i].q
@@ -784,7 +783,7 @@ pub fn finalize_bodies(
         let mut next_flags = cleared_flags
         let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
         if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
-            bodies.metas.sleep_time[i] = 0.0
+            body.set_sleep_time(mut bodies, i, 0.0)
             let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
             let is_fast = cfg.enable_continuous && ((flags & body.BODY_FLAG_IS_BULLET) != 0u32 ||
                 float.gt(max_motion, bodies.metas.safety_factor[i] * bodies.sims.min_extent[i]))
@@ -806,7 +805,7 @@ pub fn finalize_bodies(
                 )
                 let mut sj: u32 = 0u32
                 while sj < n {
-                    if sj != i && !body.is_dynamic(bodies, sj) && bodies.metas.alive[sj] {
+                    if sj != i && !body.is_dynamic(bodies, sj) && body.is_enabled(bodies, sj) {
                         if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
                             let toi = narrowphase.shape_cast_toi(
                                 sh.kind,
@@ -879,7 +878,7 @@ pub fn finalize_bodies(
         } else {
             bodies.sims.center0[i] = new_center
             bodies.sims.rotation0[i] = new_q
-            bodies.metas.sleep_time[i] = bodies.metas.sleep_time[i] + ctx.dt
+            body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
         }
         bodies.sims.flags[i] = next_flags
         let final_xf = bodies.sims.transform[i]
@@ -896,7 +895,7 @@ pub fn finalize_bodies(
         // Initialize each body as its own island root.
         let mut bi: u32 = 0u32
         while bi < n {
-            bodies.metas.island_id[bi] = bi
+            body.set_island_link(mut bodies, bi, bi)
             bi += 1u32
         }
         // Union dynamic bodies sharing an active contact.
@@ -907,18 +906,12 @@ pub fn finalize_bodies(
             let bb = pool.contacts.body_b[ci]
             if ba != contact.BODY_INDEX_STATIC && bb != contact.BODY_INDEX_STATIC &&
                 body.is_dynamic(bodies, ba) && body.is_dynamic(bodies, bb) {
-                let mut ra = ba
-                while bodies.metas.island_id[ra] != ra {
-                    ra = bodies.metas.island_id[ra]
-                }
-                let mut rb = bb
-                while bodies.metas.island_id[rb] != rb {
-                    rb = bodies.metas.island_id[rb]
-                }
+                let ra = body.island_of(bodies, ba)
+                let rb = body.island_of(bodies, bb)
                 if ra < rb {
-                    bodies.metas.island_id[rb] = ra
+                    body.set_island_link(mut bodies, rb, ra)
                 } else if rb < ra {
-                    bodies.metas.island_id[ra] = rb
+                    body.set_island_link(mut bodies, ra, rb)
                 }
             }
             ci += 1u32
@@ -928,13 +921,10 @@ pub fn finalize_bodies(
         bi = 0u32
         while bi < n {
             if body.is_dynamic(bodies, bi) {
-                let mut r = bi
-                while bodies.metas.island_id[r] != r {
-                    r = bodies.metas.island_id[r]
-                }
-                bodies.metas.island_id[bi] = r
+                let r = body.island_of(bodies, bi)
+                body.set_island_link(mut bodies, bi, r)
                 if r < 512u32 {
-                    let st_b = bodies.metas.sleep_time[bi]
+                    let st_b = body.sleep_time(bodies, bi)
                     if float.lt(st_b, island_min_sleep[r]) {
                         island_min_sleep[r] = st_b
                     }
@@ -947,16 +937,14 @@ pub fn finalize_bodies(
         while bi < n {
             if body.is_dynamic(bodies, bi) && (bodies.sims.flags[bi] &
                 body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
-                let r = bodies.metas.island_id[bi]
+                let r = body.island_link(bodies, bi)
                 let min_st: f32 = if r < 512u32 {
                     island_min_sleep[r]
                 } else {
-                    bodies.metas.sleep_time[bi]
+                    body.sleep_time(bodies, bi)
                 }
                 if float.ge(min_st, math.TIME_TO_SLEEP) {
-                    bodies.sims.flags[bi] = bodies.sims.flags[bi] | body.BODY_FLAG_SLEEPING
-                    bodies.states.linear_velocity[bi] = math.VEC3_ZERO
-                    bodies.states.angular_velocity[bi] = math.VEC3_ZERO
+                    body.put_to_sleep(mut bodies, bi)
                 }
             }
             bi += 1u32

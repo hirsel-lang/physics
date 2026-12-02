@@ -418,6 +418,39 @@ pub fn reset_contacts(mut pool: ContactPool) noalloc {
     pool.count = 0u32
 }
 
+// Whether the cache key `key` (as `make_contact_key` packs it) names body slot `body_index`.
+pub fn key_names_body(key: u64, body_index: u32) -> bool noalloc {
+    let b: u64 = int.widen(body_index & 0x7fffu32)
+    ((key >> 45u64) & 0x7fffu64) == b || ((key >> 30u64) & 0x7fffu64) == b
+}
+
+// Drop every active contact and every live warm-start entry that names body slot `body_index`, so
+// a body later placed in the slot starts with no contact history.
+pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
+    let mut kept: u32 = 0u32
+    let mut ci: u32 = 0u32
+    while ci < pool.count {
+        if pool.contacts.body_a[ci] != body_index && pool.contacts.body_b[ci] != body_index {
+            if kept != ci {
+                let c = get_contact(pool.contacts, ci)
+                set_contact(mut pool.contacts, kept, c)
+            }
+            kept += 1u32
+        }
+        ci += 1u32
+    }
+    pool.count = kept
+    // A stale stamp frees the slot without breaking the probe chains through it.
+    let mut wi: u32 = 0u32
+    while wi < WARM_START_CAP {
+        let k = pool.warm_start.entries.key[wi]
+        if k != 0u64 && key_names_body(k, body_index) {
+            pool.warm_start.entries.stamp[wi] = 0u32
+        }
+        wi += 1u32
+    }
+}
+
 pub fn push_contact(mut pool: ContactPool, c: ActiveContact) noalloc {
     if pool.count < pool.capacity {
         let idx = pool.count

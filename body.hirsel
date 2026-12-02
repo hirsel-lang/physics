@@ -1,10 +1,10 @@
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Rigid bodies stored in SoA Columns[T] with deterministic islands and sleeping.
+// Rigid bodies stored in SoA Columns[T] with deterministic islands and sleeping. A body's lifecycle
+// (free slot, disabled, awake, sleeping), generation, sleep timer and island live in the opaque
+// `BodyLife`; only this package changes them, through the World's lifecycle functions and the solver.
 pub const BODY_FLAG_DYNAMIC: u32 = 1u32
 
 pub const BODY_FLAG_ENABLE_SLEEP: u32 = 2u32
-
-pub const BODY_FLAG_SLEEPING: u32 = 4u32
 
 pub const BODY_FLAG_IS_BULLET: u32 = 8u32
 
@@ -18,7 +18,10 @@ pub const BODY_FLAG_ALLOW_FAST_ROT: u32 = 128u32
 
 pub const BODY_FLAG_SPEED_CAPPED: u32 = 256u32
 
-pub const BODY_FLAG_ACTIVE: u32 = 512u32
+// The lifecycle bits `state_word` adds to a body's flags for state hashing.
+const STATE_WORD_SLEEPING: u32 = 4u32
+
+const STATE_WORD_ENABLED: u32 = 512u32
 
 pub type BodyKind = Static | Kinematic | Dynamic
 
@@ -77,21 +80,33 @@ pub type BodyState {
 
 pub type BodyMeta {
     kind: BodyKind,
-    generation: u32,
     shape: shape.Shape,
     aabb: math.Aabb,
-    sleep_time: f32,
     sleep_velocity: f32,
     sleep_threshold: f32,
     safety_factor: f32,
-    island_id: u32,
-    alive: bool,
 }
 
+type LifeState = Free | Disabled | Awake | Sleeping
+
+// Per-slot lifecycle. A Free slot holds no body and is reused by the next `add_body`; a Disabled
+// body keeps its pose and velocity but is outside the broad phase, the solver and every query; an
+// Awake or Sleeping body is enabled. `island_id` links a body towards its island root.
+pub opaque type BodyLife {
+    state: List[LifeState],
+    generation: List[u32],
+    sleep_time: List[f32],
+    island_id: List[u32],
+    free_slots: List[u32],
+    free_count: u32,
+}
+
+// `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
     states: Columns[BodyState],
     metas: Columns[BodyMeta],
+    life: BodyLife,
     count: u32,
     capacity: u32,
 }
@@ -115,59 +130,79 @@ pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
     )
 }
 
+const EMPTY_SIM: BodySim = BodySim(
+    transform: math.TRANSFORM_IDENTITY,
+    center: math.VEC3_ZERO,
+    center0: math.VEC3_ZERO,
+    rotation0: math.QUAT_IDENTITY,
+    local_center: math.VEC3_ZERO,
+    force: math.VEC3_ZERO,
+    torque: math.VEC3_ZERO,
+    inv_mass: 0.0,
+    mass: 0.0,
+    inertia_local: math.SYM_MAT3_ZERO,
+    inv_inertia_local: math.SYM_MAT3_ZERO,
+    inv_inertia_world: math.SYM_MAT3_ZERO,
+    linear_damping: 0.0,
+    angular_damping: 0.0,
+    gravity_scale: 0.0,
+    min_extent: 0.5,
+    max_extent: math3d.Vec3(x: 0.5, y: 0.5, z: 0.5),
+    flags: 0u32,
+)
+
+const EMPTY_STATE: BodyState = BodyState(
+    linear_velocity: math.VEC3_ZERO,
+    angular_velocity: math.VEC3_ZERO,
+    delta_position: math.VEC3_ZERO,
+    delta_rotation: math.QUAT_IDENTITY,
+    flags: 0u32,
+)
+
+fn empty_meta() -> BodyMeta noalloc {
+    BodyMeta(
+        kind: Static,
+        shape: shape.make_sphere(0.5, shape.default_material()),
+        aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
+        sleep_velocity: 0.0,
+        sleep_threshold: math.SLEEP_THRESHOLD,
+        safety_factor: 0.5,
+    )
+}
+
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64)
     let mut states: Columns[BodyState] = columns.with_capacity(cap64)
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
-    let dummy_sim = BodySim(
-        transform: math.TRANSFORM_IDENTITY,
-        center: math.VEC3_ZERO,
-        center0: math.VEC3_ZERO,
-        rotation0: math.QUAT_IDENTITY,
-        local_center: math.VEC3_ZERO,
-        force: math.VEC3_ZERO,
-        torque: math.VEC3_ZERO,
-        inv_mass: 0.0,
-        mass: 0.0,
-        inertia_local: math.SYM_MAT3_ZERO,
-        inv_inertia_local: math.SYM_MAT3_ZERO,
-        inv_inertia_world: math.SYM_MAT3_ZERO,
-        linear_damping: 0.0,
-        angular_damping: 0.0,
-        gravity_scale: 0.0,
-        min_extent: 0.5,
-        max_extent: math3d.Vec3(x: 0.5, y: 0.5, z: 0.5),
-        flags: 0u32,
-    )
-    let dummy_state = BodyState(
-        linear_velocity: math.VEC3_ZERO,
-        angular_velocity: math.VEC3_ZERO,
-        delta_position: math.VEC3_ZERO,
-        delta_rotation: math.QUAT_IDENTITY,
-        flags: 0u32,
-    )
-    let dummy_meta = BodyMeta(
-        kind: Static,
-        generation: 0u32,
-        shape: shape.make_sphere(0.5, shape.default_material()),
-        aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
-        sleep_time: 0.0,
-        sleep_velocity: 0.0,
-        sleep_threshold: math.SLEEP_THRESHOLD,
-        safety_factor: 0.5,
-        island_id: 0u32,
-        alive: false,
-    )
-    columns.fill(mut sims, cap64, dummy_sim)
-    columns.fill(mut states, cap64, dummy_state)
-    columns.fill(mut metas, cap64, dummy_meta)
-    BodyStore(sims, states, metas, count: 0u32, capacity: cap)
+    columns.fill(mut sims, cap64, EMPTY_SIM)
+    columns.fill(mut states, cap64, EMPTY_STATE)
+    columns.fill(mut metas, cap64, empty_meta())
+    let mut state: List[LifeState] = list.with_capacity(cap64)
+    list.fill(mut state, cap64, Free)
+    let mut generation: List[u32] = list.with_capacity(cap64)
+    list.fill(mut generation, cap64, 0u32)
+    let mut sleep_times: List[f32] = list.with_capacity(cap64)
+    list.fill(mut sleep_times, cap64, 0.0f32)
+    let mut island_id: List[u32] = list.with_capacity(cap64)
+    list.fill(mut island_id, cap64, 0u32)
+    let mut free_slots: List[u32] = list.with_capacity(cap64)
+    list.fill(mut free_slots, cap64, 0u32)
+    let life = BodyLife(state, generation, sleep_time: sleep_times, island_id, free_slots,
+        free_count: 0u32)
+    BodyStore(sims, states, metas, life, count: 0u32, capacity: cap)
 }
 
+// Add a body in the most recently freed slot, or else in the next unused one.
 pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
-    assert(store.count < store.capacity)
-    let idx = store.count
+    let idx: u32 = if store.life.free_count > 0u32 {
+        store.life.free_count -= 1u32
+        store.life.free_slots[int.widen(store.life.free_count)]
+    } else {
+        assert(store.count < store.capacity)
+        store.count += 1u32
+        store.count - 1u32
+    }
     let props = shape.shape_mass_properties(def.shape)
     let is_dyn: bool = match def.kind {
         Dynamic => true,
@@ -196,7 +231,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     }
     let xf = math.Transform(p: def.position, q)
     let center = math.tf_point(xf, props.center)
-    let mut flags: u32 = BODY_FLAG_ACTIVE
+    let mut flags: u32 = 0u32
     if is_dyn {
         flags = flags | BODY_FLAG_DYNAMIC
     }
@@ -251,21 +286,22 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     let aabb = math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
     let meta = BodyMeta(
         kind: def.kind,
-        generation: 1u32,
         shape: def.shape,
         aabb,
-        sleep_time: 0.0,
         sleep_velocity: 0.0,
         sleep_threshold: def.sleep_threshold,
         safety_factor: def.safety_factor,
-        island_id: idx,
-        alive: true,
     )
     set_body_sim(mut store.sims, idx, sim)
     set_body_state(mut store.states, idx, state)
     set_body_meta(mut store.metas, idx, meta)
-    store.count = idx + 1u32
-    BodyId(index: idx, generation: 1u32)
+    let i64: u64 = int.widen(idx)
+    let generation = store.life.generation[i64] + 1u32
+    store.life.state[i64] = Awake
+    store.life.generation[i64] = generation
+    store.life.sleep_time[i64] = 0.0
+    store.life.island_id[i64] = idx
+    BodyId(index: idx, generation)
 }
 
 pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc {
@@ -299,48 +335,238 @@ pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) n
 
 pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {
     metas.kind[idx] = meta.kind
-    metas.generation[idx] = meta.generation
     metas.shape[idx] = meta.shape
     metas.aabb[idx] = meta.aabb
-    metas.sleep_time[idx] = meta.sleep_time
     metas.sleep_velocity[idx] = meta.sleep_velocity
     metas.sleep_threshold[idx] = meta.sleep_threshold
     metas.safety_factor[idx] = meta.safety_factor
-    metas.island_id[idx] = meta.island_id
-    metas.alive[idx] = meta.alive
 }
 
 pub fn is_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
     (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32
 }
 
-pub fn is_sleeping(store: BodyStore, idx: u32) -> bool noalloc {
-    (store.sims.flags[idx] & BODY_FLAG_SLEEPING) != 0u32
+// Whether slot `idx` holds a body (enabled or disabled).
+pub fn is_alive(store: BodyStore, idx: u32) -> bool noalloc {
+    match store.life.state[int.widen(idx)] {
+        Free => false,
+        _ => true,
+    }
 }
 
-pub fn wake_body(mut store: BodyStore, idx: u32) noalloc {
-    if (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32 {
-        store.sims.flags[idx] = store.sims.flags[idx] & ~BODY_FLAG_SLEEPING
-        store.metas.sleep_time[idx] = 0.0
+// Whether the body in slot `idx` takes part in the broad phase, the solver and queries.
+pub fn is_enabled(store: BodyStore, idx: u32) -> bool noalloc {
+    match store.life.state[int.widen(idx)] {
+        Awake => true,
+        Sleeping => true,
+        _ => false,
     }
+}
+
+pub fn is_sleeping(store: BodyStore, idx: u32) -> bool noalloc {
+    match store.life.state[int.widen(idx)] {
+        Sleeping => true,
+        _ => false,
+    }
+}
+
+// Whether `id` names the body now in its slot: a recycled slot's old ids no longer do.
+pub fn is_current(store: BodyStore, id: BodyId) -> bool noalloc {
+    id.index < store.count && is_alive(store, id.index) && store.life.generation[int.widen(
+        id.index)] == id.generation
+}
+
+// The island root the last step linked slot `idx` to (`idx` itself for a body in no island).
+pub fn island_of(store: BodyStore, idx: u32) -> u32 noalloc {
+    let mut r = idx
+    while store.life.island_id[int.widen(r)] != r {
+        r = store.life.island_id[int.widen(r)]
+    }
+    r
+}
+
+// A dynamic body the solver integrates this step.
+pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
+    (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32 && match store.life.state[int.widen(idx)] {
+        Awake => true,
+        _ => false,
+    }
+}
+
+// The body's flags with its lifecycle, as the state hash covers them.
+pkg fn state_word(store: BodyStore, idx: u32) -> u32 noalloc {
+    let life_bits: u32 = match store.life.state[int.widen(idx)] {
+        Awake => STATE_WORD_ENABLED,
+        Sleeping => STATE_WORD_ENABLED | STATE_WORD_SLEEPING,
+        _ => 0u32,
+    }
+    store.sims.flags[idx] | life_bits
+}
+
+pkg fn sleep_time(store: BodyStore, idx: u32) -> f32 noalloc {
+    store.life.sleep_time[int.widen(idx)]
+}
+
+pkg fn set_sleep_time(mut store: BodyStore, idx: u32, t: f32) noalloc {
+    store.life.sleep_time[int.widen(idx)] = t
+}
+
+pkg fn island_link(store: BodyStore, idx: u32) -> u32 noalloc {
+    store.life.island_id[int.widen(idx)]
+}
+
+pkg fn set_island_link(mut store: BodyStore, idx: u32, root: u32) noalloc {
+    store.life.island_id[int.widen(idx)] = root
+}
+
+// Put an awake body to sleep: it keeps its pose and loses its velocity.
+pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
+    let i64: u64 = int.widen(idx)
+    match store.life.state[i64] {
+        Awake => {
+            store.life.state[i64] = Sleeping
+            store.states.linear_velocity[idx] = math.VEC3_ZERO
+            store.states.angular_velocity[idx] = math.VEC3_ZERO
+        },
+        _ => {},
+    }
+}
+
+// Wake a sleeping dynamic body and restart its sleep timer; other bodies are unchanged.
+pkg fn wake_index(mut store: BodyStore, idx: u32) noalloc {
+    if (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) == 0u32 {
+        return
+    }
+    let i64: u64 = int.widen(idx)
+    match store.life.state[i64] {
+        Sleeping => {
+            store.life.state[i64] = Awake
+            store.life.sleep_time[i64] = 0.0
+        },
+        Awake => {
+            store.life.sleep_time[i64] = 0.0
+        },
+        _ => {},
+    }
+}
+
+// Put every awake dynamic body of `idx`'s island to sleep.
+pkg fn sleep_island(mut store: BodyStore, idx: u32) noalloc {
+    let r = island_of(store, idx)
+    let mut j: u32 = 0u32
+    while j < store.count {
+        if is_awake_dynamic(store, j) && island_of(store, j) == r {
+            put_to_sleep(mut store, j)
+        }
+        j += 1u32
+    }
+}
+
+// Take slot `idx` out of its island: the other members of the island lose it as a support, so they
+// wake, and every member becomes its own island until the next step links them again.
+fn leave_island(mut store: BodyStore, idx: u32) noalloc {
+    let r = island_of(store, idx)
+    let mut j: u32 = 0u32
+    while j < store.count {
+        if j != idx && island_of(store, j) == r {
+            wake_index(mut store, j)
+        }
+        j += 1u32
+    }
+    j = 0u32
+    while j < store.count {
+        if island_of(store, j) == r {
+            store.life.island_id[int.widen(j)] = j
+        }
+        j += 1u32
+    }
+}
+
+// Disable an enabled body. The caller drops its contacts (`contact.forget_body`).
+pkg fn disable_index(mut store: BodyStore, idx: u32) noalloc {
+    leave_island(mut store, idx)
+    let i64: u64 = int.widen(idx)
+    store.life.state[i64] = Disabled
+    store.life.sleep_time[i64] = 0.0
+}
+
+// Enable a disabled body, awake.
+pkg fn enable_index(mut store: BodyStore, idx: u32) noalloc {
+    let i64: u64 = int.widen(idx)
+    store.life.state[i64] = Awake
+    store.life.sleep_time[i64] = 0.0
+    store.life.island_id[i64] = idx
+}
+
+// Free slot `idx` for the next `add_body`. The caller drops its contacts first.
+pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
+    if is_enabled(store, idx) {
+        leave_island(mut store, idx)
+    }
+    set_body_sim(mut store.sims, idx, EMPTY_SIM)
+    set_body_state(mut store.states, idx, EMPTY_STATE)
+    set_body_meta(mut store.metas, idx, empty_meta())
+    let i64: u64 = int.widen(idx)
+    store.life.state[i64] = Free
+    store.life.sleep_time[i64] = 0.0
+    store.life.island_id[i64] = idx
+    store.life.free_slots[int.widen(store.life.free_count)] = idx
+    store.life.free_count += 1u32
+}
+
+// A copy of the lifecycle, for snapshots.
+pkg fn capture_life(store: BodyStore) -> BodyLife {
+    let cap: u64 = int.widen(store.capacity)
+    let mut state: List[LifeState] = list.with_capacity(cap)
+    let mut generation: List[u32] = list.with_capacity(cap)
+    let mut sleep_times: List[f32] = list.with_capacity(cap)
+    let mut island_id: List[u32] = list.with_capacity(cap)
+    let mut free_slots: List[u32] = list.with_capacity(cap)
+    let mut i: u64 = 0u64
+    while i < cap {
+        list.push(mut state, store.life.state[i])
+        list.push(mut generation, store.life.generation[i])
+        list.push(mut sleep_times, store.life.sleep_time[i])
+        list.push(mut island_id, store.life.island_id[i])
+        list.push(mut free_slots, store.life.free_slots[i])
+        i += 1u64
+    }
+    BodyLife(state, generation, sleep_time: sleep_times, island_id, free_slots,
+        free_count: store.life.free_count)
+}
+
+// Restore a lifecycle `capture_life` took from a store of the same capacity.
+pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
+    let cap: u64 = int.widen(store.capacity)
+    assert(list.len(life.state) == cap)
+    let mut i: u64 = 0u64
+    while i < cap {
+        store.life.state[i] = life.state[i]
+        store.life.generation[i] = life.generation[i]
+        store.life.sleep_time[i] = life.sleep_time[i]
+        store.life.island_id[i] = life.island_id[i]
+        store.life.free_slots[i] = life.free_slots[i]
+        i += 1u64
+    }
+    store.life.free_count = life.free_count
 }
 
 pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {
     let idx = id.index
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
 }
 
 pub fn apply_torque(mut store: BodyStore, id: BodyId, torque: math.Vec3) noalloc {
     let idx = id.index
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], torque)
 }
 
 pub fn apply_force_at_point(mut store: BodyStore, id: BodyId, force: math.Vec3,
     world_point: math.Vec3) noalloc {
     let idx = id.index
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
     let r = math.v3_sub(world_point, store.sims.center[idx])
     store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], math.v3_cross(r, force))
@@ -351,7 +577,7 @@ pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noall
     if !is_dynamic(store, idx) {
         return
     }
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
     store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
         impulse)
@@ -363,7 +589,7 @@ pub fn apply_impulse_at_point(mut store: BodyStore, id: BodyId, impulse: math.Ve
     if !is_dynamic(store, idx) {
         return
     }
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
     store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
         impulse)
@@ -378,7 +604,7 @@ pub fn apply_impulse_at_point(mut store: BodyStore, id: BodyId, impulse: math.Ve
 pub fn set_velocity(mut store: BodyStore, id: BodyId, linear: math.Vec3,
     angular: math.Vec3) noalloc {
     let idx = id.index
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
     store.states.linear_velocity[idx] = linear
     store.states.angular_velocity[idx] = angular
 }
@@ -398,7 +624,7 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
     let sh = store.metas.shape[idx]
     store.metas.aabb[idx] = math.aabb_inflate(shape.shape_aabb(sh.kind, xf),
         math.SPECULATIVE_DISTANCE)
-    wake_body(mut store, idx)
+    wake_index(mut store, idx)
 }
 
 pub fn set_mass_and_inertia(mut store: BodyStore, id: BodyId, mass: f32,

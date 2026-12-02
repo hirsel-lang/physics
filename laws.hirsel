@@ -377,6 +377,77 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     holds(true)
 }
 
+fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool noalloc {
+    let xa = body.get_transform(wa.bodies, a)
+    let xb = body.get_transform(wb.bodies, b)
+    v3_same_bits(xa.p, xb.p) && float.to_bits32(xa.q.x) == float.to_bits32(xb.q.x) &&
+        float.to_bits32(xa.q.y) == float.to_bits32(xb.q.y) && float.to_bits32(xa.q.z) ==
+        float.to_bits32(xb.q.z) && float.to_bits32(xa.q.w) == float.to_bits32(xb.q.w) &&
+        v3_same_bits(body.get_linear_velocity(wa.bodies, a), body.get_linear_velocity(wb.bodies,
+        b)) && v3_same_bits(body.get_angular_velocity(wa.bodies, a), body.get_angular_velocity(
+        wb.bodies, b))
+}
+
+// A body disabled and then recycled leaves nothing behind. The old cube rests on the ground long
+// enough to build a warm-start history, is disabled and recycled, and a new cube takes its slot.
+// Oracle: no contact, live cache entry or island names the old slot, and the new cube steps
+// bit-for-bit as it does in a fresh world where the old cube never existed. Catches a recycled slot
+// inheriting the old body's contact impulses or island.
+fn recycled_slot_matches_fresh_world() {
+    let dt: f32 = 1.0 / 60.0
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut ground = body.default_body_def(Static, shape.make_box(math3d.Vec3(x: 5.0, y: 0.5,
+        z: 5.0), mat))
+    ground.position = math.VEC3_ZERO
+    let mut cube = body.default_body_def(Dynamic, shape.make_box(math3d.Vec3(x: 0.5, y: 0.5,
+        z: 0.5), mat))
+    cube.position = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+    let mut wa = new_world(default_world_config(0.25))
+    let _ = create_body(mut wa, ground)
+    let old = create_body(mut wa, cube)
+    let mut step: u32 = 0u32
+    while step < 20u32 {
+        step_world(mut wa, dt)
+        step += 1u32
+    }
+    assert(wa.contacts.count > 0u32)
+    disable_body(mut wa, old)
+    assert(!body.is_enabled(wa.bodies, old.index))
+    recycle_body(mut wa, old)
+    assert(!body.is_current(wa.bodies, old))
+    let new_a = create_body(mut wa, cube)
+    assert(new_a.index == old.index && new_a.generation == old.generation + 1u32)
+    let mut ci: u32 = 0u32
+    while ci < wa.contacts.count {
+        assert(wa.contacts.contacts.body_a[ci] != old.index)
+        assert(wa.contacts.contacts.body_b[ci] != old.index)
+        ci += 1u32
+    }
+    let mut wi: u32 = 0u32
+    while wi < contact.WARM_START_CAP {
+        let live = wa.contacts.warm_start.entries.stamp[wi] == wa.contacts.warm_start.stamp
+        assert(!live || !contact.key_names_body(wa.contacts.warm_start.entries.key[wi], old.index))
+        wi += 1u32
+    }
+    let mut bi: u32 = 0u32
+    while bi < wa.bodies.count {
+        assert(bi == old.index || body.island_of(wa.bodies, bi) != old.index)
+        bi += 1u32
+    }
+    let mut wb = new_world(default_world_config(0.25))
+    let _ = create_body(mut wb, ground)
+    let new_b = create_body(mut wb, cube)
+    assert(new_b.index == new_a.index)
+    step = 0u32
+    while step < 60u32 {
+        step_world(mut wa, dt)
+        step_world(mut wb, dt)
+        assert(same_body_bits(wa, new_a, wb, new_b))
+        step += 1u32
+    }
+}
+
 /// P1 — Resting stack energy decay, sleeping, and sinkage bound on a flat voxel floor.
 /// Catches XPBD-style energy-gain spikes, floor sinkage > LINEAR_SLOP, and sleep failure/jitter.
 @test
@@ -459,6 +530,7 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     }
     let after_y = body.get_transform(w.bodies, stack_ids[9]).p.y
     assert(float.eq(saved_y, after_y))
+    recycled_slot_matches_fresh_world()
     holds(true)
 }
 
@@ -522,6 +594,63 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
         si += 1u32
     }
     holds(true)
+}
+
+// A wheel ray that strikes a stair riser stands on nothing. The chassis is pitched 30 degrees nose
+// up, so the front wheels' rays (along -chassis up, max length 0.6 m + radius 0.4 m) lean forward
+// and first meet solid on the riser face z = 1.5 m, at y ~= 0.40 m: a face with normal -z, which
+// `min_ground_ny` = 0.7 rejects. With no ground there is no tire force, so over one driving tick
+// the chassis keeps its forward speed exactly and gains no sideways or angular velocity (gravity is
+// its only force; the chassis box stays 0.5 m clear of the step). Catches a wheel standing on a
+// riser and shoving the chassis back or sideways.
+fn wheel_on_riser_is_no_ground() {
+    // A step 0.5 m high: solid voxels for x in [-2, 2) m, y in [0, 0.5) m, z in [1.5, 3) m.
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let mut vz: i32 = 6i32
+    while vz < 12i32 {
+        let mut vy: i32 = 0i32
+        while vy < 2i32 {
+            let mut vx: i32 = -8i32
+            while vx < 8i32 {
+                voxel_collide.set_voxel(mut grid, vx, vy, vz, 2u8)
+                vx += 1i32
+            }
+            vy += 1i32
+        }
+        vz += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let space = voxel_collide.voxel_space(grid, 0.25)
+    let mut w = new_world(default_world_config(0.25))
+    let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let mut cdef = body.default_body_def(Dynamic, shape.make_box(math3d.Vec3(x: 0.9, y: 0.2,
+        z: 1.0), vmat))
+    cdef.position = math3d.Vec3(x: 0.0, y: 0.3, z: 0.0)
+    cdef.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, -30.0 * math.DEG_TO_RAD)
+    cdef.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 1.0)
+    cdef.enable_sleep = false
+    let ch = create_body(mut w, cdef)
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(ch.index, 0.85, 1.35, -0.1, 0.7))
+    // The case is the riser: the front-left wheel's ray first meets voxel (-4, 1, 6) on its -z face.
+    let xf = body.get_transform(w.bodies, ch)
+    let mount = math.tf_point(xf, math3d.Vec3(x: -0.85, y: -0.1, z: 1.35))
+    let down = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
+    let probe = voxel_collide.raycast_voxels(grid, space, math3d.Ray(origin: mount, dir: down), 1.0)
+    assert(probe.hit && probe.vx == -4i32 && probe.vy == 1i32 && probe.vz == 6i32)
+    assert(float.eq(probe.normal.z, -1.0))
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    let mut drive = vehicle.VEHICLE_INPUT_ZERO
+    drive.throttle = 0.8
+    list.push(mut vin, drive)
+    step_world_with_voxels(mut w, grid, space, no_chars, vin, 1.0 / 60.0)
+    let tires = w.vehicles.tires[0u32]
+    assert(!tires[0u32].grounded && !tires[1u32].grounded)
+    let v = body.get_linear_velocity(w.bodies, ch)
+    let om = body.get_angular_velocity(w.bodies, ch)
+    assert(float.eq(v.z, 1.0) && float.eq(v.x, 0.0))
+    assert(float.eq(om.x, 0.0) && float.eq(om.y, 0.0) && float.eq(om.z, 0.0))
 }
 
 /// P3 — Zero internal-edge ghost-seam snags across 100 consecutive 0.25 m voxel floor seams.
@@ -608,7 +737,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     vdef.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Y, math.PI_OVER_TWO)
     vdef.enable_sleep = false
     let ch_id = create_body(mut w_veh, vdef)
-    let jeep = vehicle.make_wheeled_vehicle(ch_id.index, 0.85, 1.35, -0.1)
+    let jeep = vehicle.make_wheeled_vehicle(ch_id.index, 0.85, 1.35, -0.1, 0.7)
     let _ = add_vehicle(mut w_veh, jeep)
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
     let mut drive = vehicle.VEHICLE_INPUT_ZERO
@@ -622,6 +751,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
         step += 1u32
     }
     assert(float.gt(body.get_transform(w_veh.bodies, ch_id).p.x, 5.0))
+    wheel_on_riser_is_no_ground()
     holds(true)
 }
 
@@ -1424,6 +1554,70 @@ fn projectile_hits_match_hand_placed_shots() {
     assert(w.projectile_hit_count == 0u32)
 }
 
+// A pose frame holds the hitbox count its creator asked for. 200 hand-placed capsules (hitbox i:
+// entity 1000 + i, zone i % 4, standing at x = 6 m, z = 0.5 * i m, radius 0.2 m) are recorded into
+// a ring of 200-hitbox frames and read back unchanged, and a shot along +x at z = 99.5 m, the
+// position of hitbox 199, strikes exactly that hitbox. Catches a frame or ring that drops the
+// hitboxes past a fixed count.
+fn pose_frame_holds_caller_capacity() {
+    let n: u32 = 200u32
+    let mut frame = ballistics.new_pose_frame(n)
+    let mut i: u32 = 0u32
+    while i < n {
+        let fi: f32 = float.from_int(i)
+        ballistics.push_hitbox(mut frame, ballistics.make_capsule_hitbox(
+            1000u32 + i,
+            int.truncate(i % 4u32),
+            math3d.Capsule(
+                a: math3d.Vec3(x: 6.0, y: 0.4, z: 0.5 * fi),
+                b: math3d.Vec3(x: 6.0, y: 1.6, z: 0.5 * fi),
+                radius: 0.2,
+            ),
+        ))
+        i += 1u32
+    }
+    let mut ring = ballistics.new_pose_ring(n)
+    ballistics.record_pose_frame(mut ring, 7u32, frame)
+    assert(ring.frames[7u64].tick == 7u32 && ring.frames[7u64].count == n)
+    i = 0u32
+    while i < n {
+        let fi: f32 = float.from_int(i)
+        let hp = ring.frames[7u64].poses[int.widen(i)]
+        assert(hp.active && hp.entity_id == 1000u32 + i && hp.zone == int.truncate(i % 4u32))
+        let at_z = match hp.shape {
+            HitCapsule(cap) => float.eq(cap.a.z, 0.5 * fi) && float.eq(cap.b.z, 0.5 * fi),
+            _ => false,
+        }
+        assert(at_z)
+        i += 1u32
+    }
+    let mats = test_ballistic_materials()
+    let grid = voxel_collide.empty_voxel_grid()
+    let space = voxel_collide.empty_voxel_space(0.25)
+    let shot = voxel_collide.with_static_world(grid, space, fn(
+        sw: shape.StaticWorld,
+    ) -> ballistics.RewindQueryResult noalloc {
+        ballistics.rewind_ballistic_query(
+            ring,
+            sw,
+            mats,
+            7u32,
+            7u32,
+            0u32,
+            math3d.Vec3(x: 0.0, y: 1.0, z: 99.5),
+            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+            0.0,
+            3300.0,
+            0u8,
+            0u32,
+            math.VEC3_ZERO,
+            1.0 / 60.0,
+        )
+    })
+    assert(shot.accepted && shot.hit_entity && shot.entity_id == 1199u32)
+    assert(shot.hitbox_zone == 3u8)
+}
+
 /// P5 — Ballistics DDA material penetration, grazing steel ricochet, and 64-tick PoseRing rewind.
 /// Catches wall penetration attenuation bugs, ricochet angle bugs, rewind cap bypass, and wrong,
 /// missing or repeated per-shot hit reports.
@@ -1521,15 +1715,15 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     assert(steel_seg.bounces_left == 0u8)
     assert(float.gt(steel_seg.final_vel.y, 0.0))
     // 4. 64-tick PoseRing rewind query with caller-supplied max_rewind_ticks = 11 (183 ms @ 60 Hz)
-    let mut ring = ballistics.new_pose_ring()
+    let mut ring = ballistics.new_pose_ring(1u32)
     let dt: f32 = 1.0 / 60.0
     let mut tick: u32 = 0u32
     while tick <= 30u32 {
-        let mut frame = ballistics.empty_pose_frame()
+        let mut frame = ballistics.new_pose_frame(1u32)
         // Target moves along +Z at 6.0 m/s: at tick t, z = t * 0.1 m, positioned at x = 6.0 behind wood wall
         let ftick: f32 = float.from_int(tick)
         let tz: f32 = ftick * 0.1
-        frame.poses[0] = ballistics.make_capsule_hitbox(
+        ballistics.push_hitbox(mut frame, ballistics.make_capsule_hitbox(
             42u32,
             1u8,
             math3d.Capsule(
@@ -1537,8 +1731,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
                 b: math3d.Vec3(x: 6.0, y: 1.6, z: tz),
                 radius: 0.30,
             ),
-        )
-        frame.count = 1u32
+        ))
         ballistics.record_pose_frame(mut ring, tick, frame)
         tick += 1u32
     }
@@ -1592,44 +1785,45 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     assert(!rej_250ms.accepted)
     // 5. One hit event per shot, against a voxel wall and against bodies
     projectile_hits_match_hand_placed_shots()
+    pose_frame_holds_caller_capacity()
     holds(true)
 }
 
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] =[
-    0xc0u8,
-    0x4eu8,
-    0x8du8,
-    0x0bu8,
-    0x93u8,
-    0x6cu8,
-    0xfau8,
-    0xd3u8,
-    0x78u8,
-    0xb4u8,
-    0xedu8,
-    0xabu8,
-    0xa7u8,
-    0xc9u8,
-    0x9bu8,
-    0xe6u8,
-    0x3au8,
-    0x2fu8,
-    0xddu8,
-    0xfau8,
-    0xe7u8,
-    0x77u8,
-    0x7fu8,
-    0xbcu8,
-    0xbau8,
-    0x77u8,
-    0xadu8,
+    0x82u8,
+    0xe5u8,
+    0x94u8,
+    0x66u8,
+    0x26u8,
+    0x4au8,
+    0x1eu8,
     0x22u8,
-    0x79u8,
-    0x69u8,
-    0x45u8,
-    0x2bu8,
+    0xc1u8,
+    0x88u8,
+    0x38u8,
+    0xe9u8,
+    0x93u8,
+    0x9bu8,
+    0xc1u8,
+    0x49u8,
+    0x83u8,
+    0x0eu8,
+    0x6fu8,
+    0x49u8,
+    0x56u8,
+    0xa5u8,
+    0xe9u8,
+    0x7bu8,
+    0x97u8,
+    0x08u8,
+    0xc3u8,
+    0xc1u8,
+    0xc4u8,
+    0x0au8,
+    0x9bu8,
+    0xedu8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
@@ -1662,13 +1856,13 @@ fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.Character
     wd.position = math3d.Vec3(x: 4.0, y: 0.9, z: 3.0)
     wd.enable_sleep = false
     let wb = create_body(mut w, wd)
-    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(wb.index, 0.85, 1.35, -0.1))
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(wb.index, 0.85, 1.35, -0.1, 0.7))
     let mut td = body.default_body_def(Dynamic, shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2),
         vmat))
     td.position = math3d.Vec3(x: 4.0, y: 1.0, z: -3.0)
     td.enable_sleep = false
     let tb = create_body(mut w, td)
-    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tb.index, 1.2, 1.8, -0.15))
+    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tb.index, 1.2, 1.8, -0.15, 0.7))
     let mut hd = body.default_body_def(Dynamic, shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5),
         vmat))
     hd.position = math3d.Vec3(x: 2.0, y: 4.0, z: 5.0)
@@ -1884,7 +2078,7 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         let fvz: f32 = float.from_int(i / 8u32)
         vd.position = math3d.Vec3(x: fvx * 1.1, y: 0.9, z: fvz * 1.8)
         let vb = create_body(mut w, vd)
-        let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(vb.index, 0.85, 1.35, -0.1))
+        let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(vb.index, 0.85, 1.35, -0.1, 0.7))
         let mut vi = vehicle.VEHICLE_INPUT_ZERO
         vi.throttle = 0.5
         list.push(mut v_in, vi)
