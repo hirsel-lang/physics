@@ -39,6 +39,7 @@ jobs:
       - name: Check the format, the package and its authority
         run: |
           hirsel fmt --check .
+          hirsel check . --locked
           hirsel check . --frozen
           hirsel audit . --frozen
       - name: Fetch Box3D@c49bcc6 and verify P0 C differential oracle (-ffp-contract=off)
