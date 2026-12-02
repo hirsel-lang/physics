@@ -195,6 +195,9 @@ pub fn new_body_store(cap: u32) -> BodyStore {
 
 // Add a body in the most recently freed slot, or else in the next unused one.
 pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
+    if !math.is_valid_vec3(def.position) {
+        fail("nonfinite body position")
+    }
     let idx: u32 = if store.life.free_count > 0u32 {
         store.life.free_count -= 1u32
         store.life.free_slots[int.widen(store.life.free_count)]

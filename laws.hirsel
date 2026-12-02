@@ -550,6 +550,11 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     }
     let after_y = body.get_transform(w.bodies, stack_ids[9]).p.y
     assert(float.eq(saved_y, after_y))
+    // Box3D test/test_world.c::LocatorSleepWakeScene: waking the base of a
+    // sleeping stack must wake its touching island during the next step.
+    wake_body(mut w, stack_ids[0])
+    step_world_with_voxels(mut w, grid, empty_c, empty_v, dt)
+    assert(!body.is_sleeping(w.bodies, stack_ids[9].index))
     recycled_slot_matches_fresh_world()
     holds(true)
 }
@@ -2143,4 +2148,94 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         Ok(()) => holds(true),
         Error(_) => Error(()),
     }
+}
+
+// Box2D a394b5b698e40bdd3e14f005018deb44d7630f6c and Box3D
+// c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3, test/test_distance.c.
+// A box with zero depth and a capsule with zero radius reproduce the
+// upstream planar box and segment without thickening either support shape.
+@test
+fn p0_upstream_gjk_witnesses() -> Result[(), ()] {
+    let origin = math.TRANSFORM_IDENTITY
+    let mat = shape.default_material()
+    let segment = shape.make_capsule(math3d.Vec3(x: 2.0, y: -1.0, z: 0.0), math3d.Vec3(x: 2.0,
+        y: 1.0, z: 0.0), 0.0, mat)
+    let square = shape.make_box(math3d.Vec3(x: 1.0, y: 1.0, z: 0.0), mat)
+    let result = narrowphase.shape_distance(square.kind, origin, segment.kind, origin)
+    assert(near_f32(result.distance, 1.0, math.FLT_EPSILON))
+    assert(near_f32(result.normal.x, 1.0, math.FLT_EPSILON))
+    assert(near_f32(result.normal.y, 0.0, math.FLT_EPSILON))
+    assert(near_f32(result.normal.z, 0.0, math.FLT_EPSILON))
+    assert(near_f32(result.point_a.x, 1.0, math.FLT_EPSILON))
+    assert(near_f32(result.point_b.x, 2.0, math.FLT_EPSILON))
+    assert(near_f32(result.point_a.y, result.point_b.y, math.FLT_EPSILON))
+    // Box2D ShapeDistanceShortEdgeTest. The closest feature is too short
+    // for a scale-dependent epsilon to distinguish it from overlap.
+    let plank = shape.make_box(math3d.Vec3(x: 0.5, y: 0.0016, z: 0.0), mat)
+    let point = shape.make_sphere(0.0, mat)
+    let endpoint = math.Transform(p: math3d.Vec3(x: 0.5 + math.LINEAR_SLOP, y: 0.0, z: 0.0),
+        q: math.QUAT_IDENTITY)
+    let short = narrowphase.shape_distance(plank.kind, origin, point.kind, endpoint)
+    assert(near_f32(short.distance, math.LINEAR_SLOP, 1.0e-6))
+    assert(near_f32(short.normal.x, 1.0, 1.0e-6))
+    assert(near_f32(short.normal.y, 0.0, 1.0e-6))
+    Ok(())
+}
+
+// Jolt 33df8bcb0d86d9d502d972ff232372a3060e9639,
+// UnitTests/Geometry/EPATests.cpp. Hirsel uses an analytic sphere manifold.
+// Recover its two surface witnesses from the contact midpoint and separation.
+@test
+fn p0_upstream_sphere_penetration() -> Result[(), ()] {
+    let a = math3d.Vec3(x: 1.0, y: 2.0, z: 3.0)
+    let mat = shape.default_material()
+    let ball = shape.make_sphere(2.0, mat)
+    for (x, radius_b, depth) in[(1.0f32, 2.0f32, 4.0f32), (1.1f32, 1.8f32, 3.7f32)] {
+        let b = math3d.Vec3(x, y: 2.0, z: 3.0)
+        let other = shape.make_sphere(radius_b, mat)
+        let ta = math.Transform(p: a, q: math.QUAT_IDENTITY)
+        let tb = math.Transform(p: b, q: math.QUAT_IDENTITY)
+        let contact = narrowphase.collide_shapes(ball.kind, ta, a, other.kind, tb, b)
+        assert(contact.point_count == 1u32)
+        let p = contact.points[0]
+        assert(near_f32(-p.separation, depth, 1.0e-6))
+        assert(near_f32(math.v3_len_sq(contact.normal), 1.0, 1.0e-6))
+        let arm = math.v3_scale(-0.5 * p.separation, contact.normal)
+        assert(near_f32(math.v3_len_sq(math.v3_sub(math.v3_add(p.point, arm), a)), 4.0, 1.0e-6))
+        assert(near_f32(math.v3_len_sq(math.v3_sub(math.v3_sub(p.point, arm), b)), radius_b *
+            radius_b, 1.0e-6))
+    }
+    Ok(())
+}
+
+// Box2D b2IsValidFloat/b2IsValidPos require finite coordinates. The body
+// admission boundary must refuse those values before storing the pose.
+@test
+fn p0_nonfinite_body_pose_refused() -> Result[(), ()] {
+    for bits in[0x7fc0_0000u32, 0x7f80_0000u32, 0xff80_0000u32] {
+        let v = float.from_bits32(bits)
+        for pos in[math3d.Vec3(x: v, y: 0.0, z: 0.0), math3d.Vec3(x: 0.0, y: v, z: 0.0),
+            math3d.Vec3(x: 0.0, y: 0.0, z: v)] {
+            let refused = isolate(scoped fn() -> body.BodyId {
+                let mut world = new_world(default_world_config(1.0))
+                let mut def = body.default_body_def(Dynamic, shape.make_sphere(1.0,
+                    shape.default_material()))
+                def.position = pos
+                create_body(mut world, def)
+            })
+            match result.unwrap(take refused) {
+                Error(take causes) => {
+                    let mut matched = false
+                    for cause in causes {
+                        if let Fail(message) = cause.kind {
+                            matched = message == "nonfinite body position"
+                        }
+                    }
+                    assert(matched)
+                },
+                _ => fail("body admitted a nonfinite position"),
+            }
+        }
+    }
+    Ok(())
 }
