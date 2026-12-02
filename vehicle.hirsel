@@ -1,0 +1,603 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Vehicles: Wheeled (Box3D TireJoint + Jolt AntiRollBar + PitchRollGuard),
+// Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model).
+pub type VehicleKind = Wheeled | Tracked | Helicopter
+
+pub type VehicleInput {
+    throttle: f32,
+    brake: f32,
+    steer: f32,
+    handbrake: bool,
+    // Helicopter controls (collective in [-1, 1], cyclic pitch/roll, tail yaw)
+    collective: f32,
+    pitch: f32,
+    roll: f32,
+    yaw: f32,
+}
+
+pub const VEHICLE_INPUT_ZERO: VehicleInput = VehicleInput(
+    throttle: 0.0,
+    brake: 0.0,
+    steer: 0.0,
+    handbrake: false,
+    collective: 0.0,
+    pitch: 0.0,
+    roll: 0.0,
+    yaw: 0.0,
+)
+
+pub type WheelConfig {
+    mount_local: math.Vec3,
+    radius: f32,
+    half_width: f32,
+    rest_length: f32,
+    max_length: f32,
+    hertz: f32,
+    rebound_damping: f32,
+    bump_damping: f32,
+    max_suspension_force: f32,
+    force_height: f32,
+    lateral_friction: f32,
+    rolling_friction: f32,
+    steered: bool,
+    driven: bool,
+    rear_handbrake: bool,
+    is_left: bool,
+}
+
+pub const WHEEL_CONFIG_ZERO: WheelConfig = WheelConfig(
+    mount_local: math.VEC3_ZERO,
+    radius: 0.4,
+    half_width: 0.15,
+    rest_length: 0.45,
+    max_length: 0.60,
+    hertz: 2.2,
+    rebound_damping: 0.65,
+    bump_damping: 0.35,
+    max_suspension_force: 25000.0,
+    force_height: 0.20,
+    lateral_friction: 1.2,
+    rolling_friction: 1.1,
+    steered: false,
+    driven: true,
+    rear_handbrake: false,
+    is_left: true,
+)
+
+pub type AntiRollBar {
+    left_wheel: u8,
+    right_wheel: u8,
+    stiffness: f32,
+}
+
+pub const ANTI_ROLL_BAR_ZERO: AntiRollBar = AntiRollBar(left_wheel: 0u8, right_wheel: 1u8,
+    stiffness: 0.0)
+
+pub type HeliConfig {
+    collective_gain: f32,
+    max_altitude: f32,
+    rotor_radius: f32,
+    max_tilt_rad: f32,
+    cyclic_kp: f32,
+    cyclic_kd: f32,
+    yaw_kp: f32,
+    yaw_kd: f32,
+    weathervane_gain: f32,
+    air_drag: f32,
+    tail_fail_torque: f32,
+    tail_hp: f32,
+    acrobatic: bool,
+}
+
+pub const HELI_CONFIG_DEFAULT: HeliConfig = HeliConfig(
+    collective_gain: 0.55,
+    max_altitude: 450.0,
+    rotor_radius: 6.0,
+    max_tilt_rad: 55.0 * math.DEG_TO_RAD,
+    cyclic_kp: 14.0,
+    cyclic_kd: 5.5,
+    yaw_kp: 4.0,
+    yaw_kd: 3.0,
+    weathervane_gain: 0.4,
+    air_drag: 0.04,
+    tail_fail_torque: 18000.0,
+    tail_hp: 100.0,
+    acrobatic: false,
+)
+
+pub type Vehicle {
+    active: bool,
+    kind: VehicleKind,
+    body_id: u32,
+    wheel_count: u32,
+    max_drive_force: f32,
+    max_brake_force: f32,
+    max_speed: f32,
+    pivot_speed: f32,
+    enable_pitch_roll_guard: bool,
+    max_tilt_rad: f32,
+    anti_roll_count: u32,
+    anti_roll_bars: Inline[AntiRollBar, 4],
+    wheel_configs: Inline[WheelConfig, 8],
+    tires: Inline[joint.TireJoint, 8],
+    heli: HeliConfig,
+}
+
+pub const VEHICLE_DEFAULT: Vehicle = Vehicle(
+    active: false,
+    kind: Wheeled,
+    body_id: contact.BODY_INDEX_STATIC,
+    wheel_count: 0u32,
+    max_drive_force: 12000.0,
+    max_brake_force: 16000.0,
+    max_speed: 32.0,
+    pivot_speed: 8.0,
+    enable_pitch_roll_guard: true,
+    max_tilt_rad: 55.0 * math.DEG_TO_RAD,
+    anti_roll_count: 0u32,
+    anti_roll_bars: [ANTI_ROLL_BAR_ZERO, ANTI_ROLL_BAR_ZERO, ANTI_ROLL_BAR_ZERO,
+        ANTI_ROLL_BAR_ZERO],
+    wheel_configs: [
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+        WHEEL_CONFIG_ZERO,
+    ],
+    tires: [
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+        joint.TIRE_JOINT_DEFAULT,
+    ],
+    heli: HELI_CONFIG_DEFAULT,
+)
+
+// Helper: construct a standard 4-wheel jeep/APC vehicle attached to chassis body_id.
+pub fn get_vehicle(cols: Columns[Vehicle], idx: u32) -> Vehicle noalloc {
+    Vehicle(
+        active: cols.active[idx],
+        kind: cols.kind[idx],
+        body_id: cols.body_id[idx],
+        wheel_count: cols.wheel_count[idx],
+        max_drive_force: cols.max_drive_force[idx],
+        max_brake_force: cols.max_brake_force[idx],
+        max_speed: cols.max_speed[idx],
+        pivot_speed: cols.pivot_speed[idx],
+        enable_pitch_roll_guard: cols.enable_pitch_roll_guard[idx],
+        max_tilt_rad: cols.max_tilt_rad[idx],
+        anti_roll_count: cols.anti_roll_count[idx],
+        anti_roll_bars: cols.anti_roll_bars[idx],
+        wheel_configs: cols.wheel_configs[idx],
+        tires: cols.tires[idx],
+        heli: cols.heli[idx],
+    )
+}
+
+pub fn set_vehicle(mut cols: Columns[Vehicle], idx: u32, v: Vehicle) noalloc {
+    cols.active[idx] = v.active
+    cols.kind[idx] = v.kind
+    cols.body_id[idx] = v.body_id
+    cols.wheel_count[idx] = v.wheel_count
+    cols.max_drive_force[idx] = v.max_drive_force
+    cols.max_brake_force[idx] = v.max_brake_force
+    cols.max_speed[idx] = v.max_speed
+    cols.pivot_speed[idx] = v.pivot_speed
+    cols.enable_pitch_roll_guard[idx] = v.enable_pitch_roll_guard
+    cols.max_tilt_rad[idx] = v.max_tilt_rad
+    cols.anti_roll_count[idx] = v.anti_roll_count
+    cols.anti_roll_bars[idx] = v.anti_roll_bars
+    cols.wheel_configs[idx] = v.wheel_configs
+    cols.tires[idx] = v.tires
+    cols.heli[idx] = v.heli
+}
+
+pub fn make_wheeled_vehicle(body_id: u32, half_track: f32, half_wheelbase: f32, mount_y: f32) ->
+    Vehicle noalloc {
+    let mut v = VEHICLE_DEFAULT
+    v.active = true
+    v.kind = Wheeled
+    v.body_id = body_id
+    v.wheel_count = 4u32
+    v.anti_roll_count = 2u32
+    v.anti_roll_bars[0] = AntiRollBar(left_wheel: 0u8, right_wheel: 1u8, stiffness: 6000.0)
+    v.anti_roll_bars[1] = AntiRollBar(left_wheel: 2u8, right_wheel: 3u8, stiffness: 6000.0)
+    let mut fl = WHEEL_CONFIG_ZERO
+    fl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: half_wheelbase)
+    fl.steered = true
+    fl.driven = true
+    fl.is_left = true
+    let mut fr = fl
+    fr.mount_local = math3d.Vec3(x: half_track, y: mount_y, z: half_wheelbase)
+    fr.is_left = false
+    let mut rl = WHEEL_CONFIG_ZERO
+    rl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: -half_wheelbase)
+    rl.steered = false
+    rl.driven = true
+    rl.rear_handbrake = true
+    rl.is_left = true
+    let mut rr = rl
+    rr.mount_local = math3d.Vec3(x: half_track, y: mount_y, z: -half_wheelbase)
+    rr.is_left = false
+    v.wheel_configs[0] = fl
+    v.wheel_configs[1] = fr
+    v.wheel_configs[2] = rl
+    v.wheel_configs[3] = rr
+    v
+}
+
+// Helper: construct an 8-wheel tracked tank/IFV (4 left track, 4 right track).
+pub fn make_tracked_vehicle(body_id: u32, half_track: f32, half_len: f32, mount_y: f32) ->
+    Vehicle noalloc {
+    let mut v = VEHICLE_DEFAULT
+    v.active = true
+    v.kind = Tracked
+    v.body_id = body_id
+    v.wheel_count = 8u32
+    v.max_drive_force = 48000.0
+    v.max_brake_force = 60000.0
+    v.max_speed = 16.0
+    v.pivot_speed = 7.0
+    v.anti_roll_count = 2u32
+    v.anti_roll_bars[0] = AntiRollBar(left_wheel: 0u8, right_wheel: 4u8, stiffness: 12000.0)
+    v.anti_roll_bars[1] = AntiRollBar(left_wheel: 3u8, right_wheel: 7u8, stiffness: 12000.0)
+    let z_offsets: Inline[f32, 4] =[half_len, half_len * 0.3333, -half_len * 0.3333, -half_len]
+    let mut i: u32 = 0u32
+    while i < 4u32 {
+        let mut wl = WHEEL_CONFIG_ZERO
+        wl.mount_local = math3d.Vec3(x: -half_track, y: mount_y, z: z_offsets[i])
+        wl.radius = 0.45
+        wl.rest_length = 0.50
+        wl.max_length = 0.65
+        wl.max_suspension_force = 60000.0
+        wl.lateral_friction = 1.4
+        wl.rolling_friction = 1.4
+        wl.driven = true
+        wl.is_left = true
+        v.wheel_configs[i] = wl
+        let mut wr = wl
+        wr.mount_local = math3d.Vec3(x: half_track, y: mount_y, z: z_offsets[i])
+        wr.is_left = false
+        v.wheel_configs[i + 4u32] = wr
+        i += 1u32
+    }
+    v
+}
+
+// Helper: construct a helicopter flight controller attached to chassis body_id.
+pub fn make_helicopter(body_id: u32) -> Vehicle noalloc {
+    let mut v = VEHICLE_DEFAULT
+    v.active = true
+    v.kind = Helicopter
+    v.body_id = body_id
+    v.wheel_count = 0u32
+    v.enable_pitch_roll_guard = false
+    v.heli = HELI_CONFIG_DEFAULT
+    v
+}
+
+// Local wheel frame for Box3D TireJoint:
+// Box3D TireJoint uses localFrameB X-axis as suspension up-axis, Z-axis as wheel axle (lateral).
+// In Y-up, Z-forward chassis space:
+//   suspension axis (+Y) -> X of frameB
+//   axle (-X, rotated by steer around Y) -> Z of frameB
+//   rolling forward (+Z) -> normal (+Y) x axle (-X) = +Z
+fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc {
+    // Base rotation mapping local X -> chassis +Y, local Y -> chassis -Z, local Z -> chassis -X:
+    // Verify right-handed: X=(0,1,0), Y=(0,0,-1), Z=(-1,0,0) -> X x Y = (-1,0,0) = Z!
+    let base_q = math3d.Quat(x: -0.5, y: -0.5, z: 0.5, w: 0.5)
+    let steer_q = math.q_from_axis_angle(math.VEC3_AXIS_Y, steer_rad)
+    math.Transform(p: mount, q: math.q_mul(steer_q, base_q))
+}
+
+// Pre-solver vehicle step: raycast wheels, configure TireJoints + AntiRollBars, or apply Helicopter forces.
+pub fn pre_step_vehicle(
+    mut veh: Vehicle,
+    input: VehicleInput,
+    mut bodies: body.BodyStore,
+    static_world: shape.StaticWorld,
+    gravity: math.Vec3,
+    dt: f32,
+    h: f32,
+    enable_warm_start: bool,
+) -> Vehicle noalloc {
+    if !veh.active || veh.body_id == contact.BODY_INDEX_STATIC {
+        return veh
+    }
+    let bid = veh.body_id
+    let xf = bodies.sims.transform[bid]
+    let lin_vel = bodies.states.linear_velocity[bid]
+    let ang_vel = bodies.states.angular_velocity[bid]
+    // Helicopter 6-DOF flight model (PROSPECT-PHYSICS §5.3)
+    match veh.kind {
+        Helicopter => {
+            let mass = bodies.sims.mass[bid]
+            let g_mag = math.v3_len(gravity)
+            let up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
+            let fwd = math.q_rotate(xf.q, math.VEC3_AXIS_Z)
+            let right = math.q_rotate(xf.q, math.VEC3_AXIS_X)
+            // Altitude ceiling density rho(y) = clamp(1 - (y / y_max)^2, 0.25, 1.0)
+            let alt_ratio = math.max_f32(0.0, xf.p.y) / math.max_f32(1.0, veh.heli.max_altitude)
+            let rho = math.clamp_f32(1.0 - alt_ratio * alt_ratio, 0.25, 1.0)
+            // Ground-effect cushion via 1 downward raycast against StaticWorld
+            let agl_ray = math3d.Ray(origin: xf.p, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
+            let agl_hit = static_world.raycast(agl_ray, veh.heli.rotor_radius)
+            let h_agl: f32 = if agl_hit.hit {
+                agl_hit.fraction * veh.heli.rotor_radius
+            } else {
+                veh.heli.rotor_radius
+            }
+            let ground_eff = 1.0 + 0.18 * math.max_f32(0.0, 1.0 - h_agl / math.max_f32(0.1,
+                veh.heli.rotor_radius))
+            let lift_mag = mass * g_mag * (1.0 + veh.heli.collective_gain * math.clamp_f32(
+                input.collective, -1.0, 1.0)) * rho * ground_eff
+            let lift_force = math.v3_scale(lift_mag, up)
+            // Quadratic aerodynamic drag
+            let speed = math.v3_len(lin_vel)
+            let drag_force = math.v3_scale(-veh.heli.air_drag * mass * speed, lin_vel)
+            body.apply_force(mut bodies, body.BodyId(index: bid, generation: 1u32), math.v3_add(
+                lift_force, drag_force))
+            // Cyclic pitch/roll with auto-leveling assist
+            let cur_pitch = math.b3_atan2(-fwd.y, float.sqrt(fwd.x * fwd.x + fwd.z * fwd.z))
+            let cur_roll = math.b3_atan2(right.y, math.max_f32(0.01, up.y))
+            let target_pitch = math.clamp_f32(input.pitch, -1.0, 1.0) * veh.heli.max_tilt_rad
+            let target_roll = math.clamp_f32(input.roll, -1.0, 1.0) * veh.heli.max_tilt_rad
+            let local_w = math.q_inv_rotate(xf.q, ang_vel)
+            let pitch_acc = veh.heli.cyclic_kp * (target_pitch - cur_pitch) - veh.heli.cyclic_kd *
+                local_w.x
+            let roll_acc = veh.heli.cyclic_kp * (target_roll - cur_roll) - veh.heli.cyclic_kd *
+                local_w.z
+            // Tail rotor yaw + weathervane stability
+            let fwd_horiz = math.v3_normalize(math3d.Vec3(x: fwd.x, y: 0.0, z: fwd.z))
+            let vel_horiz = math3d.Vec3(x: lin_vel.x, y: 0.0, z: lin_vel.z)
+            let vane = math.v3_cross(fwd_horiz, vel_horiz).y
+            let il = bodies.sims.inertia_local[bid]
+            let yaw_torque_ctrl = il.yy * (veh.heli.yaw_kp * math.clamp_f32(input.yaw, -1.0, 1.0) -
+                veh.heli.yaw_kd * local_w.y) + veh.heli.weathervane_gain * il.yy * vane
+            let yaw_torque: f32 = if float.le(veh.heli.tail_hp, 0.0) {
+                veh.heli.tail_fail_torque
+            } else {
+                yaw_torque_ctrl
+            }
+            let local_torque = math3d.Vec3(x: il.xx * pitch_acc, y: yaw_torque, z: il.zz * roll_acc)
+            let world_torque = math.q_rotate(xf.q, local_torque)
+            body.apply_torque(mut bodies, body.BodyId(index: bid, generation: 1u32), world_torque)
+            return veh
+        },
+        _ => {},
+    }
+    // Ground vehicles (Wheeled & Tracked)
+    let chassis_up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
+    let chassis_fwd = math.q_rotate(xf.q, math.VEC3_AXIS_Z)
+    let down_dir = math.v3_neg(chassis_up)
+    let v_fwd = math.v3_dot(lin_vel, chassis_fwd)
+    let abs_v_fwd = math.abs_f32(v_fwd)
+    let is_tracked = match veh.kind {
+        Tracked => true,
+        _ => false,
+    }
+    // Speed-sensitive steering angle for wheeled vehicles: 35 deg at < 5 m/s -> 12 deg at >= 30 m/s
+    let steer_deg: f32 = if float.le(abs_v_fwd, 5.0) {
+        35.0
+    } else if float.ge(abs_v_fwd, 30.0) {
+        12.0
+    } else {
+        let frac = (abs_v_fwd - 5.0) / 25.0
+        math.lerp_f32(35.0, 12.0, frac)
+    }
+    let steer_rad = math.clamp_f32(input.steer, -1.0, 1.0) * steer_deg * math.DEG_TO_RAD
+    // Tracked differential target track velocities (PROSPECT-PHYSICS §5.2)
+    let mut v_left_target: f32 = 0.0
+    let mut v_right_target: f32 = 0.0
+    let mut is_pivot = false
+    if is_tracked {
+        let th = math.clamp_f32(input.throttle, -1.0, 1.0)
+        let st = math.clamp_f32(input.steer, -1.0, 1.0)
+        if float.lt(math.abs_f32(th), 0.1) && float.gt(math.abs_f32(st), 0.05) {
+            v_left_target = st * veh.pivot_speed
+            v_right_target = -st * veh.pivot_speed
+            is_pivot = true
+        } else {
+            v_left_target = (th + 0.65 * st) * veh.max_speed
+            v_right_target = (th - 0.65 * st) * veh.max_speed
+            is_pivot = float.lt(v_left_target * v_right_target, 0.0)
+        }
+    }
+    let mut driven_count: u32 = 0u32
+    let mut wi: u32 = 0u32
+    while wi < veh.wheel_count {
+        if veh.wheel_configs[wi].driven {
+            driven_count += 1u32
+        }
+        wi += 1u32
+    }
+    let inv_driven: f32 = if driven_count > 0u32 {
+        let dc_f: f32 = float.from_int(driven_count)
+        1.0 / dc_f
+    } else {
+        0.0
+    }
+    // Raycast each wheel and update its TireJoint
+    wi = 0u32
+    while wi < veh.wheel_count {
+        let wc = veh.wheel_configs[wi]
+        let mount_world = math.tf_point(xf, wc.mount_local)
+        let cast_len = wc.max_length + wc.radius
+        let hit = static_world.raycast(math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
+        let mut tj = veh.tires[wi]
+        tj.active = true
+        tj.body_a = contact.BODY_INDEX_STATIC
+        tj.body_b = bid
+        tj.radius = wc.radius
+        tj.half_width = wc.half_width
+        tj.rest_length = wc.rest_length
+        tj.max_length = wc.max_length
+        tj.hertz = wc.hertz
+        tj.damping_ratio = wc.rebound_damping
+        tj.bump_damping_ratio = wc.bump_damping
+        tj.max_suspension_force = wc.max_suspension_force
+        tj.force_height = wc.force_height
+        tj.warmstart_rolling = false
+        tj.arb_impulse_bias = 0.0
+        let w_steer: f32 = if !is_tracked && wc.steered {
+            steer_rad
+        } else {
+            0.0
+        }
+        tj.local_frame_b = wheel_local_frame(wc.mount_local, w_steer)
+        // Friction & drive force
+        let mut lat_f = wc.lateral_friction
+        if !is_tracked && input.handbrake && wc.rear_handbrake {
+            lat_f = lat_f * 0.5
+        }
+        if is_tracked && is_pivot {
+            lat_f = lat_f * 0.35
+        }
+        tj.lateral_friction = lat_f
+        tj.rolling_friction = wc.rolling_friction
+        if is_tracked {
+            let v_target = if wc.is_left {
+                v_left_target
+            } else {
+                v_right_target
+            }
+            let r_wheel = math.v3_sub(mount_world, bodies.sims.center[bid])
+            let v_wheel = math.v3_add(lin_vel, math.v3_cross(ang_vel, r_wheel))
+            let v_track = math.v3_dot(v_wheel, chassis_fwd)
+            let err = v_target - v_track
+            tj.drive_force = math.clamp_f32(err * 2500.0, -veh.max_drive_force * inv_driven,
+                veh.max_drive_force * inv_driven)
+            tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
+                inv_driven
+        } else {
+            let speed_factor = math.max_f32(0.0, 1.0 - abs_v_fwd / math.max_f32(1.0, veh.max_speed))
+            tj.drive_force = if wc.driven {
+                math.clamp_f32(input.throttle, -1.0, 1.0) * veh.max_drive_force * speed_factor *
+                    inv_driven
+            } else {
+                0.0
+            }
+            let hb_force: f32 = if input.handbrake && wc.rear_handbrake {
+                veh.max_brake_force * 0.5
+            } else {
+                0.0
+            }
+            tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
+                inv_driven + hb_force
+        }
+        if hit.hit {
+            tj.grounded = true
+            tj.local_point_a = hit.point
+            // Clamp raw voxel hit normal via O(1) 6-neighbor solid check to avoid seam kicks
+            let mut n = hit.normal
+            if float.gt(n.x, 0.0) && static_world.is_solid(hit.vx + 1i32, hit.vy, hit.vz) {
+                n.x = 0.0
+            }
+            if float.lt(n.x, 0.0) && static_world.is_solid(hit.vx - 1i32, hit.vy, hit.vz) {
+                n.x = 0.0
+            }
+            if float.gt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy + 1i32, hit.vz) {
+                n.y = 0.0
+            }
+            if float.lt(n.y, 0.0) && static_world.is_solid(hit.vx, hit.vy - 1i32, hit.vz) {
+                n.y = 0.0
+            }
+            if float.gt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz + 1i32) {
+                n.z = 0.0
+            }
+            if float.lt(n.z, 0.0) && static_world.is_solid(hit.vx, hit.vy, hit.vz - 1i32) {
+                n.z = 0.0
+            }
+            let n_norm = math.v3_normalize(n)
+            tj.local_normal = if float.gt(math.v3_len_sq(n_norm), 0.5) {
+                n_norm
+            } else {
+                hit.normal
+            }
+        } else {
+            tj.grounded = false
+            tj.last_length = wc.max_length
+        }
+        let tj2 = joint.prepare_tire_joint(mut tj, bodies, h, enable_warm_start)
+        veh.tires[wi] = tj2
+        wi += 1u32
+    }
+    // Jolt Anti-Roll Bars (VehicleConstraint.cpp:279-300): P_arb = (L_R - L_L) * k_arb * dt
+    let mut ai: u32 = 0u32
+    while ai < veh.anti_roll_count {
+        let bar = veh.anti_roll_bars[ai]
+        let li: u32 = int.widen(bar.left_wheel)
+        let ri: u32 = int.widen(bar.right_wheel)
+        if li < veh.wheel_count && ri < veh.wheel_count && veh.tires[li].grounded &&
+            veh.tires[ri].grounded {
+            let p_arb = (veh.tires[ri].last_length - veh.tires[li].last_length) * bar.stiffness * h
+            veh.tires[li].arb_impulse_bias = veh.tires[li].arb_impulse_bias - p_arb
+            veh.tires[ri].arb_impulse_bias = veh.tires[ri].arb_impulse_bias + p_arb
+        }
+        ai += 1u32
+    }
+    // Jolt Pitch/Roll anti-topple guard (VehicleConstraint.cpp:400-423)
+    if veh.enable_pitch_roll_guard {
+        let cos_tilt = math.v3_dot(chassis_up, math.VEC3_AXIS_Y)
+        let min_cos = math.b3_cos(veh.max_tilt_rad)
+        if float.lt(cos_tilt, min_cos) {
+            let corr_axis = math.v3_normalize(math.v3_cross(chassis_up, math.VEC3_AXIS_Y))
+            if float.gt(math.v3_len_sq(corr_axis), 0.5) {
+                let err_rad = (min_cos - cos_tilt) * 2.0
+                let corr_torque = math.v3_scale(err_rad * 25000.0, corr_axis)
+                body.apply_torque(mut bodies, body.BodyId(index: bid, generation: 1u32),
+                    corr_torque)
+            }
+        }
+    }
+    veh
+}
+
+pub fn warm_start_vehicle(veh: Vehicle, mut bodies: body.BodyStore) noalloc {
+    if !veh.active || veh.wheel_count == 0u32 {
+        return
+    }
+    let mut wi: u32 = 0u32
+    while wi < veh.wheel_count {
+        joint.warm_start_tire_joint(veh.tires[wi], mut bodies)
+        wi += 1u32
+    }
+}
+
+pub fn solve_vehicle_substep(
+    mut veh: Vehicle,
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_h: f32,
+    static_softness: math.Softness,
+    contact_softness: math.Softness,
+    contact_speed: f32,
+    use_bias: bool,
+) -> Vehicle noalloc {
+    if !veh.active || veh.wheel_count == 0u32 {
+        return veh
+    }
+    let mut wi: u32 = 0u32
+    while wi < veh.wheel_count {
+        let mut tj = veh.tires[wi]
+        veh.tires[wi] = joint.solve_tire_joint(
+            mut tj,
+            mut bodies,
+            h,
+            inv_h,
+            static_softness,
+            contact_softness,
+            contact_speed,
+            use_bias,
+        )
+        wi += 1u32
+    }
+    veh
+}

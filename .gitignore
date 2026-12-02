@@ -1,0 +1,4 @@
+.hirsel-core/
+tools/build/
+*.o
+*.a

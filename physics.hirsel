@@ -1,0 +1,622 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Root module for hirsel.ai/physics: pre-allocated World orchestration and zero-alloc fixed tick.
+pub const DEFAULT_BODY_CAP: u32 = 128u32
+
+pub const DEFAULT_CONTACT_CAP: u32 = 1024u32
+
+pub const DEFAULT_CHAR_CAP: u32 = 64u32
+
+pub const DEFAULT_VEHICLE_CAP: u32 = 16u32
+
+pub const DEFAULT_PROJECTILE_CAP: u32 = 256u32
+
+pub type WorldConfig {
+    body_capacity: u32,
+    contact_capacity: u32,
+    character_capacity: u32,
+    vehicle_capacity: u32,
+    projectile_capacity: u32,
+    solver: solver.SolverConfig,
+}
+
+pub fn default_world_config() -> WorldConfig noalloc {
+    WorldConfig(
+        body_capacity: DEFAULT_BODY_CAP,
+        contact_capacity: DEFAULT_CONTACT_CAP,
+        character_capacity: DEFAULT_CHAR_CAP,
+        vehicle_capacity: DEFAULT_VEHICLE_CAP,
+        projectile_capacity: DEFAULT_PROJECTILE_CAP,
+        solver: solver.default_solver_config(),
+    )
+}
+
+pub type World {
+    tick: u32,
+    config: WorldConfig,
+    bodies: body.BodyStore,
+    contacts: contact.ContactPool,
+    characters: Columns[character.Character],
+    char_count: u32,
+    char_capacity: u32,
+    vehicles: Columns[vehicle.Vehicle],
+    veh_count: u32,
+    veh_capacity: u32,
+    projectiles: ballistics.ProjectilePool,
+    pose_ring: ballistics.PoseRing,
+    distance_joints: List[joint.DistanceJoint],
+    weld_joints: List[joint.WeldJoint],
+    revolute_joints: List[joint.RevoluteJoint],
+    tire_joints: List[joint.TireJoint],
+}
+
+pub fn new_world(cfg: WorldConfig) -> World {
+    let char_cap64: u64 = int.widen(cfg.character_capacity)
+    let mut characters: Columns[character.Character] = columns.with_capacity(char_cap64)
+    columns.fill(mut characters, char_cap64, character.CHARACTER_DEFAULT)
+    let veh_cap64: u64 = int.widen(cfg.vehicle_capacity)
+    let mut vehicles: Columns[vehicle.Vehicle] = columns.with_capacity(veh_cap64)
+    columns.fill(mut vehicles, veh_cap64, vehicle.VEHICLE_DEFAULT)
+    World(
+        tick: 0u32,
+        config: cfg,
+        bodies: body.new_body_store(cfg.body_capacity),
+        contacts: contact.new_contact_pool(cfg.contact_capacity),
+        characters,
+        char_count: 0u32,
+        char_capacity: cfg.character_capacity,
+        vehicles,
+        veh_count: 0u32,
+        veh_capacity: cfg.vehicle_capacity,
+        projectiles: ballistics.new_projectile_pool(cfg.projectile_capacity),
+        pose_ring: ballistics.new_pose_ring(),
+        distance_joints: list.new(),
+        weld_joints: list.new(),
+        revolute_joints: list.new(),
+        tire_joints: list.new(),
+    )
+}
+
+pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
+    body.add_body(mut w.bodies, def)
+}
+
+pub fn add_character(mut w: World, pos: math.Vec3) -> u32 noalloc {
+    assert(w.char_count < w.char_capacity)
+    let idx = w.char_count
+    let mut ch = character.CHARACTER_DEFAULT
+    ch.active = true
+    ch.position = pos
+    character.set_character(mut w.characters, idx, ch)
+    w.char_count = idx + 1u32
+    idx
+}
+
+pub fn add_vehicle(mut w: World, veh: vehicle.Vehicle) -> u32 noalloc {
+    assert(w.veh_count < w.veh_capacity)
+    let idx = w.veh_count
+    vehicle.set_vehicle(mut w.vehicles, idx, veh)
+    w.veh_count = idx + 1u32
+    idx
+}
+
+pub fn add_tire_joint(mut w: World, j: joint.TireJoint) -> u32 {
+    let idx: u32 = int.truncate(list.len(w.tire_joints))
+    list.push(mut w.tire_joints, j)
+    idx
+}
+
+pub fn add_distance_joint(mut w: World, j: joint.DistanceJoint) -> u32 {
+    let idx: u32 = int.truncate(list.len(w.distance_joints))
+    list.push(mut w.distance_joints, j)
+    idx
+}
+
+pub fn add_weld_joint(mut w: World, j: joint.WeldJoint) -> u32 {
+    let idx: u32 = int.truncate(list.len(w.weld_joints))
+    list.push(mut w.weld_joints, j)
+    idx
+}
+
+pub fn add_revolute_joint(mut w: World, j: joint.RevoluteJoint) -> u32 {
+    let idx: u32 = int.truncate(list.len(w.revolute_joints))
+    list.push(mut w.revolute_joints, j)
+    idx
+}
+
+fn mix_friction(a: f32, b: f32) -> f32 noalloc {
+    float.sqrt(a * b)
+}
+
+fn mix_restitution(a: f32, b: f32) -> f32 noalloc {
+    math.max_f32(a, b)
+}
+
+fn shape_rolling_radius(k: shape.ShapeKind) -> f32 noalloc {
+    match k {
+        Sphere(center: _, radius: r) => r,
+        Capsule(cap) => cap.radius,
+        _ => 0.0,
+    }
+}
+
+fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 noalloc {
+    let r = math.max_f32(shape_rolling_radius(ka), shape_rolling_radius(kb))
+    math.max_f32(a, b) * r
+}
+
+// Broadphase + narrowphase contact generation (body-body + body-voxel) — 100% noalloc!
+fn generate_contacts(
+    mut w: World,
+    static_world: shape.StaticWorld,
+    use_voxels: bool,
+    grid: voxel_collide.VoxelGrid,
+    mut ctx: solver.StepContext,
+) -> solver.StepContext noalloc {
+    contact.reset_contacts(mut w.contacts)
+    let n = w.bodies.count
+    let enable_ws = w.config.solver.enable_warm_starting
+    // 1. Body vs Body pairs (deterministic O(n^2) AABB broadphase with sleeping skip)
+    let mut i: u32 = 0u32
+    while i < n {
+        if !w.bodies.metas.alive[i] {
+            i += 1u32
+            continue
+        }
+        let dyn_i = body.is_dynamic(w.bodies, i)
+        let sleep_i = body.is_sleeping(w.bodies, i)
+        let aabb_i = w.bodies.metas.aabb[i]
+        let mut j = i + 1u32
+        while j < n {
+            if w.bodies.metas.alive[j] {
+                let dyn_j = body.is_dynamic(w.bodies, j)
+                let sleep_j = body.is_sleeping(w.bodies, j)
+                // Skip static-static and sleeping-sleeping/static pairs
+                if (dyn_i && !sleep_i) || (dyn_j && !sleep_j) {
+                    if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) {
+                        let sh_i = w.bodies.metas.shape[i]
+                        let sh_j = w.bodies.metas.shape[j]
+                        let wm = narrowphase.collide_shapes(
+                            sh_i.kind,
+                            w.bodies.sims.transform[i],
+                            w.bodies.sims.center[i],
+                            sh_j.kind,
+                            w.bodies.sims.transform[j],
+                            w.bodies.sims.center[j],
+                        )
+                        if wm.point_count > 0u32 {
+                            // Wake sleeping dynamic partner on awake impact
+                            if dyn_i && sleep_i {
+                                body.wake_body(mut w.bodies, i)
+                            }
+                            if dyn_j && sleep_j {
+                                body.wake_body(mut w.bodies, j)
+                            }
+                            let is_stat = !dyn_i || !dyn_j
+                            let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
+                            let rest = mix_restitution(sh_i.material.restitution,
+                                sh_j.material.restitution)
+                            let roll = mix_rolling(
+                                sh_i.material.rolling_resistance,
+                                sh_j.material.rolling_resistance,
+                                sh_i.kind,
+                                sh_j.kind,
+                            )
+                            if float.gt(rest, 0.0) {
+                                ctx.any_restitution = true
+                            }
+                            let c = solver.prepare_single_contact(
+                                w.bodies,
+                                w.contacts.warm_start,
+                                i,
+                                j,
+                                0u32,
+                                is_stat,
+                                fric,
+                                rest,
+                                roll,
+                                wm,
+                                ctx,
+                                enable_ws,
+                            )
+                            contact.push_contact(mut w.contacts, c)
+                        }
+                    }
+                }
+            }
+            j += 1u32
+        }
+        i += 1u32
+    }
+    // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
+    if use_voxels && list.len(grid.chunks) > 0u64 {
+        let mut bi: u32 = 0u32
+        while bi < n {
+            if w.bodies.metas.alive[bi] && body.is_dynamic(w.bodies, bi) && !body.is_sleeping(
+                w.bodies, bi) {
+                let sh = w.bodies.metas.shape[bi]
+                let mset = voxel_collide.collide_shape_with_voxels(
+                    grid,
+                    sh.kind,
+                    w.bodies.sims.transform[bi],
+                    w.bodies.sims.center[bi],
+                )
+                let mut mi: u32 = 0u32
+                while mi < mset.count {
+                    let mm = mset.manifolds[mi]
+                    let fric = mix_friction(sh.material.friction, 0.7)
+                    let rest = sh.material.restitution
+                    let roll = sh.material.rolling_resistance * shape_rolling_radius(sh.kind)
+                    if float.gt(rest, 0.0) {
+                        ctx.any_restitution = true
+                    }
+                    let c = solver.prepare_single_contact(
+                        w.bodies,
+                        w.contacts.warm_start,
+                        contact.BODY_INDEX_STATIC,
+                        bi,
+                        mm.sub_key,
+                        true,
+                        fric,
+                        rest,
+                        roll,
+                        mm.manifold,
+                        ctx,
+                        enable_ws,
+                    )
+                    contact.push_contact(mut w.contacts, c)
+                    mi += 1u32
+                }
+            }
+            bi += 1u32
+        }
+    }
+    // 3. Deterministic canonical sort & 4-wide SoA bundle pack
+    contact.sort_contacts(mut w.contacts)
+    let _ = contact.pack_wide4_bundles(mut w.contacts)
+    ctx
+}
+
+// Execute one complete deterministic fixed-step physics tick — 100% noalloc (runs inside `bound bytes 0`)!
+fn step_world_internal(
+    mut w: World,
+    use_voxels: bool,
+    grid: voxel_collide.VoxelGrid,
+    char_inputs: List[character.CharacterInput],
+    veh_inputs: List[vehicle.VehicleInput],
+    dt: f32,
+) noalloc {
+    let static_world = shape.StaticWorld(
+        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
+            if use_voxels {
+                voxel_collide.voxel_is_solid(grid, vx, vy, vz)
+            } else {
+                false
+            }
+        },
+        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
+            if use_voxels {
+                voxel_collide.voxel_material(grid, vx, vy, vz)
+            } else {
+                0u8
+            }
+        },
+        raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
+            if use_voxels {
+                voxel_collide.raycast_voxels(grid, r, max_dist)
+            } else {
+                shape.STATIC_RAY_MISS
+            }
+        },
+        collide_shape: fn(
+            k: shape.ShapeKind,
+            xf: math.Transform,
+            c: math.Vec3,
+            mut out: shape.StaticContactBatch,
+        ) noalloc {
+            if use_voxels {
+                voxel_collide.collide_shape_into_batch(grid, k, xf, c, mut out)
+            }
+        },
+    )
+    let cfg = w.config.solver
+    let mut ctx = solver.make_step_context(cfg, dt)
+    // Stage 1: Kinematic Character Controllers
+    let n_char_in: u32 = int.truncate(list.len(char_inputs))
+    let mut ci: u32 = 0u32
+    while ci < w.char_count {
+        let inp: character.CharacterInput = if ci < n_char_in {
+            char_inputs[ci]
+        } else {
+            character.CHARACTER_INPUT_ZERO
+        }
+        let mut ch = character.get_character(w.characters, ci)
+        let next_ch = character.step_character(mut ch, inp, static_world, w.bodies, cfg.gravity, dt)
+        character.set_character(mut w.characters, ci, next_ch)
+        ci += 1u32
+    }
+    // Stage 2: Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces)
+    let n_veh_in: u32 = int.truncate(list.len(veh_inputs))
+    let mut vi: u32 = 0u32
+    while vi < w.veh_count {
+        let vinp: vehicle.VehicleInput = if vi < n_veh_in {
+            veh_inputs[vi]
+        } else {
+            vehicle.VEHICLE_INPUT_ZERO
+        }
+        let mut veh = vehicle.get_vehicle(w.vehicles, vi)
+        let next_v = vehicle.pre_step_vehicle(
+            mut veh,
+            vinp,
+            mut w.bodies,
+            static_world,
+            cfg.gravity,
+            dt,
+            ctx.h,
+            cfg.enable_warm_starting,
+        )
+        vehicle.set_vehicle(mut w.vehicles, vi, next_v)
+        vi += 1u32
+    }
+    // Prepare standalone joints
+    let ntj: u64 = list.len(w.tire_joints)
+    let mut tji: u64 = 0u64
+    while tji < ntj {
+        let mut tj = w.tire_joints[tji]
+        w.tire_joints[tji] = joint.prepare_tire_joint(mut tj, w.bodies, ctx.h,
+            cfg.enable_warm_starting)
+        tji += 1u64
+    }
+    let ndj: u64 = list.len(w.distance_joints)
+    let mut dji: u64 = 0u64
+    while dji < ndj {
+        let mut dj = w.distance_joints[dji]
+        w.distance_joints[dji] = joint.prepare_distance_joint(
+            mut dj,
+            w.bodies,
+            ctx.h,
+            ctx.contact_softness,
+            cfg.enable_warm_starting,
+        )
+        dji += 1u64
+    }
+    let nwj: u64 = list.len(w.weld_joints)
+    let mut wji: u64 = 0u64
+    while wji < nwj {
+        let mut wj = w.weld_joints[wji]
+        w.weld_joints[wji] = joint.prepare_weld_joint(
+            mut wj,
+            w.bodies,
+            ctx.h,
+            ctx.contact_softness,
+            cfg.enable_warm_starting,
+        )
+        wji += 1u64
+    }
+    let nrj: u64 = list.len(w.revolute_joints)
+    let mut rji: u64 = 0u64
+    while rji < nrj {
+        let mut rj = w.revolute_joints[rji]
+        w.revolute_joints[rji] = joint.prepare_revolute_joint(
+            mut rj,
+            w.bodies,
+            ctx.contact_softness,
+            cfg.enable_warm_starting,
+        )
+        rji += 1u64
+    }
+    // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
+    let next_ctx = generate_contacts(mut w, static_world, use_voxels, grid, mut ctx)
+    ctx = next_ctx
+    // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
+    let mut sub: u32 = 0u32
+    while sub < cfg.substep_count {
+        solver.integrate_velocities(mut w.bodies, cfg.gravity, ctx.h)
+        if cfg.enable_warm_starting {
+            solver.warm_start_contacts(w.contacts, mut w.bodies)
+            vi = 0u32
+            while vi < w.veh_count {
+                let veh = vehicle.get_vehicle(w.vehicles, vi)
+                vehicle.warm_start_vehicle(veh, mut w.bodies)
+                vi += 1u32
+            }
+            tji = 0u64
+            while tji < ntj {
+                joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
+                tji += 1u64
+            }
+        }
+        // Push pass (use_bias = true)
+        solver.push_contacts(mut w.contacts, mut w.bodies, ctx.inv_h, cfg.contact_speed)
+        vi = 0u32
+        while vi < w.veh_count {
+            let mut veh = vehicle.get_vehicle(w.vehicles, vi)
+            let next_v = vehicle.solve_vehicle_substep(
+                mut veh,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                ctx.static_softness,
+                ctx.contact_softness,
+                cfg.contact_speed,
+                true,
+            )
+            vehicle.set_vehicle(mut w.vehicles, vi, next_v)
+            vi += 1u32
+        }
+        tji = 0u64
+        while tji < ntj {
+            let mut tj = w.tire_joints[tji]
+            w.tire_joints[tji] = joint.solve_tire_joint(
+                mut tj,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                ctx.static_softness,
+                ctx.contact_softness,
+                cfg.contact_speed,
+                true,
+            )
+            tji += 1u64
+        }
+        dji = 0u64
+        while dji < ndj {
+            let mut dj = w.distance_joints[dji]
+            w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
+                true)
+            dji += 1u64
+        }
+        wji = 0u64
+        while wji < nwj {
+            let mut wj = w.weld_joints[wji]
+            w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, true)
+            wji += 1u64
+        }
+        rji = 0u64
+        while rji < nrj {
+            let mut rj = w.revolute_joints[rji]
+            w.revolute_joints[rji] = joint.solve_revolute_joint(
+                mut rj,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                true,
+            )
+            rji += 1u64
+        }
+        // Integrate positions
+        solver.integrate_positions(mut w.bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
+        // Relax pass (use_bias = false)
+        solver.relax_contacts(mut w.contacts, mut w.bodies, ctx.inv_h)
+        vi = 0u32
+        while vi < w.veh_count {
+            let mut veh = vehicle.get_vehicle(w.vehicles, vi)
+            let next_v = vehicle.solve_vehicle_substep(
+                mut veh,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                ctx.static_softness,
+                ctx.contact_softness,
+                cfg.contact_speed,
+                false,
+            )
+            vehicle.set_vehicle(mut w.vehicles, vi, next_v)
+            vi += 1u32
+        }
+        tji = 0u64
+        while tji < ntj {
+            let mut tj = w.tire_joints[tji]
+            w.tire_joints[tji] = joint.solve_tire_joint(
+                mut tj,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                ctx.static_softness,
+                ctx.contact_softness,
+                cfg.contact_speed,
+                false,
+            )
+            tji += 1u64
+        }
+        dji = 0u64
+        while dji < ndj {
+            let mut dj = w.distance_joints[dji]
+            w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
+                false)
+            dji += 1u64
+        }
+        wji = 0u64
+        while wji < nwj {
+            let mut wj = w.weld_joints[wji]
+            w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, false)
+            wji += 1u64
+        }
+        rji = 0u64
+        while rji < nrj {
+            let mut rj = w.revolute_joints[rji]
+            w.revolute_joints[rji] = joint.solve_revolute_joint(
+                mut rj,
+                mut w.bodies,
+                ctx.h,
+                ctx.inv_h,
+                false,
+            )
+            rji += 1u64
+        }
+        sub += 1u32
+    }
+    // Post-substep Restitution
+    if ctx.any_restitution {
+        let mut ri: u32 = 0u32
+        while ri < cfg.restitution_iterations {
+            solver.apply_restitution(mut w.contacts, mut w.bodies, ctx.inv_h,
+                cfg.restitution_threshold)
+            ri += 1u32
+        }
+    }
+    // Store warm-start impulses
+    solver.store_impulses(mut w.contacts)
+    // Stage 5: Ballistics
+    let _ = ballistics.step_projectiles(mut w.projectiles, static_world, cfg.gravity, dt)
+    // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
+    solver.finalize_bodies(mut w.bodies, w.contacts, static_world, cfg, ctx)
+    w.tick = w.tick + 1u32
+}
+
+// Execute one complete deterministic fixed-step physics tick against a voxel grid — 100% noalloc!
+pub fn step_world_with_voxels(
+    mut w: World,
+    grid: voxel_collide.VoxelGrid,
+    char_inputs: List[character.CharacterInput],
+    veh_inputs: List[vehicle.VehicleInput],
+    dt: f32,
+) noalloc {
+    step_world_internal(mut w, true, grid, char_inputs, veh_inputs, dt)
+}
+
+// Execute one complete deterministic fixed-step physics tick without voxel terrain — 100% noalloc!
+pub fn step_world_with_inputs(
+    mut w: World,
+    char_inputs: List[character.CharacterInput],
+    veh_inputs: List[vehicle.VehicleInput],
+    dt: f32,
+) noalloc {
+    let empty_grid = voxel_collide.empty_voxel_grid()
+    step_world_internal(mut w, false, empty_grid, char_inputs, veh_inputs, dt)
+}
+
+// Convenience wrapper when stepping a rigid-body-only world (no voxel terrain).
+pub fn step_world(mut w: World, dt: f32) noalloc {
+    let empty_chars: List[character.CharacterInput] = list.new()
+    let empty_vehs: List[vehicle.VehicleInput] = list.new()
+    step_world_with_inputs(mut w, empty_chars, empty_vehs, dt)
+}
+
+pub fn capture_world_snapshot(w: World) -> snapshot.PhysicsSnapshot {
+    snapshot.capture_snapshot(
+        w.tick,
+        w.bodies,
+        w.contacts,
+        w.characters,
+        w.char_count,
+        w.vehicles,
+        w.veh_count,
+        w.projectiles,
+    )
+}
+
+pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) noalloc {
+    w.tick = snapshot.restore_snapshot(
+        snap,
+        mut w.bodies,
+        mut w.contacts,
+        mut w.characters,
+        mut w.vehicles,
+        mut w.projectiles,
+    )
+}
+
+pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
+    snapshot.hash_state_sha256(w.bodies, w.characters, w.char_count, w.vehicles, w.veh_count,
+        w.projectiles)
+}

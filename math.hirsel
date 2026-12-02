@@ -1,0 +1,1025 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Exact-order f32 math primitives for cross-architecture bit-identical physics (SEM-2).
+pub const PI: f32 = 3.14159265359
+
+pub const TWO_PI: f32 = 6.283185307
+
+pub const PI_OVER_TWO: f32 = 1.570796327
+
+pub const PI_OVER_FOUR: f32 = 0.785398163
+
+pub const DEG_TO_RAD: f32 = 0.01745329251
+
+pub const RAD_TO_DEG: f32 = 57.2957795131
+
+pub const FLT_MIN: f32 = 1.17549435e-38
+
+pub const FLT_MAX: f32 = 3.40282347e+38
+
+pub const FLT_EPSILON: f32 = 1.19209290e-7
+
+pub const HUGE: f32 = 1.0e5
+
+pub const LINEAR_SLOP: f32 = 0.005
+
+pub const OVERLAP_SLOP: f32 = 0.0005
+
+pub const SPECULATIVE_DISTANCE: f32 = 0.020
+
+pub const VOXEL_REST_OFFSET: f32 = 0.0
+
+pub const TOI_RIGID_SEPARATION: f32 = 0.00005
+
+pub const TOI_RIGID_SEPARATION_LIMIT: f32 = -0.005
+
+pub const MAX_ROTATION: f32 = 0.25 * 3.14159265359
+
+pub const MAX_LINEAR_SPEED: f32 = 400.0
+
+pub const CONTACT_HERTZ: f32 = 30.0
+
+pub const CONTACT_DAMPING_RATIO: f32 = 10.0
+
+pub const CONTACT_SPEED: f32 = 3.0
+
+pub const RESTITUTION_THRESHOLD: f32 = 1.0
+
+pub const RESTITUTION_ITERATIONS: u32 = 2
+
+pub const SUBSTEP_COUNT: u32 = 4
+
+pub const TIME_TO_SLEEP: f32 = 0.5
+
+pub const SLEEP_THRESHOLD: f32 = 0.05
+
+pub const MIN_FRICTION_WEIGHT: f32 = 1.0e-10
+
+pub const PARALLEL_EDGE_TOL: f32 = 0.005
+
+pub const MAX_AABB_MARGIN: f32 = 0.05
+
+pub const AABB_MARGIN_FRACTION: f32 = 0.125
+
+pub const TIRE_MIN_COSINE: f32 = 0.25
+
+// Core geometry types — transparent aliases of hirsel.ai/math3d.
+pub type Vec2 = math3d.Vec2
+
+pub type Vec3 = math3d.Vec3
+
+pub type Quat = math3d.Quat
+
+pub type Aabb = math3d.Aabb
+
+pub type Capsule = math3d.Capsule
+
+pub type Ray = math3d.Ray
+
+// Box3D-only math types.
+pub type Mat2 {
+    cx: Vec2,
+    cy: Vec2,
+}
+
+pub type SymMat2 {
+    xx: f32,
+    xy: f32,
+    yy: f32,
+}
+
+pub type Mat3 {
+    cx: Vec3,
+    cy: Vec3,
+    cz: Vec3,
+}
+
+pub type SymMat3 {
+    xx: f32,
+    xy: f32,
+    xz: f32,
+    yy: f32,
+    yz: f32,
+    zz: f32,
+}
+
+pub type Transform {
+    p: Vec3,
+    q: Quat,
+}
+
+pub type Plane {
+    normal: Vec3,
+    offset: f32,
+}
+
+pub type CosSin {
+    cosine: f32,
+    sine: f32,
+}
+
+pub type Softness {
+    bias_rate: f32,
+    mass_scale: f32,
+    impulse_scale: f32,
+}
+
+pub type SegmentDistanceResult {
+    point1: Vec3,
+    fraction1: f32,
+    point2: Vec3,
+    fraction2: f32,
+}
+
+pub const VEC2_ZERO: Vec2 = math3d.Vec2(x: 0.0, y: 0.0)
+
+pub const VEC3_ZERO: Vec3 = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
+
+pub const VEC3_ONE: Vec3 = math3d.Vec3(x: 1.0, y: 1.0, z: 1.0)
+
+pub const VEC3_AXIS_X: Vec3 = math3d.Vec3(x: 1.0, y: 0.0, z: 0.0)
+
+pub const VEC3_AXIS_Y: Vec3 = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+
+pub const VEC3_AXIS_Z: Vec3 = math3d.Vec3(x: 0.0, y: 0.0, z: 1.0)
+
+pub const QUAT_IDENTITY: Quat = math3d.Quat(x: 0.0, y: 0.0, z: 0.0, w: 1.0)
+
+pub const TRANSFORM_IDENTITY: Transform = Transform(p: VEC3_ZERO, q: QUAT_IDENTITY)
+
+pub const MAT3_ZERO: Mat3 = Mat3(cx: VEC3_ZERO, cy: VEC3_ZERO, cz: VEC3_ZERO)
+
+pub const MAT3_IDENTITY: Mat3 = Mat3(cx: VEC3_AXIS_X, cy: VEC3_AXIS_Y, cz: VEC3_AXIS_Z)
+
+pub const SYM_MAT3_ZERO: SymMat3 = SymMat3(xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0)
+
+pub const SYM_MAT2_ZERO: SymMat2 = SymMat2(xx: 0.0, xy: 0.0, yy: 0.0)
+
+pub const SOFTNESS_ZERO: Softness = Softness(bias_rate: 0.0, mass_scale: 0.0, impulse_scale: 0.0)
+
+// Box3D scalar helpers (exact b3AbsFloat / b3MinFloat / b3MaxFloat / b3ClampFloat semantics).
+pub fn abs_f32(a: f32) -> f32 noalloc {
+    if float.lt(a, 0.0) {
+        -a
+    } else {
+        a
+    }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 noalloc {
+    if float.lt(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 noalloc {
+    if float.gt(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn clamp_f32(a: f32, lower: f32, upper: f32) -> f32 noalloc {
+    if float.lt(a, lower) {
+        lower
+    } else if float.lt(upper, a) {
+        upper
+    } else {
+        a
+    }
+}
+
+pub fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 noalloc {
+    (1.0 - alpha) * a + alpha * b
+}
+
+pub fn is_finite_f32(a: f32) -> bool noalloc {
+    let bits: u32 = float.to_bits32(a)
+    (bits & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+pub fn is_valid_vec3(v: Vec3) -> bool noalloc {
+    is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z)
+}
+
+// Box3D deterministic atan2 approximation (math_functions.h:193-233).
+pub fn b3_atan2(y: f32, x: f32) -> f32 noalloc {
+    if float.eq(x, 0.0) && float.eq(y, 0.0) {
+        return 0.0
+    }
+    let ax = abs_f32(x)
+    let ay = abs_f32(y)
+    let mx = max_f32(ay, ax)
+    let mn = min_f32(ay, ax)
+    let a = mn / mx
+    let s = a * a
+    let c = s * a
+    let q = s * s
+    let mut r = 0.024840285 * q + 0.18681418
+    let t = -0.094097948 * q - 0.33213072
+    r = r * s + t
+    r = r * c + a
+    if float.gt(ay, ax) {
+        r = 1.57079637 - r
+    }
+    if float.lt(x, 0.0) {
+        r = 3.14159274 - r
+    }
+    if float.lt(y, 0.0) {
+        r = -r
+    }
+    r
+}
+
+// IEEE remainderf(radians, 2.0f * B3_PI) for b3UnwindAngle (math_functions.h:254-258).
+pub fn b3_unwind_angle(radians: f32) -> f32 noalloc {
+    let two_pi: f32 = 2.0 * PI
+    let n = float.round_even(radians / two_pi)
+    radians - n * two_pi
+}
+
+// Box3D deterministic Bhaskara cos/sin (math_functions.c:173-220).
+pub fn b3_compute_cos_sin(radians: f32) -> CosSin noalloc {
+    let x = b3_unwind_angle(radians)
+    let pi2 = PI * PI
+    let c: f32 = if float.lt(x, -0.5 * PI) {
+        let y = x + PI
+        let y2 = y * y
+        -(pi2 - 4.0 * y2) / (pi2 + y2)
+    } else if float.gt(x, 0.5 * PI) {
+        let y = x - PI
+        let y2 = y * y
+        -(pi2 - 4.0 * y2) / (pi2 + y2)
+    } else {
+        let y2 = x * x
+        (pi2 - 4.0 * y2) / (pi2 + y2)
+    }
+    let s: f32 = if float.lt(x, 0.0) {
+        let y = x + PI
+        -16.0 * y * (PI - y) / (5.0 * pi2 - 4.0 * y * (PI - y))
+    } else {
+        16.0 * x * (PI - x) / (5.0 * pi2 - 4.0 * x * (PI - x))
+    }
+    let mag = float.sqrt(s * s + c * c)
+    let inv_mag: f32 = if float.gt(mag, 0.0) {
+        1.0 / mag
+    } else {
+        0.0
+    }
+    CosSin(cosine: c * inv_mag, sine: s * inv_mag)
+}
+
+pub fn b3_sin(radians: f32) -> f32 noalloc {
+    b3_compute_cos_sin(radians).sine
+}
+
+pub fn b3_cos(radians: f32) -> f32 noalloc {
+    b3_compute_cos_sin(radians).cosine
+}
+
+// Box3D exact-order Vec3 operations.
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 noalloc {
+    math3d.Vec3(x, y, z)
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z)
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.x - b.x, y: a.y - b.y, z: a.z - b.z)
+}
+
+pub fn v3_mul(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.x * b.x, y: a.y * b.y, z: a.z * b.z)
+}
+
+pub fn v3_neg(a: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: -a.x, y: -a.y, z: -a.z)
+}
+
+pub fn v3_dot(a: Vec3, b: Vec3) -> f32 noalloc {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_len_sq(a: Vec3) -> f32 noalloc {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+pub fn v3_len(v: Vec3) -> f32 noalloc {
+    float.sqrt(v3_dot(v, v))
+}
+
+pub fn v3_dist_sq(a: Vec3, b: Vec3) -> f32 noalloc {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let dz = b.z - a.z
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn v3_dist(a: Vec3, b: Vec3) -> f32 noalloc {
+    let dv = math3d.Vec3(x: b.x - a.x, y: b.y - a.y, z: b.z - a.z)
+    v3_len(dv)
+}
+
+pub fn v3_scale(s: f32, a: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: s * a.x, y: s * a.y, z: s * a.z)
+}
+
+pub fn v3_mul_add(a: Vec3, s: f32, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.x + s * b.x, y: a.y + s * b.y, z: a.z + s * b.z)
+}
+
+pub fn v3_mul_sub(a: Vec3, s: f32, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.x - s * b.x, y: a.y - s * b.y, z: a.z - s * b.z)
+}
+
+pub fn v3_blend2(s: f32, a: Vec3, t: f32, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: s * a.x + t * b.x, y: s * a.y + t * b.y, z: s * a.z + t * b.z)
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x)
+}
+
+// Box3D b3ModifiedCross: cross-like positive arc bound (used in sleep velocity).
+pub fn v3_modified_cross(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: a.y * b.z + a.z * b.y, y: a.z * b.x + a.x * b.z, z: a.x * b.y + a.y * b.x)
+}
+
+pub fn v3_lerp(a: Vec3, b: Vec3, alpha: f32) -> Vec3 noalloc {
+    math3d.Vec3(
+        x: (1.0 - alpha) * a.x + alpha * b.x,
+        y: (1.0 - alpha) * a.y + alpha * b.y,
+        z: (1.0 - alpha) * a.z + alpha * b.z,
+    )
+}
+
+pub fn v3_abs(a: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: abs_f32(a.x), y: abs_f32(a.y), z: abs_f32(a.z))
+}
+
+pub fn v3_min(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: min_f32(a.x, b.x), y: min_f32(a.y, b.y), z: min_f32(a.z, b.z))
+}
+
+pub fn v3_max(a: Vec3, b: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: max_f32(a.x, b.x), y: max_f32(a.y, b.y), z: max_f32(a.z, b.z))
+}
+
+pub fn v3_clamp(a: Vec3, lo: Vec3, hi: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(x: clamp_f32(a.x, lo.x, hi.x), y: clamp_f32(a.y, lo.y, hi.y), z: clamp_f32(a.z,
+        lo.z, hi.z))
+}
+
+pub fn v3_min_elem(v: Vec3) -> f32 noalloc {
+    min_f32(v.x, min_f32(v.y, v.z))
+}
+
+pub fn v3_max_elem(v: Vec3) -> f32 noalloc {
+    max_f32(v.x, max_f32(v.y, v.z))
+}
+
+pub fn v3_normalize(a: Vec3) -> Vec3 noalloc {
+    let len_sq = a.x * a.x + a.y * a.y + a.z * a.z
+    if float.gt(len_sq, 1000.0 * FLT_MIN) {
+        let s = 1.0 / float.sqrt(len_sq)
+        return math3d.Vec3(x: s * a.x, y: s * a.y, z: s * a.z)
+    }
+    VEC3_ZERO
+}
+
+pub fn v3_get_length_and_normalize(a: Vec3) -> (f32, Vec3) noalloc {
+    let len_sq = a.x * a.x + a.y * a.y + a.z * a.z
+    if float.gt(len_sq, 1000.0 * FLT_MIN) {
+        let len = float.sqrt(len_sq)
+        let s = 1.0 / len
+        return (len, math3d.Vec3(x: s * a.x, y: s * a.y, z: s * a.z))
+    }
+    (0.0, VEC3_ZERO)
+}
+
+pub fn v3_clamp_length(v: Vec3, max_length: f32) -> Vec3 noalloc {
+    let len_sq = v3_len_sq(v)
+    if float.le(len_sq, max_length * max_length) {
+        return v
+    }
+    let len = float.sqrt(len_sq)
+    v3_scale(max_length / len, v)
+}
+
+// Box3D b3Perp (math_functions.h:347-363).
+pub fn b3_perp(a: Vec3) -> Vec3 noalloc {
+    let p: Vec3 = if float.lt(a.x, -0.5) || float.lt(0.5, a.x) {
+        math3d.Vec3(x: a.y, y: -a.x, z: 0.0)
+    } else {
+        math3d.Vec3(x: 0.0, y: a.z, z: -a.y)
+    }
+    v3_normalize(p)
+}
+
+// Box3D b3ArbitraryPerp (math_internal.h:136-179).
+pub fn b3_arbitrary_perp(v: Vec3) -> Vec3 noalloc {
+    let p: Vec3 = if float.lt(v.x, -0.5) || float.lt(0.5, v.x) {
+        let a: f32 = 0.67
+        let b: f32 = -0.42
+        math3d.Vec3(x: a * v.y + b * v.z, y: -a * v.x, z: -b * v.x)
+    } else if float.lt(v.y, -0.5) || float.lt(0.5, v.y) {
+        let a: f32 = 0.67
+        let c: f32 = -0.42
+        math3d.Vec3(x: a * v.y, y: -a * v.x + c * v.z, z: -c * v.y)
+    } else {
+        let a: f32 = 0.67
+        let b: f32 = -0.42
+        math3d.Vec3(x: a * v.z, y: b * v.z, z: -a * v.x - b * v.y)
+    }
+    v3_normalize(p)
+}
+
+// Vec2 operations.
+pub fn v2_add(a: Vec2, b: Vec2) -> Vec2 noalloc {
+    math3d.Vec2(x: a.x + b.x, y: a.y + b.y)
+}
+
+pub fn v2_sub(a: Vec2, b: Vec2) -> Vec2 noalloc {
+    math3d.Vec2(x: a.x - b.x, y: a.y - b.y)
+}
+
+pub fn v2_scale(s: f32, v: Vec2) -> Vec2 noalloc {
+    math3d.Vec2(x: s * v.x, y: s * v.y)
+}
+
+pub fn v2_dot(a: Vec2, b: Vec2) -> f32 noalloc {
+    a.x * b.x + a.y * b.y
+}
+
+// Mat2 / SymMat2 operations (exact Box3D b3Invert2 / b3Solve2).
+pub fn m2_mul_v(m: Mat2, a: Vec2) -> Vec2 noalloc {
+    math3d.Vec2(x: m.cx.x * a.x + m.cy.x * a.y, y: m.cx.y * a.x + m.cy.y * a.y)
+}
+
+pub fn m2_det(m: Mat2) -> f32 noalloc {
+    m.cx.x * m.cy.y - m.cx.y * m.cy.x
+}
+
+pub fn b3_invert2(m: Mat2) -> Mat2 noalloc {
+    let det = m2_det(m)
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        return Mat2(
+            cx: math3d.Vec2(x: inv_det * m.cy.y, y: -inv_det * m.cx.y),
+            cy: math3d.Vec2(x: -inv_det * m.cy.x, y: inv_det * m.cx.x),
+        )
+    }
+    Mat2(cx: VEC2_ZERO, cy: VEC2_ZERO)
+}
+
+pub fn b3_solve2(m: Mat2, b: Vec2) -> Vec2 noalloc {
+    let det = m2_det(m)
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        return math3d.Vec2(
+            x: inv_det * (m.cy.y * b.x - m.cy.x * b.y),
+            y: inv_det * (m.cx.x * b.y - m.cx.y * b.x),
+        )
+    }
+    VEC2_ZERO
+}
+
+pub fn sym2_to_mat2(s: SymMat2) -> Mat2 noalloc {
+    Mat2(cx: math3d.Vec2(x: s.xx, y: s.xy), cy: math3d.Vec2(x: s.xy, y: s.yy))
+}
+
+pub fn sym2_invert(s: SymMat2) -> SymMat2 noalloc {
+    let det = s.xx * s.yy - s.xy * s.xy
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        return SymMat2(xx: inv_det * s.yy, xy: -inv_det * s.xy, yy: inv_det * s.xx)
+    }
+    SYM_MAT2_ZERO
+}
+
+pub fn sym2_mul_v(s: SymMat2, a: Vec2) -> Vec2 noalloc {
+    math3d.Vec2(x: s.xx * a.x + s.xy * a.y, y: s.xy * a.x + s.yy * a.y)
+}
+
+// Quaternion operations (exact Box3D b3Quat operation order).
+pub fn q_vec(q: Quat) -> Vec3 noalloc {
+    math3d.Vec3(x: q.x, y: q.y, z: q.z)
+}
+
+pub fn q_from_vs(v: Vec3, s: f32) -> Quat noalloc {
+    math3d.Quat(x: v.x, y: v.y, z: v.z, w: s)
+}
+
+pub fn q_dot(a: Quat, b: Quat) -> f32 noalloc {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn q_conj(q: Quat) -> Quat noalloc {
+    math3d.Quat(x: -q.x, y: -q.y, z: -q.z, w: q.w)
+}
+
+pub fn q_neg(q: Quat) -> Quat noalloc {
+    math3d.Quat(x: -q.x, y: -q.y, z: -q.z, w: -q.w)
+}
+
+pub fn q_normalize(q: Quat) -> Quat noalloc {
+    let len_sq = q_dot(q, q)
+    if float.gt(len_sq, 1000.0 * FLT_MIN) {
+        let s = 1.0 / float.sqrt(len_sq)
+        return math3d.Quat(x: s * q.x, y: s * q.y, z: s * q.z, w: s * q.w)
+    }
+    QUAT_IDENTITY
+}
+
+pub fn q_mul(q1: Quat, q2: Quat) -> Quat noalloc {
+    let v1 = q_vec(q1)
+    let v2 = q_vec(q2)
+    let t1 = v3_cross(v1, v2)
+    let t2 = v3_mul_add(t1, q1.w, v2)
+    let t3 = v3_mul_add(t2, q2.w, v1)
+    q_from_vs(t3, q1.w * q2.w - v3_dot(v1, v2))
+}
+
+pub fn q_inv_mul(q1: Quat, q2: Quat) -> Quat noalloc {
+    let v1 = q_vec(q1)
+    let v2 = q_vec(q2)
+    let t1 = v3_cross(v2, v1)
+    let t2 = v3_mul_add(t1, q1.w, v2)
+    let t3 = v3_mul_sub(t2, q2.w, v1)
+    q_from_vs(t3, q1.w * q2.w + v3_dot(v1, v2))
+}
+
+pub fn q_rotate(q: Quat, v: Vec3) -> Vec3 noalloc {
+    let qv = q_vec(q)
+    let t1 = v3_cross(qv, v)
+    let t2 = v3_mul_add(t1, q.w, v)
+    let t3 = v3_cross(qv, t2)
+    v3_mul_add(v, 2.0, t3)
+}
+
+pub fn q_inv_rotate(q: Quat, v: Vec3) -> Vec3 noalloc {
+    let qv = q_vec(q)
+    let t1 = v3_cross(qv, v)
+    let t2 = v3_mul_sub(t1, q.w, v)
+    let t3 = v3_cross(qv, t2)
+    v3_mul_add(v, 2.0, t3)
+}
+
+pub fn q_from_axis_angle(axis: Vec3, radians: f32) -> Quat noalloc {
+    let cs = b3_compute_cos_sin(0.5 * radians)
+    math3d.Quat(x: cs.sine * axis.x, y: cs.sine * axis.y, z: cs.sine * axis.z, w: cs.cosine)
+}
+
+// Box3D b3QuatFromExponentialMap (math_internal.h:181-198).
+pub fn b3_quat_from_exponential_map(v: Vec3) -> Quat noalloc {
+    let threshold: f32 = 0.018581361
+    let angle = v3_len(v)
+    if float.lt(angle, threshold) {
+        let out_v = v3_scale(0.5 + angle * angle / 48.0, v)
+        let out_s = b3_cos(0.5 * angle)
+        return q_from_vs(out_v, out_s)
+    }
+    q_from_axis_angle(v3_scale(1.0 / angle, v), angle)
+}
+
+// Box3D b3IntegrateRotation (math_internal.h:204-216).
+pub fn b3_integrate_rotation(q1: Quat, delta_rotation: Vec3) -> Quat noalloc {
+    let qd0 = q_from_vs(v3_scale(0.5, delta_rotation), 0.0)
+    let qd = q_mul(qd0, q1)
+    let q2 = q_from_vs(v3_add(q_vec(q1), q_vec(qd)), qd.w + q1.w)
+    q_normalize(q2)
+}
+
+// Box3D b3DeltaQuatToRotation (math_internal.h:220-232).
+pub fn b3_delta_quat_to_rotation(q: Quat, target: Quat) -> Vec3 noalloc {
+    let s: Quat = if float.lt(q_dot(q, target), 0.0) {
+        q_neg(q)
+    } else {
+        q
+    }
+    let diff = q_from_vs(v3_sub(q_vec(target), q_vec(s)), target.w - s.w)
+    let product = q_mul(diff, q_conj(s))
+    v3_scale(2.0, q_vec(product))
+}
+
+pub fn q_twist_angle(q: Quat) -> f32 noalloc {
+    let twist: f32 = if float.lt(q.w, 0.0) {
+        b3_atan2(-q.z, -q.w)
+    } else {
+        b3_atan2(q.z, q.w)
+    }
+    twist * 2.0
+}
+
+pub fn q_nlerp(q1_in: Quat, q2: Quat, alpha: f32) -> Quat noalloc {
+    let q1: Quat = if float.lt(q_dot(q1_in, q2), 0.0) {
+        q_neg(q1_in)
+    } else {
+        q1_in
+    }
+    let v = v3_lerp(q_vec(q1), q_vec(q2), alpha)
+    let s = (1.0 - alpha) * q1.w + alpha * q2.w
+    q_normalize(q_from_vs(v, s))
+}
+
+// Transform operations.
+pub fn tf_point(t: Transform, v: Vec3) -> Vec3 noalloc {
+    v3_add(q_rotate(t.q, v), t.p)
+}
+
+pub fn tf_inv_point(t: Transform, v: Vec3) -> Vec3 noalloc {
+    q_inv_rotate(t.q, v3_sub(v, t.p))
+}
+
+pub fn tf_mul(a: Transform, b: Transform) -> Transform noalloc {
+    Transform(p: v3_add(q_rotate(a.q, b.p), a.p), q: q_mul(a.q, b.q))
+}
+
+pub fn tf_inv_mul(a: Transform, b: Transform) -> Transform noalloc {
+    Transform(p: q_inv_rotate(a.q, v3_sub(b.p, a.p)), q: q_inv_mul(a.q, b.q))
+}
+
+pub fn tf_invert(t: Transform) -> Transform noalloc {
+    Transform(p: q_inv_rotate(t.q, v3_neg(t.p)), q: q_conj(t.q))
+}
+
+// Plane operations.
+pub fn plane_from_normal_point(normal: Vec3, point: Vec3) -> Plane noalloc {
+    Plane(normal, offset: v3_dot(normal, point))
+}
+
+pub fn plane_separation(plane: Plane, point: Vec3) -> f32 noalloc {
+    v3_dot(plane.normal, point) - plane.offset
+}
+
+// Mat3 & SymMat3 operations (exact Box3D math_functions.h:817-988).
+pub fn m3_det(m: Mat3) -> f32 noalloc {
+    v3_dot(m.cx, v3_cross(m.cy, m.cz))
+}
+
+pub fn m3_mul_v(m: Mat3, a: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(
+        x: m.cx.x * a.x + m.cy.x * a.y + m.cz.x * a.z,
+        y: m.cx.y * a.x + m.cy.y * a.y + m.cz.y * a.z,
+        z: m.cx.z * a.x + m.cy.z * a.y + m.cz.z * a.z,
+    )
+}
+
+pub fn m3_add(a: Mat3, b: Mat3) -> Mat3 noalloc {
+    Mat3(cx: v3_add(a.cx, b.cx), cy: v3_add(a.cy, b.cy), cz: v3_add(a.cz, b.cz))
+}
+
+pub fn m3_sub(a: Mat3, b: Mat3) -> Mat3 noalloc {
+    Mat3(cx: v3_sub(a.cx, b.cx), cy: v3_sub(a.cy, b.cy), cz: v3_sub(a.cz, b.cz))
+}
+
+pub fn m3_mul(a: Mat3, b: Mat3) -> Mat3 noalloc {
+    Mat3(cx: m3_mul_v(a, b.cx), cy: m3_mul_v(a, b.cy), cz: m3_mul_v(a, b.cz))
+}
+
+pub fn m3_transpose(m: Mat3) -> Mat3 noalloc {
+    Mat3(
+        cx: math3d.Vec3(x: m.cx.x, y: m.cy.x, z: m.cz.x),
+        cy: math3d.Vec3(x: m.cx.y, y: m.cy.y, z: m.cz.y),
+        cz: math3d.Vec3(x: m.cx.z, y: m.cy.z, z: m.cz.z),
+    )
+}
+
+pub fn m3_abs(m: Mat3) -> Mat3 noalloc {
+    Mat3(cx: v3_abs(m.cx), cy: v3_abs(m.cy), cz: v3_abs(m.cz))
+}
+
+pub fn b3_invert3(m: Mat3) -> Mat3 noalloc {
+    let det = m3_det(m)
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        let out = Mat3(
+            cx: v3_scale(inv_det, v3_cross(m.cy, m.cz)),
+            cy: v3_scale(inv_det, v3_cross(m.cz, m.cx)),
+            cz: v3_scale(inv_det, v3_cross(m.cx, m.cy)),
+        )
+        return m3_transpose(out)
+    }
+    MAT3_ZERO
+}
+
+pub fn b3_solve3(m: Mat3, a: Vec3) -> Vec3 noalloc {
+    let det = m3_det(m)
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        let scx = v3_cross(m.cy, m.cz)
+        let scy = v3_cross(m.cz, m.cx)
+        let scz = v3_cross(m.cx, m.cy)
+        return math3d.Vec3(
+            x: inv_det * v3_dot(scx, a),
+            y: inv_det * v3_dot(scy, a),
+            z: inv_det * v3_dot(scz, a),
+        )
+    }
+    VEC3_ZERO
+}
+
+pub fn m3_from_quat(q: Quat) -> Mat3 noalloc {
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let xw = q.x * q.w
+    let yz = q.y * q.z
+    let yw = q.y * q.w
+    let zw = q.z * q.w
+    Mat3(
+        cx: math3d.Vec3(x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + zw), z: 2.0 * (xz - yw)),
+        cy: math3d.Vec3(x: 2.0 * (xy - zw), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + xw)),
+        cz: math3d.Vec3(x: 2.0 * (xz + yw), y: 2.0 * (yz - xw), z: 1.0 - 2.0 * (xx + yy)),
+    )
+}
+
+pub fn sym3_from_mat3(m: Mat3) -> SymMat3 noalloc {
+    SymMat3(xx: m.cx.x, xy: m.cy.x, xz: m.cz.x, yy: m.cy.y, yz: m.cz.y, zz: m.cz.z)
+}
+
+pub fn sym3_to_mat3(s: SymMat3) -> Mat3 noalloc {
+    Mat3(
+        cx: math3d.Vec3(x: s.xx, y: s.xy, z: s.xz),
+        cy: math3d.Vec3(x: s.xy, y: s.yy, z: s.yz),
+        cz: math3d.Vec3(x: s.xz, y: s.yz, z: s.zz),
+    )
+}
+
+pub fn sym3_mul_v(s: SymMat3, a: Vec3) -> Vec3 noalloc {
+    math3d.Vec3(
+        x: s.xx * a.x + s.xy * a.y + s.xz * a.z,
+        y: s.xy * a.x + s.yy * a.y + s.yz * a.z,
+        z: s.xz * a.x + s.yz * a.y + s.zz * a.z,
+    )
+}
+
+pub fn sym3_add(a: SymMat3, b: SymMat3) -> SymMat3 noalloc {
+    SymMat3(
+        xx: a.xx + b.xx,
+        xy: a.xy + b.xy,
+        xz: a.xz + b.xz,
+        yy: a.yy + b.yy,
+        yz: a.yz + b.yz,
+        zz: a.zz + b.zz,
+    )
+}
+
+pub fn sym3_rotate(q: Quat, local: SymMat3) -> SymMat3 noalloc {
+    let r = m3_from_quat(q)
+    let m = m3_mul(m3_mul(r, sym3_to_mat3(local)), m3_transpose(r))
+    sym3_from_mat3(m)
+}
+
+// Box3D b3MakeSoft (solver.h:339-381).
+pub fn b3_make_soft(hertz: f32, zeta: f32, h: f32) -> Softness noalloc {
+    if float.eq(hertz, 0.0) {
+        return SOFTNESS_ZERO
+    }
+    let omega = 2.0 * PI * hertz
+    let a1 = 2.0 * zeta + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Softness(bias_rate: omega / a1, mass_scale: a2 * a3, impulse_scale: a3)
+}
+
+// Box3D b3SolvePointConstraint (joint.h:556-596).
+pub fn b3_solve_point_constraint(
+    m_a: f32,
+    m_b: f32,
+    i_a: Mat3,
+    i_b: Mat3,
+    r_a: Vec3,
+    r_b: Vec3,
+    rhs: Vec3,
+) -> Vec3 noalloc {
+    let axy = r_a.z * i_a.cy.y - r_a.y * i_a.cz.y
+    let axz = r_a.z * i_a.cy.z - r_a.y * i_a.cz.z
+    let ay = v3_sub(v3_scale(r_a.x, i_a.cz), v3_scale(r_a.z, i_a.cx))
+    let az = v3_sub(v3_scale(r_a.y, i_a.cx), v3_scale(r_a.x, i_a.cy))
+    let bxy = r_b.z * i_b.cy.y - r_b.y * i_b.cz.y
+    let bxz = r_b.z * i_b.cy.z - r_b.y * i_b.cz.z
+    let by = v3_sub(v3_scale(r_b.x, i_b.cz), v3_scale(r_b.z, i_b.cx))
+    let bz = v3_sub(v3_scale(r_b.y, i_b.cx), v3_scale(r_b.x, i_b.cy))
+    let m = m_a + m_b
+    let kxx = (axy * r_a.z - axz * r_a.y) + (bxy * r_b.z - bxz * r_b.y) + m
+    let kyy = (ay.z * r_a.x - ay.x * r_a.z) + (by.z * r_b.x - by.x * r_b.z) + m
+    let kzz = (az.x * r_a.y - az.y * r_a.x) + (bz.x * r_b.y - bz.y * r_b.x) + m
+    let kxy = (ay.y * r_a.z - ay.z * r_a.y) + (by.y * r_b.z - by.z * r_b.y)
+    let kxz = (az.y * r_a.z - az.z * r_a.y) + (bz.y * r_b.z - bz.z * r_b.y)
+    let kyz = (az.z * r_a.x - az.x * r_a.z) + (bz.z * r_b.x - bz.x * r_b.z)
+    let cxx = kyy * kzz - kyz * kyz
+    let cyy = kxx * kzz - kxz * kxz
+    let czz = kxx * kyy - kxy * kxy
+    let cxy = kxz * kyz - kxy * kzz
+    let cxz = kxy * kyz - kyy * kxz
+    let cyz = kxy * kxz - kxx * kyz
+    let det = kxx * cxx + kxy * cxy + kxz * cxz
+    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
+        let inv_det = 1.0 / det
+        return math3d.Vec3(
+            x: inv_det * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
+            y: inv_det * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
+            z: inv_det * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
+        )
+    }
+    VEC3_ZERO
+}
+
+// AABB helpers.
+pub fn aabb_overlaps(a: Aabb, b: Aabb) -> bool noalloc {
+    if float.lt(a.max.x, b.min.x) || float.gt(a.min.x, b.max.x) {
+        return false
+    }
+    if float.lt(a.max.y, b.min.y) || float.gt(a.min.y, b.max.y) {
+        return false
+    }
+    if float.lt(a.max.z, b.min.z) || float.gt(a.min.z, b.max.z) {
+        return false
+    }
+    true
+}
+
+pub fn aabb_union(a: Aabb, b: Aabb) -> Aabb noalloc {
+    math3d.Aabb(min: v3_min(a.min, b.min), max: v3_max(a.max, b.max))
+}
+
+pub fn aabb_inflate(a: Aabb, ext: f32) -> Aabb noalloc {
+    let r = math3d.Vec3(x: ext, y: ext, z: ext)
+    math3d.Aabb(min: v3_sub(a.min, r), max: v3_add(a.max, r))
+}
+
+pub fn aabb_center(a: Aabb) -> Vec3 noalloc {
+    v3_scale(0.5, v3_add(a.max, a.min))
+}
+
+pub fn aabb_extents(a: Aabb) -> Vec3 noalloc {
+    v3_scale(0.5, v3_sub(a.max, a.min))
+}
+
+// Closest point on segment a-b to q.
+pub fn point_to_segment(a: Vec3, b: Vec3, q: Vec3) -> Vec3 noalloc {
+    let ab = v3_sub(b, a)
+    let len_sq = v3_dot(ab, ab)
+    if float.le(len_sq, 1000.0 * FLT_MIN) {
+        return a
+    }
+    let t = clamp_f32(v3_dot(v3_sub(q, a), ab) / len_sq, 0.0, 1.0)
+    v3_mul_add(a, t, ab)
+}
+
+// Box3D b3LineDistance (math_functions.c:305-342).
+pub fn line_distance(p1: Vec3, d1: Vec3, p2: Vec3, d2: Vec3) -> SegmentDistanceResult noalloc {
+    let a11 = v3_dot(d1, d1)
+    let a12 = -v3_dot(d1, d2)
+    let a21 = v3_dot(d2, d1)
+    let a22 = -v3_dot(d2, d2)
+    let w = v3_sub(p1, p2)
+    let b1 = -v3_dot(d1, w)
+    let b2 = -v3_dot(d2, w)
+    let det = a11 * a22 - a12 * a21
+    if float.lt(det * det, 1000.0 * FLT_MIN) {
+        let s1: f32 = if float.gt(a11, 1000.0 * FLT_MIN) {
+            v3_dot(v3_sub(p2, p1), d1) / a11
+        } else {
+            0.0
+        }
+        return SegmentDistanceResult(
+            point1: v3_mul_add(p1, s1, d1),
+            fraction1: s1,
+            point2: p2,
+            fraction2: 0.0,
+        )
+    }
+    let s1 = (a22 * b1 - a12 * b2) / det
+    let s2 = (a11 * b2 - a21 * b1) / det
+    SegmentDistanceResult(
+        point1: v3_mul_add(p1, s1, d1),
+        fraction1: s1,
+        point2: v3_mul_add(p2, s2, d2),
+        fraction2: s2,
+    )
+}
+
+// Closest points between segments p1-q1 and p2-q2 (Ericson / Box3D b3SegmentDistance).
+pub fn segment_distance(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> SegmentDistanceResult noalloc {
+    let d1 = v3_sub(q1, p1)
+    let d2 = v3_sub(q2, p2)
+    let r = v3_sub(p1, p2)
+    let a = v3_dot(d1, d1)
+    let e = v3_dot(d2, d2)
+    let f = v3_dot(d2, r)
+    let eps: f32 = 1000.0 * FLT_MIN
+    let mut s: f32 = 0.0
+    let mut t: f32 = 0.0
+    if float.le(a, eps) && float.le(e, eps) {
+        s = 0.0
+        t = 0.0
+    } else if float.le(a, eps) {
+        s = 0.0
+        t = clamp_f32(f / e, 0.0, 1.0)
+    } else {
+        let c = v3_dot(d1, r)
+        if float.le(e, eps) {
+            t = 0.0
+            s = clamp_f32(-c / a, 0.0, 1.0)
+        } else {
+            let b = v3_dot(d1, d2)
+            let denom = a * e - b * b
+            if float.gt(denom, eps) {
+                s = clamp_f32((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            t = (b * s + f) / e
+            if float.lt(t, 0.0) {
+                t = 0.0
+                s = clamp_f32(-c / a, 0.0, 1.0)
+            } else if float.gt(t, 1.0) {
+                t = 1.0
+                s = clamp_f32((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    SegmentDistanceResult(
+        point1: v3_mul_add(p1, s, d1),
+        fraction1: s,
+        point2: v3_mul_add(p2, t, d2),
+        fraction2: t,
+    )
+}
+
+// Inertia tensors (exact Box3D box/sphere/capsule formulas).
+pub fn box_inertia(mass: f32, half_extents: Vec3) -> Mat3 noalloc {
+    let lx = 2.0 * half_extents.x
+    let ly = 2.0 * half_extents.y
+    let lz = 2.0 * half_extents.z
+    let c = mass / 12.0
+    let ix = c * (ly * ly + lz * lz)
+    let iy = c * (lx * lx + lz * lz)
+    let iz = c * (lx * lx + ly * ly)
+    Mat3(
+        cx: math3d.Vec3(x: ix, y: 0.0, z: 0.0),
+        cy: math3d.Vec3(x: 0.0, y: iy, z: 0.0),
+        cz: math3d.Vec3(x: 0.0, y: 0.0, z: iz),
+    )
+}
+
+pub fn sphere_inertia(mass: f32, radius: f32) -> Mat3 noalloc {
+    let i = 0.4 * mass * radius * radius
+    Mat3(
+        cx: math3d.Vec3(x: i, y: 0.0, z: 0.0),
+        cy: math3d.Vec3(x: 0.0, y: i, z: 0.0),
+        cz: math3d.Vec3(x: 0.0, y: 0.0, z: i),
+    )
+}
+
+pub fn capsule_inertia(mass: f32, a: Vec3, b: Vec3, radius: f32) -> Mat3 noalloc {
+    let seg = v3_sub(b, a)
+    let h = v3_len(seg)
+    let r2 = radius * radius
+    let cyl_vol = PI * r2 * h
+    let sph_vol = (4.0 / 3.0) * PI * r2 * radius
+    let total_vol = cyl_vol + sph_vol
+    if float.le(total_vol, 1000.0 * FLT_MIN) {
+        return sphere_inertia(mass, radius)
+    }
+    let m_cyl = mass * (cyl_vol / total_vol)
+    let m_sph = mass * (sph_vol / total_vol)
+    let i_axis = 0.5 * m_cyl * r2 + 0.4 * m_sph * r2
+    let i_perp = m_cyl * (r2 / 4.0 + h * h / 12.0) + m_sph * (0.4 * r2 + 0.25 * h * h + 0.375 * h *
+        radius)
+    if float.le(h, 1000.0 * FLT_MIN) {
+        return Mat3(
+            cx: math3d.Vec3(x: i_perp, y: 0.0, z: 0.0),
+            cy: math3d.Vec3(x: 0.0, y: i_axis, z: 0.0),
+            cz: math3d.Vec3(x: 0.0, y: 0.0, z: i_perp),
+        )
+    }
+    let u = v3_scale(1.0 / h, seg)
+    let v = b3_perp(u)
+    let w = v3_cross(u, v)
+    let basis = Mat3(cx: u, cy: v, cz: w)
+    let diag = Mat3(
+        cx: math3d.Vec3(x: i_axis, y: 0.0, z: 0.0),
+        cy: math3d.Vec3(x: 0.0, y: i_perp, z: 0.0),
+        cz: math3d.Vec3(x: 0.0, y: 0.0, z: i_perp),
+    )
+    m3_mul(m3_mul(basis, diag), m3_transpose(basis))
+}
+
+// Fast floor to i32 (exact for coordinates within +/- 1e7).
+pub fn floor_to_i32(x: f32) -> i32 noalloc {
+    let f = float.floor(x)
+    let r: Result[i32, FloatError] = float.to_int(f)
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}

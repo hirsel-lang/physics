@@ -1,0 +1,877 @@
+// Fixed-step ballistics, hierarchical voxel DDA penetration/ricochet, and 64-tick PoseRing rewind.
+// Policy note: this package owns the 64-tick PoseRing and rewind query; the caller supplies
+// rewind_tick and max_rewind_ticks (the 180 ms cap and interpolation delay are netcode policy).
+pub const MAX_PROJECTILES: u32 = 2500u32
+
+pub const POSE_RING_TICKS: u32 = 64u32
+
+pub const POSE_RING_MASK: u32 = 63u32
+
+pub const MAX_POSE_ENTITIES: u32 = 64u32
+
+pub const MAX_MATERIALS: u32 = 16u32
+
+pub const PROJ_FLAG_ACTIVE: u8 = 1u8
+
+pub type CaliberSpec {
+    drag_k: f32,
+    initial_energy_j: f32,
+    max_bounces: u8,
+    max_age_ticks: u16,
+}
+
+pub type MaterialBallistics {
+    pen_cost_j_per_m: f32,
+    ricochet_cos: f32,
+    destruct_dmg_scale: f32,
+}
+
+pub const MATERIAL_AIR: MaterialBallistics = MaterialBallistics(
+    pen_cost_j_per_m: 0.0,
+    ricochet_cos: 0.0,
+    destruct_dmg_scale: 0.0,
+)
+
+// Construct an empty material ballistics table (all entries initialized to air; caller configures material IDs).
+pub fn empty_material_table() -> Inline[MaterialBallistics, 16] noalloc {
+    [
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+        MATERIAL_AIR,
+    ]
+}
+
+// Configure ballistic properties for a material ID (1..=15).
+pub fn set_material_ballistics(
+    mut tbl: Inline[MaterialBallistics, 16],
+    material_id: u8,
+    spec: MaterialBallistics,
+) noalloc {
+    let idx_u32: u32 = int.widen(material_id)
+    let idx: u32 = idx_u32 & 15u32
+    if idx > 0u32 {
+        tbl[idx] = spec
+    }
+}
+
+pub type Projectile {
+    pos: math.Vec3,
+    vel: math.Vec3,
+    drag_k: f32,
+    caliber_id: u16,
+    owner_id: u16,
+    energy_j: f32,
+    age_ticks: u16,
+    max_age_ticks: u16,
+    bounces_left: u8,
+    flags: u8,
+}
+
+pub const PROJECTILE_INACTIVE: Projectile = Projectile(
+    pos: math.VEC3_ZERO,
+    vel: math.VEC3_ZERO,
+    drag_k: 0.0004,
+    caliber_id: 0u16,
+    owner_id: 0u16,
+    energy_j: 0.0,
+    age_ticks: 0u16,
+    max_age_ticks: 300u16,
+    bounces_left: 0u8,
+    flags: 0u8,
+)
+
+pub type BallisticEventKind = ImpactVoxel | PenetrateExit | Ricochet | HitEntity
+
+pub type BallisticEvent {
+    kind: BallisticEventKind,
+    entity_id: u32,
+    hitbox_zone: u8,
+    point: math.Vec3,
+    normal: math.Vec3,
+    remaining_energy_j: f32,
+    material_id: u8,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+}
+
+pub const BALLISTIC_EVENT_NONE: BallisticEvent = BallisticEvent(
+    kind: ImpactVoxel,
+    entity_id: 0u32,
+    hitbox_zone: 0u8,
+    point: math.VEC3_ZERO,
+    normal: math.VEC3_AXIS_Y,
+    remaining_energy_j: 0.0,
+    material_id: 0u8,
+    vx: 0i32,
+    vy: 0i32,
+    vz: 0i32,
+)
+
+pub type ProjectilePool {
+    items: Columns[Projectile],
+    capacity: u32,
+    active_count: u32,
+    materials: Inline[MaterialBallistics, 16],
+}
+
+pub fn new_projectile_pool(cap: u32) -> ProjectilePool {
+    let cap64: u64 = int.widen(cap)
+    let mut items: Columns[Projectile] = columns.with_capacity(cap64)
+    columns.fill(mut items, cap64, PROJECTILE_INACTIVE)
+    ProjectilePool(items, capacity: cap, active_count: 0u32, materials: empty_material_table())
+}
+
+pub fn set_projectile(mut items: Columns[Projectile], idx: u32, p: Projectile) noalloc {
+    items.pos[idx] = p.pos
+    items.vel[idx] = p.vel
+    items.drag_k[idx] = p.drag_k
+    items.caliber_id[idx] = p.caliber_id
+    items.owner_id[idx] = p.owner_id
+    items.energy_j[idx] = p.energy_j
+    items.age_ticks[idx] = p.age_ticks
+    items.max_age_ticks[idx] = p.max_age_ticks
+    items.bounces_left[idx] = p.bounces_left
+    items.flags[idx] = p.flags
+}
+
+pub fn spawn_projectile(mut pool: ProjectilePool, proj: Projectile) -> Option[u32] noalloc {
+    let mut i: u32 = 0u32
+    while i < pool.capacity {
+        if (pool.items.flags[i] & PROJ_FLAG_ACTIVE) == 0u8 {
+            let mut p = proj
+            p.flags = p.flags | PROJ_FLAG_ACTIVE
+            set_projectile(mut pool.items, i, p)
+            pool.active_count = pool.active_count + 1u32
+            return Some(i)
+        }
+        i += 1u32
+    }
+    None
+}
+
+// Semi-implicit ballistic integration (exact SEM-2 f32 operation order, PROSPECT-PHYSICS §6.1).
+pub fn integrate_ballistic_step(
+    pos: math.Vec3,
+    vel: math.Vec3,
+    gravity: math.Vec3,
+    drag_k: f32,
+    dt: f32,
+) -> (math.Vec3, math.Vec3) noalloc {
+    let speed = math.v3_len(vel)
+    let drag = math.v3_scale(drag_k * speed, vel)
+    let acc = math.v3_sub(gravity, drag)
+    let next_vel = math.v3_mul_add(vel, dt, acc)
+    let avg_vel = math.v3_scale(0.5, math.v3_add(vel, next_vel))
+    let next_pos = math.v3_mul_add(pos, dt, avg_vel)
+    (next_pos, next_vel)
+}
+
+// Ray vs Capsule exact intersection (returns hit fraction in [0, 1] along segment p0 -> p1).
+pub fn ray_vs_capsule(p0: math.Vec3, p1: math.Vec3, cap: math.Capsule) -> Option[(f32,
+    math.Vec3)] noalloc {
+    let d = math.v3_sub(p1, p0)
+    let seg_len = math.v3_len(d)
+    if float.le(seg_len, 1.0e-7) {
+        return None
+    }
+    // Check closest approach between ray segment and capsule axis segment first (fast reject)
+    let sres = math.segment_distance(p0, p1, cap.a, cap.b)
+    let dist_sq = math.v3_dist_sq(sres.point1, sres.point2)
+    let r2 = cap.radius * cap.radius
+    if float.gt(dist_sq, r2) {
+        return None
+    }
+    // Refine entry fraction along ray using quadratic intersection against sphere at closest axis point
+    // and cylinder infinite body, taking the earliest valid t in [0, 1].
+    let ba = math.v3_sub(cap.b, cap.a)
+    let ba_len_sq = math.v3_dot(ba, ba)
+    let mut best_t: f32 = 2.0
+    let mut best_n = math.VEC3_AXIS_Y
+    // Test cylinder body if non-degenerate
+    if float.gt(ba_len_sq, 1.0e-8) {
+        let oa = math.v3_sub(p0, cap.a)
+        let d_dot_ba = math.v3_dot(d, ba)
+        let oa_dot_ba = math.v3_dot(oa, ba)
+        let d_perp = math.v3_mul_sub(d, d_dot_ba / ba_len_sq, ba)
+        let oa_perp = math.v3_mul_sub(oa, oa_dot_ba / ba_len_sq, ba)
+        let qa = math.v3_dot(d_perp, d_perp)
+        let qb = 2.0 * math.v3_dot(oa_perp, d_perp)
+        let qc = math.v3_dot(oa_perp, oa_perp) - r2
+        let disc = qb * qb - 4.0 * qa * qc
+        if float.gt(qa, 1.0e-10) && float.ge(disc, 0.0) {
+            let t = (-qb - float.sqrt(disc)) / (2.0 * qa)
+            if float.ge(t, 0.0) && float.le(t, 1.0) {
+                let y = oa_dot_ba + t * d_dot_ba
+                if float.ge(y, 0.0) && float.le(y, ba_len_sq) && float.lt(t, best_t) {
+                    best_t = t
+                    let hit_p = math.v3_mul_add(p0, t, d)
+                    let axis_p = math.v3_mul_add(cap.a, y / ba_len_sq, ba)
+                    best_n = math.v3_normalize(math.v3_sub(hit_p, axis_p))
+                }
+            }
+        }
+    }
+    // Test endcap spheres at cap.a and cap.b
+    let dd = math.v3_dot(d, d)
+    let mut end_i: u32 = 0u32
+    while end_i < 2u32 {
+        let c = if end_i == 0u32 {
+            cap.a
+        } else {
+            cap.b
+        }
+        let oc = math.v3_sub(p0, c)
+        let qb = 2.0 * math.v3_dot(oc, d)
+        let qc = math.v3_dot(oc, oc) - r2
+        let disc = qb * qb - 4.0 * dd * qc
+        if float.ge(disc, 0.0) {
+            let t = (-qb - float.sqrt(disc)) / (2.0 * dd)
+            if float.ge(t, 0.0) && float.le(t, 1.0) && float.lt(t, best_t) {
+                best_t = t
+                let hit_p = math.v3_mul_add(p0, t, d)
+                best_n = math.v3_normalize(math.v3_sub(hit_p, c))
+            }
+        }
+        end_i += 1u32
+    }
+    if float.le(best_t, 1.0) {
+        return Some((best_t, best_n))
+    }
+    // Ray starts inside capsule
+    Some((sres.fraction1, math.v3_normalize(math.v3_sub(sres.point1, sres.point2))))
+}
+
+// Ray vs OBB (slab intersection in OBB local space).
+pub fn ray_vs_obb(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    xf: math.Transform,
+    half_extents: math.Vec3,
+) -> Option[(f32, math.Vec3)] noalloc {
+    let lp0 = math.tf_inv_point(xf, p0)
+    let lp1 = math.tf_inv_point(xf, p1)
+    let ld = math.v3_sub(lp1, lp0)
+    let mut tmin: f32 = 0.0
+    let mut tmax: f32 = 1.0
+    let mut hit_axis: u32 = 0u32
+    let mut hit_sign: f32 = 1.0
+    // X slab
+    if float.lt(math.abs_f32(ld.x), 1.0e-8) {
+        if float.lt(lp0.x, -half_extents.x) || float.gt(lp0.x, half_extents.x) {
+            return None
+        }
+    } else {
+        let inv = 1.0 / ld.x
+        let mut t1 = (-half_extents.x - lp0.x) * inv
+        let mut t2 = (half_extents.x - lp0.x) * inv
+        let mut s: f32 = -1.0
+        if float.gt(t1, t2) {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = 1.0
+        }
+        if float.gt(t1, tmin) {
+            tmin = t1
+            hit_axis = 0u32
+            hit_sign = s
+        }
+        if float.lt(t2, tmax) {
+            tmax = t2
+        }
+        if float.gt(tmin, tmax) {
+            return None
+        }
+    }
+    // Y slab
+    if float.lt(math.abs_f32(ld.y), 1.0e-8) {
+        if float.lt(lp0.y, -half_extents.y) || float.gt(lp0.y, half_extents.y) {
+            return None
+        }
+    } else {
+        let inv = 1.0 / ld.y
+        let mut t1 = (-half_extents.y - lp0.y) * inv
+        let mut t2 = (half_extents.y - lp0.y) * inv
+        let mut s: f32 = -1.0
+        if float.gt(t1, t2) {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = 1.0
+        }
+        if float.gt(t1, tmin) {
+            tmin = t1
+            hit_axis = 1u32
+            hit_sign = s
+        }
+        if float.lt(t2, tmax) {
+            tmax = t2
+        }
+        if float.gt(tmin, tmax) {
+            return None
+        }
+    }
+    // Z slab
+    if float.lt(math.abs_f32(ld.z), 1.0e-8) {
+        if float.lt(lp0.z, -half_extents.z) || float.gt(lp0.z, half_extents.z) {
+            return None
+        }
+    } else {
+        let inv = 1.0 / ld.z
+        let mut t1 = (-half_extents.z - lp0.z) * inv
+        let mut t2 = (half_extents.z - lp0.z) * inv
+        let mut s: f32 = -1.0
+        if float.gt(t1, t2) {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = 1.0
+        }
+        if float.gt(t1, tmin) {
+            tmin = t1
+            hit_axis = 2u32
+            hit_sign = s
+        }
+        if float.lt(t2, tmax) {
+            tmax = t2
+        }
+        if float.gt(tmin, tmax) {
+            return None
+        }
+    }
+    let local_n: math.Vec3 = if hit_axis == 0u32 {
+        math3d.Vec3(x: hit_sign, y: 0.0, z: 0.0)
+    } else if hit_axis == 1u32 {
+        math3d.Vec3(x: 0.0, y: hit_sign, z: 0.0)
+    } else {
+        math3d.Vec3(x: 0.0, y: 0.0, z: hit_sign)
+    }
+    Some((tmin, math.q_rotate(xf.q, local_n)))
+}
+
+// Multi-segment voxel DDA with ricochet and thickness penetration (PROSPECT-PHYSICS §6.2).
+pub type SegmentResult {
+    stopped: bool,
+    final_pos: math.Vec3,
+    final_vel: math.Vec3,
+    final_energy_j: f32,
+    bounces_left: u8,
+    event_count: u32,
+    events: Inline[BallisticEvent, 4],
+}
+
+pub fn trace_ballistic_segment(
+    start_pos: math.Vec3,
+    end_pos: math.Vec3,
+    start_vel: math.Vec3,
+    start_energy_j: f32,
+    start_bounces: u8,
+    static_world: shape.StaticWorld,
+    materials: Inline[MaterialBallistics, 16],
+) -> SegmentResult noalloc {
+    let mut cur_pos = start_pos
+    let mut cur_vel = start_vel
+    let mut energy = start_energy_j
+    let mut bounces = start_bounces
+    let mut rem_dist = math.v3_dist(start_pos, end_pos)
+    let mut events: Inline[BallisticEvent, 4] =[
+        BALLISTIC_EVENT_NONE,
+        BALLISTIC_EVENT_NONE,
+        BALLISTIC_EVENT_NONE,
+        BALLISTIC_EVENT_NONE,
+    ]
+    let mut event_count: u32 = 0u32
+    let mut seg_iter: u32 = 0u32
+    while seg_iter < 4u32 && float.gt(rem_dist, 1.0e-5) && float.gt(energy, 0.0) {
+        let dir = math.v3_normalize(cur_vel)
+        if float.le(math.v3_len_sq(dir), 0.5) {
+            return SegmentResult(
+                stopped: true,
+                final_pos: cur_pos,
+                final_vel: math.VEC3_ZERO,
+                final_energy_j: 0.0,
+                bounces_left: bounces,
+                event_count,
+                events,
+            )
+        }
+        let hit = static_world.raycast(math3d.Ray(origin: cur_pos, dir), rem_dist)
+        if !hit.hit {
+            cur_pos = math.v3_mul_add(cur_pos, rem_dist, dir)
+            return SegmentResult(
+                stopped: false,
+                final_pos: cur_pos,
+                final_vel: cur_vel,
+                final_energy_j: energy,
+                bounces_left: bounces,
+                event_count,
+                events,
+            )
+        }
+        let traveled = hit.fraction * rem_dist
+        let entry_pos = hit.point
+        rem_dist = math.max_f32(0.0, rem_dist - traveled)
+        let mat_id_u32: u32 = int.widen(hit.material_id)
+        let mat_idx: u32 = mat_id_u32 & 15u32
+        let mat = materials[mat_idx]
+        // 1. Ricochet check at grazing angle
+        let cos_inc = math.abs_f32(math.v3_dot(dir, hit.normal))
+        if bounces > 0u8 && float.lt(cos_inc, mat.ricochet_cos) {
+            let refl_dir = math.v3_mul_sub(dir, 2.0 * math.v3_dot(dir, hit.normal), hit.normal)
+            let speed = math.v3_len(cur_vel) * 0.55
+            cur_vel = math.v3_scale(speed, refl_dir)
+            energy = energy * 0.3025
+            bounces = bounces - 1u8
+            cur_pos = math.v3_mul_add(entry_pos, 0.002, hit.normal)
+            rem_dist = rem_dist * 0.55
+            if event_count < 4u32 {
+                events[event_count] = BallisticEvent(
+                    kind: Ricochet,
+                    entity_id: 0u32,
+                    hitbox_zone: 0u8,
+                    point: entry_pos,
+                    normal: hit.normal,
+                    remaining_energy_j: energy,
+                    material_id: hit.material_id,
+                    vx: hit.vx,
+                    vy: hit.vy,
+                    vz: hit.vz,
+                )
+                event_count += 1u32
+            }
+            seg_iter += 1u32
+            continue
+        }
+        // 2. Thickness penetration integration through contiguous solid voxels
+        let step_size: f32 = 0.05
+        let mut pen_len: f32 = 0.0
+        let mut inside_pos = math.v3_mul_add(entry_pos, 0.002, dir)
+        let mut exited = false
+        let mut p_steps: u32 = 0u32
+        while p_steps < 64u32 && float.gt(energy, 0.0) {
+            let vx = math.floor_to_i32(inside_pos.x * voxel_collide.INV_VOXEL_SIZE)
+            let vy = math.floor_to_i32(inside_pos.y * voxel_collide.INV_VOXEL_SIZE)
+            let vz = math.floor_to_i32(inside_pos.z * voxel_collide.INV_VOXEL_SIZE)
+            if !static_world.is_solid(vx, vy, vz) {
+                exited = true
+                break
+            }
+            let cur_mat_id = static_world.material_at(vx, vy, vz)
+            let cur_mat_u32: u32 = int.widen(cur_mat_id)
+            let cm = materials[cur_mat_u32 & 15u32]
+            let step_cost = step_size * cm.pen_cost_j_per_m
+            if float.ge(step_cost, energy) {
+                energy = 0.0
+                break
+            }
+            energy = energy - step_cost
+            pen_len = pen_len + step_size
+            inside_pos = math.v3_mul_add(inside_pos, step_size, dir)
+            p_steps += 1u32
+        }
+        if !exited || float.le(energy, 0.0) {
+            if event_count < 4u32 {
+                events[event_count] = BallisticEvent(
+                    kind: ImpactVoxel,
+                    entity_id: 0u32,
+                    hitbox_zone: 0u8,
+                    point: entry_pos,
+                    normal: hit.normal,
+                    remaining_energy_j: 0.0,
+                    material_id: hit.material_id,
+                    vx: hit.vx,
+                    vy: hit.vy,
+                    vz: hit.vz,
+                )
+                event_count += 1u32
+            }
+            return SegmentResult(
+                stopped: true,
+                final_pos: inside_pos,
+                final_vel: math.VEC3_ZERO,
+                final_energy_j: 0.0,
+                bounces_left: bounces,
+                event_count,
+                events,
+            )
+        }
+        // Exited into air with remaining energy: attenuate velocity by sqrt(E' / E)
+        let ratio = float.sqrt(energy / math.max_f32(1.0e-6, start_energy_j))
+        cur_vel = math.v3_scale(ratio, cur_vel)
+        cur_pos = inside_pos
+        rem_dist = math.max_f32(0.0, rem_dist - pen_len)
+        if event_count < 4u32 {
+            events[event_count] = BallisticEvent(
+                kind: PenetrateExit,
+                entity_id: 0u32,
+                hitbox_zone: 0u8,
+                point: inside_pos,
+                normal: dir,
+                remaining_energy_j: energy,
+                material_id: hit.material_id,
+                vx: hit.vx,
+                vy: hit.vy,
+                vz: hit.vz,
+            )
+            event_count += 1u32
+        }
+        seg_iter += 1u32
+    }
+    SegmentResult(
+        stopped: false,
+        final_pos: cur_pos,
+        final_vel: cur_vel,
+        final_energy_j: energy,
+        bounces_left: bounces,
+        event_count,
+        events,
+    )
+}
+
+// Step all active projectiles in ProjectilePool under zero allocation.
+pub fn step_projectiles(
+    mut pool: ProjectilePool,
+    static_world: shape.StaticWorld,
+    gravity: math.Vec3,
+    dt: f32,
+) -> u32 noalloc {
+    let mut hits: u32 = 0u32
+    let mut i: u32 = 0u32
+    while i < pool.capacity {
+        if (pool.items.flags[i] & PROJ_FLAG_ACTIVE) != 0u8 {
+            let pos = pool.items.pos[i]
+            let vel = pool.items.vel[i]
+            let drag_k = pool.items.drag_k[i]
+            let energy = pool.items.energy_j[i]
+            let bounces = pool.items.bounces_left[i]
+            let age = pool.items.age_ticks[i] + 1u16
+            let max_age = pool.items.max_age_ticks[i]
+            let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, dt)
+            let seg = trace_ballistic_segment(
+                pos,
+                next_pos,
+                next_vel,
+                energy,
+                bounces,
+                static_world,
+                pool.materials,
+            )
+            if seg.event_count > 0u32 {
+                hits += seg.event_count
+            }
+            if seg.stopped || age >= max_age {
+                pool.items.flags[i] = 0u8
+                pool.items.pos[i] = seg.final_pos
+                pool.items.vel[i] = seg.final_vel
+                pool.items.energy_j[i] = seg.final_energy_j
+                if pool.active_count > 0u32 {
+                    pool.active_count = pool.active_count - 1u32
+                }
+            } else {
+                pool.items.pos[i] = seg.final_pos
+                pool.items.vel[i] = seg.final_vel
+                pool.items.energy_j[i] = seg.final_energy_j
+                pool.items.bounces_left[i] = seg.bounces_left
+                pool.items.age_ticks[i] = age
+            }
+        }
+        i += 1u32
+    }
+    hits
+}
+
+// 64-tick PoseRing for lag-compensated hitbox rewind queries (PROSPECT-PHYSICS §6.3).
+pub type HitboxShape = HitCapsule(math.Capsule) | HitObb(xf: math.Transform,
+    half_extents: math.Vec3)
+
+pub type HitboxPose {
+    active: bool,
+    entity_id: u32,
+    zone: u8,
+    aabb: math.Aabb,
+    shape: HitboxShape,
+}
+
+pub const HITBOX_POSE_EMPTY: HitboxPose = HitboxPose(
+    active: false,
+    entity_id: 0u32,
+    zone: 0u8,
+    aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
+    shape: HitCapsule(math3d.Capsule(a: math.VEC3_ZERO, b: math.VEC3_ZERO, radius: 0.3)),
+)
+
+pub type PoseFrame {
+    tick: u32,
+    count: u32,
+    poses: Inline[HitboxPose, 64],
+}
+
+pub fn empty_pose_frame() -> PoseFrame noalloc {
+    let mut poses: Inline[HitboxPose, 64] =[
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+        HITBOX_POSE_EMPTY,
+    ]
+    PoseFrame(tick: 0u32, count: 0u32, poses)
+}
+
+pub type PoseRing {
+    frames: List[PoseFrame],
+    latest_tick: u32,
+}
+
+pub fn new_pose_ring() -> PoseRing {
+    let mut frames: List[PoseFrame] = list.with_capacity(64u64)
+    list.fill(mut frames, 64u64, empty_pose_frame())
+    PoseRing(frames, latest_tick: 0u32)
+}
+
+pub fn record_pose_frame(mut ring: PoseRing, tick: u32, frame: PoseFrame) noalloc {
+    let slot: u64 = int.widen(tick & POSE_RING_MASK)
+    let mut f = frame
+    f.tick = tick
+    ring.frames[slot] = f
+    ring.latest_tick = tick
+}
+
+pub fn make_capsule_hitbox(entity_id: u32, zone: u8, cap: math.Capsule) -> HitboxPose noalloc {
+    let r = math3d.Vec3(x: cap.radius, y: cap.radius, z: cap.radius)
+    let aabb = math3d.Aabb(min: math.v3_sub(math.v3_min(cap.a, cap.b), r), max: math.v3_add(
+        math.v3_max(cap.a, cap.b), r))
+    HitboxPose(active: true, entity_id, zone, aabb, shape: HitCapsule(cap))
+}
+
+pub fn make_obb_hitbox(entity_id: u32, zone: u8, xf: math.Transform, half_extents: math.Vec3) ->
+    HitboxPose noalloc {
+    let aabb = shape.shape_aabb(Box(half_extents), xf)
+    HitboxPose(active: true, entity_id, zone, aabb, shape: HitObb(xf, half_extents))
+}
+
+// Interpolate muzzle pose for subtick_fire in [1..255] (0 means exact tick start).
+pub fn subtick_muzzle_origin(prev_origin: math.Vec3, cur_origin: math.Vec3, subtick_fire: u8) ->
+    math.Vec3 noalloc {
+    if subtick_fire == 0u8 {
+        return cur_origin
+    }
+    let sf: f32 = float.from_int(subtick_fire - 1u8)
+    let alpha: f32 = sf / 255.0
+    math.v3_lerp(prev_origin, cur_origin, alpha)
+}
+
+pub type RewindQueryResult {
+    accepted: bool,
+    hit_entity: bool,
+    entity_id: u32,
+    hitbox_zone: u8,
+    hit_tick: u32,
+    hit_point: math.Vec3,
+    hit_normal: math.Vec3,
+    remaining_energy_j: f32,
+    final_pos: math.Vec3,
+    final_vel: math.Vec3,
+}
+
+// Rewind ballistic catch-up query (PROSPECT-PHYSICS §6.3):
+// Caller passes `rewind_tick` and `max_rewind_ticks` (policy lives in netcode, not here).
+// Rejects requests older than `server_tick - max_rewind_ticks`.
+// Otherwise steps projectile from `rewind_tick` to `server_tick`, checking both voxel DDA
+// penetration and rewound PoseRing hitboxes at each tick.
+pub fn rewind_ballistic_query(
+    ring: PoseRing,
+    static_world: shape.StaticWorld,
+    materials: Inline[MaterialBallistics, 16],
+    server_tick: u32,
+    rewind_tick: u32,
+    max_rewind_ticks: u32,
+    start_pos: math.Vec3,
+    start_vel: math.Vec3,
+    drag_k: f32,
+    start_energy_j: f32,
+    start_bounces: u8,
+    ignore_entity_id: u32,
+    gravity: math.Vec3,
+    dt: f32,
+) -> RewindQueryResult noalloc {
+    let miss = RewindQueryResult(
+        accepted: false,
+        hit_entity: false,
+        entity_id: 0u32,
+        hitbox_zone: 0u8,
+        hit_tick: 0u32,
+        hit_point: start_pos,
+        hit_normal: math.VEC3_AXIS_Y,
+        remaining_energy_j: start_energy_j,
+        final_pos: start_pos,
+        final_vel: start_vel,
+    )
+    if rewind_tick > server_tick {
+        return miss
+    }
+    let rewind_delta = server_tick - rewind_tick
+    if rewind_delta > max_rewind_ticks || rewind_delta >= POSE_RING_TICKS {
+        return miss
+    }
+    let mut pos = start_pos
+    let mut vel = start_vel
+    let mut energy = start_energy_j
+    let mut bounces = start_bounces
+    let mut cur_tick = rewind_tick
+    while cur_tick <= server_tick {
+        let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, dt)
+        let seg = trace_ballistic_segment(pos, next_pos, next_vel, energy, bounces, static_world,
+            materials)
+        let seg_end = seg.final_pos
+        // Segment broadphase AABB for fast entity rejection
+        let seg_aabb = math3d.Aabb(min: math.v3_min(pos, seg_end), max: math.v3_max(pos, seg_end))
+        // Check PoseRing frame at cur_tick
+        let slot: u64 = int.widen(cur_tick & POSE_RING_MASK)
+        if ring.frames[slot].tick == cur_tick {
+            let cnt = ring.frames[slot].count
+            let mut best_t: f32 = 2.0
+            let mut best_ent: u32 = 0u32
+            let mut best_zone: u8 = 0u8
+            let mut best_n = math.VEC3_AXIS_Y
+            let mut ei: u32 = 0u32
+            while ei < cnt {
+                let hp = ring.frames[slot].poses[ei]
+                if hp.active && hp.entity_id != ignore_entity_id && math.aabb_overlaps(seg_aabb,
+                    hp.aabb) {
+                    let hit_opt: Option[(f32, math.Vec3)] = match hp.shape {
+                        HitCapsule(cap) => ray_vs_capsule(pos, seg_end, cap),
+                        HitObb(xf, half_extents: half) => ray_vs_obb(pos, seg_end, xf, half),
+                    }
+                    if let Some((t, n)) = hit_opt {
+                        if float.lt(t, best_t) {
+                            best_t = t
+                            best_ent = hp.entity_id
+                            best_zone = hp.zone
+                            best_n = n
+                        }
+                    }
+                }
+                ei += 1u32
+            }
+            if float.le(best_t, 1.0) {
+                let hit_pt = math.v3_lerp(pos, seg_end, best_t)
+                return RewindQueryResult(
+                    accepted: true,
+                    hit_entity: true,
+                    entity_id: best_ent,
+                    hitbox_zone: best_zone,
+                    hit_tick: cur_tick,
+                    hit_point: hit_pt,
+                    hit_normal: best_n,
+                    remaining_energy_j: seg.final_energy_j,
+                    final_pos: hit_pt,
+                    final_vel: seg.final_vel,
+                )
+            }
+        }
+        pos = seg.final_pos
+        vel = seg.final_vel
+        energy = seg.final_energy_j
+        bounces = seg.bounces_left
+        if seg.stopped {
+            return RewindQueryResult(
+                accepted: true,
+                hit_entity: false,
+                entity_id: 0u32,
+                hitbox_zone: 0u8,
+                hit_tick: cur_tick,
+                hit_point: pos,
+                hit_normal: math.VEC3_AXIS_Y,
+                remaining_energy_j: 0.0,
+                final_pos: pos,
+                final_vel: math.VEC3_ZERO,
+            )
+        }
+        cur_tick += 1u32
+    }
+    RewindQueryResult(
+        accepted: true,
+        hit_entity: false,
+        entity_id: 0u32,
+        hitbox_zone: 0u8,
+        hit_tick: server_tick,
+        hit_point: pos,
+        hit_normal: math.VEC3_AXIS_Y,
+        remaining_energy_j: energy,
+        final_pos: pos,
+        final_vel: vel,
+    )
+}

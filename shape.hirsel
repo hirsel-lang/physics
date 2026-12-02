@@ -1,0 +1,445 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Convex shapes (Sphere, Capsule, Box/OBB, SmallHull) and the pluggable StaticWorld interface.
+pub const MAX_SMALL_HULL_VERTS: u64 = 16
+
+pub const MAX_SMALL_HULL_FACES: u64 = 12
+
+pub const MAX_SMALL_HULL_HALF_EDGES: u64 = 48
+
+pub type HullHalfEdge {
+    origin: u8,
+    twin: u8,
+    face: u8,
+    next: u8,
+}
+
+pub type HullFace {
+    edge: u8,
+    count: u8,
+}
+
+pub type SmallHull {
+    vertex_count: u8,
+    face_count: u8,
+    edge_count: u8,
+    centroid: math.Vec3,
+    min_extent: f32,
+    max_extent: math.Vec3,
+    points: Inline[math.Vec3, 16],
+    vertex_edges: Inline[u8, 16],
+    planes: Inline[math.Plane, 12],
+    faces: Inline[HullFace, 12],
+    edges: Inline[HullHalfEdge, 48],
+}
+
+pub type ShapeKind = Sphere(center: math.Vec3, radius: f32) | Capsule(math.Capsule) | Box(
+    half_extents: math.Vec3) | Hull(SmallHull)
+
+pub type ShapeMaterial {
+    friction: f32,
+    restitution: f32,
+    rolling_resistance: f32,
+    density: f32,
+}
+
+pub type Shape {
+    kind: ShapeKind,
+    material: ShapeMaterial,
+}
+
+pub type MassProperties {
+    mass: f32,
+    center: math.Vec3,
+    inertia: math.Mat3,
+    min_extent: f32,
+    max_extent: math.Vec3,
+}
+
+// Pluggable static-world query contract (Hirsel uses scoped callback records in place of traits).
+pub type StaticRayHit {
+    hit: bool,
+    fraction: f32,
+    point: math.Vec3,
+    normal: math.Vec3,
+    material_id: u8,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+}
+
+pub const STATIC_RAY_MISS: StaticRayHit = StaticRayHit(
+    hit: false,
+    fraction: 1.0,
+    point: math.VEC3_ZERO,
+    normal: math.VEC3_AXIS_Y,
+    material_id: 0u8,
+    vx: 0i32,
+    vy: 0i32,
+    vz: 0i32,
+)
+
+pub type StaticContact {
+    point: math.Vec3,
+    normal: math.Vec3,
+    separation: f32,
+    feature_id: u32,
+    material_id: u8,
+}
+
+pub const STATIC_CONTACT_ZERO: StaticContact = StaticContact(
+    point: math.VEC3_ZERO,
+    normal: math.VEC3_AXIS_Y,
+    separation: 1.0,
+    feature_id: 0u32,
+    material_id: 0u8,
+)
+
+pub type StaticContactBatch {
+    count: u32,
+    contacts: Inline[StaticContact, 32],
+}
+
+pub scoped type StaticWorld {
+    is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
+    material_at: scoped fn(i32, i32, i32) -> u8 noalloc,
+    raycast: scoped fn(math.Ray, f32) -> StaticRayHit noalloc,
+    collide_shape: scoped fn(ShapeKind, math.Transform, math.Vec3, mut StaticContactBatch) noalloc,
+}
+
+pub fn default_material() -> ShapeMaterial noalloc {
+    ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0, density: 1.0)
+}
+
+pub fn make_sphere(radius: f32, material: ShapeMaterial) -> Shape noalloc {
+    Shape(kind: Sphere(center: math.VEC3_ZERO, radius), material)
+}
+
+pub fn make_capsule(a: math.Vec3, b: math.Vec3, radius: f32, material: ShapeMaterial) ->
+    Shape noalloc {
+    Shape(kind: Capsule(math3d.Capsule(a, b, radius)), material)
+}
+
+pub fn make_box(half_extents: math.Vec3, material: ShapeMaterial) -> Shape noalloc {
+    Shape(kind: Box(half_extents), material)
+}
+
+// Build a Box3D-topology half-edge SmallHull for an axis-aligned box [-hx..hx, -hy..hy, -hz..hz].
+// Matches Box3D's exact 8 vertices, 6 CCW faces, 24 half-edges (12 twin pairs).
+pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
+    let hx = h.x
+    let hy = h.y
+    let hz = h.z
+    let z3 = math.VEC3_ZERO
+    let zp = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
+    let zf = HullFace(edge: 0u8, count: 0u8)
+    let ze = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
+    let mut points: Inline[math.Vec3, 16] =[
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+        z3,
+    ]
+    // Exact Box3D s_boxHull vertex, plane, face, and half-edge topology (hull.c:2928-3030)
+    points[0] = math3d.Vec3(x: hx, y: hy, z: hz)
+    points[1] = math3d.Vec3(x: -hx, y: hy, z: hz)
+    points[2] = math3d.Vec3(x: -hx, y: -hy, z: hz)
+    points[3] = math3d.Vec3(x: hx, y: -hy, z: hz)
+    points[4] = math3d.Vec3(x: hx, y: hy, z: -hz)
+    points[5] = math3d.Vec3(x: -hx, y: hy, z: -hz)
+    points[6] = math3d.Vec3(x: -hx, y: -hy, z: -hz)
+    points[7] = math3d.Vec3(x: hx, y: -hy, z: -hz)
+    let mut planes: Inline[math.Plane, 12] =[zp, zp, zp, zp, zp, zp, zp, zp, zp, zp, zp, zp]
+    // Face 0: -X, Face 1: +X, Face 2: -Y, Face 3: +Y, Face 4: -Z, Face 5: +Z
+    planes[0] = math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: hx)
+    planes[1] = math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: hx)
+    planes[2] = math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: hy)
+    planes[3] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: hy)
+    planes[4] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: hz)
+    planes[5] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: hz)
+    let mut faces: Inline[HullFace, 12] =[zf, zf, zf, zf, zf, zf, zf, zf, zf, zf, zf, zf]
+    let mut edges: Inline[HullHalfEdge, 48] =[
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+        ze,
+    ]
+    edges[0] = HullHalfEdge(origin: 2u8, twin: 1u8, face: 0u8, next: 2u8)
+    edges[1] = HullHalfEdge(origin: 1u8, twin: 0u8, face: 5u8, next: 17u8)
+    edges[2] = HullHalfEdge(origin: 1u8, twin: 3u8, face: 0u8, next: 4u8)
+    edges[3] = HullHalfEdge(origin: 5u8, twin: 2u8, face: 3u8, next: 20u8)
+    edges[4] = HullHalfEdge(origin: 5u8, twin: 5u8, face: 0u8, next: 6u8)
+    edges[5] = HullHalfEdge(origin: 6u8, twin: 4u8, face: 4u8, next: 23u8)
+    edges[6] = HullHalfEdge(origin: 6u8, twin: 7u8, face: 0u8, next: 0u8)
+    edges[7] = HullHalfEdge(origin: 2u8, twin: 6u8, face: 2u8, next: 18u8)
+    edges[8] = HullHalfEdge(origin: 0u8, twin: 9u8, face: 1u8, next: 10u8)
+    edges[9] = HullHalfEdge(origin: 3u8, twin: 8u8, face: 5u8, next: 21u8)
+    edges[10] = HullHalfEdge(origin: 3u8, twin: 11u8, face: 1u8, next: 12u8)
+    edges[11] = HullHalfEdge(origin: 7u8, twin: 10u8, face: 2u8, next: 16u8)
+    edges[12] = HullHalfEdge(origin: 7u8, twin: 13u8, face: 1u8, next: 14u8)
+    edges[13] = HullHalfEdge(origin: 4u8, twin: 12u8, face: 4u8, next: 19u8)
+    edges[14] = HullHalfEdge(origin: 4u8, twin: 15u8, face: 1u8, next: 8u8)
+    edges[15] = HullHalfEdge(origin: 0u8, twin: 14u8, face: 3u8, next: 22u8)
+    edges[16] = HullHalfEdge(origin: 3u8, twin: 17u8, face: 2u8, next: 7u8)
+    edges[17] = HullHalfEdge(origin: 2u8, twin: 16u8, face: 5u8, next: 9u8)
+    edges[18] = HullHalfEdge(origin: 6u8, twin: 19u8, face: 2u8, next: 11u8)
+    edges[19] = HullHalfEdge(origin: 7u8, twin: 18u8, face: 4u8, next: 5u8)
+    edges[20] = HullHalfEdge(origin: 1u8, twin: 21u8, face: 3u8, next: 15u8)
+    edges[21] = HullHalfEdge(origin: 0u8, twin: 20u8, face: 5u8, next: 1u8)
+    edges[22] = HullHalfEdge(origin: 4u8, twin: 23u8, face: 3u8, next: 3u8)
+    edges[23] = HullHalfEdge(origin: 5u8, twin: 22u8, face: 4u8, next: 13u8)
+    faces[0] = HullFace(edge: 0u8, count: 4u8)
+    faces[1] = HullFace(edge: 8u8, count: 4u8)
+    faces[2] = HullFace(edge: 16u8, count: 4u8)
+    faces[3] = HullFace(edge: 20u8, count: 4u8)
+    faces[4] = HullFace(edge: 19u8, count: 4u8)
+    faces[5] = HullFace(edge: 21u8, count: 4u8)
+    let mut vertex_edges: Inline[u8, 16] =[
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+    ]
+    vertex_edges[0] = 8u8
+    vertex_edges[1] = 1u8
+    vertex_edges[2] = 0u8
+    vertex_edges[3] = 9u8
+    vertex_edges[4] = 13u8
+    vertex_edges[5] = 3u8
+    vertex_edges[6] = 5u8
+    vertex_edges[7] = 11u8
+    let min_ext = math.min_f32(hx, math.min_f32(hy, hz))
+    SmallHull(
+        vertex_count: 8u8,
+        face_count: 6u8,
+        edge_count: 24u8,
+        centroid: math.VEC3_ZERO,
+        min_extent: min_ext,
+        max_extent: h,
+        points,
+        vertex_edges,
+        planes,
+        faces,
+        edges,
+    )
+}
+
+pub fn shape_aabb(kind: ShapeKind, xf: math.Transform) -> math.Aabb noalloc {
+    match kind {
+        Sphere(center, radius) => {
+            let c = math.tf_point(xf, center)
+            let r = math3d.Vec3(x: radius, y: radius, z: radius)
+            math3d.Aabb(min: math.v3_sub(c, r), max: math.v3_add(c, r))
+        },
+        Capsule(cap) => {
+            let p1 = math.tf_point(xf, cap.a)
+            let p2 = math.tf_point(xf, cap.b)
+            let r = math3d.Vec3(x: cap.radius, y: cap.radius, z: cap.radius)
+            math3d.Aabb(min: math.v3_sub(math.v3_min(p1, p2), r), max: math.v3_add(math.v3_max(p1,
+                p2), r))
+        },
+        Box(half_extents: h) => {
+            let m = math.m3_from_quat(xf.q)
+            let ext = math.m3_mul_v(math.m3_abs(m), h)
+            math3d.Aabb(min: math.v3_sub(xf.p, ext), max: math.v3_add(xf.p, ext))
+        },
+        Hull(hull) => {
+            let p0 = math.tf_point(xf, hull.points[0])
+            let mut lo = p0
+            let mut hi = p0
+            let n: u64 = int.widen(hull.vertex_count)
+            let mut i: u64 = 1
+            while i < n {
+                let p = math.tf_point(xf, hull.points[i])
+                lo = math.v3_min(lo, p)
+                hi = math.v3_max(hi, p)
+                i += 1
+            }
+            math3d.Aabb(min: lo, max: hi)
+        },
+    }
+}
+
+pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
+    let density = s.material.density
+    match s.kind {
+        Sphere(center, radius) => {
+            let vol = (4.0 / 3.0) * math.PI * radius * radius * radius
+            let mass = density * vol
+            let inertia = math.sphere_inertia(mass, radius)
+            let ext = math3d.Vec3(x: radius, y: radius, z: radius)
+            MassProperties(mass, center, inertia, min_extent: radius, max_extent: ext)
+        },
+        Capsule(cap) => {
+            let seg = math.v3_sub(cap.b, cap.a)
+            let h = math.v3_len(seg)
+            let r = cap.radius
+            let vol = math.PI * r * r * h + (4.0 / 3.0) * math.PI * r * r * r
+            let mass = density * vol
+            let center = math.v3_scale(0.5, math.v3_add(cap.a, cap.b))
+            let inertia = math.capsule_inertia(mass, cap.a, cap.b, r)
+            let half = math.v3_add(math.v3_abs(math.v3_scale(0.5, seg)), math3d.Vec3(x: r, y: r,
+                z: r))
+            MassProperties(mass, center, inertia, min_extent: r, max_extent: half)
+        },
+        Box(half_extents: h) => {
+            let vol = 8.0 * h.x * h.y * h.z
+            let mass = density * vol
+            let inertia = math.box_inertia(mass, h)
+            let min_ext = math.v3_min_elem(h)
+            MassProperties(mass, center: math.VEC3_ZERO, inertia, min_extent: min_ext,
+                max_extent: h)
+        },
+        Hull(hull) => {
+            // Compute bounding-box mass approximation for general small hull; exact for box hulls.
+            let h = hull.max_extent
+            let vol = 8.0 * h.x * h.y * h.z
+            let mass = density * vol
+            let inertia = math.box_inertia(mass, h)
+            MassProperties(
+                mass,
+                center: hull.centroid,
+                inertia,
+                min_extent: hull.min_extent,
+                max_extent: hull.max_extent,
+            )
+        },
+    }
+}
+
+// Support point of a convex shape in world space along direction `dir`.
+pub fn shape_support(kind: ShapeKind, xf: math.Transform, dir: math.Vec3) -> math.Vec3 noalloc {
+    let local_dir = math.q_inv_rotate(xf.q, dir)
+    let local_pt: math.Vec3 = match kind {
+        Sphere(center, radius) => {
+            let u = math.v3_normalize(local_dir)
+            math.v3_mul_add(center, radius, u)
+        },
+        Capsule(cap) => {
+            let u = math.v3_normalize(local_dir)
+            let base: math.Vec3 = if float.ge(math.v3_dot(cap.a, local_dir), math.v3_dot(cap.b,
+                local_dir)) {
+                cap.a
+            } else {
+                cap.b
+            }
+            math.v3_mul_add(base, cap.radius, u)
+        },
+        Box(half_extents: h) => math3d.Vec3(
+            x: if float.ge(local_dir.x, 0.0) {
+                h.x
+            } else {
+                -h.x
+            },
+            y: if float.ge(local_dir.y, 0.0) {
+                h.y
+            } else {
+                -h.y
+            },
+            z: if float.ge(local_dir.z, 0.0) {
+                h.z
+            } else {
+                -h.z
+            },
+        ),
+        Hull(hull) => {
+            let mut best_idx: u64 = 0
+            let mut best_dot = math.v3_dot(hull.points[0], local_dir)
+            let n: u64 = int.widen(hull.vertex_count)
+            let mut i: u64 = 1
+            while i < n {
+                let d = math.v3_dot(hull.points[i], local_dir)
+                if float.gt(d, best_dot) {
+                    best_dot = d
+                    best_idx = i
+                }
+                i += 1
+            }
+            hull.points[best_idx]
+        },
+    }
+    math.tf_point(xf, local_pt)
+}
+
+pub fn hull_support_index(hull: SmallHull, dir: math.Vec3) -> u32 noalloc {
+    let mut best_idx: u64 = 0
+    let mut best_dot = math.v3_dot(hull.points[0], dir)
+    let n: u64 = int.widen(hull.vertex_count)
+    let mut i: u64 = 1
+    while i < n {
+        let d = math.v3_dot(hull.points[i], dir)
+        if float.gt(d, best_dot) {
+            best_dot = d
+            best_idx = i
+        }
+        i += 1
+    }
+    int.truncate(best_idx)
+}

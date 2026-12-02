@@ -1,0 +1,537 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Canonical contact sorting, fixed-capacity warm-start cache, and 4-wide SoA contact bundles.
+pub const WARM_START_CAP: u32 = 4096u32
+
+pub const WARM_START_MASK: u32 = 4095u32
+
+pub const BODY_INDEX_STATIC: u32 = 0xffff_ffffu32
+
+pub type ContactPointState {
+    r_a: math.Vec3,
+    r_b: math.Vec3,
+    base_separation: f32,
+    normal_mass: f32,
+    normal_impulse: f32,
+    total_normal_impulse: f32,
+    restitution_impulse: f32,
+    relative_velocity: f32,
+    lever_arm: f32,
+    feature_id: u32,
+}
+
+pub const CONTACT_POINT_STATE_ZERO: ContactPointState = ContactPointState(
+    r_a: math.VEC3_ZERO,
+    r_b: math.VEC3_ZERO,
+    base_separation: 0.0,
+    normal_mass: 0.0,
+    normal_impulse: 0.0,
+    total_normal_impulse: 0.0,
+    restitution_impulse: 0.0,
+    relative_velocity: 0.0,
+    lever_arm: 0.0,
+    feature_id: 0u32,
+)
+
+pub type ActiveContact {
+    sort_key: u64,
+    body_a: u32,
+    body_b: u32,
+    is_static: bool,
+    friction: f32,
+    restitution: f32,
+    rolling_resistance: f32,
+    normal: math.Vec3,
+    tangent1: math.Vec3,
+    tangent2: math.Vec3,
+    center_a: math.Vec3,
+    center_b: math.Vec3,
+    inv_mass_a: f32,
+    inv_mass_b: f32,
+    inv_i_a: math.SymMat3,
+    inv_i_b: math.SymMat3,
+    tangent_mass: math.SymMat2,
+    twist_mass: f32,
+    rolling_mass: math.Mat3,
+    friction_impulse: math.Vec2,
+    twist_impulse: f32,
+    rolling_impulse: math.Vec3,
+    softness: math.Softness,
+    point_count: u32,
+    points: Inline[ContactPointState, 4],
+}
+
+pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
+    sort_key: 0u64,
+    body_a: BODY_INDEX_STATIC,
+    body_b: BODY_INDEX_STATIC,
+    is_static: false,
+    friction: 0.6,
+    restitution: 0.0,
+    rolling_resistance: 0.0,
+    normal: math.VEC3_AXIS_Y,
+    tangent1: math.VEC3_AXIS_X,
+    tangent2: math.VEC3_AXIS_Z,
+    center_a: math.VEC3_ZERO,
+    center_b: math.VEC3_ZERO,
+    inv_mass_a: 0.0,
+    inv_mass_b: 0.0,
+    inv_i_a: math.SYM_MAT3_ZERO,
+    inv_i_b: math.SYM_MAT3_ZERO,
+    tangent_mass: math.SYM_MAT2_ZERO,
+    twist_mass: 0.0,
+    rolling_mass: math.MAT3_ZERO,
+    friction_impulse: math.VEC2_ZERO,
+    twist_impulse: 0.0,
+    rolling_impulse: math.VEC3_ZERO,
+    softness: math.SOFTNESS_ZERO,
+    point_count: 0u32,
+    points: [
+        CONTACT_POINT_STATE_ZERO,
+        CONTACT_POINT_STATE_ZERO,
+        CONTACT_POINT_STATE_ZERO,
+        CONTACT_POINT_STATE_ZERO,
+    ],
+)
+
+// 4-wide SoA bundle for vectorized Simd[f32, 4] contact point preparation and evaluation.
+// Locked to logical width 4 across all targets (x86-64 & ARM64).
+pub type ContactWide4 {
+    lane_count: u32,
+    normal_x: Inline[f32, 4],
+    normal_y: Inline[f32, 4],
+    normal_z: Inline[f32, 4],
+    base_sep: Inline[f32, 4],
+    normal_mass: Inline[f32, 4],
+    normal_impulse: Inline[f32, 4],
+    bias_rate: Inline[f32, 4],
+    mass_scale: Inline[f32, 4],
+    impulse_scale: Inline[f32, 4],
+}
+
+pub const CONTACT_WIDE4_ZERO: ContactWide4 = ContactWide4(
+    lane_count: 0u32,
+    normal_x: [0.0, 0.0, 0.0, 0.0],
+    normal_y: [1.0, 1.0, 1.0, 1.0],
+    normal_z: [0.0, 0.0, 0.0, 0.0],
+    base_sep: [0.0, 0.0, 0.0, 0.0],
+    normal_mass: [0.0, 0.0, 0.0, 0.0],
+    normal_impulse: [0.0, 0.0, 0.0, 0.0],
+    bias_rate: [0.0, 0.0, 0.0, 0.0],
+    mass_scale: [0.0, 0.0, 0.0, 0.0],
+    impulse_scale: [0.0, 0.0, 0.0, 0.0],
+)
+
+// Persistent warm-start cache entry (64 bytes logical, fixed capacity open-addressing map).
+pub type WarmStartEntry {
+    key: u64,
+    stamp: u32,
+    point_count: u32,
+    feature_ids: Inline[u32, 4],
+    normal_impulses: Inline[f32, 4],
+    friction_impulse: math.Vec3,
+    twist_impulse: f32,
+    rolling_impulse: math.Vec3,
+}
+
+pub const WARM_START_ENTRY_EMPTY: WarmStartEntry = WarmStartEntry(
+    key: 0u64,
+    stamp: 0u32,
+    point_count: 0u32,
+    feature_ids: [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32],
+    normal_impulses: [0.0, 0.0, 0.0, 0.0],
+    friction_impulse: math.VEC3_ZERO,
+    twist_impulse: 0.0,
+    rolling_impulse: math.VEC3_ZERO,
+)
+
+pub type WarmStartTable {
+    entries: Columns[WarmStartEntry],
+    stamp: u32,
+}
+
+pub fn new_warm_start_table() -> WarmStartTable {
+    let cap64: u64 = int.widen(WARM_START_CAP)
+    let mut entries: Columns[WarmStartEntry] = columns.with_capacity(cap64)
+    columns.fill(mut entries, cap64, WARM_START_ENTRY_EMPTY)
+    WarmStartTable(entries, stamp: 1u32)
+}
+
+pub fn clear_warm_start_table(mut tbl: WarmStartTable) noalloc {
+    let mut i: u32 = 0u32
+    while i < WARM_START_CAP {
+        tbl.entries.key[i] = 0u64
+        tbl.entries.stamp[i] = 0u32
+        tbl.entries.point_count[i] = 0u32
+        i += 1u32
+    }
+    tbl.stamp = 1u32
+}
+
+// Canonical key packing: guarantees identical Gauss-Seidel ordering regardless of creation order.
+// Canonical 64-bit sort key: static contacts carry bit 63 = 1 so dynamic-dynamic constraints
+// solve before static ground/wall constraints (matching Box3D constraint_graph.c:115 priority).
+pub fn make_contact_key(body_a: u32, body_b: u32, sub_key: u32, is_static: bool) -> u64 noalloc {
+    let a64: u64 = int.widen(body_a & 0xffffu32)
+    let b64: u64 = int.widen(body_b & 0xffffu32)
+    let s64: u64 = int.widen(sub_key & 0x7fff_ffffu32)
+    let lo: u64 = if a64 <= b64 {
+        a64
+    } else {
+        b64
+    }
+    let hi: u64 = if a64 <= b64 {
+        b64
+    } else {
+        a64
+    }
+    let st_bit: u64 = if is_static {
+        1u64 << 63u64
+    } else {
+        0u64
+    }
+    let raw = st_bit | ((lo & 0x7fffu64) << 45u64) | ((hi & 0x7fffu64) << 30u64) | (s64 &
+        0x3fff_ffffu64)
+    if raw == 0u64 {
+        1u64
+    } else {
+        raw
+    }
+}
+
+fn hash_key(k: u64) -> u32 noalloc {
+    let mut x = k ^ (k >> 30u64)
+    x = int.wrapping_mul(x, 0xbf58_476d_1ce4_e5b9u64)
+    x = x ^ (x >> 27u64)
+    x = int.wrapping_mul(x, 0x94d0_49bb_1331_11ebu64)
+    x = x ^ (x >> 31u64)
+    let h: u32 = int.truncate(x)
+    h & WARM_START_MASK
+}
+
+pub fn get_warm_start_entry(entries: Columns[WarmStartEntry], slot: u32) -> WarmStartEntry noalloc {
+    WarmStartEntry(
+        key: entries.key[slot],
+        stamp: entries.stamp[slot],
+        point_count: entries.point_count[slot],
+        feature_ids: entries.feature_ids[slot],
+        normal_impulses: entries.normal_impulses[slot],
+        friction_impulse: entries.friction_impulse[slot],
+        twist_impulse: entries.twist_impulse[slot],
+        rolling_impulse: entries.rolling_impulse[slot],
+    )
+}
+
+pub fn set_warm_start_entry(mut entries: Columns[WarmStartEntry], slot: u32,
+    e: WarmStartEntry) noalloc {
+    entries.key[slot] = e.key
+    entries.stamp[slot] = e.stamp
+    entries.point_count[slot] = e.point_count
+    entries.feature_ids[slot] = e.feature_ids
+    entries.normal_impulses[slot] = e.normal_impulses
+    entries.friction_impulse[slot] = e.friction_impulse
+    entries.twist_impulse[slot] = e.twist_impulse
+    entries.rolling_impulse[slot] = e.rolling_impulse
+}
+
+pub fn get_contact(contacts: Columns[ActiveContact], idx: u32) -> ActiveContact noalloc {
+    ActiveContact(
+        sort_key: contacts.sort_key[idx],
+        body_a: contacts.body_a[idx],
+        body_b: contacts.body_b[idx],
+        is_static: contacts.is_static[idx],
+        friction: contacts.friction[idx],
+        restitution: contacts.restitution[idx],
+        rolling_resistance: contacts.rolling_resistance[idx],
+        normal: contacts.normal[idx],
+        tangent1: contacts.tangent1[idx],
+        tangent2: contacts.tangent2[idx],
+        center_a: contacts.center_a[idx],
+        center_b: contacts.center_b[idx],
+        inv_mass_a: contacts.inv_mass_a[idx],
+        inv_mass_b: contacts.inv_mass_b[idx],
+        inv_i_a: contacts.inv_i_a[idx],
+        inv_i_b: contacts.inv_i_b[idx],
+        tangent_mass: contacts.tangent_mass[idx],
+        twist_mass: contacts.twist_mass[idx],
+        rolling_mass: contacts.rolling_mass[idx],
+        friction_impulse: contacts.friction_impulse[idx],
+        twist_impulse: contacts.twist_impulse[idx],
+        rolling_impulse: contacts.rolling_impulse[idx],
+        softness: contacts.softness[idx],
+        point_count: contacts.point_count[idx],
+        points: contacts.points[idx],
+    )
+}
+
+pub fn set_contact(mut contacts: Columns[ActiveContact], idx: u32, c: ActiveContact) noalloc {
+    contacts.sort_key[idx] = c.sort_key
+    contacts.body_a[idx] = c.body_a
+    contacts.body_b[idx] = c.body_b
+    contacts.is_static[idx] = c.is_static
+    contacts.friction[idx] = c.friction
+    contacts.restitution[idx] = c.restitution
+    contacts.rolling_resistance[idx] = c.rolling_resistance
+    contacts.normal[idx] = c.normal
+    contacts.tangent1[idx] = c.tangent1
+    contacts.tangent2[idx] = c.tangent2
+    contacts.center_a[idx] = c.center_a
+    contacts.center_b[idx] = c.center_b
+    contacts.inv_mass_a[idx] = c.inv_mass_a
+    contacts.inv_mass_b[idx] = c.inv_mass_b
+    contacts.inv_i_a[idx] = c.inv_i_a
+    contacts.inv_i_b[idx] = c.inv_i_b
+    contacts.tangent_mass[idx] = c.tangent_mass
+    contacts.twist_mass[idx] = c.twist_mass
+    contacts.rolling_mass[idx] = c.rolling_mass
+    contacts.friction_impulse[idx] = c.friction_impulse
+    contacts.twist_impulse[idx] = c.twist_impulse
+    contacts.rolling_impulse[idx] = c.rolling_impulse
+    contacts.softness[idx] = c.softness
+    contacts.point_count[idx] = c.point_count
+    contacts.points[idx] = c.points
+}
+
+pub fn set_wide4(mut wide4: Columns[ContactWide4], idx: u32, b: ContactWide4) noalloc {
+    wide4.lane_count[idx] = b.lane_count
+    wide4.normal_x[idx] = b.normal_x
+    wide4.normal_y[idx] = b.normal_y
+    wide4.normal_z[idx] = b.normal_z
+    wide4.base_sep[idx] = b.base_sep
+    wide4.normal_mass[idx] = b.normal_mass
+    wide4.normal_impulse[idx] = b.normal_impulse
+    wide4.bias_rate[idx] = b.bias_rate
+    wide4.mass_scale[idx] = b.mass_scale
+    wide4.impulse_scale[idx] = b.impulse_scale
+}
+
+pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartEntry] noalloc {
+    let key = raw_key & 0x0fff_ffff_ffff_ffffu64
+    let start = hash_key(key)
+    let mut probe: u32 = 0u32
+    while probe < 32u32 {
+        let slot = (start + probe) & WARM_START_MASK
+        let k = tbl.entries.key[slot]
+        if k == key && tbl.entries.stamp[slot] == tbl.stamp {
+            return Some(get_warm_start_entry(tbl.entries, slot))
+        }
+        if k == 0u64 {
+            return None
+        }
+        probe += 1u32
+    }
+    None
+}
+
+pub fn warm_start_store(mut tbl: WarmStartTable, entry: WarmStartEntry) noalloc {
+    let next_stamp = tbl.stamp + 1u32
+    let key = entry.key & 0x0fff_ffff_ffff_ffffu64
+    let start = hash_key(key)
+    let mut free_slot: u32 = 0xffff_ffffu32
+    let mut probe: u32 = 0u32
+    while probe < 32u32 {
+        let slot = (start + probe) & WARM_START_MASK
+        let k = tbl.entries.key[slot]
+        let st = tbl.entries.stamp[slot]
+        if k == key {
+            let mut e = entry
+            e.key = key
+            e.stamp = next_stamp
+            set_warm_start_entry(mut tbl.entries, slot, e)
+            return
+        }
+        if k == 0u64 || st < tbl.stamp {
+            if free_slot == 0xffff_ffffu32 {
+                free_slot = slot
+            }
+            if k == 0u64 {
+                break
+            }
+        }
+        probe += 1u32
+    }
+    if free_slot != 0xffff_ffffu32 {
+        let mut e = entry
+        e.key = key
+        e.stamp = next_stamp
+        set_warm_start_entry(mut tbl.entries, free_slot, e)
+    }
+}
+
+pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
+    tbl.stamp = tbl.stamp + 1u32
+}
+
+// Match manifold points against cached entry using claimed sentinel 0xFFFF_FFFF (Box3D contact.c:660-686).
+pub fn match_warm_start(
+    mut contact: ActiveContact,
+    entry: WarmStartEntry,
+) -> ActiveContact noalloc {
+    let mut used: Inline[bool, 4] =[false, false, false, false]
+    let mut i: u32 = 0u32
+    while i < contact.point_count {
+        let fid = contact.points[i].feature_id
+        let mut j: u32 = 0u32
+        while j < entry.point_count {
+            if !used[j] && entry.feature_ids[j] == fid {
+                contact.points[i].normal_impulse = entry.normal_impulses[j]
+                used[j] = true
+                break
+            }
+            j += 1u32
+        }
+        i += 1u32
+    }
+    contact.friction_impulse = math3d.Vec2(
+        x: math.v3_dot(entry.friction_impulse, contact.tangent1),
+        y: math.v3_dot(entry.friction_impulse, contact.tangent2),
+    )
+    contact.twist_impulse = entry.twist_impulse
+    contact.rolling_impulse = entry.rolling_impulse
+    contact
+}
+
+pub type ContactPool {
+    contacts: Columns[ActiveContact],
+    wide4: Columns[ContactWide4],
+    count: u32,
+    capacity: u32,
+    warm_start: WarmStartTable,
+}
+
+pub fn new_contact_pool(cap: u32) -> ContactPool {
+    let cap64: u64 = int.widen(cap)
+    let mut contacts: Columns[ActiveContact] = columns.with_capacity(cap64)
+    columns.fill(mut contacts, cap64, ACTIVE_CONTACT_ZERO)
+    let wide_cap64: u64 = (cap64 + 3u64) / 4u64
+    let mut wide4: Columns[ContactWide4] = columns.with_capacity(wide_cap64)
+    columns.fill(mut wide4, wide_cap64, CONTACT_WIDE4_ZERO)
+    ContactPool(
+        contacts,
+        wide4,
+        count: 0u32,
+        capacity: cap,
+        warm_start: new_warm_start_table(),
+    )
+}
+
+pub fn reset_contacts(mut pool: ContactPool) noalloc {
+    pool.count = 0u32
+}
+
+pub fn push_contact(mut pool: ContactPool, c: ActiveContact) noalloc {
+    if pool.count < pool.capacity {
+        let idx = pool.count
+        set_contact(mut pool.contacts, idx, c)
+        pool.count = idx + 1u32
+    }
+}
+
+// Deterministic zero-alloc in-place Shell sort by canonical sort_key, followed by Box3D-style
+// greedy deterministic graph coloring (dynamic-dynamic in lowest vertex-disjoint color 0..11,
+// static contacts in color 15 so ground/walls always solve last, matching constraint_graph.c:96-137).
+fn shell_sort_by_key(mut pool: ContactPool) noalloc {
+    let n = pool.count
+    if n <= 1u32 {
+        return
+    }
+    let gaps: Inline[u32, 8] =[701u32, 301u32, 132u32, 57u32, 23u32, 10u32, 4u32, 1u32]
+    let mut g_idx: u32 = 0u32
+    while g_idx < 8u32 {
+        let gap = gaps[g_idx]
+        let mut i = gap
+        while i < n {
+            let key_i = pool.contacts.sort_key[i]
+            let mut j = i
+            if j >= gap && pool.contacts.sort_key[j - gap] > key_i {
+                let tmp = get_contact(pool.contacts, i)
+                while j >= gap && pool.contacts.sort_key[j - gap] > key_i {
+                    let prev = j - gap
+                    let prev_row = get_contact(pool.contacts, prev)
+                    set_contact(mut pool.contacts, j, prev_row)
+                    j = prev
+                }
+                set_contact(mut pool.contacts, j, tmp)
+            }
+            i += 1u32
+        }
+        g_idx += 1u32
+    }
+}
+
+pub fn sort_contacts(mut pool: ContactPool) noalloc {
+    // Canonical sort by (is_static, body_a, body_b, sub_key): dynamic-dynamic contacts solve first,
+    // static ground/wall contacts solve last (matching Box3D constraint_graph.c:115 priority),
+    // and sequential Gauss-Seidel ordering gives rapid resting-stack convergence without contact recycling.
+    shell_sort_by_key(mut pool)
+}
+
+// Pack active contact point scalars into 4-wide SoA bundles for Simd[f32, 4] evaluation.
+pub fn pack_wide4_bundles(mut pool: ContactPool) -> u32 noalloc {
+    let n = pool.count
+    let mut bundle_idx: u32 = 0u32
+    let mut i: u32 = 0u32
+    while i < n {
+        let rem = n - i
+        let lanes: u32 = if rem >= 4u32 {
+            4u32
+        } else {
+            rem
+        }
+        let mut b = CONTACT_WIDE4_ZERO
+        b.lane_count = lanes
+        let mut k: u32 = 0u32
+        while k < lanes {
+            let ci = i + k
+            let normal = pool.contacts.normal[ci]
+            let pts = pool.contacts.points[ci]
+            let soft = pool.contacts.softness[ci]
+            b.normal_x[k] = normal.x
+            b.normal_y[k] = normal.y
+            b.normal_z[k] = normal.z
+            b.base_sep[k] = pts[0].base_separation
+            b.normal_mass[k] = pts[0].normal_mass
+            b.normal_impulse[k] = pts[0].normal_impulse
+            b.bias_rate[k] = soft.bias_rate
+            b.mass_scale[k] = soft.mass_scale
+            b.impulse_scale[k] = soft.impulse_scale
+            k += 1u32
+        }
+        set_wide4(mut pool.wide4, bundle_idx, b)
+        bundle_idx += 1u32
+        i += 4u32
+    }
+    bundle_idx
+}
+
+// Vectorized Simd[f32, 4] Soft Step normal impulse kernel on a 4-wide bundle (exact SEM-2 f32 order).
+pub fn eval_wide4_push_impulse(
+    b: ContactWide4,
+    sep_lanes: Inline[f32, 4],
+    vn_lanes: Inline[f32, 4],
+    inv_h: f32,
+    contact_speed: f32,
+) -> Inline[f32, 4] noalloc {
+    let s: Simd[f32, 4] = inline.lanes(sep_lanes, 0u64)
+    let vn: Simd[f32, 4] = inline.lanes(vn_lanes, 0u64)
+    let zero: Simd[f32, 4] = simd.splat(0.0)
+    let one: Simd[f32, 4] = simd.splat(1.0)
+    let inv_h_v: Simd[f32, 4] = simd.splat(inv_h)
+    let neg_cs: Simd[f32, 4] = simd.splat(-contact_speed)
+    let nm: Simd[f32, 4] = inline.lanes(b.normal_mass, 0u64)
+    let imp: Simd[f32, 4] = inline.lanes(b.normal_impulse, 0u64)
+    let br: Simd[f32, 4] = inline.lanes(b.bias_rate, 0u64)
+    let ms_soft: Simd[f32, 4] = inline.lanes(b.mass_scale, 0u64)
+    let is_soft: Simd[f32, 4] = inline.lanes(b.impulse_scale, 0u64)
+    let spec_mask: Simd[u32, 4] = simd.gt(s, zero)
+    let spec_bias = simd.mul(s, inv_h_v)
+    let ov_bias = simd.max(simd.mul(simd.mul(ms_soft, br), s), neg_cs)
+    let v_bias = simd.select(spec_mask, spec_bias, ov_bias)
+    let ms = simd.select(spec_mask, one, ms_soft)
+    let is_v = simd.select(spec_mask, zero, is_soft)
+    let term1 = simd.mul(simd.neg(nm), simd.add(simd.mul(ms, vn), v_bias))
+    let delta = simd.sub(term1, simd.mul(is_v, imp))
+    let new_imp = simd.max(simd.add(imp, delta), zero)
+    let mut out: Inline[f32, 4] =[0.0, 0.0, 0.0, 0.0]
+    inline.set_lanes(mut out, 0u64, new_imp)
+    out
+}

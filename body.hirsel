@@ -1,0 +1,433 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Rigid bodies stored in SoA Columns[T] with deterministic islands and sleeping.
+pub const BODY_FLAG_DYNAMIC: u32 = 1u32
+
+pub const BODY_FLAG_ENABLE_SLEEP: u32 = 2u32
+
+pub const BODY_FLAG_SLEEPING: u32 = 4u32
+
+pub const BODY_FLAG_IS_BULLET: u32 = 8u32
+
+pub const BODY_FLAG_ENABLE_GYRO: u32 = 16u32
+
+pub const BODY_FLAG_HAD_TOI: u32 = 32u32
+
+pub const BODY_FLAG_IS_FAST: u32 = 64u32
+
+pub const BODY_FLAG_ALLOW_FAST_ROT: u32 = 128u32
+
+pub const BODY_FLAG_SPEED_CAPPED: u32 = 256u32
+
+pub const BODY_FLAG_ACTIVE: u32 = 512u32
+
+pub type BodyKind = Static | Kinematic | Dynamic
+
+pub type BodyId {
+    index: u32,
+    generation: u32,
+}
+
+pub const BODY_ID_NULL: BodyId = BodyId(index: 0xffff_ffffu32, generation: 0u32)
+
+pub type BodyDef {
+    kind: BodyKind,
+    position: math.Vec3,
+    rotation: math.Quat,
+    linear_velocity: math.Vec3,
+    angular_velocity: math.Vec3,
+    linear_damping: f32,
+    angular_damping: f32,
+    gravity_scale: f32,
+    sleep_threshold: f32,
+    safety_factor: f32,
+    enable_sleep: bool,
+    is_bullet: bool,
+    enable_gyroscopic_torque: bool,
+    shape: shape.Shape,
+}
+
+pub type BodySim {
+    transform: math.Transform,
+    center: math.Vec3,
+    center0: math.Vec3,
+    rotation0: math.Quat,
+    local_center: math.Vec3,
+    force: math.Vec3,
+    torque: math.Vec3,
+    inv_mass: f32,
+    mass: f32,
+    inertia_local: math.SymMat3,
+    inv_inertia_local: math.SymMat3,
+    inv_inertia_world: math.SymMat3,
+    linear_damping: f32,
+    angular_damping: f32,
+    gravity_scale: f32,
+    min_extent: f32,
+    max_extent: math.Vec3,
+    flags: u32,
+}
+
+pub type BodyState {
+    linear_velocity: math.Vec3,
+    angular_velocity: math.Vec3,
+    delta_position: math.Vec3,
+    delta_rotation: math.Quat,
+    flags: u32,
+}
+
+pub type BodyMeta {
+    kind: BodyKind,
+    generation: u32,
+    shape: shape.Shape,
+    aabb: math.Aabb,
+    sleep_time: f32,
+    sleep_velocity: f32,
+    sleep_threshold: f32,
+    safety_factor: f32,
+    island_id: u32,
+    alive: bool,
+}
+
+pub type BodyStore {
+    sims: Columns[BodySim],
+    states: Columns[BodyState],
+    metas: Columns[BodyMeta],
+    count: u32,
+    capacity: u32,
+}
+
+pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
+    BodyDef(
+        kind,
+        position: math.VEC3_ZERO,
+        rotation: math.QUAT_IDENTITY,
+        linear_velocity: math.VEC3_ZERO,
+        angular_velocity: math.VEC3_ZERO,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        gravity_scale: 1.0,
+        sleep_threshold: math.SLEEP_THRESHOLD,
+        safety_factor: 0.5,
+        enable_sleep: true,
+        is_bullet: false,
+        enable_gyroscopic_torque: false,
+        shape: s,
+    )
+}
+
+pub fn new_body_store(cap: u32) -> BodyStore {
+    let cap64: u64 = int.widen(cap)
+    let mut sims: Columns[BodySim] = columns.with_capacity(cap64)
+    let mut states: Columns[BodyState] = columns.with_capacity(cap64)
+    let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
+    let dummy_sim = BodySim(
+        transform: math.TRANSFORM_IDENTITY,
+        center: math.VEC3_ZERO,
+        center0: math.VEC3_ZERO,
+        rotation0: math.QUAT_IDENTITY,
+        local_center: math.VEC3_ZERO,
+        force: math.VEC3_ZERO,
+        torque: math.VEC3_ZERO,
+        inv_mass: 0.0,
+        mass: 0.0,
+        inertia_local: math.SYM_MAT3_ZERO,
+        inv_inertia_local: math.SYM_MAT3_ZERO,
+        inv_inertia_world: math.SYM_MAT3_ZERO,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        gravity_scale: 0.0,
+        min_extent: 0.5,
+        max_extent: math3d.Vec3(x: 0.5, y: 0.5, z: 0.5),
+        flags: 0u32,
+    )
+    let dummy_state = BodyState(
+        linear_velocity: math.VEC3_ZERO,
+        angular_velocity: math.VEC3_ZERO,
+        delta_position: math.VEC3_ZERO,
+        delta_rotation: math.QUAT_IDENTITY,
+        flags: 0u32,
+    )
+    let dummy_meta = BodyMeta(
+        kind: Static,
+        generation: 0u32,
+        shape: shape.make_sphere(0.5, shape.default_material()),
+        aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
+        sleep_time: 0.0,
+        sleep_velocity: 0.0,
+        sleep_threshold: math.SLEEP_THRESHOLD,
+        safety_factor: 0.5,
+        island_id: 0u32,
+        alive: false,
+    )
+    columns.fill(mut sims, cap64, dummy_sim)
+    columns.fill(mut states, cap64, dummy_state)
+    columns.fill(mut metas, cap64, dummy_meta)
+    BodyStore(sims, states, metas, count: 0u32, capacity: cap)
+}
+
+pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
+    assert(store.count < store.capacity)
+    let idx = store.count
+    let props = shape.shape_mass_properties(def.shape)
+    let is_dyn: bool = match def.kind {
+        Dynamic => true,
+        _ => false,
+    }
+    let inv_mass: f32 = if is_dyn && float.gt(props.mass, 0.0) {
+        1.0 / props.mass
+    } else {
+        0.0
+    }
+    let inertia_local: math.SymMat3 = if is_dyn {
+        math.sym3_from_mat3(props.inertia)
+    } else {
+        math.SYM_MAT3_ZERO
+    }
+    let inv_inertia_local: math.SymMat3 = if is_dyn {
+        math.sym3_from_mat3(math.b3_invert3(props.inertia))
+    } else {
+        math.SYM_MAT3_ZERO
+    }
+    let q = math.q_normalize(def.rotation)
+    let inv_inertia_world = if is_dyn {
+        math.sym3_rotate(q, inv_inertia_local)
+    } else {
+        math.SYM_MAT3_ZERO
+    }
+    let xf = math.Transform(p: def.position, q)
+    let center = math.tf_point(xf, props.center)
+    let mut flags: u32 = BODY_FLAG_ACTIVE
+    if is_dyn {
+        flags = flags | BODY_FLAG_DYNAMIC
+    }
+    if def.enable_sleep {
+        flags = flags | BODY_FLAG_ENABLE_SLEEP
+    }
+    if def.is_bullet {
+        flags = flags | BODY_FLAG_IS_BULLET
+    }
+    if def.enable_gyroscopic_torque {
+        flags = flags | BODY_FLAG_ENABLE_GYRO
+    }
+    let sim = BodySim(
+        transform: xf,
+        center,
+        center0: center,
+        rotation0: q,
+        local_center: props.center,
+        force: math.VEC3_ZERO,
+        torque: math.VEC3_ZERO,
+        inv_mass,
+        mass: if is_dyn {
+            props.mass
+        } else {
+            0.0
+        },
+        inertia_local,
+        inv_inertia_local,
+        inv_inertia_world,
+        linear_damping: def.linear_damping,
+        angular_damping: def.angular_damping,
+        gravity_scale: if is_dyn {
+            def.gravity_scale
+        } else {
+            0.0
+        },
+        min_extent: props.min_extent,
+        max_extent: props.max_extent,
+        flags,
+    )
+    let state = BodyState(
+        linear_velocity: def.linear_velocity,
+        angular_velocity: def.angular_velocity,
+        delta_position: math.VEC3_ZERO,
+        delta_rotation: math.QUAT_IDENTITY,
+        flags: if is_dyn {
+            BODY_FLAG_DYNAMIC
+        } else {
+            0u32
+        },
+    )
+    let aabb = math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
+    let meta = BodyMeta(
+        kind: def.kind,
+        generation: 1u32,
+        shape: def.shape,
+        aabb,
+        sleep_time: 0.0,
+        sleep_velocity: 0.0,
+        sleep_threshold: def.sleep_threshold,
+        safety_factor: def.safety_factor,
+        island_id: idx,
+        alive: true,
+    )
+    set_body_sim(mut store.sims, idx, sim)
+    set_body_state(mut store.states, idx, state)
+    set_body_meta(mut store.metas, idx, meta)
+    store.count = idx + 1u32
+    BodyId(index: idx, generation: 1u32)
+}
+
+pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc {
+    sims.transform[idx] = sim.transform
+    sims.center[idx] = sim.center
+    sims.center0[idx] = sim.center0
+    sims.rotation0[idx] = sim.rotation0
+    sims.local_center[idx] = sim.local_center
+    sims.force[idx] = sim.force
+    sims.torque[idx] = sim.torque
+    sims.inv_mass[idx] = sim.inv_mass
+    sims.mass[idx] = sim.mass
+    sims.inertia_local[idx] = sim.inertia_local
+    sims.inv_inertia_local[idx] = sim.inv_inertia_local
+    sims.inv_inertia_world[idx] = sim.inv_inertia_world
+    sims.linear_damping[idx] = sim.linear_damping
+    sims.angular_damping[idx] = sim.angular_damping
+    sims.gravity_scale[idx] = sim.gravity_scale
+    sims.min_extent[idx] = sim.min_extent
+    sims.max_extent[idx] = sim.max_extent
+    sims.flags[idx] = sim.flags
+}
+
+pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) noalloc {
+    states.linear_velocity[idx] = st.linear_velocity
+    states.angular_velocity[idx] = st.angular_velocity
+    states.delta_position[idx] = st.delta_position
+    states.delta_rotation[idx] = st.delta_rotation
+    states.flags[idx] = st.flags
+}
+
+pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {
+    metas.kind[idx] = meta.kind
+    metas.generation[idx] = meta.generation
+    metas.shape[idx] = meta.shape
+    metas.aabb[idx] = meta.aabb
+    metas.sleep_time[idx] = meta.sleep_time
+    metas.sleep_velocity[idx] = meta.sleep_velocity
+    metas.sleep_threshold[idx] = meta.sleep_threshold
+    metas.safety_factor[idx] = meta.safety_factor
+    metas.island_id[idx] = meta.island_id
+    metas.alive[idx] = meta.alive
+}
+
+pub fn is_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
+    (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32
+}
+
+pub fn is_sleeping(store: BodyStore, idx: u32) -> bool noalloc {
+    (store.sims.flags[idx] & BODY_FLAG_SLEEPING) != 0u32
+}
+
+pub fn wake_body(mut store: BodyStore, idx: u32) noalloc {
+    if (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32 {
+        store.sims.flags[idx] = store.sims.flags[idx] & ~BODY_FLAG_SLEEPING
+        store.metas.sleep_time[idx] = 0.0
+    }
+}
+
+pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {
+    let idx = id.index
+    wake_body(mut store, idx)
+    store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
+}
+
+pub fn apply_torque(mut store: BodyStore, id: BodyId, torque: math.Vec3) noalloc {
+    let idx = id.index
+    wake_body(mut store, idx)
+    store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], torque)
+}
+
+pub fn apply_force_at_point(mut store: BodyStore, id: BodyId, force: math.Vec3,
+    world_point: math.Vec3) noalloc {
+    let idx = id.index
+    wake_body(mut store, idx)
+    store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
+    let r = math.v3_sub(world_point, store.sims.center[idx])
+    store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], math.v3_cross(r, force))
+}
+
+pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noalloc {
+    let idx = id.index
+    if !is_dynamic(store, idx) {
+        return
+    }
+    wake_body(mut store, idx)
+    let m = store.sims.inv_mass[idx]
+    store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
+        impulse)
+}
+
+pub fn apply_impulse_at_point(mut store: BodyStore, id: BodyId, impulse: math.Vec3,
+    world_point: math.Vec3) noalloc {
+    let idx = id.index
+    if !is_dynamic(store, idx) {
+        return
+    }
+    wake_body(mut store, idx)
+    let m = store.sims.inv_mass[idx]
+    store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
+        impulse)
+    let r = math.v3_sub(world_point, store.sims.center[idx])
+    let i_world = store.sims.inv_inertia_world[idx]
+    store.states.angular_velocity[idx] = math.v3_add(
+        store.states.angular_velocity[idx],
+        math.sym3_mul_v(i_world, math.v3_cross(r, impulse)),
+    )
+}
+
+pub fn set_velocity(mut store: BodyStore, id: BodyId, linear: math.Vec3,
+    angular: math.Vec3) noalloc {
+    let idx = id.index
+    wake_body(mut store, idx)
+    store.states.linear_velocity[idx] = linear
+    store.states.angular_velocity[idx] = angular
+}
+
+pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math.Quat) noalloc {
+    let idx = id.index
+    let q = math.q_normalize(rot)
+    let xf = math.Transform(p: pos, q)
+    let center = math.tf_point(xf, store.sims.local_center[idx])
+    store.sims.transform[idx] = xf
+    store.sims.center[idx] = center
+    store.sims.center0[idx] = center
+    store.sims.rotation0[idx] = q
+    if is_dynamic(store, idx) {
+        store.sims.inv_inertia_world[idx] = math.sym3_rotate(q, store.sims.inv_inertia_local[idx])
+    }
+    let sh = store.metas.shape[idx]
+    store.metas.aabb[idx] = math.aabb_inflate(shape.shape_aabb(sh.kind, xf),
+        math.SPECULATIVE_DISTANCE)
+    wake_body(mut store, idx)
+}
+
+pub fn set_mass_and_inertia(mut store: BodyStore, id: BodyId, mass: f32,
+    local_inertia: math.Mat3) noalloc {
+    let idx = id.index
+    if !is_dynamic(store, idx) {
+        return
+    }
+    store.sims.mass[idx] = mass
+    store.sims.inv_mass[idx] = if float.gt(mass, 0.0) {
+        1.0 / mass
+    } else {
+        0.0
+    }
+    let sym_i = math.sym3_from_mat3(local_inertia)
+    let sym_inv = math.sym3_from_mat3(math.b3_invert3(local_inertia))
+    store.sims.inertia_local[idx] = sym_i
+    store.sims.inv_inertia_local[idx] = sym_inv
+    store.sims.inv_inertia_world[idx] = math.sym3_rotate(store.sims.transform[idx].q, sym_inv)
+}
+
+pub fn get_transform(store: BodyStore, id: BodyId) -> math.Transform noalloc {
+    store.sims.transform[id.index]
+}
+
+pub fn get_linear_velocity(store: BodyStore, id: BodyId) -> math.Vec3 noalloc {
+    store.states.linear_velocity[id.index]
+}
+
+pub fn get_angular_velocity(store: BodyStore, id: BodyId) -> math.Vec3 noalloc {
+    store.states.angular_velocity[id.index]
+}

@@ -1,0 +1,965 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Soft Step (TGS Soft) rigid-body solver: Prepare -> Substeps (IntegrateVel -> WarmStart -> Push ->
+// IntegratePos -> Relax) -> Restitution -> StoreImpulses -> Finalize + TOI Sweep + Island Sleep.
+pub type SolverConfig {
+    gravity: math.Vec3,
+    substep_count: u32,
+    contact_hertz: f32,
+    contact_damping_ratio: f32,
+    contact_speed: f32,
+    restitution_threshold: f32,
+    restitution_iterations: u32,
+    max_linear_speed: f32,
+    enable_warm_starting: bool,
+    enable_sleep: bool,
+    enable_continuous: bool,
+}
+
+pub fn default_solver_config() -> SolverConfig noalloc {
+    SolverConfig(
+        gravity: math3d.Vec3(x: 0.0, y: -9.81, z: 0.0),
+        substep_count: math.SUBSTEP_COUNT,
+        contact_hertz: math.CONTACT_HERTZ,
+        contact_damping_ratio: math.CONTACT_DAMPING_RATIO,
+        contact_speed: math.CONTACT_SPEED,
+        restitution_threshold: math.RESTITUTION_THRESHOLD,
+        restitution_iterations: math.RESTITUTION_ITERATIONS,
+        max_linear_speed: math.MAX_LINEAR_SPEED,
+        enable_warm_starting: true,
+        enable_sleep: true,
+        enable_continuous: true,
+    )
+}
+
+pub type StepContext {
+    dt: f32,
+    inv_dt: f32,
+    h: f32,
+    inv_h: f32,
+    contact_softness: math.Softness,
+    static_softness: math.Softness,
+    any_restitution: bool,
+}
+
+pub fn make_step_context(cfg: SolverConfig, dt: f32) -> StepContext noalloc {
+    let sub_f: f32 = float.from_int(cfg.substep_count)
+    let inv_dt: f32 = if float.gt(dt, 0.0) {
+        1.0 / dt
+    } else {
+        0.0
+    }
+    let h = dt / sub_f
+    let inv_h: f32 = if float.gt(h, 0.0) {
+        1.0 / h
+    } else {
+        0.0
+    }
+    let f_c = math.min_f32(cfg.contact_hertz, 0.125 * inv_h)
+    let contact_softness = math.b3_make_soft(f_c, cfg.contact_damping_ratio, h)
+    let static_softness = math.b3_make_soft(2.0 * f_c, 0.5 * cfg.contact_damping_ratio, h)
+    StepContext(dt, inv_dt, h, inv_h, contact_softness, static_softness, any_restitution: false)
+}
+
+// Prepare one contact constraint from a WorldManifold (exact Box3D contact_solver.c:50-276).
+pub fn prepare_single_contact(
+    bodies: body.BodyStore,
+    warm_tbl: contact.WarmStartTable,
+    body_a: u32,
+    body_b: u32,
+    sub_key: u32,
+    is_static: bool,
+    friction: f32,
+    restitution: f32,
+    rolling_resistance: f32,
+    manifold: narrowphase.WorldManifold,
+    ctx: StepContext,
+    enable_warm_start: bool,
+) -> contact.ActiveContact noalloc {
+    let mut c = contact.ACTIVE_CONTACT_ZERO
+    c.sort_key = contact.make_contact_key(body_a, body_b, sub_key, is_static)
+    c.body_a = body_a
+    c.body_b = body_b
+    c.is_static = is_static
+    c.friction = friction
+    c.restitution = restitution
+    c.rolling_resistance = rolling_resistance
+    let mut m_a: f32 = 0.0
+    let mut i_a = math.SYM_MAT3_ZERO
+    let mut v_a = math.VEC3_ZERO
+    let mut w_a = math.VEC3_ZERO
+    let mut sim_flags: u32 = 0u32
+    if body_a != contact.BODY_INDEX_STATIC {
+        m_a = bodies.sims.inv_mass[body_a]
+        i_a = bodies.sims.inv_inertia_world[body_a]
+        v_a = bodies.states.linear_velocity[body_a]
+        w_a = bodies.states.angular_velocity[body_a]
+        sim_flags = sim_flags | bodies.sims.flags[body_a]
+    }
+    let mut m_b: f32 = 0.0
+    let mut i_b = math.SYM_MAT3_ZERO
+    let mut v_b = math.VEC3_ZERO
+    let mut w_b = math.VEC3_ZERO
+    if body_b != contact.BODY_INDEX_STATIC {
+        m_b = bodies.sims.inv_mass[body_b]
+        i_b = bodies.sims.inv_inertia_world[body_b]
+        v_b = bodies.states.linear_velocity[body_b]
+        w_b = bodies.states.angular_velocity[body_b]
+        sim_flags = sim_flags | bodies.sims.flags[body_b]
+    }
+    let sep_floor: f32 = if (sim_flags & body.BODY_FLAG_HAD_TOI) != 0u32 {
+        math.TOI_RIGID_SEPARATION
+    } else {
+        -math.FLT_MAX
+    }
+    c.inv_mass_a = m_a
+    c.inv_mass_b = m_b
+    c.inv_i_a = i_a
+    c.inv_i_b = i_b
+    let i_a_mat = math.sym3_to_mat3(i_a)
+    let i_b_mat = math.sym3_to_mat3(i_b)
+    let i_sum_mat = math.m3_add(i_a_mat, i_b_mat)
+    c.rolling_mass = math.b3_invert3(i_sum_mat)
+    c.softness = if is_static {
+        ctx.static_softness
+    } else {
+        ctx.contact_softness
+    }
+    let normal = manifold.normal
+    let tangent1 = math.b3_perp(normal)
+    let tangent2 = math.v3_cross(tangent1, normal)
+    c.normal = normal
+    c.tangent1 = tangent1
+    c.tangent2 = tangent2
+    c.point_count = manifold.point_count
+    let inv_tau: f32 = 1.0 / math.SPECULATIVE_DISTANCE
+    let mut center_a = math.VEC3_ZERO
+    let mut center_b = math.VEC3_ZERO
+    let mut total_weight: f32 = 0.0
+    let have_rest = float.gt(restitution, 0.0)
+    let mut pi: u32 = 0u32
+    while pi < manifold.point_count {
+        let mp = manifold.points[pi]
+        let r_a = mp.anchor_a
+        let r_b = mp.anchor_b
+        let mut s = mp.separation
+        if float.gt(s, math.TOI_RIGID_SEPARATION_LIMIT) {
+            s = math.max_f32(s, sep_floor)
+        }
+        let base_sep = s - math.v3_dot(math.v3_sub(r_b, r_a), normal)
+        let rn_a = math.v3_cross(r_a, normal)
+        let rn_b = math.v3_cross(r_b, normal)
+        let k_normal = m_a + m_b + math.v3_dot(rn_a, math.sym3_mul_v(i_a, rn_a)) + math.v3_dot(rn_b,
+            math.sym3_mul_v(i_b, rn_b))
+        let normal_mass: f32 = if float.gt(k_normal, 0.0) {
+            1.0 / k_normal
+        } else {
+            0.0
+        }
+        let rel_vel: f32 = if have_rest {
+            let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
+            let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
+            math.v3_dot(normal, math.v3_sub(vr_b, vr_a))
+        } else {
+            0.0
+        }
+        c.points[pi] = contact.ContactPointState(
+            r_a,
+            r_b,
+            base_separation: base_sep,
+            normal_mass,
+            normal_impulse: 0.0,
+            total_normal_impulse: 0.0,
+            restitution_impulse: 0.0,
+            relative_velocity: rel_vel,
+            lever_arm: 0.0,
+            feature_id: mp.feature_id,
+        )
+        let weight = math.clamp_f32(2.0 - s * inv_tau, math.MIN_FRICTION_WEIGHT, 1.0)
+        center_a = math.v3_mul_add(center_a, weight, r_a)
+        center_b = math.v3_mul_add(center_b, weight, r_b)
+        total_weight = total_weight + weight
+        pi += 1u32
+    }
+    if float.gt(total_weight, 0.0) {
+        let inv_w = 1.0 / total_weight
+        center_a = math.v3_scale(inv_w, center_a)
+        center_b = math.v3_scale(inv_w, center_b)
+    }
+    c.center_a = center_a
+    c.center_b = center_b
+    pi = 0u32
+    while pi < manifold.point_count {
+        c.points[pi].lever_arm = math.v3_dist(c.points[pi].r_a, center_a)
+        pi += 1u32
+    }
+    let rt_a1 = math.v3_cross(center_a, tangent1)
+    let rt_a2 = math.v3_cross(center_a, tangent2)
+    let rt_b1 = math.v3_cross(center_b, tangent1)
+    let rt_b2 = math.v3_cross(center_b, tangent2)
+    let kxx = m_a + m_b + math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a1)) + math.v3_dot(rt_b1,
+        math.sym3_mul_v(i_b, rt_b1))
+    let kyy = m_a + m_b + math.v3_dot(rt_a2, math.sym3_mul_v(i_a, rt_a2)) + math.v3_dot(rt_b2,
+        math.sym3_mul_v(i_b, rt_b2))
+    let kxy = math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a2)) + math.v3_dot(rt_b1, math.sym3_mul_v(
+        i_b, rt_b2))
+    c.tangent_mass = math.sym2_invert(math.SymMat2(xx: kxx, xy: kxy, yy: kyy))
+    let k_twist = math.v3_dot(normal, math.m3_mul_v(i_sum_mat, normal))
+    c.twist_mass = if float.gt(k_twist, 0.0) {
+        1.0 / k_twist
+    } else {
+        0.0
+    }
+    if enable_warm_start {
+        if let Some(entry) = contact.warm_start_lookup(warm_tbl, c.sort_key) {
+            let c2 = contact.match_warm_start(mut c, entry)
+            c = c2
+        }
+    }
+    c
+}
+
+// Step 2a: Integrate velocities with Pade damping and optional implicit gyroscopic torque (solver.c:59-164).
+pub fn integrate_velocities(mut bodies: body.BodyStore, gravity: math.Vec3, h: f32) noalloc {
+    let n = bodies.count
+    let mut i: u32 = 0u32
+    while i < n {
+        let flags = bodies.sims.flags[i]
+        if (flags & body.BODY_FLAG_DYNAMIC) != 0u32 && (flags & body.BODY_FLAG_SLEEPING) == 0u32 {
+            let mut v = bodies.states.linear_velocity[i]
+            let mut w = bodies.states.angular_velocity[i]
+            let lin_damp = 1.0 / (1.0 + h * bodies.sims.linear_damping[i])
+            let ang_damp = 1.0 / (1.0 + h * bodies.sims.angular_damping[i])
+            let inv_mass = bodies.sims.inv_mass[i]
+            let g_scale: f32 = if float.gt(inv_mass, 0.0) {
+                bodies.sims.gravity_scale[i]
+            } else {
+                0.0
+            }
+            let dv = math.v3_blend2(h * inv_mass, bodies.sims.force[i], h * g_scale, gravity)
+            v = math.v3_mul_add(dv, lin_damp, v)
+            let inv_iw = bodies.sims.inv_inertia_world[i]
+            let dw = math.v3_scale(h, math.sym3_mul_v(inv_iw, bodies.sims.torque[i]))
+            w = math.v3_mul_add(dw, ang_damp, w)
+            if (flags & body.BODY_FLAG_ENABLE_GYRO) != 0u32 {
+                let q0 = bodies.sims.transform[i].q
+                let q = math.q_mul(bodies.states.delta_rotation[i], q0)
+                let omega1 = math.q_inv_rotate(q, w)
+                let mut omega2 = omega1
+                let il = bodies.sims.inertia_local[i]
+                let i00 = il.xx
+                let i01 = il.xy
+                let i02 = il.xz
+                let i11 = il.yy
+                let i12 = il.yz
+                let i22 = il.zz
+                let w1 = omega2.x
+                let w2 = omega2.y
+                let w3 = omega2.z
+                let iw1 = i00 * w1 + i01 * w2 + i02 * w3
+                let iw2 = i01 * w1 + i11 * w2 + i12 * w3
+                let iw3 = i02 * w1 + i12 * w2 + i22 * w3
+                let d_om = math.v3_sub(omega2, omega1)
+                let res = math3d.Vec3(
+                    x: i00 * d_om.x + i01 * d_om.y + i02 * d_om.z + h * (w2 * iw3 - w3 * iw2),
+                    y: i01 * d_om.x + i11 * d_om.y + i12 * d_om.z + h * (w3 * iw1 - w1 * iw3),
+                    z: i02 * d_om.x + i12 * d_om.y + i22 * d_om.z + h * (w1 * iw2 - w2 * iw1),
+                )
+                let jac = math.Mat3(
+                    cx: math3d.Vec3(
+                        x: i00 + h * (w2 * i02 - w3 * i01),
+                        y: i01 + h * (w3 * i00 - w1 * i02 - iw3),
+                        z: i02 + h * (w1 * i01 - w2 * i00 + iw2),
+                    ),
+                    cy: math3d.Vec3(
+                        x: i01 + h * (w2 * i12 - w3 * i11 + iw3),
+                        y: i11 + h * (w3 * i01 - w1 * i12),
+                        z: i12 + h * (w1 * i11 - w2 * i01 - iw1),
+                    ),
+                    cz: math3d.Vec3(
+                        x: i02 + h * (w2 * i22 - w3 * i12 - iw2),
+                        y: i12 + h * (w3 * i02 - w1 * i22 + iw1),
+                        z: i22 + h * (w1 * i12 - w2 * i02),
+                    ),
+                )
+                omega2 = math.v3_sub(omega2, math.b3_solve3(jac, res))
+                w = math.q_rotate(q, omega2)
+            }
+            bodies.states.linear_velocity[i] = v
+            bodies.states.angular_velocity[i] = w
+        }
+        i += 1u32
+    }
+}
+
+// Step 2b: Warm start contacts (exact Box3D contact_solver.c:286-366).
+pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore) noalloc {
+    let n = pool.count
+    let mut ci: u32 = 0u32
+    while ci < n {
+        let c = contact.get_contact(pool.contacts, ci)
+        let normal = c.normal
+        let mut total_n: f32 = 0.0
+        let mut moment_a = math.VEC3_ZERO
+        let mut moment_b = math.VEC3_ZERO
+        let mut j: u32 = 0u32
+        while j < c.point_count {
+            let cp = c.points[j]
+            total_n = total_n + cp.normal_impulse
+            moment_a = math.v3_mul_add(moment_a, cp.normal_impulse, cp.r_a)
+            moment_b = math.v3_mul_add(moment_b, cp.normal_impulse, cp.r_b)
+            j += 1u32
+        }
+        let mut fric_imp = math.v3_scale(c.friction_impulse.x, c.tangent1)
+        fric_imp = math.v3_mul_add(fric_imp, c.friction_impulse.y, c.tangent2)
+        let lin_imp = math.v3_mul_add(fric_imp, total_n, normal)
+        let twist_imp = math.v3_scale(c.twist_impulse, normal)
+        let ang_a = math.v3_add(
+            math.v3_add(math.v3_add(math.v3_cross(moment_a, normal), math.v3_cross(c.center_a,
+                fric_imp)), twist_imp),
+            c.rolling_impulse,
+        )
+        let ang_b = math.v3_add(
+            math.v3_add(math.v3_add(math.v3_cross(moment_b, normal), math.v3_cross(c.center_b,
+                fric_imp)), twist_imp),
+            c.rolling_impulse,
+        )
+        if c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a) {
+            bodies.states.linear_velocity[c.body_a] = math.v3_mul_sub(
+                bodies.states.linear_velocity[c.body_a],
+                c.inv_mass_a,
+                lin_imp,
+            )
+            bodies.states.angular_velocity[c.body_a] = math.v3_sub(
+                bodies.states.angular_velocity[c.body_a],
+                math.sym3_mul_v(c.inv_i_a, ang_a),
+            )
+        }
+        if c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b) {
+            bodies.states.linear_velocity[c.body_b] = math.v3_mul_add(
+                bodies.states.linear_velocity[c.body_b],
+                c.inv_mass_b,
+                lin_imp,
+            )
+            bodies.states.angular_velocity[c.body_b] = math.v3_add(
+                bodies.states.angular_velocity[c.body_b],
+                math.sym3_mul_v(c.inv_i_b, ang_b),
+            )
+        }
+        ci += 1u32
+    }
+}
+
+// Step 2c: Push Pass — soft non-penetration only (exact Box3D contact_solver.c:370-484).
+pub fn push_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore, inv_h: f32,
+    contact_speed: f32) noalloc {
+    let n = pool.count
+    let mut ci: u32 = 0u32
+    while ci < n {
+        let mut c = contact.get_contact(pool.contacts, ci)
+        let m_a = c.inv_mass_a
+        let i_a = c.inv_i_a
+        let m_b = c.inv_mass_b
+        let i_b = c.inv_i_b
+        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
+        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let mut v_a = math.VEC3_ZERO
+        let mut w_a = math.VEC3_ZERO
+        let mut dp_a = math.VEC3_ZERO
+        let mut dq_a = math.QUAT_IDENTITY
+        if c.body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[c.body_a]
+            w_a = bodies.states.angular_velocity[c.body_a]
+            dp_a = bodies.states.delta_position[c.body_a]
+            dq_a = bodies.states.delta_rotation[c.body_a]
+        }
+        let mut v_b = math.VEC3_ZERO
+        let mut w_b = math.VEC3_ZERO
+        let mut dp_b = math.VEC3_ZERO
+        let mut dq_b = math.QUAT_IDENTITY
+        if c.body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[c.body_b]
+            w_b = bodies.states.angular_velocity[c.body_b]
+            dp_b = bodies.states.delta_position[c.body_b]
+            dq_b = bodies.states.delta_rotation[c.body_b]
+        }
+        let dp = math.v3_sub(dp_b, dp_a)
+        let soft = c.softness
+        let normal = c.normal
+        let mut pi: u32 = 0u32
+        while pi < c.point_count {
+            let mut cp = c.points[pi]
+            let r_a = cp.r_a
+            let r_b = cp.r_b
+            let ds = math.v3_add(dp, math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a,
+                r_a)))
+            let s = math.v3_dot(ds, normal) + cp.base_separation
+            let mut v_bias: f32 = 0.0
+            let mut ms: f32 = 1.0
+            let mut is_v: f32 = 0.0
+            if float.gt(s, 0.0) {
+                v_bias = s * inv_h
+                ms = 1.0
+                is_v = 0.0
+            } else {
+                v_bias = math.max_f32(soft.mass_scale * soft.bias_rate * s, -contact_speed)
+                ms = soft.mass_scale
+                is_v = soft.impulse_scale
+            }
+            let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
+            let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
+            let vn = math.v3_dot(math.v3_sub(vr_b, vr_a), normal)
+            let mut d_imp = -cp.normal_mass * (ms * vn + v_bias) - is_v * cp.normal_impulse
+            let new_imp = math.max_f32(cp.normal_impulse + d_imp, 0.0)
+            d_imp = new_imp - cp.normal_impulse
+            cp.normal_impulse = new_imp
+            c.points[pi] = cp
+            let p = math.v3_scale(d_imp, normal)
+            v_a = math.v3_mul_sub(v_a, m_a, p)
+            w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
+            v_b = math.v3_mul_add(v_b, m_b, p)
+            w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
+            pi += 1u32
+        }
+        contact.set_contact(mut pool.contacts, ci, c)
+        if dyn_a {
+            bodies.states.linear_velocity[c.body_a] = v_a
+            bodies.states.angular_velocity[c.body_a] = w_a
+        }
+        if dyn_b {
+            bodies.states.linear_velocity[c.body_b] = v_b
+            bodies.states.angular_velocity[c.body_b] = w_b
+        }
+        ci += 1u32
+    }
+}
+
+// Step 2d: Integrate positions into delta_position / delta_rotation (exact Box3D solver.c:166-209).
+pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
+    max_linear_speed: f32) noalloc {
+    let max_ang_speed = math.MAX_ROTATION * inv_dt
+    let max_lin_sq = max_linear_speed * max_linear_speed
+    let max_ang_sq = max_ang_speed * max_ang_speed
+    let n = bodies.count
+    let mut i: u32 = 0u32
+    while i < n {
+        let flags = bodies.sims.flags[i]
+        if (flags & body.BODY_FLAG_DYNAMIC) != 0u32 && (flags & body.BODY_FLAG_SLEEPING) == 0u32 {
+            let mut v = bodies.states.linear_velocity[i]
+            let mut w = bodies.states.angular_velocity[i]
+            let mut st_flags = bodies.states.flags[i]
+            if float.gt(math.v3_dot(v, v), max_lin_sq) {
+                let ratio = max_linear_speed / math.v3_len(v)
+                v = math.v3_scale(ratio, v)
+                st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
+            }
+            if float.gt(math.v3_dot(w, w), max_ang_sq) && (st_flags &
+                body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+                let ratio = max_ang_speed / math.v3_len(w)
+                w = math.v3_scale(ratio, w)
+                st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
+            }
+            bodies.states.linear_velocity[i] = v
+            bodies.states.angular_velocity[i] = w
+            bodies.states.flags[i] = st_flags
+            bodies.states.delta_position[i] = math.v3_mul_add(bodies.states.delta_position[i], h, v)
+            bodies.states.delta_rotation[i] = math.b3_integrate_rotation(
+                bodies.states.delta_rotation[i],
+                math.v3_scale(h, w),
+            )
+        }
+        i += 1u32
+    }
+}
+
+// Step 2e: Relax Pass — normal (no overlap bias), central twist, rolling resistance, coupled 2D friction cone.
+// Exact port of Box3D b3SolveContacts_Overflow (contact_solver.c:487-672).
+pub fn relax_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore,
+    inv_h: f32) noalloc {
+    let n = pool.count
+    let mut ci: u32 = 0u32
+    while ci < n {
+        let mut c = contact.get_contact(pool.contacts, ci)
+        let m_a = c.inv_mass_a
+        let i_a = c.inv_i_a
+        let m_b = c.inv_mass_b
+        let i_b = c.inv_i_b
+        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
+        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let mut v_a = math.VEC3_ZERO
+        let mut w_a = math.VEC3_ZERO
+        let mut dp_a = math.VEC3_ZERO
+        let mut dq_a = math.QUAT_IDENTITY
+        if c.body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[c.body_a]
+            w_a = bodies.states.angular_velocity[c.body_a]
+            dp_a = bodies.states.delta_position[c.body_a]
+            dq_a = bodies.states.delta_rotation[c.body_a]
+        }
+        let mut v_b = math.VEC3_ZERO
+        let mut w_b = math.VEC3_ZERO
+        let mut dp_b = math.VEC3_ZERO
+        let mut dq_b = math.QUAT_IDENTITY
+        if c.body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[c.body_b]
+            w_b = bodies.states.angular_velocity[c.body_b]
+            dp_b = bodies.states.delta_position[c.body_b]
+            dq_b = bodies.states.delta_rotation[c.body_b]
+        }
+        let dp = math.v3_sub(dp_b, dp_a)
+        let normal = c.normal
+        let friction = c.friction
+        let rolling_res = c.rolling_resistance
+        let mut total_normal_imp: f32 = 0.0
+        let mut total_twist_limit: f32 = 0.0
+        // 1. Normal relax (speculative bias only; zero overlap bias)
+        let mut pi: u32 = 0u32
+        while pi < c.point_count {
+            let mut cp = c.points[pi]
+            let r_a = cp.r_a
+            let r_b = cp.r_b
+            let ds = math.v3_add(dp, math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a,
+                r_a)))
+            let s = math.v3_dot(ds, normal) + cp.base_separation
+            let v_bias: f32 = if float.gt(s, 0.0) {
+                s * inv_h
+            } else {
+                0.0
+            }
+            let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
+            let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
+            let vn = math.v3_dot(math.v3_sub(vr_b, vr_a), normal)
+            let mut d_imp = -cp.normal_mass * (vn + v_bias)
+            let new_imp = math.max_f32(cp.normal_impulse + d_imp, 0.0)
+            d_imp = new_imp - cp.normal_impulse
+            cp.normal_impulse = new_imp
+            cp.total_normal_impulse = cp.total_normal_impulse + new_imp
+            total_normal_imp = total_normal_imp + new_imp
+            total_twist_limit = total_twist_limit + cp.lever_arm * new_imp
+            c.points[pi] = cp
+            let p = math.v3_scale(d_imp, normal)
+            v_a = math.v3_mul_sub(v_a, m_a, p)
+            w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
+            v_b = math.v3_mul_add(v_b, m_b, p)
+            w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
+            pi += 1u32
+        }
+        // 2. Central twist friction
+        let twist_speed = math.v3_dot(normal, math.v3_sub(w_b, w_a))
+        let max_twist = friction * total_twist_limit
+        let raw_twist = -c.twist_mass * twist_speed
+        let old_twist = c.twist_impulse
+        c.twist_impulse = math.clamp_f32(old_twist + raw_twist, -max_twist, max_twist)
+        let d_twist = c.twist_impulse - old_twist
+        let p_twist = math.v3_scale(d_twist, normal)
+        w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, p_twist))
+        w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, p_twist))
+        // 3. Rolling resistance
+        if float.gt(rolling_res, 0.0f32) {
+            let d_roll0 = math.v3_neg(math.m3_mul_v(c.rolling_mass, math.v3_sub(w_b, w_a)))
+            let old_roll = c.rolling_impulse
+            let mut new_roll = math.v3_add(old_roll, d_roll0)
+            let max_roll = rolling_res * total_normal_imp
+            let mag_sqr = math.v3_dot(new_roll, new_roll)
+            if float.gt(mag_sqr, max_roll * max_roll + math.FLT_EPSILON) {
+                new_roll = math.v3_scale(max_roll / float.sqrt(mag_sqr), new_roll)
+            }
+            c.rolling_impulse = new_roll
+            let d_roll = math.v3_sub(new_roll, old_roll)
+            w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, d_roll))
+            w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, d_roll))
+        }
+        // 4. Coupled 2D central friction cone
+        let t1 = c.tangent1
+        let t2 = c.tangent2
+        let r_a = c.center_a
+        let r_b = c.center_b
+        let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
+        let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
+        let vr = math.v3_sub(vr_b, vr_a)
+        let vt = math3d.Vec2(x: math.v3_dot(vr, t1), y: math.v3_dot(vr, t2))
+        let tm = math.sym2_mul_v(c.tangent_mass, vt)
+        let mut new_fric = math3d.Vec2(x: c.friction_impulse.x - tm.x, y: c.friction_impulse.y -
+            tm.y)
+        let max_fric = friction * total_normal_imp
+        let len_sq = math.v2_dot(new_fric, new_fric)
+        if float.gt(len_sq, max_fric * max_fric) {
+            let scale = max_fric / float.sqrt(math.max_f32(1.0e-16, len_sq))
+            new_fric = math3d.Vec2(x: new_fric.x * scale, y: new_fric.y * scale)
+        }
+        let d_fric = math.v2_sub(new_fric, c.friction_impulse)
+        c.friction_impulse = new_fric
+        let p_fric = math.v3_blend2(d_fric.x, t1, d_fric.y, t2)
+        v_a = math.v3_mul_sub(v_a, m_a, p_fric)
+        w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p_fric)))
+        v_b = math.v3_mul_add(v_b, m_b, p_fric)
+        w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p_fric)))
+        contact.set_contact(mut pool.contacts, ci, c)
+        if dyn_a {
+            bodies.states.linear_velocity[c.body_a] = v_a
+            bodies.states.angular_velocity[c.body_a] = w_a
+        }
+        if dyn_b {
+            bodies.states.linear_velocity[c.body_b] = v_b
+            bodies.states.angular_velocity[c.body_b] = w_b
+        }
+        ci += 1u32
+    }
+}
+
+// Step 3: Post-substep Poisson kinetic restitution (exact Box3D contact_solver.c:674-798).
+pub fn apply_restitution(
+    mut pool: contact.ContactPool,
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+    threshold: f32,
+) noalloc {
+    let n = pool.count
+    let mut ci: u32 = 0u32
+    while ci < n {
+        let mut c = contact.get_contact(pool.contacts, ci)
+        let rest: f32 = c.restitution
+        if float.le(rest, 0.0f32) {
+            ci += 1u32
+            continue
+        }
+        let m_a = c.inv_mass_a
+        let i_a = c.inv_i_a
+        let m_b = c.inv_mass_b
+        let i_b = c.inv_i_b
+        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
+        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let mut v_a = math.VEC3_ZERO
+        let mut w_a = math.VEC3_ZERO
+        let mut dp_a = math.VEC3_ZERO
+        let mut dq_a = math.QUAT_IDENTITY
+        if c.body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[c.body_a]
+            w_a = bodies.states.angular_velocity[c.body_a]
+            dp_a = bodies.states.delta_position[c.body_a]
+            dq_a = bodies.states.delta_rotation[c.body_a]
+        }
+        let mut v_b = math.VEC3_ZERO
+        let mut w_b = math.VEC3_ZERO
+        let mut dp_b = math.VEC3_ZERO
+        let mut dq_b = math.QUAT_IDENTITY
+        if c.body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[c.body_b]
+            w_b = bodies.states.angular_velocity[c.body_b]
+            dp_b = bodies.states.delta_position[c.body_b]
+            dq_b = bodies.states.delta_rotation[c.body_b]
+        }
+        let dp = math.v3_sub(dp_b, dp_a)
+        let normal = c.normal
+        let mut pi: u32 = 0u32
+        while pi < c.point_count {
+            let mut cp = c.points[pi]
+            let r_a = cp.r_a
+            let r_b = cp.r_b
+            let comp_imp = cp.total_normal_impulse - cp.restitution_impulse
+            let armed = float.gt(rest, 0.0f32) && float.lt(cp.relative_velocity, -threshold) &&
+                float.gt(comp_imp, 0.0f32)
+            let v_bias: f32 = if armed {
+                rest * cp.relative_velocity
+            } else {
+                let ds = math.v3_add(dp, math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a,
+                    r_a)))
+                let s = math.v3_dot(ds, normal) + cp.base_separation
+                if float.gt(s, 0.0) {
+                    s * inv_h
+                } else {
+                    0.0
+                }
+            }
+            let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
+            let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
+            let vn = math.v3_dot(math.v3_sub(vr_b, vr_a), normal)
+            let mut imp = -cp.normal_mass * (vn + v_bias)
+            let new_imp = math.max_f32(cp.normal_impulse + imp, 0.0)
+            imp = new_imp - cp.normal_impulse
+            let approach = math.min_f32(math.max_f32(-cp.normal_mass * vn, 0.0), math.max_f32(imp,
+                0.0))
+            if armed {
+                let allowance = rest * (comp_imp + approach) - cp.restitution_impulse
+                imp = math.min_f32(imp, approach + math.max_f32(allowance, 0.0))
+            }
+            cp.normal_impulse = cp.normal_impulse + imp
+            cp.restitution_impulse = cp.restitution_impulse + (imp - approach)
+            cp.total_normal_impulse = cp.total_normal_impulse + imp
+            c.points[pi] = cp
+            let p = math.v3_scale(imp, normal)
+            v_a = math.v3_mul_sub(v_a, m_a, p)
+            w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
+            v_b = math.v3_mul_add(v_b, m_b, p)
+            w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
+            pi += 1u32
+        }
+        contact.set_contact(mut pool.contacts, ci, c)
+        if dyn_a {
+            bodies.states.linear_velocity[c.body_a] = v_a
+            bodies.states.angular_velocity[c.body_a] = w_a
+        }
+        if dyn_b {
+            bodies.states.linear_velocity[c.body_b] = v_b
+            bodies.states.angular_velocity[c.body_b] = w_b
+        }
+        ci += 1u32
+    }
+}
+
+// Store solved impulses back into persistent warm-start cache (world-space friction impulse).
+pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
+    let n = pool.count
+    let mut ci: u32 = 0u32
+    while ci < n {
+        let c = contact.get_contact(pool.contacts, ci)
+        let mut fids: Inline[u32, 4] =[0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32,
+            0xffff_ffffu32]
+        let mut nimps: Inline[f32, 4] =[0.0, 0.0, 0.0, 0.0]
+        let mut j: u32 = 0u32
+        while j < c.point_count {
+            fids[j] = c.points[j].feature_id
+            nimps[j] = c.points[j].normal_impulse
+            j += 1u32
+        }
+        let world_fric = math.v3_blend2(c.friction_impulse.x, c.tangent1, c.friction_impulse.y,
+            c.tangent2)
+        let entry = contact.WarmStartEntry(
+            key: c.sort_key,
+            stamp: 0u32,
+            point_count: c.point_count,
+            feature_ids: fids,
+            normal_impulses: nimps,
+            friction_impulse: world_fric,
+            twist_impulse: c.twist_impulse,
+            rolling_impulse: c.rolling_impulse,
+        )
+        contact.warm_start_store(mut pool.warm_start, entry)
+        ci += 1u32
+    }
+    contact.warm_start_advance_stamp(mut pool.warm_start)
+}
+
+// Step 4: Finalize bodies, continuous TOI sweep against static bodies & static world, and island sleeping.
+pub fn finalize_bodies(
+    mut bodies: body.BodyStore,
+    pool: contact.ContactPool,
+    static_world: shape.StaticWorld,
+    cfg: SolverConfig,
+    ctx: StepContext,
+) noalloc {
+    let n = bodies.count
+    let mut i: u32 = 0u32
+    while i < n {
+        let flags = bodies.sims.flags[i]
+        if (flags & body.BODY_FLAG_DYNAMIC) == 0u32 || (flags & body.BODY_FLAG_SLEEPING) != 0u32 {
+            i += 1u32
+            continue
+        }
+        let v = bodies.states.linear_velocity[i]
+        let w = bodies.states.angular_velocity[i]
+        let old_q = bodies.sims.transform[i].q
+        let dp = bodies.states.delta_position[i]
+        let dq = bodies.states.delta_rotation[i]
+        let local_omega = math.q_inv_rotate(old_q, w)
+        let local_dq_v = math.q_inv_rotate(old_q, math.q_vec(dq))
+        let new_center = math.v3_add(bodies.sims.center[i], dp)
+        let new_q = math.q_normalize(math.q_mul(dq, old_q))
+        let max_ext = bodies.sims.max_extent[i]
+        let vel_arc = math.v3_modified_cross(math.v3_abs(local_omega), max_ext)
+        let max_vel = math.v3_len(v) + math.v3_len(vel_arc)
+        let rot_arc = math.v3_modified_cross(math.v3_abs(local_dq_v), max_ext)
+        let max_dp = math.v3_len(dp) + 2.0 * math.v3_len(rot_arc)
+        let sleep_vel = math.max_f32(max_vel, 0.5 * ctx.inv_dt * max_dp)
+        bodies.states.delta_position[i] = math.VEC3_ZERO
+        bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
+        bodies.sims.center[i] = new_center
+        bodies.sims.transform[i] = math.Transform(
+            p: math.v3_sub(new_center, math.q_rotate(new_q, bodies.sims.local_center[i])),
+            q: new_q,
+        )
+        bodies.sims.force[i] = math.VEC3_ZERO
+        bodies.sims.torque[i] = math.VEC3_ZERO
+        bodies.metas.sleep_velocity[i] = sleep_vel
+        let cleared_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
+        let mut next_flags = cleared_flags
+        let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
+        if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
+            bodies.metas.sleep_time[i] = 0.0
+            let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
+            let is_fast = cfg.enable_continuous && ((flags & body.BODY_FLAG_IS_BULLET) != 0u32 ||
+                float.gt(max_motion, bodies.metas.safety_factor[i] * bodies.sims.min_extent[i]))
+            if is_fast {
+                next_flags = next_flags | body.BODY_FLAG_IS_FAST
+                let c0 = bodies.sims.center0[i]
+                let q0 = bodies.sims.rotation0[i]
+                let lc = bodies.sims.local_center[i]
+                let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
+                let xf1 = bodies.sims.transform[i]
+                let sh = bodies.metas.shape[i]
+                let max_rad = math.v3_len(max_ext)
+                let mut best_frac: f32 = 1.0
+                let mut hit_normal = math.VEC3_AXIS_Y
+                // 1. Sweep against static bodies in BodyStore
+                let swept_aabb = math.aabb_inflate(
+                    math.aabb_union(shape.shape_aabb(sh.kind, xf0), shape.shape_aabb(sh.kind, xf1)),
+                    math.SPECULATIVE_DISTANCE,
+                )
+                let mut sj: u32 = 0u32
+                while sj < n {
+                    if sj != i && !body.is_dynamic(bodies, sj) && bodies.metas.alive[sj] {
+                        if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
+                            let toi = narrowphase.shape_cast_toi(
+                                sh.kind,
+                                xf0,
+                                xf1,
+                                max_rad,
+                                bodies.metas.shape[sj].kind,
+                                bodies.sims.transform[sj],
+                                best_frac,
+                            )
+                            if toi.hit && float.lt(toi.fraction, best_frac) {
+                                best_frac = toi.fraction
+                                hit_normal = toi.normal
+                            }
+                        }
+                    }
+                    sj += 1u32
+                }
+                // 2. Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
+                let disp = math.v3_sub(new_center, c0)
+                let disp_len = math.v3_len(disp)
+                if float.gt(disp_len, 1.0e-5) {
+                    let dir = math.v3_scale(1.0 / disp_len, disp)
+                    // Offset ray start to leading surface of shape along travel direction
+                    let lead_pt = shape.shape_support(sh.kind, xf0, dir)
+                    let lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
+                    let ray = math3d.Ray(origin: c0, dir)
+                    let hit = static_world.raycast(ray, disp_len + lead_dist +
+                        math.VOXEL_REST_OFFSET)
+                    if hit.hit {
+                        let hit_dist = hit.fraction * (disp_len + lead_dist +
+                            math.VOXEL_REST_OFFSET)
+                        let safe_dist = math.max_f32(0.0, hit_dist - lead_dist -
+                            math.VOXEL_REST_OFFSET - math.TOI_RIGID_SEPARATION)
+                        let frac = math.clamp_f32(safe_dist / disp_len, 0.0, 1.0)
+                        if float.lt(frac, best_frac) {
+                            best_frac = frac
+                            hit_normal = hit.normal
+                        }
+                    }
+                }
+                if float.lt(best_frac, 1.0) {
+                    let q_toi = math.q_nlerp(q0, new_q, best_frac)
+                    let c_toi = math.v3_lerp(c0, new_center, best_frac)
+                    let p_toi = math.v3_sub(c_toi, math.q_rotate(q_toi, lc))
+                    bodies.sims.transform[i] = math.Transform(p: p_toi, q: q_toi)
+                    bodies.sims.center[i] = c_toi
+                    bodies.sims.center0[i] = c_toi
+                    bodies.sims.rotation0[i] = q_toi
+                    next_flags = next_flags | body.BODY_FLAG_HAD_TOI
+                    // Compensate lost gravity (Box3D solver.c:582-584)
+                    let time_loss = (1.0 - best_frac) * ctx.dt
+                    let mut v_toi = math.v3_mul_add(v, -time_loss * bodies.sims.gravity_scale[i],
+                        cfg.gravity)
+                    // Clamp normal velocity against hit_normal with restitution so fast objects cannot penetrate next step
+                    let vn = math.v3_dot(v_toi, hit_normal)
+                    if float.lt(vn, 0.0) {
+                        let e = math.clamp_f32(sh.material.restitution, 0.0, 1.0)
+                        v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, hit_normal)
+                    }
+                    bodies.states.linear_velocity[i] = v_toi
+                } else {
+                    bodies.sims.center0[i] = new_center
+                    bodies.sims.rotation0[i] = new_q
+                }
+            } else {
+                bodies.sims.center0[i] = new_center
+                bodies.sims.rotation0[i] = new_q
+            }
+        } else {
+            bodies.sims.center0[i] = new_center
+            bodies.sims.rotation0[i] = new_q
+            bodies.metas.sleep_time[i] = bodies.metas.sleep_time[i] + ctx.dt
+        }
+        bodies.sims.flags[i] = next_flags
+        let final_xf = bodies.sims.transform[i]
+        bodies.sims.inv_inertia_world[i] = math.sym3_rotate(final_xf.q,
+            bodies.sims.inv_inertia_local[i])
+        bodies.metas.aabb[i] = math.aabb_inflate(
+            shape.shape_aabb(bodies.metas.shape[i].kind, final_xf),
+            math.SPECULATIVE_DISTANCE,
+        )
+        i += 1u32
+    }
+    // Island sleeping pass (connected components over active dynamic-dynamic contacts).
+    if cfg.enable_sleep && n > 0u32 {
+        // Initialize each body as its own island root.
+        let mut bi: u32 = 0u32
+        while bi < n {
+            bodies.metas.island_id[bi] = bi
+            bi += 1u32
+        }
+        // Union dynamic bodies sharing an active contact.
+        let cc = pool.count
+        let mut ci: u32 = 0u32
+        while ci < cc {
+            let ba = pool.contacts.body_a[ci]
+            let bb = pool.contacts.body_b[ci]
+            if ba != contact.BODY_INDEX_STATIC && bb != contact.BODY_INDEX_STATIC &&
+                body.is_dynamic(bodies, ba) && body.is_dynamic(bodies, bb) {
+                let mut ra = ba
+                while bodies.metas.island_id[ra] != ra {
+                    ra = bodies.metas.island_id[ra]
+                }
+                let mut rb = bb
+                while bodies.metas.island_id[rb] != rb {
+                    rb = bodies.metas.island_id[rb]
+                }
+                if ra < rb {
+                    bodies.metas.island_id[rb] = ra
+                } else if rb < ra {
+                    bodies.metas.island_id[ra] = rb
+                }
+            }
+            ci += 1u32
+        }
+        // Compute minimum sleep_time per island root without mutating per-body sleep_time.
+        let mut island_min_sleep: Inline[f32, 512] =[math.FLT_MAX; 512]
+        bi = 0u32
+        while bi < n {
+            if body.is_dynamic(bodies, bi) {
+                let mut r = bi
+                while bodies.metas.island_id[r] != r {
+                    r = bodies.metas.island_id[r]
+                }
+                bodies.metas.island_id[bi] = r
+                if r < 512u32 {
+                    let st_b = bodies.metas.sleep_time[bi]
+                    if float.lt(st_b, island_min_sleep[r]) {
+                        island_min_sleep[r] = st_b
+                    }
+                }
+            }
+            bi += 1u32
+        }
+        // Put islands whose min sleep_time >= TIME_TO_SLEEP to sleep.
+        bi = 0u32
+        while bi < n {
+            if body.is_dynamic(bodies, bi) && (bodies.sims.flags[bi] &
+                body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
+                let r = bodies.metas.island_id[bi]
+                let min_st: f32 = if r < 512u32 {
+                    island_min_sleep[r]
+                } else {
+                    bodies.metas.sleep_time[bi]
+                }
+                if float.ge(min_st, math.TIME_TO_SLEEP) {
+                    bodies.sims.flags[bi] = bodies.sims.flags[bi] | body.BODY_FLAG_SLEEPING
+                    bodies.states.linear_velocity[bi] = math.VEC3_ZERO
+                    bodies.states.angular_velocity[bi] = math.VEC3_ZERO
+                }
+            }
+            bi += 1u32
+        }
+    }
+}

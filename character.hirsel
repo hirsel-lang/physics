@@ -1,0 +1,1023 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Kinematic swept-capsule character controller combining Box3D b3SolvePlanes, Jolt CharacterVirtual
+// stair/slope/stance/moving-platform mechanics, and clean-room Quake movement mathematics.
+// Caller-configurable character kinematics and capsule geometry parameters.
+pub type CharacterConfig {
+    radius: f32,
+    stand_height: f32,
+    crouch_height: f32,
+    prone_height: f32,
+    padding: f32,
+    step_up: f32,
+    min_step_forward: f32,
+    step_forward_test: f32,
+    stick_to_floor: f32,
+    max_slope_cos: f32,
+    max_stance_pen: f32,
+    walk_speed: f32,
+    sprint_speed: f32,
+    crouch_speed: f32,
+    prone_speed: f32,
+    ground_accel: f32,
+    ground_friction: f32,
+    stop_speed: f32,
+    air_accel: f32,
+    air_max_wish: f32,
+    jump_speed: f32,
+    vault_duration: f32,
+}
+
+pub const CHARACTER_CONFIG_DEFAULT: CharacterConfig = CharacterConfig(
+    radius: 0.35,
+    stand_height: 1.80,
+    crouch_height: 1.20,
+    prone_height: 0.55,
+    padding: 0.02,
+    step_up: 0.50,
+    min_step_forward: 0.02,
+    step_forward_test: 0.15,
+    stick_to_floor: 0.50,
+    max_slope_cos: 0.70710677,
+    max_stance_pen: 0.01,
+    walk_speed: 4.5,
+    sprint_speed: 6.8,
+    crouch_speed: 2.4,
+    prone_speed: 1.1,
+    ground_accel: 10.0,
+    ground_friction: 6.0,
+    stop_speed: 2.0,
+    air_accel: 1.5,
+    air_max_wish: 1.2,
+    jump_speed: 5.2,
+    vault_duration: 0.35,
+)
+
+pub fn default_character_config() -> CharacterConfig noalloc {
+    CHARACTER_CONFIG_DEFAULT
+}
+
+pub const CHAR_RADIUS: f32 = 0.35
+
+pub const CHAR_STAND_HEIGHT: f32 = 1.80
+
+pub const CHAR_CROUCH_HEIGHT: f32 = 1.20
+
+pub const CHAR_PRONE_HEIGHT: f32 = 0.55
+
+pub const CHAR_PADDING: f32 = 0.02
+
+pub const CHAR_STEP_UP: f32 = 0.50
+
+pub const CHAR_MIN_STEP_FORWARD: f32 = 0.02
+
+pub const CHAR_STEP_FORWARD_TEST: f32 = 0.15
+
+pub const CHAR_STICK_TO_FLOOR: f32 = 0.50
+
+pub const CHAR_MAX_SLOPE_COS: f32 = 0.70710677
+
+pub const CHAR_MAX_STANCE_PEN: f32 = 0.01
+
+pub const CHAR_GROUND_ACCEL: f32 = 10.0
+
+pub const CHAR_GROUND_FRICTION: f32 = 6.0
+
+pub const CHAR_STOP_SPEED: f32 = 2.0
+
+pub const CHAR_AIR_ACCEL: f32 = 1.5
+
+pub const CHAR_AIR_MAX_WISH: f32 = 1.2
+
+pub const CHAR_JUMP_SPEED: f32 = 5.2
+
+pub const CHAR_VAULT_DURATION: f32 = 0.35
+
+// Exact Box3D b3CollisionPlane / b3PlaneSolverResult (mover.c:9-70).
+pub type CollisionPlane {
+    plane: math.Plane,
+    push_limit: f32,
+    push: f32,
+    clip_velocity: bool,
+}
+
+pub const COLLISION_PLANE_ZERO: CollisionPlane = CollisionPlane(
+    plane: math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0),
+    push_limit: math.FLT_MAX,
+    push: 0.0,
+    clip_velocity: true,
+)
+
+pub type PlaneSolverResult {
+    delta: math.Vec3,
+    iteration_count: u32,
+}
+
+// Exact port of Box3D b3SolvePlanes (mover.c:9-52) — 0 ULP match target for P0.
+pub fn b3_solve_planes(
+    target_delta: math.Vec3,
+    mut planes: Inline[CollisionPlane, 16],
+    count: u32,
+) -> (PlaneSolverResult, Inline[CollisionPlane, 16]) noalloc {
+    let mut i: u32 = 0u32
+    while i < count {
+        planes[i].push = 0.0
+        i += 1u32
+    }
+    let mut delta = target_delta
+    let tolerance = math.LINEAR_SLOP
+    let mut iteration: u32 = 0u32
+    while iteration < 20u32 {
+        let mut total_push: f32 = 0.0
+        let mut pi: u32 = 0u32
+        while pi < count {
+            let mut pl = planes[pi]
+            let separation = math.plane_separation(pl.plane, delta) + math.LINEAR_SLOP
+            let mut push = -separation
+            let accumulated = pl.push
+            pl.push = math.clamp_f32(pl.push + push, 0.0, pl.push_limit)
+            push = pl.push - accumulated
+            delta = math.v3_mul_add(delta, push, pl.plane.normal)
+            total_push = total_push + math.abs_f32(push)
+            planes[pi] = pl
+            pi += 1u32
+        }
+        if float.lt(total_push, tolerance) {
+            break
+        }
+        iteration += 1u32
+    }
+    (PlaneSolverResult(delta, iteration_count: iteration), planes)
+}
+
+// Exact port of Box3D b3ClipVector (mover.c:54-70) — 0 ULP match target for P0.
+pub fn b3_clip_vector(vector: math.Vec3, planes: Inline[CollisionPlane, 16], count: u32) ->
+    math.Vec3 noalloc {
+    let mut v = vector
+    let mut pi: u32 = 0u32
+    while pi < count {
+        let pl = planes[pi]
+        if !float.eq(pl.push, 0.0) && pl.clip_velocity {
+            v = math.v3_mul_sub(v, math.min_f32(0.0, math.v3_dot(v, pl.plane.normal)),
+                pl.plane.normal)
+        }
+        pi += 1u32
+    }
+    v
+}
+
+pub type Stance = Stand | Crouch | Prone
+
+pub type GroundState = OnGround | OnSteepGround | InAir | Seated | Vaulting
+
+pub type CharacterInput {
+    move_x: i8,
+    move_y: i8,
+    yaw: f32,
+    jump: bool,
+    sprint: bool,
+    desired_stance: Stance,
+}
+
+pub const CHARACTER_INPUT_ZERO: CharacterInput = CharacterInput(
+    move_x: 0i8,
+    move_y: 0i8,
+    yaw: 0.0,
+    jump: false,
+    sprint: false,
+    desired_stance: Stand,
+)
+
+pub type Character {
+    active: bool,
+    position: math.Vec3,
+    velocity: math.Vec3,
+    yaw: f32,
+    stance: Stance,
+    ground_state: GroundState,
+    ground_normal: math.Vec3,
+    ground_body_id: u32,
+    seated_body_id: u32,
+    seat_local_pose: math.Transform,
+    vault_start: math.Vec3,
+    vault_end: math.Vec3,
+    vault_t: f32,
+    radius: f32,
+    step_height_offset: f32,
+}
+
+pub const CHARACTER_DEFAULT: Character = Character(
+    active: false,
+    position: math.VEC3_ZERO,
+    velocity: math.VEC3_ZERO,
+    yaw: 0.0,
+    stance: Stand,
+    ground_state: InAir,
+    ground_normal: math.VEC3_AXIS_Y,
+    ground_body_id: contact.BODY_INDEX_STATIC,
+    seated_body_id: contact.BODY_INDEX_STATIC,
+    seat_local_pose: math.TRANSFORM_IDENTITY,
+    vault_start: math.VEC3_ZERO,
+    vault_end: math.VEC3_ZERO,
+    vault_t: 0.0,
+    radius: CHAR_RADIUS,
+    step_height_offset: 0.0,
+)
+
+pub fn get_character(cols: Columns[Character], idx: u32) -> Character noalloc {
+    Character(
+        active: cols.active[idx],
+        position: cols.position[idx],
+        velocity: cols.velocity[idx],
+        yaw: cols.yaw[idx],
+        stance: cols.stance[idx],
+        ground_state: cols.ground_state[idx],
+        ground_normal: cols.ground_normal[idx],
+        ground_body_id: cols.ground_body_id[idx],
+        seated_body_id: cols.seated_body_id[idx],
+        seat_local_pose: cols.seat_local_pose[idx],
+        vault_start: cols.vault_start[idx],
+        vault_end: cols.vault_end[idx],
+        vault_t: cols.vault_t[idx],
+        radius: cols.radius[idx],
+        step_height_offset: cols.step_height_offset[idx],
+    )
+}
+
+pub fn set_character(mut cols: Columns[Character], idx: u32, ch: Character) noalloc {
+    cols.active[idx] = ch.active
+    cols.position[idx] = ch.position
+    cols.velocity[idx] = ch.velocity
+    cols.yaw[idx] = ch.yaw
+    cols.stance[idx] = ch.stance
+    cols.ground_state[idx] = ch.ground_state
+    cols.ground_normal[idx] = ch.ground_normal
+    cols.ground_body_id[idx] = ch.ground_body_id
+    cols.seated_body_id[idx] = ch.seated_body_id
+    cols.seat_local_pose[idx] = ch.seat_local_pose
+    cols.vault_start[idx] = ch.vault_start
+    cols.vault_end[idx] = ch.vault_end
+    cols.vault_t[idx] = ch.vault_t
+    cols.radius[idx] = ch.radius
+    cols.step_height_offset[idx] = ch.step_height_offset
+}
+
+pub fn stance_height(st: Stance) -> f32 noalloc {
+    match st {
+        Stand => CHAR_STAND_HEIGHT,
+        Crouch => CHAR_CROUCH_HEIGHT,
+        Prone => CHAR_PRONE_HEIGHT,
+    }
+}
+
+pub fn stance_speed(st: Stance, sprint: bool) -> f32 noalloc {
+    match st {
+        Stand => if sprint {
+            6.8
+        } else {
+            4.5
+        },
+        Crouch => 2.4,
+        Prone => 1.1,
+    }
+}
+
+// Capsule anchored at feet (position = bottom of capsule).
+pub fn character_capsule(pos: math.Vec3, radius: f32, st: Stance) -> math.Capsule noalloc {
+    let h = stance_height(st)
+    let top_y = math.max_f32(radius, h - radius)
+    math3d.Capsule(
+        a: math3d.Vec3(x: pos.x, y: pos.y + radius, z: pos.z),
+        b: math3d.Vec3(x: pos.x, y: pos.y + top_y, z: pos.z),
+        radius,
+    )
+}
+
+fn local_capsule_shape(radius: f32, st: Stance) -> shape.ShapeKind noalloc {
+    let h = stance_height(st)
+    let top_y = math.max_f32(radius, h - radius)
+    Capsule(math3d.Capsule(
+        a: math3d.Vec3(x: 0.0, y: radius, z: 0.0),
+        b: math3d.Vec3(x: 0.0, y: top_y, z: 0.0),
+        radius,
+    ))
+}
+
+// Gather overlapping contacts for character capsule at `pos` against StaticWorld + dynamic/static bodies.
+fn gather_capsule_contacts(
+    pos: math.Vec3,
+    radius: f32,
+    st: Stance,
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+    ignore_body: u32,
+) -> (Inline[CollisionPlane, 16], Inline[u32, 16], u32, f32) noalloc {
+    let mut planes: Inline[CollisionPlane, 16] =[
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+        COLLISION_PLANE_ZERO,
+    ]
+    let mut hit_bodies: Inline[u32, 16] =[
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+        contact.BODY_INDEX_STATIC,
+    ]
+    let mut count: u32 = 0u32
+    let mut min_sep: f32 = 1.0
+    let kind = local_capsule_shape(radius, st)
+    let xf = math.Transform(p: pos, q: math.QUAT_IDENTITY)
+    // 1. StaticWorld contacts
+    let mut batch = shape.StaticContactBatch(
+        count: 0u32,
+        contacts: [
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+            shape.STATIC_CONTACT_ZERO,
+        ],
+    )
+    static_world.collide_shape(kind, xf, pos, mut batch)
+    let mut i: u32 = 0u32
+    while i < batch.count {
+        let sc = batch.contacts[i]
+        if float.lt(sc.separation, min_sep) {
+            min_sep = sc.separation
+        }
+        if float.le(sc.separation, CHAR_PADDING) && count < 16u32 {
+            // Separation of delta=0 is sc.separation, so plane offset = -sc.separation
+            planes[count] = CollisionPlane(
+                plane: math.Plane(normal: sc.normal, offset: -sc.separation),
+                push_limit: math.FLT_MAX,
+                push: 0.0,
+                clip_velocity: true,
+            )
+            hit_bodies[count] = contact.BODY_INDEX_STATIC
+            count += 1u32
+        }
+        i += 1u32
+    }
+    // 2. Rigid bodies in BodyStore
+    let cap_aabb = math.aabb_inflate(shape.shape_aabb(kind, xf), CHAR_PADDING +
+        math.SPECULATIVE_DISTANCE)
+    let nb = bodies.count
+    let mut bi: u32 = 0u32
+    while bi < nb {
+        if bi != ignore_body && bodies.metas.alive[bi] && math.aabb_overlaps(cap_aabb,
+            bodies.metas.aabb[bi]) {
+            let wm = narrowphase.collide_shapes(
+                bodies.metas.shape[bi].kind,
+                bodies.sims.transform[bi],
+                bodies.sims.center[bi],
+                kind,
+                xf,
+                pos,
+            )
+            let mut k: u32 = 0u32
+            while k < wm.point_count {
+                let pt = wm.points[k]
+                if float.lt(pt.separation, min_sep) {
+                    min_sep = pt.separation
+                }
+                if float.le(pt.separation, CHAR_PADDING) && count < 16u32 {
+                    planes[count] = CollisionPlane(
+                        plane: math.Plane(normal: wm.normal, offset: -pt.separation),
+                        push_limit: math.FLT_MAX,
+                        push: 0.0,
+                        clip_velocity: true,
+                    )
+                    hit_bodies[count] = bi
+                    count += 1u32
+                }
+                k += 1u32
+            }
+        }
+        bi += 1u32
+    }
+    (planes, hit_bodies, count, min_sep)
+}
+
+type SweepHit {
+    hit: bool,
+    fraction: f32,
+    normal: math.Vec3,
+    body_id: u32,
+}
+
+// Swept capsule cast from `pos` by `disp` against StaticWorld and rigid bodies (binary/iterative TOI).
+fn sweep_capsule(
+    pos: math.Vec3,
+    disp: math.Vec3,
+    radius: f32,
+    st: Stance,
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+) -> SweepHit noalloc {
+    let dist = math.v3_len(disp)
+    if float.le(dist, 1.0e-6) {
+        return SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
+            body_id: contact.BODY_INDEX_STATIC)
+    }
+    // Sub-step along displacement in increments <= 0.5 * radius, then bisect to 1e-4 precision.
+    let step_len = math.max_f32(0.05, 0.45 * radius)
+    let raw_steps = math.floor_to_i32(dist / step_len) + 1i32
+    let steps: u32 = if raw_steps > 32i32 {
+        32u32
+    } else if raw_steps < 1i32 {
+        1u32
+    } else {
+        int.truncate(raw_steps)
+    }
+    let steps_f: f32 = float.from_int(steps)
+    let inv_steps: f32 = 1.0 / steps_f
+    let mut prev_t: f32 = 0.0
+    let mut si: u32 = 1u32
+    while si <= steps {
+        let si_f: f32 = float.from_int(si)
+        let cur_t: f32 = si_f * inv_steps
+        let test_pos = math.v3_mul_add(pos, cur_t, disp)
+        let (planes, hit_bodies, cnt, min_sep) = gather_capsule_contacts(
+            test_pos,
+            radius,
+            st,
+            static_world,
+            bodies,
+            contact.BODY_INDEX_STATIC,
+        )
+        if cnt > 0u32 && float.lt(min_sep, 0.0) {
+            // Find deepest blocking plane opposing displacement
+            let mut lo = prev_t
+            let mut hi = cur_t
+            let mut best_n = planes[0].plane.normal
+            let mut best_body = hit_bodies[0]
+            let mut best_sep: f32 = 1.0
+            let mut pi: u32 = 0u32
+            while pi < cnt {
+                let s = -planes[pi].plane.offset
+                if float.lt(math.v3_dot(planes[pi].plane.normal, disp), 0.0) && float.lt(s,
+                    best_sep) {
+                    best_sep = s
+                    best_n = planes[pi].plane.normal
+                    best_body = hit_bodies[pi]
+                }
+                pi += 1u32
+            }
+            if float.ge(best_sep, 0.0) {
+                // Contact is not opposing motion
+                prev_t = cur_t
+                si += 1u32
+                continue
+            }
+            // Bisect 6 iterations to refine exact contact fraction
+            let mut bi: u32 = 0u32
+            while bi < 6u32 {
+                let mid = 0.5 * (lo + hi)
+                let mid_pos = math.v3_mul_add(pos, mid, disp)
+                let (mp, mb, mcnt, msep) = gather_capsule_contacts(
+                    mid_pos,
+                    radius,
+                    st,
+                    static_world,
+                    bodies,
+                    contact.BODY_INDEX_STATIC,
+                )
+                let mut blocking = false
+                let mut k: u32 = 0u32
+                while k < mcnt {
+                    if float.lt(-mp[k].plane.offset, -0.0005) && float.lt(math.v3_dot(
+                        mp[k].plane.normal, disp), 0.0) {
+                        blocking = true
+                        best_n = mp[k].plane.normal
+                        best_body = mb[k]
+                    }
+                    k += 1u32
+                }
+                if blocking && float.lt(msep, -0.0005) {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+                bi += 1u32
+            }
+            return SweepHit(hit: true, fraction: lo, normal: best_n, body_id: best_body)
+        }
+        prev_t = cur_t
+        si += 1u32
+    }
+    SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
+        body_id: contact.BODY_INDEX_STATIC)
+}
+
+// Multi-plane collide-and-slide (4 bumps, 5 clip planes, 2-plane crease, 3-plane corner lock).
+fn slide_move(
+    start_pos: math.Vec3,
+    start_vel: math.Vec3,
+    dt: f32,
+    radius: f32,
+    st: Stance,
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+) -> (math.Vec3, math.Vec3, bool, math.Vec3) noalloc {
+    let mut pos = start_pos
+    let mut vel = start_vel
+    let mut time_left = dt
+    let mut clip_planes: Inline[math.Vec3, 5] =[
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+    ]
+    let mut num_planes: u32 = 0u32
+    let mut blocked_wall = false
+    let mut wall_normal = math.VEC3_AXIS_Y
+    let mut bump: u32 = 0u32
+    while bump < 4u32 {
+        if float.le(time_left, 1.0e-6) || float.le(math.v3_len_sq(vel), 1.0e-10) {
+            break
+        }
+        let disp = math.v3_scale(time_left, vel)
+        let hit = sweep_capsule(pos, disp, radius, st, static_world, bodies)
+        if !hit.hit {
+            pos = math.v3_add(pos, disp)
+            break
+        }
+        pos = math.v3_mul_add(pos, hit.fraction, disp)
+        time_left = time_left * (1.0 - hit.fraction)
+        if float.lt(hit.normal.y, CHAR_MAX_SLOPE_COS) {
+            blocked_wall = true
+            wall_normal = hit.normal
+        }
+        // Duplicate-plane nudge
+        let mut dup = false
+        let mut pi: u32 = 0u32
+        while pi < num_planes {
+            if float.gt(math.v3_dot(hit.normal, clip_planes[pi]), 0.99) {
+                vel = math.v3_add(vel, math.v3_scale(0.01, hit.normal))
+                dup = true
+                break
+            }
+            pi += 1u32
+        }
+        if dup {
+            bump += 1u32
+            continue
+        }
+        if num_planes >= 5u32 {
+            vel = math.VEC3_ZERO
+            break
+        }
+        clip_planes[num_planes] = hit.normal
+        num_planes += 1u32
+        // Clip velocity against accumulated planes (1-plane, 2-plane crease, 3-plane corner lock)
+        let mut i: u32 = 0u32
+        while i < num_planes {
+            let into = math.v3_dot(vel, clip_planes[i])
+            if float.lt(into, 0.0) {
+                let mut clipped = math.v3_mul_sub(vel, into, clip_planes[i])
+                let mut j: u32 = 0u32
+                while j < num_planes {
+                    if j != i && float.lt(math.v3_dot(clipped, clip_planes[j]), 0.0) {
+                        // 2-plane crease projection
+                        let crease = math.v3_normalize(math.v3_cross(clip_planes[i],
+                            clip_planes[j]))
+                        let d = math.v3_dot(crease, vel)
+                        clipped = math.v3_scale(d, crease)
+                        // Check third plane -> corner lock
+                        let mut k: u32 = 0u32
+                        while k < num_planes {
+                            if k != i && k != j && float.lt(math.v3_dot(clipped, clip_planes[k]),
+                                0.0) {
+                                clipped = math.VEC3_ZERO
+                                break
+                            }
+                            k += 1u32
+                        }
+                    }
+                    j += 1u32
+                }
+                vel = clipped
+            }
+            i += 1u32
+        }
+        bump += 1u32
+    }
+    (pos, vel, blocked_wall, wall_normal)
+}
+
+// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1).
+pub fn step_character(
+    mut ch: Character,
+    input: CharacterInput,
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+    gravity: math.Vec3,
+    dt: f32,
+) -> Character noalloc {
+    if !ch.active {
+        return ch
+    }
+    ch.yaw = input.yaw
+    ch.step_height_offset = 0.0
+    // 1a. Seated occupant lock
+    if ch.seated_body_id != contact.BODY_INDEX_STATIC {
+        let veh_xf = bodies.sims.transform[ch.seated_body_id]
+        let world_seat = math.tf_mul(veh_xf, ch.seat_local_pose)
+        ch.position = world_seat.p
+        ch.velocity = bodies.states.linear_velocity[ch.seated_body_id]
+        ch.ground_state = Seated
+        return ch
+    }
+    // 1b. Active vault Hermite arc
+    match ch.ground_state {
+        Vaulting => {
+            ch.vault_t = ch.vault_t + dt / CHAR_VAULT_DURATION
+            if float.ge(ch.vault_t, 1.0) {
+                ch.position = ch.vault_end
+                ch.velocity = math.VEC3_ZERO
+                ch.ground_state = OnGround
+                ch.vault_t = 0.0
+                return ch
+            }
+            let t = ch.vault_t
+            let s = t * t * (3.0 - 2.0 * t)
+            let mut next_p = math.v3_lerp(ch.vault_start, ch.vault_end, s)
+            next_p.y = next_p.y + 0.25 * (4.0 * t * (1.0 - t))
+            let (_, _, cnt, min_sep) = gather_capsule_contacts(
+                next_p,
+                ch.radius,
+                ch.stance,
+                static_world,
+                bodies,
+                contact.BODY_INDEX_STATIC,
+            )
+            if cnt > 0u32 && float.lt(min_sep, -CHAR_MAX_STANCE_PEN) {
+                ch.ground_state = InAir
+                ch.vault_t = 0.0
+            } else {
+                ch.position = next_p
+                return ch
+            }
+        },
+        _ => {},
+    }
+    // 1c. Moving platform / vehicle deck velocity inheritance (Jolt CharacterVirtual.cpp:1501-1515)
+    let was_on_ground = match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
+        let bid = ch.ground_body_id
+        if bodies.metas.alive[bid] {
+            let v_body = bodies.states.linear_velocity[bid]
+            let w_body = bodies.states.angular_velocity[bid]
+            let c_body = bodies.sims.center[bid]
+            let r_feet = math.v3_sub(ch.position, c_body)
+            let v_ground = math.v3_add(v_body, math.v3_cross(w_body, r_feet))
+            // Carry player smoothly with platform + yaw rotation around COM
+            let carry = math.v3_scale(dt, v_ground)
+            let yaw_delta = w_body.y * dt
+            ch.position = math.v3_add(ch.position, carry)
+            ch.yaw = ch.yaw + yaw_delta
+        }
+    }
+    // 2. Stance transition clearance check (Jolt CharacterVirtual.cpp:1555-1587)
+    let cur_h = stance_height(ch.stance)
+    let want_h = stance_height(input.desired_stance)
+    if float.gt(want_h, cur_h) {
+        let (_, _, cnt, min_sep) = gather_capsule_contacts(
+            ch.position,
+            ch.radius,
+            input.desired_stance,
+            static_world,
+            bodies,
+            contact.BODY_INDEX_STATIC,
+        )
+        if cnt == 0u32 || float.ge(min_sep, -CHAR_MAX_STANCE_PEN) {
+            ch.stance = input.desired_stance
+        }
+    } else {
+        ch.stance = input.desired_stance
+    }
+    // 3. Input normalization (eliminate sqrt(2) diagonal boost) + Quake-style friction & acceleration
+    let mx_raw: f32 = float.from_int(input.move_x)
+    let my_raw: f32 = float.from_int(input.move_y)
+    let mx_f: f32 = mx_raw / 127.0
+    let my_f: f32 = my_raw / 127.0
+    let mag_sq = mx_f * mx_f + my_f * my_f
+    let scale: f32 = if float.gt(mag_sq, 1.0) {
+        1.0 / float.sqrt(mag_sq)
+    } else {
+        1.0
+    }
+    let nx_in = mx_f * scale
+    let ny_in = my_f * scale
+    let cs = math.b3_compute_cos_sin(ch.yaw)
+    let forward = math3d.Vec3(x: cs.sine, y: 0.0, z: cs.cosine)
+    let right = math3d.Vec3(x: cs.cosine, y: 0.0, z: -cs.sine)
+    let wish_vec = math.v3_add(math.v3_scale(nx_in, right), math.v3_scale(ny_in, forward))
+    let (wish_mag, wish_dir) = math.v3_get_length_and_normalize(wish_vec)
+    let max_speed = stance_speed(ch.stance, input.sprint)
+    let wish_speed = math.min_f32(wish_mag, 1.0) * max_speed
+    // Vault / mantle probe when pressing jump toward a 0.50..1.25 m obstacle
+    if input.jump && was_on_ground && float.gt(wish_mag, 0.25) {
+        let chest_ray = math3d.Ray(
+            origin: math3d.Vec3(x: ch.position.x, y: ch.position.y + 0.65, z: ch.position.z),
+            dir: wish_dir,
+        )
+        let obs_hit = static_world.raycast(chest_ray, 0.65 + ch.radius)
+        if obs_hit.hit && float.lt(obs_hit.normal.y, CHAR_MAX_SLOPE_COS) {
+            let probe_origin = math.v3_add(
+                math3d.Vec3(x: ch.position.x, y: ch.position.y + 1.30, z: ch.position.z),
+                math.v3_scale(0.70, wish_dir),
+            )
+            let top_hit = static_world.raycast(
+                math3d.Ray(origin: probe_origin, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)),
+                0.80,
+            )
+            if top_hit.hit && float.ge(top_hit.normal.y, 0.819152) {
+                let obs_h = top_hit.point.y - ch.position.y
+                if float.gt(obs_h, 0.50) && float.le(obs_h, 1.25) {
+                    let land_pos = math3d.Vec3(x: top_hit.point.x, y: top_hit.point.y + 0.01,
+                        z: top_hit.point.z)
+                    let (_, _, cnt, min_sep) = gather_capsule_contacts(
+                        land_pos,
+                        ch.radius,
+                        Crouch,
+                        static_world,
+                        bodies,
+                        contact.BODY_INDEX_STATIC,
+                    )
+                    if cnt == 0u32 || float.ge(min_sep, -CHAR_MAX_STANCE_PEN) {
+                        ch.vault_start = ch.position
+                        ch.vault_end = land_pos
+                        ch.vault_t = 0.0
+                        ch.ground_state = Vaulting
+                        return ch
+                    }
+                }
+            }
+        }
+    }
+    let mut vel = ch.velocity
+    let mut jumped = false
+    if was_on_ground {
+        if input.jump {
+            vel.y = CHAR_JUMP_SPEED
+            ch.ground_state = InAir
+            ch.ground_body_id = contact.BODY_INDEX_STATIC
+            jumped = true
+        } else {
+            // Ground friction
+            let horiz = math3d.Vec3(x: vel.x, y: 0.0, z: vel.z)
+            let speed = math.v3_len(horiz)
+            if float.gt(speed, 1.0e-5) {
+                let control = math.max_f32(speed, CHAR_STOP_SPEED)
+                let speed_drop = control * CHAR_GROUND_FRICTION * dt
+                let new_speed = math.max_f32(0.0, speed - speed_drop)
+                let ratio = new_speed / speed
+                vel.x = vel.x * ratio
+                vel.z = vel.z * ratio
+            } else {
+                vel.x = 0.0
+                vel.z = 0.0
+            }
+            // Ground acceleration
+            let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
+            let add_speed = wish_speed - cur_speed
+            if float.gt(add_speed, 0.0) {
+                let accel_speed = math.min_f32(CHAR_GROUND_ACCEL * dt * wish_speed, add_speed)
+                vel.x = vel.x + accel_speed * wish_dir.x
+                vel.z = vel.z + accel_speed * wish_dir.z
+            }
+            vel.y = 0.0
+        }
+    } else {
+        // Air / steep slope control
+        let wish_air = math.min_f32(wish_speed, CHAR_AIR_MAX_WISH)
+        let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
+        let add_speed = wish_air - cur_speed
+        if float.gt(add_speed, 0.0) {
+            let accel_speed = math.min_f32(CHAR_AIR_ACCEL * dt * wish_air, add_speed)
+            vel.x = vel.x + accel_speed * wish_dir.x
+            vel.z = vel.z + accel_speed * wish_dir.z
+        }
+        // Steep-slope velocity cancellation (Jolt CharacterVirtual.cpp:1357-1388)
+        match ch.ground_state {
+            OnSteepGround => {
+                let steep_horiz = math.v3_normalize(math3d.Vec3(x: ch.ground_normal.x, y: 0.0,
+                    z: ch.ground_normal.z))
+                let into = vel.x * steep_horiz.x + vel.z * steep_horiz.z
+                if float.lt(into, 0.0) {
+                    vel.x = vel.x - into * steep_horiz.x
+                    vel.z = vel.z - into * steep_horiz.z
+                }
+            },
+            _ => {},
+        }
+        vel = math.v3_mul_add(vel, dt, gravity)
+    }
+    let old_pos = ch.position
+    let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0, z: vel.z * dt)
+    let desired_horiz_len = math.v3_len(desired_horiz_disp)
+    // 4. Swept-capsule collide-and-slide
+    let (pos0, next_vel0, blocked_wall, wall_normal) = slide_move(
+        old_pos,
+        vel,
+        dt,
+        ch.radius,
+        ch.stance,
+        static_world,
+        bodies,
+    )
+    let mut pos = pos0
+    let mut next_vel = next_vel0
+    // 5. Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, 0.50 m = 2 voxels)
+    let mut stepped_up = false
+    if was_on_ground && !jumped && blocked_wall && float.gt(desired_horiz_len, 1.0e-5) {
+        let achieved_horiz = math.v3_len(math3d.Vec3(x: pos.x - old_pos.x, y: 0.0, z: pos.z -
+            old_pos.z))
+        if float.lt(achieved_horiz + 1.0e-4, desired_horiz_len) {
+            let walk_dir = math.v3_scale(1.0 / desired_horiz_len, desired_horiz_disp)
+            // Step 5a: cast up by STEP_UP
+            let up_disp = math3d.Vec3(x: 0.0, y: CHAR_STEP_UP, z: 0.0)
+            let up_hit = sweep_capsule(pos, up_disp, ch.radius, ch.stance, static_world, bodies)
+            let up_traveled = if up_hit.hit {
+                CHAR_STEP_UP * up_hit.fraction
+            } else {
+                CHAR_STEP_UP
+            }
+            if float.gt(up_traveled, 0.02) {
+                let elev_pos = math3d.Vec3(x: pos.x, y: pos.y + up_traveled, z: pos.z)
+                // Step 5b: min step forward 0.02 m prevents 120 Hz micro-dt step-up failure!
+                let rem_fwd = math.max_f32(CHAR_MIN_STEP_FORWARD, desired_horiz_len -
+                    achieved_horiz)
+                let fwd_vel = math.v3_scale(rem_fwd / dt, walk_dir)
+                let (fwd_pos, _, _, _) = slide_move(
+                    elev_pos,
+                    fwd_vel,
+                    dt,
+                    ch.radius,
+                    ch.stance,
+                    static_world,
+                    bodies,
+                )
+                let fwd_delta = math3d.Vec3(x: fwd_pos.x - elev_pos.x, y: 0.0, z: fwd_pos.z -
+                    elev_pos.z)
+                let progress = math.v3_dot(fwd_delta, walk_dir)
+                let anti_dot = math.v3_dot(math.v3_neg(wall_normal), walk_dir)
+                // Step 5c: Jolt progress gate (CharacterVirtual.cpp:1666-1685)
+                if float.gt(anti_dot, 0.5) && float.ge(progress, 0.05 * rem_fwd) {
+                    // Step 5d: cast down by -up_traveled
+                    let down_disp = math3d.Vec3(x: 0.0, y: -up_traveled, z: 0.0)
+                    let down_hit = sweep_capsule(fwd_pos, down_disp, ch.radius, ch.stance,
+                        static_world, bodies)
+                    if down_hit.hit {
+                        let mut walkable = float.ge(down_hit.normal.y, CHAR_MAX_SLOPE_COS)
+                        if !walkable {
+                            // StepForwardTest = 0.15 m flat tread probe (CharacterVirtual.cpp:1715-1758)
+                            let probe_pos = math.v3_mul_add(fwd_pos, CHAR_STEP_FORWARD_TEST,
+                                walk_dir)
+                            let probe_hit = sweep_capsule(
+                                probe_pos,
+                                math3d.Vec3(x: 0.0, y: -(up_traveled + 0.05), z: 0.0),
+                                ch.radius,
+                                ch.stance,
+                                static_world,
+                                bodies,
+                            )
+                            if probe_hit.hit && float.ge(probe_hit.normal.y, CHAR_MAX_SLOPE_COS) {
+                                walkable = true
+                            }
+                        }
+                        if walkable {
+                            let land_pos = math.v3_mul_add(fwd_pos, down_hit.fraction, down_disp)
+                            let gained_y = land_pos.y - pos.y
+                            if float.ge(gained_y, 1.0e-4) {
+                                ch.step_height_offset = gained_y
+                                pos = land_pos
+                                next_vel = math3d.Vec3(x: vel.x, y: 0.0, z: vel.z)
+                                stepped_up = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 6. Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
+    let (ov_planes, _, ov_cnt, _) = gather_capsule_contacts(
+        pos,
+        ch.radius,
+        ch.stance,
+        static_world,
+        bodies,
+        contact.BODY_INDEX_STATIC,
+    )
+    if ov_cnt > 0u32 {
+        let mut ov_planes_mut = ov_planes
+        let (sol, solved_planes) = b3_solve_planes(math.VEC3_ZERO, mut ov_planes_mut, ov_cnt)
+        pos = math.v3_add(pos, sol.delta)
+        next_vel = b3_clip_vector(next_vel, solved_planes, ov_cnt)
+    }
+    // 7. Ground probe & Stick-To-Floor (0.50 m down-stairs snap, Jolt CharacterVirtual.cpp:1773-1830)
+    if stepped_up {
+        ch.ground_state = OnGround
+        ch.ground_normal = math.VEC3_AXIS_Y
+        ch.ground_body_id = contact.BODY_INDEX_STATIC
+        ch.position = pos
+        ch.velocity = next_vel
+        return ch
+    }
+    let vy_step: f32 = (pos.y - old_pos.y) / dt
+    let probe_dist: f32 = if was_on_ground && !jumped && float.le(vy_step, 1.0e-6f32) {
+        CHAR_STICK_TO_FLOOR
+    } else {
+        0.05
+    }
+    let ground_hit = sweep_capsule(
+        pos,
+        math3d.Vec3(x: 0.0, y: -probe_dist, z: 0.0),
+        ch.radius,
+        ch.stance,
+        static_world,
+        bodies,
+    )
+    if ground_hit.hit && !jumped && float.le(next_vel.y, 0.1f32) {
+        if float.ge(ground_hit.normal.y, CHAR_MAX_SLOPE_COS) {
+            let drop_dist: f32 = ground_hit.fraction * probe_dist
+            if was_on_ground || float.le(drop_dist, 0.05f32) {
+                pos.y = pos.y - drop_dist
+                next_vel.y = 0.0
+                ch.ground_state = OnGround
+                ch.ground_normal = ground_hit.normal
+                ch.ground_body_id = ground_hit.body_id
+            } else {
+                ch.ground_state = InAir
+                ch.ground_body_id = contact.BODY_INDEX_STATIC
+            }
+        } else {
+            ch.ground_state = OnSteepGround
+            ch.ground_normal = ground_hit.normal
+            ch.ground_body_id = contact.BODY_INDEX_STATIC
+        }
+    } else {
+        ch.ground_state = InAir
+        ch.ground_body_id = contact.BODY_INDEX_STATIC
+    }
+    ch.position = pos
+    ch.velocity = next_vel
+    ch
+}

@@ -1,0 +1,225 @@
+// Rollback-exact flat PhysicsSnapshot and deterministic cross-arch SHA-256 state hashing.
+pub type BodySnapshot {
+    sim: body.BodySim,
+    state: body.BodyState,
+    meta: body.BodyMeta,
+}
+
+pub type PhysicsSnapshot {
+    tick: u32,
+    body_count: u32,
+    bodies: List[BodySnapshot],
+    warm_stamp: u32,
+    warm_entries: List[contact.WarmStartEntry],
+    char_count: u32,
+    characters: List[character.Character],
+    veh_count: u32,
+    vehicles: List[vehicle.Vehicle],
+    proj_active_count: u32,
+    projectiles: List[ballistics.Projectile],
+}
+
+pub fn capture_snapshot(
+    tick: u32,
+    bodies: body.BodyStore,
+    pool: contact.ContactPool,
+    chars: Columns[character.Character],
+    char_count: u32,
+    vehs: Columns[vehicle.Vehicle],
+    veh_count: u32,
+    projs: ballistics.ProjectilePool,
+) -> PhysicsSnapshot {
+    let mut body_snaps: List[BodySnapshot] = list.with_capacity(int.widen(bodies.count))
+    let mut bi: u32 = 0u32
+    while bi < bodies.count {
+        let Some(sim) = columns.get(bodies.sims, int.widen(bi)) else {
+            break
+        }
+        let Some(state) = columns.get(bodies.states, int.widen(bi)) else {
+            break
+        }
+        let Some(meta) = columns.get(bodies.metas, int.widen(bi)) else {
+            break
+        }
+        list.push(mut body_snaps, BodySnapshot(sim, state, meta))
+        bi += 1u32
+    }
+    let mut warm_entries: List[contact.WarmStartEntry] = list.with_capacity(int.widen(
+        contact.WARM_START_CAP))
+    let mut wi: u32 = 0u32
+    while wi < contact.WARM_START_CAP {
+        if let Some(e) = columns.get(pool.warm_start.entries, int.widen(wi)) {
+            list.push(mut warm_entries, e)
+        }
+        wi += 1u32
+    }
+    let mut char_snaps: List[character.Character] = list.with_capacity(int.widen(char_count))
+    let mut ci: u32 = 0u32
+    while ci < char_count {
+        if let Some(ch) = columns.get(chars, int.widen(ci)) {
+            list.push(mut char_snaps, ch)
+        }
+        ci += 1u32
+    }
+    let mut veh_snaps: List[vehicle.Vehicle] = list.with_capacity(int.widen(veh_count))
+    let mut vi: u32 = 0u32
+    while vi < veh_count {
+        if let Some(v) = columns.get(vehs, int.widen(vi)) {
+            list.push(mut veh_snaps, v)
+        }
+        vi += 1u32
+    }
+    let mut proj_snaps: List[ballistics.Projectile] = list.with_capacity(int.widen(projs.capacity))
+    let mut pi: u32 = 0u32
+    while pi < projs.capacity {
+        if let Some(p) = columns.get(projs.items, int.widen(pi)) {
+            list.push(mut proj_snaps, p)
+        }
+        pi += 1u32
+    }
+    PhysicsSnapshot(
+        tick,
+        body_count: bodies.count,
+        bodies: body_snaps,
+        warm_stamp: pool.warm_start.stamp,
+        warm_entries,
+        char_count,
+        characters: char_snaps,
+        veh_count,
+        vehicles: veh_snaps,
+        proj_active_count: projs.active_count,
+        projectiles: proj_snaps,
+    )
+}
+
+pub fn restore_snapshot(
+    snap: PhysicsSnapshot,
+    mut bodies: body.BodyStore,
+    mut pool: contact.ContactPool,
+    mut chars: Columns[character.Character],
+    mut vehs: Columns[vehicle.Vehicle],
+    mut projs: ballistics.ProjectilePool,
+) -> u32 noalloc {
+    bodies.count = snap.body_count
+    let mut bi: u32 = 0u32
+    while bi < snap.body_count {
+        let bs = snap.bodies[bi]
+        body.set_body_sim(mut bodies.sims, bi, bs.sim)
+        body.set_body_state(mut bodies.states, bi, bs.state)
+        body.set_body_meta(mut bodies.metas, bi, bs.meta)
+        bi += 1u32
+    }
+    pool.warm_start.stamp = snap.warm_stamp
+    pool.count = 0u32
+    let wn: u32 = int.truncate(list.len(snap.warm_entries))
+    let mut wi: u32 = 0u32
+    while wi < wn {
+        contact.set_warm_start_entry(mut pool.warm_start.entries, wi, snap.warm_entries[wi])
+        wi += 1u32
+    }
+    let mut ci: u32 = 0u32
+    while ci < snap.char_count {
+        character.set_character(mut chars, ci, snap.characters[ci])
+        ci += 1u32
+    }
+    let mut vi: u32 = 0u32
+    while vi < snap.veh_count {
+        vehicle.set_vehicle(mut vehs, vi, snap.vehicles[vi])
+        vi += 1u32
+    }
+    projs.active_count = snap.proj_active_count
+    let pn: u32 = int.truncate(list.len(snap.projectiles))
+    let mut pi: u32 = 0u32
+    while pi < pn {
+        ballistics.set_projectile(mut projs.items, pi, snap.projectiles[pi])
+        pi += 1u32
+    }
+    snap.tick
+}
+
+fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {
+    std.sha256.add_byte(mut h, int.truncate(v & 0xffu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 8u32) & 0xffu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 16u32) & 0xffu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 24u32) & 0xffu32))
+}
+
+fn sha_add_f32(mut h: std.sha256.Sha256, x: f32) noalloc {
+    sha_add_u32(mut h, float.to_bits32(x))
+}
+
+fn sha_add_v3(mut h: std.sha256.Sha256, v: math.Vec3) noalloc {
+    sha_add_f32(mut h, v.x)
+    sha_add_f32(mut h, v.y)
+    sha_add_f32(mut h, v.z)
+}
+
+fn sha_add_quat(mut h: std.sha256.Sha256, q: math.Quat) noalloc {
+    sha_add_f32(mut h, q.x)
+    sha_add_f32(mut h, q.y)
+    sha_add_f32(mut h, q.z)
+    sha_add_f32(mut h, q.w)
+}
+
+// Compute bit-exact SHA-256 over all body poses/velocities, character states, vehicle wheel states, and projectiles.
+pub fn hash_state_sha256(
+    bodies: body.BodyStore,
+    chars: Columns[character.Character],
+    char_count: u32,
+    vehs: Columns[vehicle.Vehicle],
+    veh_count: u32,
+    projs: ballistics.ProjectilePool,
+) -> Inline[u8, 32] noalloc {
+    let mut h = std.sha256.start()
+    sha_add_u32(mut h, bodies.count)
+    let mut bi: u32 = 0u32
+    while bi < bodies.count {
+        let xf = bodies.sims.transform[bi]
+        sha_add_v3(mut h, xf.p)
+        sha_add_quat(mut h, xf.q)
+        sha_add_v3(mut h, bodies.states.linear_velocity[bi])
+        sha_add_v3(mut h, bodies.states.angular_velocity[bi])
+        sha_add_u32(mut h, bodies.sims.flags[bi])
+        bi += 1u32
+    }
+    sha_add_u32(mut h, char_count)
+    let mut ci: u32 = 0u32
+    while ci < char_count {
+        let pos = chars.position[ci]
+        let vel = chars.velocity[ci]
+        sha_add_v3(mut h, pos)
+        sha_add_v3(mut h, vel)
+        sha_add_f32(mut h, chars.yaw[ci])
+        ci += 1u32
+    }
+    sha_add_u32(mut h, veh_count)
+    let mut vi: u32 = 0u32
+    while vi < veh_count {
+        let wc = vehs.wheel_count[vi]
+        sha_add_u32(mut h, wc)
+        let tires = vehs.tires[vi]
+        let mut wi: u32 = 0u32
+        while wi < wc {
+            sha_add_f32(mut h, tires[wi].suspension_impulse)
+            sha_add_f32(mut h, tires[wi].stop_impulse)
+            sha_add_f32(mut h, tires[wi].lateral_impulse)
+            sha_add_f32(mut h, tires[wi].rolling_impulse)
+            sha_add_f32(mut h, tires[wi].last_length)
+            wi += 1u32
+        }
+        vi += 1u32
+    }
+    sha_add_u32(mut h, projs.active_count)
+    let mut pi: u32 = 0u32
+    while pi < projs.capacity {
+        let fl = projs.items.flags[pi]
+        if (fl & ballistics.PROJ_FLAG_ACTIVE) != 0u8 {
+            sha_add_u32(mut h, pi)
+            sha_add_v3(mut h, projs.items.pos[pi])
+            sha_add_v3(mut h, projs.items.vel[pi])
+            sha_add_f32(mut h, projs.items.energy_j[pi])
+        }
+        pi += 1u32
+    }
+    std.sha256.finish(h)
+}

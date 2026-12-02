@@ -1,0 +1,1066 @@
+// Ported from Box3D (c) 2026 Erin Catto, MIT License
+// Direct voxel bit-pyramid collision over hirsel.ai/voxel (L2 -> L1 -> L0 + AND-mip)
+// and O(1) internal-edge normal clamping.
+pub const DEFAULT_VOXEL_SIZE: f32 = 0.25
+
+pub const VOXEL_SIZE: f32 = 0.25
+
+pub const INV_VOXEL_SIZE: f32 = 4.0
+
+pub const VOXEL_HALF: f32 = 0.125
+
+pub const CHUNK_DIM: i32 = 32i32
+
+// Transparent alias to hirsel.ai/voxel's 32^3 chunk world.
+pub type VoxelGrid = voxel.World
+
+pub fn empty_voxel_grid() -> voxel.World noalloc {
+    voxel.world_new()
+}
+
+fn floor_div_32(v: i32) -> i32 noalloc {
+    voxel.floor_div32(v)
+}
+
+fn mod_32(v: i32) -> u32 noalloc {
+    let m: i32 = v & 31i32
+    int.truncate(m)
+}
+
+fn find_chunk_index(grid: voxel.World, cx: i32, cy: i32, cz: i32) -> Option[u64] noalloc {
+    let n = list.len(grid.coords)
+    let mut i: u64 = 0u64
+    while i < n {
+        let cc = grid.coords[i]
+        if cc.x == cx && cc.y == cy && cc.z == cz {
+            return Some(i)
+        }
+        i += 1u64
+    }
+    None
+}
+
+pub fn set_voxel(mut grid: voxel.World, vx: i32, vy: i32, vz: i32, mat: u8) {
+    let _ = voxel.world_set_voxel(mut grid, vx, vy, vz, mat)
+}
+
+// Zero-alloc carve on existing mixed chunks via hirsel.ai/voxel (updates L0/L1/L2 OR+AND pyramids in O(1)).
+pub fn carve_voxel_noalloc(mut grid: voxel.World, vx: i32, vy: i32, vz: i32) noalloc {
+    let cx = floor_div_32(vx)
+    let cy = floor_div_32(vy)
+    let cz = floor_div_32(vz)
+    let Some(ci) = find_chunk_index(grid, cx, cy, cz) else {
+        return
+    }
+    if grid.chunks[ci].homogeneous_mat != voxel.HOMO_MIXED {
+        return
+    }
+    let lx = voxel.local_mod32(vx)
+    let ly = voxel.local_mod32(vy)
+    let lz = voxel.local_mod32(vz)
+    let _ = voxel.chunk_set_voxel_mixed(mut grid.chunks[ci], lx, ly, lz, voxel.MAT_AIR)
+}
+
+pub fn rebuild_all_pyramids(mut grid: voxel.World) noalloc {
+    let n = list.len(grid.chunks)
+    let mut i: u64 = 0u64
+    while i < n {
+        voxel.recompute_chunk_mips(mut grid.chunks[i])
+        i += 1u64
+    }
+}
+
+pub fn voxel_is_solid(grid: voxel.World, vx: i32, vy: i32, vz: i32) -> bool noalloc {
+    let cx = floor_div_32(vx)
+    let cy = floor_div_32(vy)
+    let cz = floor_div_32(vz)
+    let Some(ci) = find_chunk_index(grid, cx, cy, cz) else {
+        return false
+    }
+    if grid.chunks[ci].homogeneous_mat == voxel.HOMO_AIR || grid.chunks[ci].occ_l2 == 0u8 {
+        return false
+    }
+    voxel.chunk_is_solid(grid.chunks[ci], voxel.local_mod32(vx), voxel.local_mod32(vy),
+        voxel.local_mod32(vz))
+}
+
+pub fn voxel_material(grid: voxel.World, vx: i32, vy: i32, vz: i32) -> u8 noalloc {
+    let cx = floor_div_32(vx)
+    let cy = floor_div_32(vy)
+    let cz = floor_div_32(vz)
+    let Some(ci) = find_chunk_index(grid, cx, cy, cz) else {
+        return 0u8
+    }
+    if grid.chunks[ci].homogeneous_mat == voxel.HOMO_AIR || grid.chunks[ci].occ_l2 == 0u8 {
+        return 0u8
+    }
+    voxel.chunk_material(grid.chunks[ci], voxel.local_mod32(vx), voxel.local_mod32(vy),
+        voxel.local_mod32(vz))
+}
+
+// Exposed surface check: false if all 6 face neighbors are solid.
+pub fn voxel_is_exposed(grid: VoxelGrid, vx: i32, vy: i32, vz: i32) -> bool noalloc {
+    !(voxel_is_solid(grid, vx + 1i32, vy, vz) && voxel_is_solid(grid, vx - 1i32, vy, vz) &&
+        voxel_is_solid(grid, vx, vy + 1i32, vz) && voxel_is_solid(grid, vx, vy - 1i32, vz) &&
+        voxel_is_solid(grid, vx, vy, vz + 1i32) && voxel_is_solid(grid, vx, vy, vz - 1i32))
+}
+
+pub fn voxel_center(vx: i32, vy: i32, vz: i32) -> math.Vec3 noalloc {
+    let fx: f32 = float.from_int(vx)
+    let fy: f32 = float.from_int(vy)
+    let fz: f32 = float.from_int(vz)
+    math3d.Vec3(x: fx * VOXEL_SIZE + VOXEL_HALF, y: fy * VOXEL_SIZE + VOXEL_HALF, z: fz *
+        VOXEL_SIZE + VOXEL_HALF)
+}
+
+pub fn pack_voxel_feature(vx: i32, vy: i32, vz: i32, face_dir: u32, corner: u32) -> u32 noalloc {
+    let lx: u32 = int.truncate(vx & 31i32)
+    let ly: u32 = int.truncate(vy & 31i32)
+    let lz: u32 = int.truncate(vz & 31i32)
+    (lx << 15u32) | (ly << 10u32) | (lz << 5u32) | ((face_dir & 7u32) << 2u32) | (corner & 3u32)
+}
+
+// Exact O(1) Voxel Internal-Edge Normal Clamping (PROSPECT-PHYSICS §3.2).
+// Eliminates ghost-seam snags on flat voxel floors and walls using 6 neighbor solid bits.
+pub fn clamp_voxel_contact_normal(
+    grid: VoxelGrid,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    raw_n: math.Vec3,
+    vox_center: math.Vec3,
+    shape_support_pt: math.Vec3,
+) -> Option[(math.Vec3, f32)] noalloc {
+    let mut nx = raw_n.x
+    let mut ny = raw_n.y
+    let mut nz = raw_n.z
+    if float.gt(nx, 0.0) && voxel_is_solid(grid, vx + 1i32, vy, vz) {
+        nx = 0.0
+    }
+    if float.lt(nx, 0.0) && voxel_is_solid(grid, vx - 1i32, vy, vz) {
+        nx = 0.0
+    }
+    if float.gt(ny, 0.0) && voxel_is_solid(grid, vx, vy + 1i32, vz) {
+        ny = 0.0
+    }
+    if float.lt(ny, 0.0) && voxel_is_solid(grid, vx, vy - 1i32, vz) {
+        ny = 0.0
+    }
+    if float.gt(nz, 0.0) && voxel_is_solid(grid, vx, vy, vz + 1i32) {
+        nz = 0.0
+    }
+    if float.lt(nz, 0.0) && voxel_is_solid(grid, vx, vy, vz - 1i32) {
+        nz = 0.0
+    }
+    let len_sq = nx * nx + ny * ny + nz * nz
+    if float.lt(len_sq, 1.0e-6) {
+        return None
+    }
+    let clamped_n = math.v3_scale(1.0 / float.sqrt(len_sq), math3d.Vec3(x: nx, y: ny, z: nz))
+    let face_ext = VOXEL_HALF * (math.abs_f32(clamped_n.x) + math.abs_f32(clamped_n.y) +
+        math.abs_f32(clamped_n.z))
+    let sep = math.v3_dot(math.v3_sub(shape_support_pt, vox_center), clamped_n) - face_ext -
+        math.VOXEL_REST_OFFSET
+    if float.gt(sep, math.SPECULATIVE_DISTANCE) {
+        return None
+    }
+    Some((clamped_n, sep))
+}
+
+// When SAT selects an internal face between two solid voxels (e.g. a capsule or box deeply
+// penetrating a multi-voxel slab or lintel), fall back to the nearest exposed face of the voxel.
+fn fallback_exposed_face(
+    grid: VoxelGrid,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    vc: math.Vec3,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+) -> Option[(math.Vec3, f32, math.Vec3)] noalloc {
+    let dirs: Inline[math.Vec3, 6] =[
+        math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
+        math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
+        math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
+        math3d.Vec3(x: 0.0, y: -1.0, z: 0.0),
+        math3d.Vec3(x: 0.0, y: 0.0, z: 1.0),
+        math3d.Vec3(x: 0.0, y: 0.0, z: -1.0),
+    ]
+    let dxs: Inline[i32, 6] =[1i32, -1i32, 0i32, 0i32, 0i32, 0i32]
+    let dys: Inline[i32, 6] =[0i32, 0i32, 1i32, -1i32, 0i32, 0i32]
+    let dzs: Inline[i32, 6] =[0i32, 0i32, 0i32, 0i32, 1i32, -1i32]
+    let mut best_sep: f32 = -math.FLT_MAX
+    let mut best_n = math.VEC3_AXIS_Y
+    let mut best_pt = vc
+    let mut found = false
+    let mut di: u32 = 0u32
+    while di < 6u32 {
+        if !voxel_is_solid(grid, vx + dxs[di], vy + dys[di], vz + dzs[di]) {
+            let fn_dir = dirs[di]
+            let supp = shape.shape_support(kind, xf, math.v3_neg(fn_dir))
+            let sep = math.v3_dot(math.v3_sub(supp, vc), fn_dir) - VOXEL_HALF -
+                math.VOXEL_REST_OFFSET
+            if float.gt(sep, best_sep) {
+                best_sep = sep
+                best_n = fn_dir
+                best_pt = supp
+                found = true
+            }
+        }
+        di += 1u32
+    }
+    if found && float.le(best_sep, math.SPECULATIVE_DISTANCE) {
+        Some((best_n, best_sep, best_pt))
+    } else {
+        None
+    }
+}
+
+// Quantize a unit normal to one of 6 axis buckets (+X,-X,+Y,-Y,+Z,-Z) or 6 (oblique).
+fn normal_axis_bucket(n: math.Vec3) -> u32 noalloc {
+    let ax = math.abs_f32(n.x)
+    let ay = math.abs_f32(n.y)
+    let az = math.abs_f32(n.z)
+    if float.ge(ax, 0.999) {
+        if float.gt(n.x, 0.0) {
+            0u32
+        } else {
+            1u32
+        }
+    } else if float.ge(ay, 0.999) {
+        if float.gt(n.y, 0.0) {
+            2u32
+        } else {
+            3u32
+        }
+    } else if float.ge(az, 0.999) {
+        if float.gt(n.z, 0.0) {
+            4u32
+        } else {
+            5u32
+        }
+    } else {
+        6u32
+    }
+}
+
+// Coplanar manifold merging: groups voxel contacts sharing axis normal & plane offset within 2 mm
+// into at most 1 merged 4-point manifold per plane (PROSPECT-PHYSICS §3.2).
+pub type MergedVoxelManifold {
+    manifold: narrowphase.WorldManifold,
+    sub_key: u32,
+    material_id: u8,
+}
+
+pub const MERGED_VOXEL_MANIFOLD_EMPTY: MergedVoxelManifold = MergedVoxelManifold(
+    manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
+    sub_key: 0u32,
+    material_id: 0u8,
+)
+
+pub type VoxelManifoldSet {
+    count: u32,
+    manifolds: Inline[MergedVoxelManifold, 8],
+}
+
+pub const VOXEL_MANIFOLD_SET_EMPTY: VoxelManifoldSet = VoxelManifoldSet(
+    count: 0u32,
+    manifolds: [
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+        MERGED_VOXEL_MANIFOLD_EMPTY,
+    ],
+)
+
+// Collide a dynamic convex shape against the voxel grid via L2->L1->L0 descent + O(1) edge clamping
+// + coplanar 4-point manifold merging. Zero-alloc hot path!
+pub fn collide_shape_with_voxels(
+    grid: VoxelGrid,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+) -> VoxelManifoldSet noalloc {
+    let mut result = VOXEL_MANIFOLD_SET_EMPTY
+    let raw_aabb = shape.shape_aabb(kind, xf)
+    let aabb = math.aabb_inflate(raw_aabb, math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET)
+    let min_vx = math.floor_to_i32(aabb.min.x * INV_VOXEL_SIZE)
+    let min_vy = math.floor_to_i32(aabb.min.y * INV_VOXEL_SIZE)
+    let min_vz = math.floor_to_i32(aabb.min.z * INV_VOXEL_SIZE)
+    let max_vx = math.floor_to_i32(aabb.max.x * INV_VOXEL_SIZE)
+    let max_vy = math.floor_to_i32(aabb.max.y * INV_VOXEL_SIZE)
+    let max_vz = math.floor_to_i32(aabb.max.z * INV_VOXEL_SIZE)
+    let min_cx = floor_div_32(min_vx)
+    let min_cy = floor_div_32(min_vy)
+    let min_cz = floor_div_32(min_vz)
+    let max_cx = floor_div_32(max_vx)
+    let max_cy = floor_div_32(max_vy)
+    let max_cz = floor_div_32(max_vz)
+    let vox_half_vec = math3d.Vec3(x: VOXEL_HALF, y: VOXEL_HALF, z: VOXEL_HALF)
+    let vox_kind: shape.ShapeKind = Box(half_extents: vox_half_vec)
+    // Group buckets: up to 8 plane groups, each collects up to 16 candidate points before 4-pt reduction.
+    let mut group_count: u32 = 0u32
+    let mut group_axis: Inline[u32, 8] =[0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let mut group_plane_d: Inline[f32, 8] =[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let mut group_normal: Inline[math.Vec3, 8] =[
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+        math.VEC3_AXIS_Y,
+    ]
+    let mut group_mat: Inline[u8, 8] =[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let mut group_pt_count: Inline[u32, 8] =[0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let mut group_pts: Inline[Inline[narrowphase.LocalManifoldPoint, 16], 8] =[
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+        [
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+            narrowphase.LOCAL_MANIFOLD_POINT_ZERO,
+        ],
+    ]
+    let mut cy = min_cy
+    while cy <= max_cy {
+        let mut cz = min_cz
+        while cz <= max_cz {
+            let mut cx = min_cx
+            while cx <= max_cx {
+                if let Some(ci) = find_chunk_index(grid, cx, cy, cz) {
+                    if grid.chunks[ci].homogeneous_mat != 255u8 && grid.chunks[ci].occ_l2 != 0u8 {
+                        let base_vx = cx * 32i32
+                        let base_vy = cy * 32i32
+                        let base_vz = cz * 32i32
+                        let x0_i = if min_vx > base_vx {
+                            min_vx - base_vx
+                        } else {
+                            0i32
+                        }
+                        let y0_i = if min_vy > base_vy {
+                            min_vy - base_vy
+                        } else {
+                            0i32
+                        }
+                        let z0_i = if min_vz > base_vz {
+                            min_vz - base_vz
+                        } else {
+                            0i32
+                        }
+                        let x1_i = if max_vx < base_vx + 31i32 {
+                            max_vx - base_vx
+                        } else {
+                            31i32
+                        }
+                        let y1_i = if max_vy < base_vy + 31i32 {
+                            max_vy - base_vy
+                        } else {
+                            31i32
+                        }
+                        let z1_i = if max_vz < base_vz + 31i32 {
+                            max_vz - base_vz
+                        } else {
+                            31i32
+                        }
+                        let x0: u32 = int.truncate(x0_i)
+                        let y0: u32 = int.truncate(y0_i)
+                        let z0: u32 = int.truncate(z0_i)
+                        let x1: u32 = int.truncate(x1_i)
+                        let y1: u32 = int.truncate(y1_i)
+                        let z1: u32 = int.truncate(z1_i)
+                        // L1 brick descent
+                        let bz0 = z0 >> 2u32
+                        let bz1 = z1 >> 2u32
+                        let by0 = y0 >> 2u32
+                        let by1 = y1 >> 2u32
+                        let bx0 = x0 >> 2u32
+                        let bx1 = x1 >> 2u32
+                        let mut bz = bz0
+                        while bz <= bz1 {
+                            let l1_slice = grid.chunks[ci].occ_l1[bz]
+                            if l1_slice != 0u64 {
+                                let brick_z0 = if bz * 4u32 > z0 {
+                                    bz * 4u32
+                                } else {
+                                    z0
+                                }
+                                let brick_z1 = if bz * 4u32 + 3u32 < z1 {
+                                    bz * 4u32 + 3u32
+                                } else {
+                                    z1
+                                }
+                                let z_count = brick_z1 - brick_z0 + 1u32
+                                let z_mask: u32 = if z_count >= 32u32 {
+                                    0xffff_ffffu32
+                                } else {
+                                    ((1u32 << z_count) - 1u32) << brick_z0
+                                }
+                                let mut by = by0
+                                while by <= by1 {
+                                    let mut bx = bx0
+                                    while bx <= bx1 {
+                                        let bit_idx: u64 = int.widen((by << 3u32) | bx)
+                                        if (l1_slice & (1u64 << bit_idx)) != 0u64 {
+                                            let lx0 = if bx * 4u32 > x0 {
+                                                bx * 4u32
+                                            } else {
+                                                x0
+                                            }
+                                            let lx1 = if bx * 4u32 + 3u32 < x1 {
+                                                bx * 4u32 + 3u32
+                                            } else {
+                                                x1
+                                            }
+                                            let ly0 = if by * 4u32 > y0 {
+                                                by * 4u32
+                                            } else {
+                                                y0
+                                            }
+                                            let ly1 = if by * 4u32 + 3u32 < y1 {
+                                                by * 4u32 + 3u32
+                                            } else {
+                                                y1
+                                            }
+                                            let mut ly = ly0
+                                            while ly <= ly1 {
+                                                let mut lx = lx0
+                                                while lx <= lx1 {
+                                                    let mut bits = voxel.chunk_col_occ(
+                                                        grid.chunks[ci],
+                                                        int.widen(lx),
+                                                        int.widen(ly),
+                                                    ) & z_mask
+                                                    while bits != 0u32 {
+                                                        let lz: u32 = int.trailing_zeros(bits)
+                                                        bits = bits & int.wrapping_sub(bits, 1u32)
+                                                        let lx64: i64 = int.widen(lx)
+                                                        let ly64: i64 = int.widen(ly)
+                                                        let lz64: i64 = int.widen(lz)
+                                                        let vx = base_vx + int.truncate(lx64)
+                                                        let vy = base_vy + int.truncate(ly64)
+                                                        let vz = base_vz + int.truncate(lz64)
+                                                        if voxel_is_exposed(grid, vx, vy, vz) {
+                                                            let vc = voxel_center(vx, vy, vz)
+                                                            let vxf = math.Transform(p: vc,
+                                                                q: math.QUAT_IDENTITY)
+                                                            let wm = narrowphase.collide_shapes(
+                                                                vox_kind,
+                                                                vxf,
+                                                                vc,
+                                                                kind,
+                                                                xf,
+                                                                body_center,
+                                                            )
+                                                            if wm.point_count > 0u32 {
+                                                                let raw_n = wm.normal
+                                                                let supp = shape.shape_support(kind,
+                                                                    xf, math.v3_neg(raw_n))
+                                                                let mut have_clamped = false
+                                                                let mut clamped_n = raw_n
+                                                                let mut used_fallback = false
+                                                                let mut fb_sep: f32 = 0.0
+                                                                let mut fb_pt = vc
+                                                                if let Some((cn,
+                                                                    _)) = clamp_voxel_contact_normal(
+                                                                    grid,
+                                                                    vx,
+                                                                    vy,
+                                                                    vz,
+                                                                    raw_n,
+                                                                    vc,
+                                                                    supp,
+                                                                ) {
+                                                                    have_clamped = true
+                                                                    clamped_n = cn
+                                                                } else if float.lt(
+                                                                    wm.points[0].separation, 0.0) {
+                                                                    if let Some((cn, fsep,
+                                                                        fpt)) = fallback_exposed_face(
+                                                                        grid,
+                                                                        vx,
+                                                                        vy,
+                                                                        vz,
+                                                                        vc,
+                                                                        kind,
+                                                                        xf,
+                                                                    ) {
+                                                                        have_clamped = true
+                                                                        clamped_n = cn
+                                                                        used_fallback = true
+                                                                        fb_sep = fsep
+                                                                        fb_pt = fpt
+                                                                    }
+                                                                }
+                                                                if have_clamped {
+                                                                    let axis_b = normal_axis_bucket(
+                                                                        clamped_n)
+                                                                    let face_ext = VOXEL_HALF *
+                                                                        (math.abs_f32(clamped_n.x) +
+                                                                        math.abs_f32(clamped_n.y) +
+                                                                        math.abs_f32(clamped_n.z))
+                                                                    let plane_d = math.v3_dot(vc,
+                                                                        clamped_n) + face_ext
+                                                                    let mat_id =
+                                                                        voxel.chunk_material(
+                                                                        grid.chunks[ci],
+                                                                        int.widen(lx),
+                                                                        int.widen(ly),
+                                                                        int.widen(lz),
+                                                                    )
+                                                                    // Find or create coplanar group
+                                                                    let mut gi: u32 = 0u32
+                                                                    let mut found_g: u32 =
+                                                                        0xffff_ffffu32
+                                                                    while gi < group_count {
+                                                                        if axis_b < 6u32 &&
+                                                                            group_axis[gi] ==
+                                                                            axis_b && float.le(
+                                                                            math.abs_f32(
+                                                                            group_plane_d[gi] -
+                                                                            plane_d), 0.002) {
+                                                                            found_g = gi
+                                                                            break
+                                                                        }
+                                                                        if axis_b == 6u32 &&
+                                                                            group_axis[gi] ==
+                                                                            6u32 && float.ge(
+                                                                            math.v3_dot(
+                                                                            group_normal[gi],
+                                                                            clamped_n), 0.995) &&
+                                                                            float.le(math.abs_f32(
+                                                                            group_plane_d[gi] -
+                                                                            plane_d), 0.002) {
+                                                                            found_g = gi
+                                                                            break
+                                                                        }
+                                                                        gi += 1u32
+                                                                    }
+                                                                    if found_g == 0xffff_ffffu32 &&
+                                                                        group_count < 8u32 {
+                                                                        found_g = group_count
+                                                                        group_axis[found_g] = axis_b
+                                                                        group_plane_d[found_g] =
+                                                                            plane_d
+                                                                        group_normal[found_g] =
+                                                                            clamped_n
+                                                                        group_mat[found_g] = mat_id
+                                                                        group_pt_count[found_g] =
+                                                                            0u32
+                                                                        group_count += 1u32
+                                                                    }
+                                                                    if found_g != 0xffff_ffffu32 {
+                                                                        if used_fallback {
+                                                                            let mut cnt =
+                                                                                group_pt_count[found_g]
+                                                                            if cnt >= 16u32 {
+                                                                                let mut tmp_pts =
+                                                                                    group_pts[found_g]
+                                                                                let comp =
+                                                                                    narrowphase.reduce_manifold_points(
+                                                                                    group_normal[found_g],
+                                                                                    mut tmp_pts,
+                                                                                    cnt)
+                                                                                let mut ci2: u32 =
+                                                                                    0u32
+                                                                                while ci2 <
+                                                                                    comp.point_count {
+                                                                                    group_pts[found_g][ci2] =
+                                                                                        comp.points[ci2]
+                                                                                    ci2 += 1u32
+                                                                                }
+                                                                                cnt =
+                                                                                    comp.point_count
+                                                                                group_pt_count[found_g] =
+                                                                                    cnt
+                                                                            }
+                                                                            let fid =
+                                                                                pack_voxel_feature(
+                                                                                vx, vy, vz, axis_b,
+                                                                                0u32)
+                                                                            if cnt < 16u32 {
+                                                                                group_pts[found_g][cnt] =
+                                                                                    narrowphase.LocalManifoldPoint(
+                                                                                    point: fb_pt,
+                                                                                    separation: fb_sep,
+                                                                                    feature_id: fid,
+                                                                                )
+                                                                                group_pt_count[found_g] =
+                                                                                    cnt + 1u32
+                                                                            }
+                                                                        } else {
+                                                                            let mut k: u32 = 0u32
+                                                                            while k <
+                                                                                wm.point_count {
+                                                                                let pt =
+                                                                                    wm.points[k]
+                                                                                // Recompute exact separation along clamped_n against voxel face
+                                                                                let pt_sep =
+                                                                                    if float.ge(
+                                                                                    math.v3_dot(
+                                                                                    raw_n,
+                                                                                    clamped_n),
+                                                                                    0.9999) {
+                                                                                    pt.separation -
+                                                                                        math.VOXEL_REST_OFFSET
+                                                                                } else {
+                                                                                    math.v3_dot(
+                                                                                        math.v3_sub(
+                                                                                        pt.point,
+                                                                                        vc),
+                                                                                        clamped_n) -
+                                                                                        face_ext -
+                                                                                        math.VOXEL_REST_OFFSET
+                                                                                }
+                                                                                if float.le(pt_sep,
+                                                                                    math.SPECULATIVE_DISTANCE) {
+                                                                                    let mut cnt =
+                                                                                        group_pt_count[found_g]
+                                                                                    if cnt >=
+                                                                                        16u32 {
+                                                                                        let mut tmp_pts =
+                                                                                            group_pts[found_g]
+                                                                                        let comp =
+                                                                                            narrowphase.reduce_manifold_points(
+                                                                                            group_normal[found_g],
+                                                                                            mut tmp_pts,
+                                                                                            cnt)
+                                                                                        let mut ci2: u32 =
+                                                                                            0u32
+                                                                                        while ci2 <
+                                                                                            comp.point_count {
+                                                                                            group_pts[found_g][ci2] =
+                                                                                                comp.points[ci2]
+                                                                                            ci2 +=
+                                                                                                1u32
+                                                                                        }
+                                                                                        cnt =
+                                                                                            comp.point_count
+                                                                                        group_pt_count[found_g] =
+                                                                                            cnt
+                                                                                    }
+                                                                                    let fid =
+                                                                                        pack_voxel_feature(
+                                                                                        vx, vy, vz,
+                                                                                        axis_b, k)
+                                                                                    if cnt < 16u32 {
+                                                                                        group_pts[found_g][cnt] =
+                                                                                            narrowphase.LocalManifoldPoint(
+                                                                                            point: pt.point,
+                                                                                            separation: pt_sep,
+                                                                                            feature_id: fid,
+                                                                                        )
+                                                                                        group_pt_count[found_g] =
+                                                                                            cnt +
+                                                                                            1u32
+                                                                                    }
+                                                                                }
+                                                                                k += 1u32
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    lx += 1u32
+                                                }
+                                                ly += 1u32
+                                            }
+                                        }
+                                        bx += 1u32
+                                    }
+                                    by += 1u32
+                                }
+                            }
+                            bz += 1u32
+                        }
+                    }
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+        cy += 1i32
+    }
+    // Reduce each coplanar group to at most 4 perimeter contact points (Box3D reduce_manifold_points).
+    let mut gi: u32 = 0u32
+    while gi < group_count {
+        let cnt = group_pt_count[gi]
+        if cnt > 0u32 {
+            let mut gpts = group_pts[gi]
+            let reduced = narrowphase.reduce_manifold_points(group_normal[gi], mut gpts, cnt)
+            if reduced.point_count > 0u32 && result.count < 8u32 {
+                let q_plane: u32 = int.truncate(math.floor_to_i32(group_plane_d[gi] * 4.0) &
+                    0x0fffi32)
+                let sub_key = (group_axis[gi] << 16u32) | q_plane
+                let mut wm = narrowphase.WORLD_MANIFOLD_EMPTY
+                wm.normal = reduced.normal
+                wm.point_count = reduced.point_count
+                // Assign stable quadrant-based feature IDs on the merged plane so warm-start
+                // matching never flickers when a resting body straddles multiple voxel seams.
+                let mut cent = math.VEC3_ZERO
+                let mut k: u32 = 0u32
+                while k < reduced.point_count {
+                    cent = math.v3_add(cent, reduced.points[k].point)
+                    k += 1u32
+                }
+                if reduced.point_count > 0u32 {
+                    let pc_f: f32 = float.from_int(reduced.point_count)
+                    cent = math.v3_scale(1.0 / pc_f, cent)
+                }
+                let t1 = math.b3_perp(reduced.normal)
+                let t2 = math.v3_cross(t1, reduced.normal)
+                k = 0u32
+                while k < reduced.point_count {
+                    let lp = reduced.points[k]
+                    let rel = math.v3_sub(lp.point, cent)
+                    let q1: u32 = if float.ge(math.v3_dot(rel, t1), 0.0) {
+                        1u32
+                    } else {
+                        0u32
+                    }
+                    let q2: u32 = if float.ge(math.v3_dot(rel, t2), 0.0) {
+                        2u32
+                    } else {
+                        0u32
+                    }
+                    let stable_fid = (sub_key << 4u32) | ((q1 | q2) << 2u32) | (k & 3u32)
+                    wm.points[k] = narrowphase.WorldManifoldPoint(
+                        point: lp.point,
+                        anchor_a: lp.point,
+                        anchor_b: math.v3_sub(lp.point, body_center),
+                        separation: lp.separation,
+                        feature_id: stable_fid,
+                    )
+                    k += 1u32
+                }
+                result.manifolds[result.count] = MergedVoxelManifold(
+                    manifold: wm,
+                    sub_key,
+                    material_id: group_mat[gi],
+                )
+                result.count = result.count + 1u32
+            }
+        }
+        gi += 1u32
+    }
+    result
+}
+
+// Deterministic Amanatides-Woo DDA raycast over VoxelGrid with strict X -> Y -> Z tie-break.
+// Uses chunk/L1 skipping for air regions and O(1) internal-edge normal clamping on hit.
+pub fn raycast_voxels(grid: VoxelGrid, ray: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
+    let dir = math.v3_normalize(ray.dir)
+    if float.le(math.v3_len_sq(dir), 1.0e-8) || float.le(max_dist, 0.0) {
+        return shape.STATIC_RAY_MISS
+    }
+    let mut vx = math.floor_to_i32(ray.origin.x * INV_VOXEL_SIZE)
+    let mut vy = math.floor_to_i32(ray.origin.y * INV_VOXEL_SIZE)
+    let mut vz = math.floor_to_i32(ray.origin.z * INV_VOXEL_SIZE)
+    // Starting inside solid voxel
+    if voxel_is_solid(grid, vx, vy, vz) {
+        return shape.StaticRayHit(
+            hit: true,
+            fraction: 0.0,
+            point: ray.origin,
+            normal: math.v3_neg(dir),
+            material_id: voxel_material(grid, vx, vy, vz),
+            vx,
+            vy,
+            vz,
+        )
+    }
+    let step_x: i32 = if float.ge(dir.x, 0.0) {
+        1i32
+    } else {
+        -1i32
+    }
+    let step_y: i32 = if float.ge(dir.y, 0.0) {
+        1i32
+    } else {
+        -1i32
+    }
+    let step_z: i32 = if float.ge(dir.z, 0.0) {
+        1i32
+    } else {
+        -1i32
+    }
+    let t_delta_x: f32 = if float.gt(math.abs_f32(dir.x), 1.0e-8) {
+        VOXEL_SIZE / math.abs_f32(dir.x)
+    } else {
+        math.FLT_MAX
+    }
+    let t_delta_y: f32 = if float.gt(math.abs_f32(dir.y), 1.0e-8) {
+        VOXEL_SIZE / math.abs_f32(dir.y)
+    } else {
+        math.FLT_MAX
+    }
+    let t_delta_z: f32 = if float.gt(math.abs_f32(dir.z), 1.0e-8) {
+        VOXEL_SIZE / math.abs_f32(dir.z)
+    } else {
+        math.FLT_MAX
+    }
+    let bx_i: i32 = if step_x > 0i32 {
+        vx + 1i32
+    } else {
+        vx
+    }
+    let by_i: i32 = if step_y > 0i32 {
+        vy + 1i32
+    } else {
+        vy
+    }
+    let bz_i: i32 = if step_z > 0i32 {
+        vz + 1i32
+    } else {
+        vz
+    }
+    let bx_f: f32 = float.from_int(bx_i)
+    let by_f: f32 = float.from_int(by_i)
+    let bz_f: f32 = float.from_int(bz_i)
+    let next_bx: f32 = bx_f * VOXEL_SIZE
+    let next_by: f32 = by_f * VOXEL_SIZE
+    let next_bz: f32 = bz_f * VOXEL_SIZE
+    let mut t_max_x: f32 = if float.gt(math.abs_f32(dir.x), 1.0e-8) {
+        (next_bx - ray.origin.x) / dir.x
+    } else {
+        math.FLT_MAX
+    }
+    let mut t_max_y: f32 = if float.gt(math.abs_f32(dir.y), 1.0e-8) {
+        (next_by - ray.origin.y) / dir.y
+    } else {
+        math.FLT_MAX
+    }
+    let mut t_max_z: f32 = if float.gt(math.abs_f32(dir.z), 1.0e-8) {
+        (next_bz - ray.origin.z) / dir.z
+    } else {
+        math.FLT_MAX
+    }
+    let mut t: f32 = 0.0
+    let mut normal = math.VEC3_AXIS_Y
+    let mut steps: u32 = 0u32
+    let max_steps: u32 = 2048u32
+    while steps < max_steps {
+        // Strict X -> Y -> Z deterministic tie-break (PROSPECT-PHYSICS §6.2)
+        if float.le(t_max_x, t_max_y) && float.le(t_max_x, t_max_z) {
+            t = t_max_x
+            vx = vx + step_x
+            t_max_x = t_max_x + t_delta_x
+            normal = math3d.Vec3(x: if step_x > 0i32 {
+                -1.0
+            } else {
+                1.0
+            }, y: 0.0, z: 0.0)
+        } else if float.le(t_max_y, t_max_z) {
+            t = t_max_y
+            vy = vy + step_y
+            t_max_y = t_max_y + t_delta_y
+            normal = math3d.Vec3(x: 0.0, y: if step_y > 0i32 {
+                -1.0
+            } else {
+                1.0
+            }, z: 0.0)
+        } else {
+            t = t_max_z
+            vz = vz + step_z
+            t_max_z = t_max_z + t_delta_z
+            normal = math3d.Vec3(x: 0.0, y: 0.0, z: if step_z > 0i32 {
+                -1.0
+            } else {
+                1.0
+            })
+        }
+        if float.gt(t, max_dist) {
+            return shape.STATIC_RAY_MISS
+        }
+        if voxel_is_solid(grid, vx, vy, vz) {
+            let hit_pt = math.v3_mul_add(ray.origin, t, dir)
+            return shape.StaticRayHit(
+                hit: true,
+                fraction: t / max_dist,
+                point: hit_pt,
+                normal,
+                material_id: voxel_material(grid, vx, vy, vz),
+                vx,
+                vy,
+                vz,
+            )
+        }
+        steps += 1u32
+    }
+    shape.STATIC_RAY_MISS
+}
+
+// Populate a StaticContactBatch from a VoxelGrid collision query (0-alloc callback helper).
+pub fn collide_shape_into_batch(
+    grid: VoxelGrid,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    center: math.Vec3,
+    mut out: shape.StaticContactBatch,
+) noalloc {
+    let set = collide_shape_with_voxels(grid, kind, xf, center)
+    let mut mi: u32 = 0u32
+    while mi < set.count {
+        let m = set.manifolds[mi]
+        let mut pi: u32 = 0u32
+        while pi < m.manifold.point_count {
+            if out.count < 32u32 {
+                let p = m.manifold.points[pi]
+                out.contacts[out.count] = shape.StaticContact(
+                    point: p.point,
+                    normal: m.manifold.normal,
+                    separation: p.separation,
+                    feature_id: p.feature_id,
+                    material_id: m.material_id,
+                )
+                out.count = out.count + 1u32
+            }
+            pi += 1u32
+        }
+        mi += 1u32
+    }
+}
