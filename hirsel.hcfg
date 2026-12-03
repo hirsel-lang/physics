@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["bench"],
     root_package: Some(Package(
         name: "hirsel.ai/physics",
-        version: "1.0.0",
+        version: "1.0.1",
         min_hirsel: "0.4.4",
         description: Some(
             "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics)."),
@@ -27,10 +27,10 @@ pkg_v1.Workspace(
             ("math3d", Published(
                 package: "hirsel.ai/math3d",
                 major: 1,
-                root: "sha256:ce0b1fa72f5ac4ca8fe4d39c47cb15dc090b562eb2d14783adcd2dee587d23bf",
+                root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/math3d",
-                    rev: "338796855386de171d8171492604487a87ce2f25",
+                    rev: "fe05e99c670dd415c0cdc6bb3e4c33cab69a64de",
                     reference: Some("refs/heads/main"),
                     dir: None,
                 ),
@@ -39,10 +39,10 @@ pkg_v1.Workspace(
             ("voxel", Published(
                 package: "hirsel.ai/voxel",
                 major: 1,
-                root: "sha256:916bf208ae2ea4cacad8edc2ed93d368cd9d8bcff0af8727082f0f6498618197",
+                root: "sha256:097b92f7b337ed1ff21efc536f0621922b764fad01a87a39488d98c8ad8000d9",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/voxel",
-                    rev: "a513615f5da741294c9a14fd4b10c3324d7aadda",
+                    rev: "a1e770826d8e1765e99ed0158b5075315d0303e4",
                     reference: Some("refs/heads/main"),
                     dir: None,
                 ),
