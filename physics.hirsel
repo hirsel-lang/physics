@@ -53,6 +53,7 @@ pub type World {
     weld_joints: List[joint.WeldJoint],
     revolute_joints: List[joint.RevoluteJoint],
     tire_joints: List[joint.TireJoint],
+    spherical_joints: List[joint.SphericalSlot],
 }
 
 pub fn new_world(cfg: WorldConfig) -> World {
@@ -83,6 +84,7 @@ pub fn new_world(cfg: WorldConfig) -> World {
         weld_joints: list.new(),
         revolute_joints: list.new(),
         tire_joints: list.new(),
+        spherical_joints: list.new(),
     )
 }
 
@@ -173,7 +175,97 @@ fn joints_name_body(w: World, idx: u32) -> bool noalloc {
         }
         i += 1u64
     }
+    for slot in w.spherical_joints {
+        if let Some(j) = slot.joint {
+            if j.body_a == idx || j.body_b == idx {
+                return true
+            }
+        }
+    }
     false
+}
+
+/// Attaches two live rigid bodies at their local frame origins. Local +Z
+/// defines the cone and twist axes. Absent limits leave that rotation free.
+pub fn add_spherical_joint(mut w: World, a: body.BodyId, b: body.BodyId,
+    def: joint.SphericalJointDef) -> joint.SphericalJointId {
+    assert(a.index != b.index && body.is_current(w.bodies, a) && body.is_current(w.bodies, b))
+    let j = joint.spherical_joint(a.index, b.index, def)
+    for i in 0u64 .. list.len(w.spherical_joints) {
+        let slot = w.spherical_joints[i]
+        if let None = slot.joint {
+            let generation = slot.generation + 1
+            w.spherical_joints[i] = joint.SphericalSlot(generation, joint: Some(j))
+            return joint.SphericalJointId(index: int.narrow(i), generation)
+        }
+    }
+    let i: u32 = int.narrow(list.len(w.spherical_joints))
+    list.push(mut w.spherical_joints, joint.SphericalSlot(generation: 1, joint: Some(j)))
+    joint.SphericalJointId(index: i, generation: 1)
+}
+
+pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool noalloc {
+    let i: u64 = int.widen(id.index)
+    if i >= list.len(w.spherical_joints) || w.spherical_joints[i].generation != id.generation {
+        return false
+    }
+    let Some(j) = w.spherical_joints[i].joint else {
+        return false
+    }
+    w.spherical_joints[i].joint = None
+    body.wake_index(mut w.bodies, j.body_a)
+    body.wake_index(mut w.bodies, j.body_b)
+    true
+}
+
+fn spherical_pair_collides(w: World, a: u32, b: u32) -> bool noalloc {
+    for slot in w.spherical_joints {
+        if let Some(j) = slot.joint {
+            if !j.def.collide_connected && ((j.body_a == a && j.body_b == b) || (j.body_a == b &&
+                j.body_b == a)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
+    // Propagate wake across active edges. A fully sleeping or disabled rig
+    // stays idle and its cached substep impulses are discarded in preparation.
+    let mut changed = true
+    while changed {
+        changed = false
+        for slot in w.spherical_joints {
+            if let Some(j) = slot.joint {
+                if joint.spherical_enabled(j, w.bodies) {
+                    if body.is_awake_dynamic(w.bodies, j.body_a) && body.is_sleeping(w.bodies,
+                        j.body_b) && body.is_dynamic(w.bodies, j.body_b) {
+                        body.wake_index(mut w.bodies, j.body_b)
+                        changed = true
+                    }
+                    if body.is_awake_dynamic(w.bodies, j.body_b) && body.is_sleeping(w.bodies,
+                        j.body_a) && body.is_dynamic(w.bodies, j.body_a) {
+                        body.wake_index(mut w.bodies, j.body_a)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(w.spherical_joints) {
+        if let Some(mut j) = w.spherical_joints[i].joint {
+            joint.prepare_spherical_joint(mut j, w.bodies, softness)
+        }
+    }
+}
+
+fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
+    for i in 0u64 .. list.len(w.spherical_joints) {
+        if let Some(mut j) = w.spherical_joints[i].joint {
+            joint.solve_spherical_joint(mut j, mut w.bodies, inv_h, use_bias)
+        }
+    }
 }
 
 pub fn add_character(mut w: World, pos: math.Vec3) -> u32 noalloc {
@@ -266,7 +358,8 @@ fn generate_contacts(
                 let sleep_j = body.is_sleeping(w.bodies, j)
                 // Skip static-static and sleeping-sleeping/static pairs
                 if (dyn_i && !sleep_i) || (dyn_j && !sleep_j) {
-                    if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) {
+                    if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) &&
+                        spherical_pair_collides(w, i, j) {
                         let sh_i = w.bodies.metas.shape[i]
                         let sh_j = w.bodies.metas.shape[j]
                         let wm = narrowphase.collide_shapes(
@@ -524,6 +617,7 @@ fn step_after_characters(
     // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
     let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
+    prepare_spherical_joints(mut w, ctx.contact_softness)
     // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
@@ -600,6 +694,7 @@ fn step_after_characters(
             )
             rji += 1u64
         }
+        solve_spherical_joints(mut w, ctx.inv_h, true)
         // Integrate positions
         solver.integrate_positions(mut w.bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
         // Relax pass (use_bias = false)
@@ -660,6 +755,7 @@ fn step_after_characters(
             )
             rji += 1u64
         }
+        solve_spherical_joints(mut w, ctx.inv_h, false)
         sub += 1u32
     }
     // Post-substep Restitution
@@ -683,7 +779,8 @@ fn step_after_characters(
         mut w.projectile_hits,
     )
     // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
-    solver.finalize_bodies(mut w.bodies, w.contacts, static_world, cfg, ctx)
+    solver.finalize_bodies_with_joints(mut w.bodies, w.contacts, w.spherical_joints, static_world,
+        cfg, ctx)
     w.tick = w.tick + 1u32
 }
 

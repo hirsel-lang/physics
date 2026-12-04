@@ -2348,3 +2348,133 @@ fn law_rewind_uses_ricochet_legs_and_retains_wall_contact() -> Result[(), ()] {
     assert(float.lt(first.final_vel.y, 0.0) && float.eq(first.remaining_energy_j, 3300.0))
     Ok(())
 }
+
+fn spherical_fixture(omega: math.Vec3) -> (World, body.BodyId, body.BodyId,
+    joint.SphericalJointId) {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(cfg)
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.1, mat))
+    def.angular_damping = 0.0
+    def.position = math3d.Vec3(x: -0.5, y: 0.0, z: 0.0)
+    let a = create_body(mut w, def)
+    def.position.x = 0.5
+    def.angular_velocity = omega
+    let b = create_body(mut w, def)
+    let j = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
+        local_frame_a: math.Transform(p: math3d.Vec3(x: 0.5, y: 0.0, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        local_frame_b: math.Transform(p: math3d.Vec3(x: -0.5, y: 0.0, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        swing_limit: Some(0.4f32),
+        twist_limits: Some((-0.15f32, 0.25f32)),
+        collide_connected: false,
+    ))
+    (w, a, b, j)
+}
+
+@test
+fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
+    for case in 0u64 .. 3u64 {
+        let omega = if case == 0u64 {
+            math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
+        } else {
+            math3d.Vec3(x: 0.0, y: 0.0, z: if case == 1u64 {
+                3.0
+            } else {
+                -3.0
+            })
+        }
+        let (rig, a, b, id) = spherical_fixture(omega)
+        let mut w = take rig
+        let dt: f32 = 1.0 / 120.0
+        let mut max_angle: f32 = 0.0
+        for frame in 0u64 .. 120u64 {
+            step_world(mut w, dt)
+            let xa = body.get_transform(w.bodies, a)
+            let xb = body.get_transform(w.bodies, b)
+            let p = math.tf_point(xa, math3d.Vec3(x: 0.5, y: 0.0, z: 0.0))
+            let q = math.tf_point(xb, math3d.Vec3(x: -0.5, y: 0.0, z: 0.0))
+            assert(float.lt(math.v3_dist(p, q), 0.015))
+            let rel = math.q_inv_mul(xa.q, xb.q)
+            let swing = 2.0 * math.b3_atan2(float.sqrt(rel.x * rel.x + rel.y * rel.y),
+                float.sqrt(rel.z * rel.z + rel.w * rel.w))
+            let twist = math.q_twist_angle(rel)
+            assert(float.le(swing, 0.42) && float.ge(twist, -0.17) && float.le(twist, 0.27))
+            if case == 0u64 {
+                assert(near_f32(twist, 0.0, 0.01))
+                max_angle = math.max_f32(max_angle, swing)
+            } else {
+                assert(near_f32(swing, 0.0, 0.01))
+                max_angle = math.max_f32(max_angle, math.abs_f32(twist))
+            }
+            if frame == 1u64 {
+                assert(float.gt(max_angle, 0.0f32) && float.lt(max_angle, 0.10))
+            }
+        }
+        let limit: f32 = if case == 0u64 {
+            0.4
+        } else if case == 1u64 {
+            0.25
+        } else {
+            0.15
+        }
+        assert(near_f32(max_angle, limit, 0.02))
+        sleep_body(mut w, a)
+        assert(body.is_sleeping(w.bodies, a.index) && body.is_sleeping(w.bodies, b.index))
+        let asleep = hash_world_sha256(w)
+        step_world(mut w, dt)
+        assert(asleep == hash_world_sha256(w))
+        let Some(j) = w.spherical_joints[int.widen(id.index)].joint else {
+            return Error(())
+        }
+        assert(float.eq(j.swing_impulse, 0.0f32) && float.eq(j.lower_impulse, 0.0f32) && float.eq(
+            j.upper_impulse, 0.0f32) && float.eq(math.v3_len_sq(j.point_impulse), 0.0f32))
+        disable_body(mut w, b)
+        step_world(mut w, dt)
+        let Some(disabled) = w.spherical_joints[int.widen(id.index)].joint else {
+            return Error(())
+        }
+        assert(float.eq(disabled.swing_impulse, 0.0f32) && float.eq(disabled.lower_impulse,
+            0.0f32) && float.eq(disabled.upper_impulse, 0.0f32) && float.eq(
+            math.v3_len_sq(disabled.point_impulse), 0.0f32))
+        assert(remove_spherical_joint(mut w, id))
+        let next = add_spherical_joint(mut w, a, b, j.def)
+        assert(next.index == id.index && next.generation != id.generation)
+        assert(!remove_spherical_joint(mut w, id) && remove_spherical_joint(mut w, next))
+        recycle_body(mut w, b)
+        assert(!body.is_current(w.bodies, b))
+    }
+    Ok(())
+}
+
+@test
+fn law_spherical_collision_filter_tracks_joint_removal() -> Result[(), ()] {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(cfg)
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.1, mat))
+    def.position = math3d.Vec3(x: -0.05, y: 0.0, z: 0.0)
+    let a = create_body(mut w, def)
+    def.position.x = 0.05
+    let b = create_body(mut w, def)
+    let id = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
+        local_frame_a: math.Transform(p: math3d.Vec3(x: 0.05, y: 0.0, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        local_frame_b: math.Transform(p: math3d.Vec3(x: -0.05, y: 0.0, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        swing_limit: None,
+        twist_limits: None,
+        collide_connected: false,
+    ))
+    step_world(mut w, 1.0 / 120.0)
+    assert(w.contacts.count == 0u32)
+    assert(remove_spherical_joint(mut w, id))
+    step_world(mut w, 1.0 / 120.0)
+    assert(w.contacts.count > 0u32)
+    Ok(())
+}

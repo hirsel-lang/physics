@@ -748,6 +748,17 @@ pub fn finalize_bodies(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
+    finalize_bodies_with_joints(mut bodies, pool, list.new(), static_world, cfg, ctx)
+}
+
+pkg fn finalize_bodies_with_joints(
+    mut bodies: body.BodyStore,
+    pool: contact.ContactPool,
+    spherical: List[joint.SphericalSlot],
+    static_world: shape.StaticWorld,
+    cfg: SolverConfig,
+    ctx: StepContext,
+) noalloc {
     let n = bodies.count
     let mut i: u32 = 0u32
     while i < n {
@@ -917,6 +928,20 @@ pub fn finalize_bodies(
                 }
             }
             ci += 1u32
+        }
+        for slot in spherical {
+            if let Some(j) = slot.joint {
+                if joint.spherical_enabled(j, bodies) && body.is_dynamic(bodies, j.body_a) &&
+                    body.is_dynamic(bodies, j.body_b) {
+                    let ra = body.island_of(bodies, j.body_a)
+                    let rb = body.island_of(bodies, j.body_b)
+                    if ra < rb {
+                        body.set_island_link(mut bodies, rb, ra)
+                    } else if rb < ra {
+                        body.set_island_link(mut bodies, ra, rb)
+                    }
+                }
+            }
         }
         // Compute minimum sleep_time per island root without mutating per-body sleep_time.
         let mut island_min_sleep: Inline[f32, 512] = [math.FLT_MAX; 512]

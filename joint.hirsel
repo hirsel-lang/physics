@@ -997,3 +997,200 @@ pub fn solve_revolute_joint(
     }
     j
 }
+
+// Box3D spherical joint (spherical_joint.c), point and limit constraints.
+pub type SphericalJointDef {
+    local_frame_a: math.Transform,
+    local_frame_b: math.Transform,
+    swing_limit: Option[f32],
+    twist_limits: Option[(f32, f32)],
+    collide_connected: bool,
+}
+
+pub type SphericalJointId: key {
+    index: u32,
+    generation: u64,
+}
+
+pub type SphericalSlot {
+    generation: u64,
+    joint: Option[SphericalJoint],
+}
+
+pub type SphericalJoint {
+    body_a: u32,
+    body_b: u32,
+    def: SphericalJointDef,
+    frame_a: math.Transform,
+    frame_b: math.Transform,
+    delta_center: math.Vec3,
+    inv_mass_a: f32,
+    inv_mass_b: f32,
+    inv_i_a: math.Mat3,
+    inv_i_b: math.Mat3,
+    softness: math.Softness,
+    point_impulse: math.Vec3,
+    lower_impulse: f32,
+    upper_impulse: f32,
+    swing_impulse: f32,
+}
+
+pkg fn spherical_joint(a: u32, b: u32, def: SphericalJointDef) -> SphericalJoint noalloc {
+    // Limits are radians about the local +Z axis, with the same range as Box3D.
+    if let Some(cone) = def.swing_limit {
+        assert(float.ge(cone, 0.0) && float.le(cone, 0.5 * math.PI))
+    }
+    if let Some((lower, upper)) = def.twist_limits {
+        assert(float.ge(lower, -0.99 * math.PI) && float.le(upper, 0.99 * math.PI) && float.le(
+            lower, upper))
+    }
+    SphericalJoint(body_a: a, body_b: b, def, frame_a: def.local_frame_a,
+        frame_b: def.local_frame_b, delta_center: math.VEC3_ZERO, inv_mass_a: 0.0, inv_mass_b: 0.0,
+        inv_i_a: math.MAT3_ZERO, inv_i_b: math.MAT3_ZERO, softness: math.b3_make_soft(0.0, 0.0,
+        0.0), point_impulse: math.VEC3_ZERO, lower_impulse: 0.0, upper_impulse: 0.0,
+        swing_impulse: 0.0)
+}
+
+pkg fn spherical_enabled(j: SphericalJoint, bodies: body.BodyStore) -> bool noalloc {
+    body.is_enabled(bodies, j.body_a) && body.is_enabled(bodies, j.body_b)
+}
+
+fn spherical_awake(j: SphericalJoint, bodies: body.BodyStore) -> bool noalloc {
+    spherical_enabled(j, bodies) && (body.is_awake_dynamic(bodies, j.body_a) ||
+        body.is_awake_dynamic(bodies, j.body_b))
+}
+
+fn spherical_frame(bodies: body.BodyStore, i: u32, local: math.Transform) ->
+    math.Transform noalloc {
+    let q = bodies.sims.transform[i].q
+    math.Transform(p: math.q_rotate(q, math.v3_sub(local.p, bodies.sims.local_center[i])),
+        q: math.q_mul(q, local.q))
+}
+
+pkg fn prepare_spherical_joint(mut j: SphericalJoint, bodies: body.BodyStore,
+    softness: math.Softness) noalloc {
+    // This joint accumulates one tick's impulses across its substeps.
+    j.point_impulse = math.VEC3_ZERO
+    j.lower_impulse = 0.0
+    j.upper_impulse = 0.0
+    j.swing_impulse = 0.0
+    if !spherical_awake(j, bodies) {
+        return
+    }
+    j.frame_a = spherical_frame(bodies, j.body_a, j.def.local_frame_a)
+    j.frame_b = spherical_frame(bodies, j.body_b, j.def.local_frame_b)
+    j.delta_center = math.v3_sub(bodies.sims.center[j.body_b], bodies.sims.center[j.body_a])
+    j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
+    j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
+    j.inv_i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
+    j.inv_i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
+    j.softness = softness
+}
+
+// An inequality row applies impulse only towards its allowed interval. Predict
+// crossings over the next substep. Inside the stop, correct positional error in
+// the biased pass and remove approaching velocity in the relaxation pass.
+fn spherical_limit_delta(c: f32, cdot: f32, inverse_mass: f32, old: f32, inv_h: f32,
+    softness: math.Softness, use_bias: bool) -> f32 noalloc {
+    if !float.gt(inverse_mass, 0.0) {
+        return 0.0
+    }
+    let (bias, mass_scale, impulse_scale) = if float.gt(c, 0.0) {
+        (c * inv_h, 1.0f32, 0.0f32)
+    } else if use_bias {
+        (c * softness.bias_rate, softness.mass_scale, softness.impulse_scale)
+    } else {
+        (0.0f32, 1.0f32, 0.0f32)
+    }
+    math.max_f32(-mass_scale * (cdot + bias) / inverse_mass - impulse_scale * old, -old)
+}
+
+pkg fn solve_spherical_joint(mut j: SphericalJoint, mut bodies: body.BodyStore, inv_h: f32,
+    use_bias: bool) noalloc {
+    if !spherical_awake(j, bodies) {
+        return
+    }
+    let a = j.body_a
+    let b = j.body_b
+    let va = bodies.states.linear_velocity[a]
+    let vb = bodies.states.linear_velocity[b]
+    let mut wa = bodies.states.angular_velocity[a]
+    let mut wb = bodies.states.angular_velocity[b]
+    let da = bodies.states.delta_rotation[a]
+    let db = bodies.states.delta_rotation[b]
+    let qa = math.q_mul(da, j.frame_a.q)
+    let qb = math.q_mul(db, j.frame_b.q)
+    let rel = math.q_inv_mul(qa, qb)
+    let za = math.q_rotate(qa, math.VEC3_AXIS_Z)
+    let zb = math.q_rotate(qb, math.VEC3_AXIS_Z)
+    let raw_swing = math.v3_cross(za, zb)
+    let swing_half_sin = float.sqrt(rel.x * rel.x + rel.y * rel.y)
+    let swing_half_cos = float.sqrt(rel.z * rel.z + rel.w * rel.w)
+    let swing = 2.0 * math.b3_atan2(swing_half_sin, swing_half_cos)
+    let inertia = math.m3_add(j.inv_i_a, j.inv_i_b)
+    let mut dw = math.v3_sub(wb, wa)
+    let mut angular = math.VEC3_ZERO
+    if let Some((lower, upper)) = j.def.twist_limits {
+        let q_angle = math.q_twist_angle(rel)
+        let axis = if float.gt(swing_half_cos, 1e-6) {
+            math.v3_mul_add(za, swing_half_sin / swing_half_cos,
+                math.v3_cross(math.v3_normalize(raw_swing), za))
+        } else {
+            za
+        }
+        let response = math.m3_mul_v(inertia, axis)
+        let k = math.v3_dot(axis, response)
+        let dl = spherical_limit_delta(q_angle - lower, math.v3_dot(dw, axis), k, j.lower_impulse,
+            inv_h, j.softness, use_bias)
+        j.lower_impulse += dl
+        dw = math.v3_mul_add(dw, dl, response)
+        let du = spherical_limit_delta(upper - q_angle, -math.v3_dot(dw, axis), k, j.upper_impulse,
+            inv_h, j.softness, use_bias)
+        j.upper_impulse += du
+        dw = math.v3_mul_sub(dw, du, response)
+        angular = math.v3_scale(dl - du, axis)
+    }
+    if let Some(limit) = j.def.swing_limit {
+        let perpendicular_velocity = math.v3_mul_sub(dw, math.v3_dot(dw, za), za)
+        let axis = if float.gt(math.v3_len_sq(raw_swing), 1e-12) {
+            math.v3_normalize(raw_swing)
+        } else if float.gt(math.v3_dot(za, zb), 0.0) {
+            math.v3_normalize(perpendicular_velocity)
+        } else {
+            math.q_rotate(qa, math.VEC3_AXIS_X)
+        }
+        let k = math.v3_dot(axis, math.m3_mul_v(inertia, axis))
+        let ds = spherical_limit_delta(limit - swing, -math.v3_dot(dw, axis), k, j.swing_impulse,
+            inv_h, j.softness, use_bias)
+        j.swing_impulse += ds
+        angular = math.v3_mul_sub(angular, ds, axis)
+    }
+    wa = math.v3_sub(wa, math.m3_mul_v(j.inv_i_a, angular))
+    wb = math.v3_add(wb, math.m3_mul_v(j.inv_i_b, angular))
+    let ra = math.q_rotate(da, j.frame_a.p)
+    let rb = math.q_rotate(db, j.frame_b.p)
+    let cdot = math.v3_sub(math.v3_add(vb, math.v3_cross(wb, rb)),
+        math.v3_add(va, math.v3_cross(wa, ra)))
+    let (bias, mass_scale, impulse_scale) = if use_bias {
+        let dp = math.v3_sub(bodies.states.delta_position[b], bodies.states.delta_position[a])
+        let error = math.v3_add(math.v3_add(dp, math.v3_sub(rb, ra)), j.delta_center)
+        (math.v3_scale(j.softness.bias_rate, error), j.softness.mass_scale,
+            j.softness.impulse_scale)
+    } else {
+        (math.VEC3_ZERO, 1.0f32, 0.0f32)
+    }
+    let point = math.b3_solve_point_constraint(j.inv_mass_a, j.inv_mass_b, j.inv_i_a, j.inv_i_b, ra,
+        rb, math.v3_add(cdot, bias))
+    let impulse = math.v3_mul_sub(math.v3_scale(-mass_scale, point), impulse_scale, j.point_impulse)
+    j.point_impulse = math.v3_add(j.point_impulse, impulse)
+    if body.is_awake_dynamic(bodies, a) {
+        bodies.states.linear_velocity[a] = math.v3_mul_sub(va, j.inv_mass_a, impulse)
+        bodies.states.angular_velocity[a] = math.v3_sub(wa,
+            math.m3_mul_v(j.inv_i_a, math.v3_cross(ra, impulse)))
+    }
+    if body.is_awake_dynamic(bodies, b) {
+        bodies.states.linear_velocity[b] = math.v3_mul_add(vb, j.inv_mass_b, impulse)
+        bodies.states.angular_velocity[b] = math.v3_add(wb,
+            math.m3_mul_v(j.inv_i_b, math.v3_cross(rb, impulse)))
+    }
+}
