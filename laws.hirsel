@@ -2556,3 +2556,50 @@ fn law_after_character_step_without_spherical_joints() -> Result[(), ()] {
     }
     Error(())
 }
+
+@test
+fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
+    let inputs: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    for size in [0.25f32, 0.5f32] {
+        let mut grid = build_flat_voxel_floor(0, 15, 0, 15, 2u8)
+        let mut w = new_world(default_world_config(size))
+        let half = size * 0.4
+        let mat = shape.ShapeMaterial(friction: 0.7, restitution: 0.0, rolling_resistance: 0.0,
+            density: 2.0)
+        let mut def = body.default_body_def(Dynamic,
+            shape.make_box(math3d.Vec3(x: half, y: half, z: half), mat))
+        def.position = math3d.Vec3(x: size * 2.5, y: half, z: size * 2.5)
+        let base = create_body(mut w, def)
+        def.position.y = 3.0 * half
+        let top = create_body(mut w, def)
+        def.position.x = size * 10.5
+        def.position.y = half
+        let distant = create_body(mut w, def)
+        for _ in 0u64 .. 240u64 {
+            step_world_with_voxels(mut w, grid, inputs, vehicles, dt)
+        }
+        assert(body.is_sleeping(w.bodies, base.index))
+        assert(body.is_sleeping(w.bodies, top.index))
+        assert(body.is_sleeping(w.bodies, distant.index))
+        let before = body.get_transform(w.bodies, base).p.y
+        let removed = voxel.carve_box(mut grid, 1, -1, 1, 4, 0, 4)
+        assert(removed == 9u32)
+        result.unwrap(bound bytes 0 {
+            notify_voxel_edit(mut w, 1, -1, 1, 1, 0, 4)
+            assert(body.is_sleeping(w.bodies, base.index))
+            notify_voxel_edit(mut w, 1, -1, 1, 4, 0, 4)
+        })
+        assert(!body.is_sleeping(w.bodies, base.index))
+        assert(body.is_sleeping(w.bodies, top.index))
+        for _ in 0u64 .. 8u64 {
+            step_world_with_voxels(mut w, grid, inputs, vehicles, dt)
+        }
+        assert(!body.is_sleeping(w.bodies, base.index))
+        assert(!body.is_sleeping(w.bodies, top.index))
+        assert(body.is_sleeping(w.bodies, distant.index))
+        assert(float.lt(body.get_transform(w.bodies, base).p.y, before))
+    }
+    Ok(())
+}

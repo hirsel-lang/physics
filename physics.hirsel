@@ -124,6 +124,32 @@ pub fn wake_body(mut w: World, id: body.BodyId) noalloc {
     body.wake_index(mut w.bodies, id.index)
 }
 
+/// Wake sleeping bodies whose voxel contact bounds overlap an edited box. Coordinates are
+/// in voxels and the upper bounds are exclusive, as in `voxel.carve_box`. Call after the edit
+/// and before the next step. Body contacts wake touching bodies during the solve.
+pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32,
+    z1: i32) noalloc {
+    if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+        return
+    }
+    let size = w.config.voxel_size_m
+    let edit = math3d.Aabb(
+        min: math3d.Vec3(x: float.from_int(x0) * size, y: float.from_int(y0) * size,
+            z: float.from_int(z0) * size),
+        max: math3d.Vec3(x: float.from_int(x1) * size, y: float.from_int(y1) * size,
+            z: float.from_int(z1) * size),
+    )
+    // Body bounds already include speculative distance. Voxel contacts add their rest offset.
+    let expanded = math.aabb_inflate(edit, math.VOXEL_REST_OFFSET)
+    let mut i: u32 = 0u32
+    while i < w.bodies.count {
+        if body.is_sleeping(w.bodies, i) && math.aabb_overlaps(w.bodies.metas.aabb[i], expanded) {
+            body.wake_index(mut w.bodies, i)
+        }
+        i += 1u32
+    }
+}
+
 // Free a body's slot for the next `create_body`, which returns an id of a new generation. Refuses a
 // body a vehicle or joint still uses; characters standing on it stop riding it.
 pub fn recycle_body(mut w: World, id: body.BodyId) noalloc {
