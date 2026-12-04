@@ -114,7 +114,9 @@ pub const TIRE_JOINT_DEFAULT: TireJoint = TireJoint(
     grounded: false,
 )
 
-fn tire_contact_radius(radius: f32, half_width: f32, normal: math.Vec3, axle: math.Vec3) ->
+/// Returns the solver's effective tire radius along the support normal.
+/// Give the unit support normal and unit wheel axle in the same coordinate space.
+pub fn tire_contact_radius(radius: f32, half_width: f32, normal: math.Vec3, axle: math.Vec3) ->
     f32 noalloc {
     let lean = math.v3_dot(normal, axle)
     let upright = float.sqrt(math.max_f32(0.0, 1.0 - lean * lean))
