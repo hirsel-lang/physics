@@ -676,6 +676,27 @@ fn wheel_on_riser_is_no_ground() {
     assert(float.eq(om.x, 0.0) && float.eq(om.y, 0.0) && float.eq(om.z, 0.0))
 }
 
+/// A single voxel supports a wheel from above, rejects its side, and gives no support on a miss.
+@test
+fn wheel_ground_query_supports_only_floor() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(0i32, 0i32, 0i32, 0i32, 2u8)
+    voxel_collide.with_static_world(grid, 0.25, fn(world: shape.StaticWorld) -> () noalloc {
+        let above = math3d.Vec3(x: 0.125, y: 0.5, z: 0.125)
+        let down = math3d.Ray(origin: above, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
+        let floor = world.raycast(down, 1.0)
+        let normal = option.unwrap(vehicle.wheel_ground_normal(floor, world, 1.0))
+        assert(float.eq(normal.x, 0.0) && float.eq(normal.y, 1.0) && float.eq(normal.z, 0.0))
+        let side = world.raycast(
+            math3d.Ray(origin: math3d.Vec3(x: -0.5, y: -0.125, z: 0.125), dir: math.VEC3_AXIS_X),
+            1.0)
+        assert(side.hit && float.eq(side.normal.x, -1.0))
+        assert(option.is_none(vehicle.wheel_ground_normal(side, world, 0.7)))
+        let miss = world.raycast(down, 0.25)
+        assert(option.is_none(vehicle.wheel_ground_normal(miss, world, 0.7)))
+    })
+    Ok(())
+}
+
 /// P3 — Zero internal-edge ghost-seam snags across 100 consecutive 0.25 m voxel floor seams.
 /// Catches vertical velocity kicks, deceleration spikes, and pitch kicks from un-clamped voxel seams.
 @test

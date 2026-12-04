@@ -316,9 +316,9 @@ fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc
     math.Transform(p: mount, q: math.q_mul(steer_q, base_q))
 }
 
-// The normal a wheel stands on for ray hit `hit`, or None when the hit is no ground: a miss, or a
-// face whose normal (after the seam clamp) has `y < min_ground_ny`.
-fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld,
+/// Return the support normal for a wheel ray hit, after clamping voxel seams. A miss or a
+/// surface with normal Y below `min_ground_ny` returns None. Use the same world as the raycast.
+pub fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld,
     min_ground_ny: f32) -> Option[math.Vec3] noalloc {
     if !hit.hit {
         return None
