@@ -818,7 +818,8 @@ pkg fn finalize_bodies_with_joints(
                 )
                 let mut sj: u32 = 0u32
                 while sj < n {
-                    if sj != i && !body.is_dynamic(bodies, sj) && body.is_enabled(bodies, sj) {
+                    if sj != i && !body.is_dynamic(bodies, sj) && body.is_enabled(bodies, sj) &&
+                        joint.spherical_pair_collides(spherical, i, sj) {
                         if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
                             let toi = narrowphase.shape_cast_toi(
                                 sh.kind,

@@ -218,18 +218,6 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
     true
 }
 
-fn spherical_pair_collides(w: World, a: u32, b: u32) -> bool noalloc {
-    for slot in w.spherical_joints {
-        if let Some(j) = slot.joint {
-            if !j.def.collide_connected && ((j.body_a == a && j.body_b == b) || (j.body_a == b &&
-                j.body_b == a)) {
-                return false
-            }
-        }
-    }
-    true
-}
-
 fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
     // Propagate wake across active edges. A fully sleeping or disabled rig
     // stays idle and its cached substep impulses are discarded in preparation.
@@ -359,7 +347,7 @@ fn generate_contacts(
                 // Skip static-static and sleeping-sleeping/static pairs
                 if (dyn_i && !sleep_i) || (dyn_j && !sleep_j) {
                     if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) &&
-                        spherical_pair_collides(w, i, j) {
+                        joint.spherical_pair_collides(w.spherical_joints, i, j) {
                         let sh_i = w.bodies.metas.shape[i]
                         let sh_j = w.bodies.metas.shape[j]
                         let wm = narrowphase.collide_shapes(

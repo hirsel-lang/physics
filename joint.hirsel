@@ -1051,6 +1051,18 @@ pkg fn spherical_joint(a: u32, b: u32, def: SphericalJointDef) -> SphericalJoint
         swing_impulse: 0.0)
 }
 
+pkg fn spherical_pair_collides(slots: List[SphericalSlot], a: u32, b: u32) -> bool noalloc {
+    for slot in slots {
+        if let Some(j) = slot.joint {
+            if !j.def.collide_connected && ((j.body_a == a && j.body_b == b) || (j.body_a == b &&
+                j.body_b == a)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 pkg fn spherical_enabled(j: SphericalJoint, bodies: body.BodyStore) -> bool noalloc {
     body.is_enabled(bodies, j.body_a) && body.is_enabled(bodies, j.body_b)
 }

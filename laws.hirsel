@@ -2478,3 +2478,45 @@ fn law_spherical_collision_filter_tracks_joint_removal() -> Result[(), ()] {
     assert(w.contacts.count > 0u32)
     Ok(())
 }
+
+fn spherical_sweep_partner(collide_connected: bool, use_toi: bool) -> (math.Transform, bool) {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    cfg.solver.enable_continuous = use_toi
+    let mut w = new_world(cfg)
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut fixed = body.default_body_def(Static, shape.make_sphere(0.22, mat))
+    fixed.position = math3d.Vec3(x: 0.825, y: 0.435, z: 0.0)
+    let a = create_body(mut w, fixed)
+    let mut moving = body.default_body_def(Dynamic, shape.make_sphere(0.05, mat))
+    moving.position = math3d.Vec3(x: 1.0, y: 1.0, z: 0.0)
+    moving.linear_velocity = math3d.Vec3(x: 0.0, y: -45.0, z: 0.0)
+    moving.angular_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: -45.0)
+    moving.is_bullet = true
+    let b = create_body(mut w, moving)
+    let _ = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
+        local_frame_a: math.Transform(p: math3d.Vec3(x: -0.825, y: 0.565, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        local_frame_b: math.Transform(p: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
+            q: math.QUAT_IDENTITY),
+        swing_limit: None,
+        twist_limits: None,
+        collide_connected,
+    ))
+    step_world(mut w, 1.0 / 60.0)
+    assert(w.contacts.count == 0u32)
+    let hit = (w.bodies.sims.flags[b.index] & body.BODY_FLAG_HAD_TOI) != 0u32
+    (body.get_transform(w.bodies, b), hit)
+}
+
+@test
+fn law_spherical_collision_filter_applies_to_continuous_sweeps() -> Result[(), ()] {
+    let (free, _) = spherical_sweep_partner(false, false)
+    let (filtered, filter_hit) = spherical_sweep_partner(false, true)
+    let (colliding, collision_hit) = spherical_sweep_partner(true, true)
+    assert(!filter_hit && collision_hit)
+    assert(near_f32(math.v3_dist(free.p, filtered.p), 0.0, 0.00001))
+    assert(float.gt(math.v3_dist(colliding.p, free.p), 0.1))
+    Ok(())
+}
