@@ -2274,3 +2274,77 @@ fn law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel() -> Result[(), ()] {
     assert(stance_ordinal(w.characters.stance[ch]) == stance_ordinal(Prone))
     Ok(())
 }
+
+fn rewind_ricochet_case(grid: voxel_collide.VoxelGrid, ring: ballistics.PoseRing) ->
+    ballistics.RewindQueryResult {
+    let mats = test_ballistic_materials()
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
+        ballistics.RewindQueryResult noalloc {
+        ballistics.rewind_ballistic_query(
+            ring,
+            sw,
+            mats,
+            1u32,
+            1u32,
+            0u32,
+            math3d.Vec3(x: 1.0, y: 0.55, z: 1.0),
+            math3d.Vec3(x: 600.0, y: -60.0, z: 0.0),
+            0.0,
+            3300.0,
+            1u8,
+            99u32,
+            math.VEC3_ZERO,
+            1.0 / 60.0,
+        )
+    })
+}
+
+fn ricochet_target(id: u32, x: f32, y: f32) -> ballistics.HitboxPose noalloc {
+    let center = math3d.Vec3(x, y, z: 1.0)
+    ballistics.make_capsule_hitbox(id, 1u8, math3d.Capsule(a: center, b: center, radius: 0.06))
+}
+
+@test
+fn law_rewind_uses_ricochet_legs_and_retains_wall_contact() -> Result[(), ()] {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    for x in 0i32 .. 32i32 {
+        voxel_collide.set_voxel(mut grid, x, 0i32, 4i32, 3u8)
+    }
+    for y in 1i32 .. 5i32 {
+        voxel_collide.set_voxel(mut grid, 28i32, y, 4i32, 2u8)
+        voxel_collide.set_voxel(mut grid, 29i32, y, 4i32, 2u8)
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut ring = ballistics.new_pose_ring(3u32)
+    let mut chord = ballistics.new_pose_frame(3u32)
+    ballistics.push_hitbox(mut chord, ricochet_target(7u32, 5.0, 0.55))
+    ballistics.record_pose_frame(mut ring, 1u32, chord)
+    let stopped = rewind_ricochet_case(grid, ring)
+    assert(stopped.accepted && !stopped.hit_entity)
+    assert(near_f32(stopped.hit_point.x, 7.0, 0.0001))
+    assert(near_f32(stopped.hit_normal.x, -1.0, 0.0001))
+    let Some(wall) = stopped.world_contact else {
+        return Error(())
+    }
+    match wall.target {
+        HitVoxel(vx, vy, vz, material_id) => {
+            assert(vx == 28i32 && vy == 2i32 && vz == 4i32 && material_id == 2u8)
+        },
+        _ => return Error(()),
+    }
+    let mut reflected = ballistics.new_pose_frame(3u32)
+    ballistics.push_hitbox(mut reflected, ricochet_target(7u32, 5.0, 0.55))
+    ballistics.push_hitbox(mut reflected, ricochet_target(8u32, 5.0, 0.352))
+    ballistics.record_pose_frame(mut ring, 1u32, reflected)
+    let hit = rewind_ricochet_case(grid, ring)
+    assert(hit.hit_entity && hit.entity_id == 8u32)
+    assert(float.gt(hit.final_vel.y, 0.0) && near_f32(hit.remaining_energy_j, 998.25, 0.01))
+    let mut both = ballistics.new_pose_frame(3u32)
+    ballistics.push_hitbox(mut both, ricochet_target(8u32, 5.0, 0.352))
+    ballistics.push_hitbox(mut both, ricochet_target(9u32, 2.0, 0.45))
+    ballistics.record_pose_frame(mut ring, 1u32, both)
+    let first = rewind_ricochet_case(grid, ring)
+    assert(first.hit_entity && first.entity_id == 9u32)
+    assert(float.lt(first.final_vel.y, 0.0) && float.eq(first.remaining_energy_j, 3300.0))
+    Ok(())
+}

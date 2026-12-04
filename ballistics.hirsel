@@ -380,6 +380,23 @@ pub fn ray_vs_obb(
     Some((tmin, math.q_rotate(xf.q, local_n)))
 }
 
+/// One ordered free-flight leg ending at a voxel surface or the tick's travel limit.
+pub type BallisticLeg {
+    start: math.Vec3,
+    end: math.Vec3,
+    velocity: math.Vec3,
+    energy_j: f32,
+    touches_world: bool,
+}
+
+const BALLISTIC_LEG_NONE: BallisticLeg = BallisticLeg(
+    start: math.VEC3_ZERO,
+    end: math.VEC3_ZERO,
+    velocity: math.VEC3_ZERO,
+    energy_j: 0.0,
+    touches_world: false,
+)
+
 // Multi-segment voxel DDA with ricochet and thickness penetration (PROSPECT-PHYSICS §6.2).
 pub type SegmentResult {
     stopped: bool,
@@ -389,6 +406,8 @@ pub type SegmentResult {
     bounces_left: u8,
     event_count: u32,
     events: Inline[BallisticEvent, 4],
+    leg_count: u32,
+    legs: Inline[BallisticLeg, 4],
     struck: bool,
     strike: ProjectileHit,
 }
@@ -498,6 +517,8 @@ pub fn trace_ballistic_segment(
         BALLISTIC_EVENT_NONE,
     ]
     let mut event_count: u32 = 0u32
+    let mut legs: Inline[BallisticLeg, 4] = [BALLISTIC_LEG_NONE; 4]
+    let mut leg_count: u32 = 0u32
     let mut seg_iter: u32 = 0u32
     while seg_iter < 4u32 && float.gt(rem_dist, 1.0e-5) && float.gt(energy, 0.0) {
         let dir = math.v3_normalize(cur_vel)
@@ -510,13 +531,23 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                leg_count,
+                legs,
                 struck,
                 strike,
             )
         }
         let hit = static_world.raycast(math3d.Ray(origin: cur_pos, dir), rem_dist)
+        let leg_end = if hit.hit {
+            hit.point
+        } else {
+            math.v3_mul_add(cur_pos, rem_dist, dir)
+        }
+        legs[leg_count] = BallisticLeg(start: cur_pos, end: leg_end, velocity: cur_vel,
+            energy_j: energy, touches_world: hit.hit)
+        leg_count += 1u32
         if !hit.hit {
-            cur_pos = math.v3_mul_add(cur_pos, rem_dist, dir)
+            cur_pos = leg_end
             return SegmentResult(
                 stopped: false,
                 final_pos: cur_pos,
@@ -525,6 +556,8 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                leg_count,
+                legs,
                 struck,
                 strike,
             )
@@ -625,6 +658,8 @@ pub fn trace_ballistic_segment(
                 bounces_left: bounces,
                 event_count,
                 events,
+                leg_count,
+                legs,
                 struck,
                 strike,
             )
@@ -659,6 +694,8 @@ pub fn trace_ballistic_segment(
         bounces_left: bounces,
         event_count,
         events,
+        leg_count,
+        legs,
         struck,
         strike,
     )
@@ -860,6 +897,7 @@ pub type RewindQueryResult {
     hit_tick: u32,
     hit_point: math.Vec3,
     hit_normal: math.Vec3,
+    world_contact: Option[ProjectileHit],
     remaining_energy_j: f32,
     final_pos: math.Vec3,
     final_vel: math.Vec3,
@@ -894,6 +932,7 @@ pub fn rewind_ballistic_query(
         hit_tick: 0u32,
         hit_point: start_pos,
         hit_normal: math.VEC3_AXIS_Y,
+        world_contact: None,
         remaining_energy_j: start_energy_j,
         final_pos: start_pos,
         final_vel: start_vel,
@@ -914,51 +953,54 @@ pub fn rewind_ballistic_query(
         let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, dt)
         let seg = trace_ballistic_segment(pos, next_pos, next_vel, energy, bounces, static_world,
             materials)
-        let seg_end = seg.final_pos
-        // Segment broadphase AABB for fast entity rejection
-        let seg_aabb = math3d.Aabb(min: math.v3_min(pos, seg_end), max: math.v3_max(pos, seg_end))
-        // Check PoseRing frame at cur_tick
         let slot: u64 = int.widen(cur_tick & POSE_RING_MASK)
         if ring.frames[slot].tick == cur_tick {
-            let cnt = ring.frames[slot].count
-            let mut best_t: f32 = 2.0
-            let mut best_ent: u32 = 0u32
-            let mut best_zone: u8 = 0u8
-            let mut best_n = math.VEC3_AXIS_Y
-            let mut ei: u32 = 0u32
-            while ei < cnt {
-                let hp = ring.frames[slot].poses[int.widen(ei)]
-                if hp.active && hp.entity_id != ignore_entity_id && math.aabb_overlaps(seg_aabb,
-                    hp.aabb) {
-                    let hit_opt: Option[(f32, math.Vec3)] = match hp.shape {
-                        HitCapsule(cap) => ray_vs_capsule(pos, seg_end, cap),
-                        HitObb(xf, half_extents: half) => ray_vs_obb(pos, seg_end, xf, half),
-                    }
-                    if let Some((t, n)) = hit_opt {
-                        if float.lt(t, best_t) {
-                            best_t = t
-                            best_ent = hp.entity_id
-                            best_zone = hp.zone
-                            best_n = n
+            for leg_i in 0u32 .. seg.leg_count {
+                let leg = seg.legs[leg_i]
+                let seg_aabb = math3d.Aabb(min: math.v3_min(leg.start, leg.end),
+                    max: math.v3_max(leg.start, leg.end))
+                let cnt = ring.frames[slot].count
+                let mut best_t: f32 = 2.0
+                let mut best_ent: u32 = 0u32
+                let mut best_zone: u8 = 0u8
+                let mut best_n = math.VEC3_AXIS_Y
+                let mut ei: u32 = 0u32
+                while ei < cnt {
+                    let hp = ring.frames[slot].poses[int.widen(ei)]
+                    if hp.active && hp.entity_id != ignore_entity_id && math.aabb_overlaps(seg_aabb,
+                        hp.aabb) {
+                        let hit_opt: Option[(f32, math.Vec3)] = match hp.shape {
+                            HitCapsule(cap) => ray_vs_capsule(leg.start, leg.end, cap),
+                            HitObb(xf, half_extents: half) => ray_vs_obb(leg.start, leg.end, xf,
+                                half),
+                        }
+                        if let Some((t, n)) = hit_opt {
+                            if float.lt(t, best_t) {
+                                best_t = t
+                                best_ent = hp.entity_id
+                                best_zone = hp.zone
+                                best_n = n
+                            }
                         }
                     }
+                    ei += 1u32
                 }
-                ei += 1u32
-            }
-            if float.le(best_t, 1.0) {
-                let hit_pt = math.v3_lerp(pos, seg_end, best_t)
-                return RewindQueryResult(
-                    accepted: true,
-                    hit_entity: true,
-                    entity_id: best_ent,
-                    hitbox_zone: best_zone,
-                    hit_tick: cur_tick,
-                    hit_point: hit_pt,
-                    hit_normal: best_n,
-                    remaining_energy_j: seg.final_energy_j,
-                    final_pos: hit_pt,
-                    final_vel: seg.final_vel,
-                )
+                if float.lt(best_t, 1.0) || (!leg.touches_world && float.eq(best_t, 1.0)) {
+                    let hit_pt = math.v3_lerp(leg.start, leg.end, best_t)
+                    return RewindQueryResult(
+                        accepted: true,
+                        hit_entity: true,
+                        entity_id: best_ent,
+                        hitbox_zone: best_zone,
+                        hit_tick: cur_tick,
+                        hit_point: hit_pt,
+                        hit_normal: best_n,
+                        world_contact: None,
+                        remaining_energy_j: leg.energy_j,
+                        final_pos: hit_pt,
+                        final_vel: leg.velocity,
+                    )
+                }
             }
         }
         pos = seg.final_pos
@@ -972,12 +1014,28 @@ pub fn rewind_ballistic_query(
                 entity_id: 0u32,
                 hitbox_zone: 0u8,
                 hit_tick: cur_tick,
-                hit_point: pos,
-                hit_normal: math.VEC3_AXIS_Y,
+                hit_point: if seg.struck {
+                    seg.strike.point
+                } else {
+                    pos
+                },
+                hit_normal: if seg.struck {
+                    seg.strike.normal
+                } else {
+                    math.VEC3_AXIS_Y
+                },
+                world_contact: if seg.struck {
+                    Some(seg.strike)
+                } else {
+                    None
+                },
                 remaining_energy_j: 0.0,
                 final_pos: pos,
                 final_vel: math.VEC3_ZERO,
             )
+        }
+        if cur_tick == server_tick {
+            break
         }
         cur_tick += 1u32
     }
@@ -989,6 +1047,7 @@ pub fn rewind_ballistic_query(
         hit_tick: server_tick,
         hit_point: pos,
         hit_normal: math.VEC3_AXIS_Y,
+        world_contact: None,
         remaining_energy_j: energy,
         final_pos: pos,
         final_vel: vel,
