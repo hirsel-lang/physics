@@ -2520,3 +2520,39 @@ fn law_spherical_collision_filter_applies_to_continuous_sweeps() -> Result[(), (
     assert(float.gt(math.v3_dist(colliding.p, free.p), 0.1))
     Ok(())
 }
+
+@test
+fn law_after_character_step_without_spherical_joints() -> Result[(), ()] {
+    let dt = 1.0f32 / 120.0f32
+    let grid = voxel_collide.empty_voxel_grid()
+    let inputs: List[vehicle.VehicleInput] = list.new()
+    let (rig, _, _, id) = spherical_fixture(math3d.vec3.new(0.0, 0.0, 3.0))
+    let mut full = take rig
+    assert(remove_spherical_joint(mut full, id))
+    let mut compact: World = clone(full)
+    let before = hash_world_sha256(full)
+    result.unwrap(bound bytes 0 {
+        for _ in 0u64 .. 8u64 {
+            step_world_after_characters(mut full, grid, inputs, dt)
+            step_world_after_characters_without_spherical_joints(mut compact, grid, inputs, dt)
+        }
+    })
+    let after = hash_world_sha256(full)
+    assert(full.tick == 8u32 && compact.tick == full.tick)
+    assert(after != before && hash_world_sha256(compact) == after)
+    let Ok(Error(take causes)) = isolate(fn() {
+        let (live, _, _, _) = spherical_fixture(math.VEC3_ZERO)
+        let mut world = take live
+        step_world_after_characters_without_spherical_joints(mut world,
+            voxel_collide.empty_voxel_grid(), list.new(), dt)
+    }) else {
+        return Error(())
+    }
+    for cause in causes {
+        if let Fail(message) = cause.kind {
+            assert(message == "world contains a spherical joint")
+            return Ok(())
+        }
+    }
+    Error(())
+}

@@ -519,7 +519,29 @@ pub fn step_world_after_characters(
 ) noalloc {
     voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
         static_world: shape.StaticWorld) noalloc {
-        step_after_characters(mut w, static_world, grid, veh_inputs, dt)
+        step_after_characters(mut w, static_world, grid, veh_inputs, dt, prepare_spherical_joints,
+            solve_spherical_joints)
+    })
+}
+
+/// Advance the world after the character stage when it has no spherical joints.
+/// Refuses a live spherical joint before advancing the tick.
+pub fn step_world_after_characters_without_spherical_joints(
+    mut w: World,
+    grid: voxel_collide.VoxelGrid,
+    veh_inputs: List[vehicle.VehicleInput],
+    dt: f32,
+) noalloc {
+    for slot in w.spherical_joints {
+        if let Some(_) = slot.joint {
+            fail("world contains a spherical joint")
+        }
+    }
+    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
+        static_world: shape.StaticWorld) noalloc {
+        step_after_characters(mut w, static_world, grid, veh_inputs, dt, fn(mut _world: World,
+            _softness: math.Softness) noalloc {}, fn(mut _world: World, _inv_h: f32,
+            _use_bias: bool) noalloc {})
     })
 }
 
@@ -529,6 +551,8 @@ fn step_after_characters(
     grid: voxel_collide.VoxelGrid,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
+    prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
+    solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
 ) noalloc {
     let cfg = w.config.solver
     let mut ctx = solver.make_step_context(cfg, dt)
@@ -605,7 +629,7 @@ fn step_after_characters(
     // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
     let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
-    prepare_spherical_joints(mut w, ctx.contact_softness)
+    prepare_spherical(mut w, ctx.contact_softness)
     // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
@@ -624,126 +648,77 @@ fn step_after_characters(
                 tji += 1u64
             }
         }
-        // Push pass (use_bias = true)
-        solver.push_contacts(mut w.contacts, mut w.bodies, ctx.inv_h, cfg.contact_speed)
-        vi = 0u32
-        while vi < w.veh_count {
-            let mut veh = vehicle.get_vehicle(w.vehicles, vi)
-            let next_v = vehicle.solve_vehicle_substep(
-                mut veh,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                ctx.static_softness,
-                ctx.contact_softness,
-                cfg.contact_speed,
-                true,
-            )
-            vehicle.set_vehicle(mut w.vehicles, vi, next_v)
-            vi += 1u32
+        // Push with bias, integrate positions, then relax the same constraints.
+        let mut use_bias = true
+        loop {
+            if use_bias {
+                solver.push_contacts(mut w.contacts, mut w.bodies, ctx.inv_h, cfg.contact_speed)
+            } else {
+                solver.relax_contacts(mut w.contacts, mut w.bodies, ctx.inv_h)
+            }
+            vi = 0u32
+            while vi < w.veh_count {
+                let mut veh = vehicle.get_vehicle(w.vehicles, vi)
+                let next_v = vehicle.solve_vehicle_substep(
+                    mut veh,
+                    mut w.bodies,
+                    ctx.h,
+                    ctx.inv_h,
+                    ctx.static_softness,
+                    ctx.contact_softness,
+                    cfg.contact_speed,
+                    use_bias,
+                )
+                vehicle.set_vehicle(mut w.vehicles, vi, next_v)
+                vi += 1u32
+            }
+            tji = 0u64
+            while tji < ntj {
+                let mut tj = w.tire_joints[tji]
+                w.tire_joints[tji] = joint.solve_tire_joint(
+                    mut tj,
+                    mut w.bodies,
+                    ctx.h,
+                    ctx.inv_h,
+                    ctx.static_softness,
+                    ctx.contact_softness,
+                    cfg.contact_speed,
+                    use_bias,
+                )
+                tji += 1u64
+            }
+            dji = 0u64
+            while dji < ndj {
+                let mut dj = w.distance_joints[dji]
+                w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
+                    use_bias)
+                dji += 1u64
+            }
+            wji = 0u64
+            while wji < nwj {
+                let mut wj = w.weld_joints[wji]
+                w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, use_bias)
+                wji += 1u64
+            }
+            rji = 0u64
+            while rji < nrj {
+                let mut rj = w.revolute_joints[rji]
+                w.revolute_joints[rji] = joint.solve_revolute_joint(
+                    mut rj,
+                    mut w.bodies,
+                    ctx.h,
+                    ctx.inv_h,
+                    use_bias,
+                )
+                rji += 1u64
+            }
+            solve_spherical(mut w, ctx.inv_h, use_bias)
+            if !use_bias {
+                break
+            }
+            solver.integrate_positions(mut w.bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
+            use_bias = false
         }
-        tji = 0u64
-        while tji < ntj {
-            let mut tj = w.tire_joints[tji]
-            w.tire_joints[tji] = joint.solve_tire_joint(
-                mut tj,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                ctx.static_softness,
-                ctx.contact_softness,
-                cfg.contact_speed,
-                true,
-            )
-            tji += 1u64
-        }
-        dji = 0u64
-        while dji < ndj {
-            let mut dj = w.distance_joints[dji]
-            w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
-                true)
-            dji += 1u64
-        }
-        wji = 0u64
-        while wji < nwj {
-            let mut wj = w.weld_joints[wji]
-            w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, true)
-            wji += 1u64
-        }
-        rji = 0u64
-        while rji < nrj {
-            let mut rj = w.revolute_joints[rji]
-            w.revolute_joints[rji] = joint.solve_revolute_joint(
-                mut rj,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                true,
-            )
-            rji += 1u64
-        }
-        solve_spherical_joints(mut w, ctx.inv_h, true)
-        // Integrate positions
-        solver.integrate_positions(mut w.bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
-        // Relax pass (use_bias = false)
-        solver.relax_contacts(mut w.contacts, mut w.bodies, ctx.inv_h)
-        vi = 0u32
-        while vi < w.veh_count {
-            let mut veh = vehicle.get_vehicle(w.vehicles, vi)
-            let next_v = vehicle.solve_vehicle_substep(
-                mut veh,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                ctx.static_softness,
-                ctx.contact_softness,
-                cfg.contact_speed,
-                false,
-            )
-            vehicle.set_vehicle(mut w.vehicles, vi, next_v)
-            vi += 1u32
-        }
-        tji = 0u64
-        while tji < ntj {
-            let mut tj = w.tire_joints[tji]
-            w.tire_joints[tji] = joint.solve_tire_joint(
-                mut tj,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                ctx.static_softness,
-                ctx.contact_softness,
-                cfg.contact_speed,
-                false,
-            )
-            tji += 1u64
-        }
-        dji = 0u64
-        while dji < ndj {
-            let mut dj = w.distance_joints[dji]
-            w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
-                false)
-            dji += 1u64
-        }
-        wji = 0u64
-        while wji < nwj {
-            let mut wj = w.weld_joints[wji]
-            w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, false)
-            wji += 1u64
-        }
-        rji = 0u64
-        while rji < nrj {
-            let mut rj = w.revolute_joints[rji]
-            w.revolute_joints[rji] = joint.solve_revolute_joint(
-                mut rj,
-                mut w.bodies,
-                ctx.h,
-                ctx.inv_h,
-                false,
-            )
-            rji += 1u64
-        }
-        solve_spherical_joints(mut w, ctx.inv_h, false)
         sub += 1u32
     }
     // Post-substep Restitution
@@ -789,7 +764,8 @@ pub fn step_world_with_voxels(
             character.set_character(mut w.characters, ci, next_ch)
             ci += 1u32
         }
-        step_after_characters(mut w, static_world, grid, veh_inputs, dt)
+        step_after_characters(mut w, static_world, grid, veh_inputs, dt, prepare_spherical_joints,
+            solve_spherical_joints)
     })
 }
 
