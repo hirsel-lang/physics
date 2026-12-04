@@ -281,25 +281,28 @@ pub fn stance_speed(st: Stance, sprint: bool) -> f32 noalloc {
     }
 }
 
-// Capsule anchored at feet (position = bottom of capsule).
+/// Capsule anchored at the feet. Prone caps the radius at half its stance
+/// height, so the shape fits even when the standing radius is wider.
 pub fn character_capsule(pos: math.Vec3, radius: f32, st: Stance) -> math.Capsule noalloc {
     let h = stance_height(st)
-    let top_y = math.max_f32(radius, h - radius)
+    let r = match st {
+        Prone => if float.gt(radius, 0.5 * h) {
+            0.5 * h
+        } else {
+            radius
+        },
+        _ => radius,
+    }
+    let top_y = math.max_f32(r, h - r)
     math3d.Capsule(
-        a: math3d.Vec3(x: pos.x, y: pos.y + radius, z: pos.z),
+        a: math3d.Vec3(x: pos.x, y: pos.y + r, z: pos.z),
         b: math3d.Vec3(x: pos.x, y: pos.y + top_y, z: pos.z),
-        radius,
+        radius: r,
     )
 }
 
 fn local_capsule_shape(radius: f32, st: Stance) -> shape.ShapeKind noalloc {
-    let h = stance_height(st)
-    let top_y = math.max_f32(radius, h - radius)
-    Capsule(math3d.Capsule(
-        a: math3d.Vec3(x: 0.0, y: radius, z: 0.0),
-        b: math3d.Vec3(x: 0.0, y: top_y, z: 0.0),
-        radius,
-    ))
+    Capsule(character_capsule(math.VEC3_ZERO, radius, st))
 }
 
 // Gather overlapping contacts for character capsule at `pos` against StaticWorld + dynamic/static bodies.
@@ -440,7 +443,8 @@ fn sweep_capsule(
     }
     // Broad phase over the swept box: with no solid voxel and no body inside it, no sub-step below
     // can find a contact.
-    let kind = local_capsule_shape(radius, st)
+    let cap = character_capsule(math.VEC3_ZERO, radius, st)
+    let kind: shape.ShapeKind = Capsule(cap)
     let swept = math.aabb_inflate(
         math.aabb_union(
             shape.shape_aabb(kind, math.Transform(p: pos, q: math.QUAT_IDENTITY)),
@@ -465,7 +469,7 @@ fn sweep_capsule(
         }
     }
     // Sub-step along displacement in increments <= 0.5 * radius, then bisect to 1e-4 precision.
-    let step_len = math.max_f32(0.05, 0.45 * radius)
+    let step_len = math.max_f32(0.05, 0.45 * cap.radius)
     let raw_steps = math.floor_to_i32(dist / step_len) + 1i32
     let steps: u32 = if raw_steps > 32i32 {
         32u32

@@ -2239,3 +2239,38 @@ fn p0_nonfinite_body_pose_refused() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel() -> Result[(), ()] {
+    let scale = 0.30f32
+    let mut grid = build_flat_voxel_floor(-4i32, 16i32, -4i32, 8i32, 2u8)
+    for vx in 3i32 .. 13i32 {
+        for vz in -4i32 .. 9i32 {
+            voxel_collide.set_voxel(mut grid, vx, 2i32, vz, 2u8)
+        }
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut w = new_world(default_world_config(scale))
+    let foot = math3d.Vec3(x: 0.45, y: 0.0, z: 0.45)
+    let cap = character.character_capsule(foot, character.CHAR_RADIUS, Prone)
+    assert(near_f32(cap.a.y - cap.radius, 0.0, 0.00001))
+    assert(near_f32(cap.b.y + cap.radius, 0.55, 0.00001))
+    let ch = add_character(mut w, foot)
+    w.characters.stance[ch] = Prone
+    w.characters.ground_state[ch] = OnGround
+    let mut walk = character.CHARACTER_INPUT_ZERO
+    walk.move_x = 127i8
+    walk.desired_stance = Prone
+    let mut input: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut input, walk)
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    for _ in 0u64 .. 480u64 {
+        step_world_with_voxels(mut w, grid, input, vehicles, 1.0 / 60.0)
+    }
+    assert(float.gt(w.characters.position[ch].x, 1.6f32))
+    assert(near_f32(w.characters.position[ch].y, 0.0, 0.03))
+    input[0] = character.CHARACTER_INPUT_ZERO
+    step_world_with_voxels(mut w, grid, input, vehicles, 1.0 / 60.0)
+    assert(stance_ordinal(w.characters.stance[ch]) == stance_ordinal(Prone))
+    Ok(())
+}
