@@ -35,6 +35,14 @@ Additional algorithmic mechanisms studied from:
 
 `bench/run.sh` runs the character-step bench in release mode: 254 characters on a 256-chunk terraced map at 120 Hz, reporting the serial tick, the per-character cost and the 8-shard tick.
 
+## Fractional pose history
+
+Pass Netcode's `base_tick`, `subtick_alpha` and `max_rewind_ticks` directly to `ballistics.rewind_ballistic_query_fractional`. Between ticks, the ring must contain both frames. Each active `(entity_id, zone)` must identify a single hitbox per frame. The query interpolates matching capsules or OBBs, rebuilds their bounds and uses lower-frame order for ties. Alpha zero and one select the exact lower and upper frame, respectively.
+
+Catch-up uses `(1 - alpha) * dt` and the sampled poses for the first step of an interior sample. Hits during that step report the base tick. Later steps use their recorded poses and the original `dt` through the server tick, inclusive. Voxel contacts take precedence over a hitbox at the same fraction on a ballistic leg. Whole-tick callers can keep using `rewind_ballistic_query`.
+
+A caller that integrates and raycasts its own projectile segments can pass the same policy fields to `ballistics.historical_segment_hit` with its segment endpoints and ignored entity. `Ok(Some(hit))` gives the closest hitbox and fraction to compare with the world's raycast. `Ok(None)` means the sampled history contains no hit on that segment. `Error(())` means the sample is invalid or its history is unavailable. Neither query allocates.
+
 ## Verification Laws (`P0–P7`)
 
 - `P0` (`p0_box3d_differential_oracle`) — 0-ULP solver primitive parity and 300-tick scene parity (`<= 1e-5 m`, matching sleep step and contact count) against live Box3D (`c49bcc6`, compiled with `-ffp-contract=off`).

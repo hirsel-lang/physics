@@ -847,6 +847,8 @@ pub fn new_pose_ring(hitbox_capacity: u32) -> PoseRing {
         list.push(mut frames, new_pose_frame(hitbox_capacity))
         i += 1u64
     }
+    // No untouched slot's tick tag should match its index, including slot zero.
+    frames[0u64].tick = 1u32
     PoseRing(frames, latest_tick: 0u32)
 }
 
@@ -876,6 +878,179 @@ pub fn make_obb_hitbox(entity_id: u32, zone: u8, xf: math.Transform, half_extent
     HitboxPose noalloc {
     let aabb = shape.shape_aabb(Box(half_extents), xf)
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitObb(xf, half_extents))
+}
+
+fn pose_slot(tick: u32) -> u64 noalloc {
+    int.widen(tick & POSE_RING_MASK)
+}
+
+fn rewind_tick_in_window(server_tick: u32, tick: u32, max_rewind_ticks: u32) -> bool noalloc {
+    tick <= server_tick && server_tick - tick <= max_rewind_ticks && server_tick - tick <
+        POSE_RING_TICKS
+}
+
+fn historical_sample(
+    ring: PoseRing,
+    server_tick: u32,
+    base_tick: u32,
+    alpha: f32,
+    max_rewind_ticks: u32,
+) -> Option[(u32, f32)] noalloc {
+    if !math.is_finite_f32(alpha) || float.lt(alpha, 0.0) || float.gt(alpha, 1.0) || base_tick >
+        server_tick || (base_tick == server_tick && float.gt(alpha, 0.0)) {
+        return None
+    }
+    // f64 policy values can narrow to exactly 1.0 in f32. Validate that endpoint as a whole tick.
+    let (tick, fraction) = if float.eq(alpha, 1.0) {
+        (base_tick + 1u32, 0.0f32)
+    } else {
+        (base_tick, alpha)
+    }
+    if !rewind_tick_in_window(server_tick, tick, max_rewind_ticks) || ring.frames[pose_slot(
+        tick)].tick != tick {
+        return None
+    }
+    // For an interior sample, the lower endpoint's integer age is within the cap exactly when
+    // the fractional age is. Both frame tags must match, even across a ring wrap.
+    if float.gt(fraction, 0.0) && ring.frames[pose_slot(tick + 1u32)].tick != tick + 1u32 {
+        return None
+    }
+    Some((tick, fraction))
+}
+
+fn same_hitbox(a: HitboxPose, b: HitboxPose) -> bool noalloc {
+    b.active && a.entity_id == b.entity_id && a.zone == b.zone
+}
+
+fn matching_pose(frame: PoseFrame, row: u32, pose: HitboxPose) -> HitboxPose noalloc {
+    if row < frame.count {
+        let aligned = frame.poses[int.widen(row)]
+        if same_hitbox(pose, aligned) {
+            return aligned
+        }
+    }
+    for i in 0u32 .. frame.count {
+        let other = frame.poses[int.widen(i)]
+        if same_hitbox(pose, other) {
+            return other
+        }
+    }
+    HITBOX_POSE_EMPTY
+}
+
+fn valid_capsule(cap: math.Capsule) -> bool noalloc {
+    math.is_valid_vec3(cap.a) && math.is_valid_vec3(cap.b) && math.is_finite_f32(cap.radius) &&
+        float.ge(cap.radius, 0.0)
+}
+
+fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
+    let norm_sq = math.q_dot(xf.q, xf.q)
+    math.is_valid_vec3(xf.p) && math.is_valid_vec3(half) && float.ge(half.x, 0.0) && float.ge(
+        half.y, 0.0) && float.ge(half.z, 0.0) && math.is_finite_f32(norm_sq) && float.gt(norm_sq,
+        0.0)
+}
+
+fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noalloc {
+    if !b.active {
+        return HITBOX_POSE_EMPTY
+    }
+    match (a.shape, b.shape) {
+        (HitCapsule(c0), HitCapsule(c1)) => {
+            if !valid_capsule(c0) || !valid_capsule(c1) {
+                return HITBOX_POSE_EMPTY
+            }
+            make_capsule_hitbox(a.entity_id, a.zone, math3d.Capsule(
+                a: math.v3_lerp(c0.a, c1.a, alpha),
+                b: math.v3_lerp(c0.b, c1.b, alpha),
+                radius: math.lerp_f32(c0.radius, c1.radius, alpha),
+            ))
+        },
+        (HitObb(xf: x0, half_extents: h0), HitObb(xf: x1, half_extents: h1)) => {
+            if !valid_obb(x0, h0) || !valid_obb(x1, h1) {
+                return HITBOX_POSE_EMPTY
+            }
+            let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
+                q: math.q_nlerp(x0.q, x1.q, alpha))
+            make_obb_hitbox(a.entity_id, a.zone, xf, math.v3_lerp(h0, h1, alpha))
+        },
+        _ => HITBOX_POSE_EMPTY,
+    }
+}
+
+pub type HistoricalSegmentHit {
+    entity_id: u32,
+    hitbox_zone: u8,
+    fraction: f32,
+    normal: math.Vec3,
+}
+
+fn pose_segment_hit(
+    frame: PoseFrame,
+    next: PoseFrame,
+    alpha: f32,
+    start: math.Vec3,
+    end: math.Vec3,
+    ignore_entity_id: u32,
+) -> Option[HistoricalSegmentHit] noalloc {
+    let seg_aabb = math3d.Aabb(min: math.v3_min(start, end), max: math.v3_max(start, end))
+    let fractional = float.gt(alpha, 0.0)
+    let mut best_t: f32 = 2.0
+    let mut best: Option[HistoricalSegmentHit] = None
+    for i in 0u32 .. frame.count {
+        let mut pose = frame.poses[int.widen(i)]
+        if !pose.active || pose.entity_id == ignore_entity_id {
+            continue
+        }
+        if fractional {
+            pose = interpolate_pose(pose, matching_pose(next, i, pose), alpha)
+        }
+        if pose.active && math.aabb_overlaps(seg_aabb, pose.aabb) {
+            let hit = match pose.shape {
+                HitCapsule(cap) => ray_vs_capsule(start, end, cap),
+                HitObb(xf, half_extents: half) => ray_vs_obb(start, end, xf, half),
+            }
+            if let Some((t, n)) = hit {
+                if float.lt(t, best_t) {
+                    best_t = t
+                    best = Some(HistoricalSegmentHit(entity_id: pose.entity_id,
+                        hitbox_zone: pose.zone, fraction: t, normal: n))
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Return the closest historical hitbox contact along a segment, without allocating a frame.
+/// Alpha in (0, 1) samples active matching (entity ID, zone) pairs of the same shape kind.
+/// Record each identity once per frame. Equal contacts follow lower-frame order.
+/// At alpha 0 or 1, use only the selected endpoint and its record order.
+/// Error means an invalid request or missing history. Ok(None) means valid history with no contact.
+/// The caller can compare the returned fraction against its own world trace.
+pub fn historical_segment_hit(
+    ring: PoseRing,
+    server_tick: u32,
+    base_tick: u32,
+    alpha: f32,
+    max_rewind_ticks: u32,
+    start: math.Vec3,
+    end: math.Vec3,
+    ignore_entity_id: u32,
+) -> Result[Option[HistoricalSegmentHit], ()] noalloc {
+    if !math.is_valid_vec3(start) || !math.is_valid_vec3(end) {
+        return Error(())
+    }
+    if let Some((tick, fraction)) = historical_sample(ring, server_tick, base_tick, alpha,
+        max_rewind_ticks) {
+        let frame = ring.frames[pose_slot(tick)]
+        let next = if float.gt(fraction, 0.0) {
+            ring.frames[pose_slot(tick + 1u32)]
+        } else {
+            frame
+        }
+        return Ok(pose_segment_hit(frame, next, fraction, start, end, ignore_entity_id))
+    }
+    Error(())
 }
 
 // Interpolate muzzle pose for subtick_fire in [1..255] (0 means exact tick start).
@@ -924,6 +1099,62 @@ pub fn rewind_ballistic_query(
     gravity: math.Vec3,
     dt: f32,
 ) -> RewindQueryResult noalloc {
+    let sample = if rewind_tick_in_window(server_tick, rewind_tick, max_rewind_ticks) {
+        Some((rewind_tick, 0.0f32))
+    } else {
+        None
+    }
+    rewind_ballistic_query_from_sample(ring, static_world, materials, server_tick, sample,
+        start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
+}
+
+/// Rewind using a netcode policy's base tick and alpha. An interior sample needs both recorded
+/// endpoints. Its first step uses the sampled poses and (1 - alpha) * dt. Each later tick through
+/// server_tick uses the original dt and that tick's poses, as in rewind_ballistic_query.
+/// A contact during the shortened step reports base_tick. Alpha 0 and 1 select an exact tick.
+pub fn rewind_ballistic_query_fractional(
+    ring: PoseRing,
+    static_world: shape.StaticWorld,
+    materials: Inline[MaterialBallistics, 16],
+    server_tick: u32,
+    base_tick: u32,
+    alpha: f32,
+    max_rewind_ticks: u32,
+    start_pos: math.Vec3,
+    start_vel: math.Vec3,
+    drag_k: f32,
+    start_energy_j: f32,
+    start_bounces: u8,
+    ignore_entity_id: u32,
+    gravity: math.Vec3,
+    dt: f32,
+) -> RewindQueryResult noalloc {
+    let sample = if math.is_valid_vec3(start_pos) && math.is_valid_vec3(start_vel) &&
+        math.is_valid_vec3(gravity) && math.is_finite_f32(drag_k) && math.is_finite_f32(
+        start_energy_j) && math.is_finite_f32(dt) && float.gt(dt, 0.0) {
+        historical_sample(ring, server_tick, base_tick, alpha, max_rewind_ticks)
+    } else {
+        None
+    }
+    rewind_ballistic_query_from_sample(ring, static_world, materials, server_tick, sample,
+        start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
+}
+
+fn rewind_ballistic_query_from_sample(
+    ring: PoseRing,
+    static_world: shape.StaticWorld,
+    materials: Inline[MaterialBallistics, 16],
+    server_tick: u32,
+    sample: Option[(u32, f32)],
+    start_pos: math.Vec3,
+    start_vel: math.Vec3,
+    drag_k: f32,
+    start_energy_j: f32,
+    start_bounces: u8,
+    ignore_entity_id: u32,
+    gravity: math.Vec3,
+    dt: f32,
+) -> RewindQueryResult noalloc {
     let miss = RewindQueryResult(
         accepted: false,
         hit_entity: false,
@@ -937,11 +1168,7 @@ pub fn rewind_ballistic_query(
         final_pos: start_pos,
         final_vel: start_vel,
     )
-    if rewind_tick > server_tick {
-        return miss
-    }
-    let rewind_delta = server_tick - rewind_tick
-    if rewind_delta > max_rewind_ticks || rewind_delta >= POSE_RING_TICKS {
+    let Some((rewind_tick, alpha)) = sample else {
         return miss
     }
     let mut pos = start_pos
@@ -949,57 +1176,44 @@ pub fn rewind_ballistic_query(
     let mut energy = start_energy_j
     let mut bounces = start_bounces
     let mut cur_tick = rewind_tick
+    let mut step_alpha = alpha
+    let mut step_dt = if float.gt(alpha, 0.0) {
+        (1.0 - alpha) * dt
+    } else {
+        dt
+    }
     while cur_tick <= server_tick {
-        let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, dt)
+        let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, step_dt)
         let seg = trace_ballistic_segment(pos, next_pos, next_vel, energy, bounces, static_world,
             materials)
-        let slot: u64 = int.widen(cur_tick & POSE_RING_MASK)
-        if ring.frames[slot].tick == cur_tick {
+        let frame = ring.frames[pose_slot(cur_tick)]
+        if frame.tick == cur_tick {
+            let next = if float.gt(step_alpha, 0.0) {
+                ring.frames[pose_slot(cur_tick + 1u32)]
+            } else {
+                frame
+            }
             for leg_i in 0u32 .. seg.leg_count {
                 let leg = seg.legs[leg_i]
-                let seg_aabb = math3d.Aabb(min: math.v3_min(leg.start, leg.end),
-                    max: math.v3_max(leg.start, leg.end))
-                let cnt = ring.frames[slot].count
-                let mut best_t: f32 = 2.0
-                let mut best_ent: u32 = 0u32
-                let mut best_zone: u8 = 0u8
-                let mut best_n = math.VEC3_AXIS_Y
-                let mut ei: u32 = 0u32
-                while ei < cnt {
-                    let hp = ring.frames[slot].poses[int.widen(ei)]
-                    if hp.active && hp.entity_id != ignore_entity_id && math.aabb_overlaps(seg_aabb,
-                        hp.aabb) {
-                        let hit_opt: Option[(f32, math.Vec3)] = match hp.shape {
-                            HitCapsule(cap) => ray_vs_capsule(leg.start, leg.end, cap),
-                            HitObb(xf, half_extents: half) => ray_vs_obb(leg.start, leg.end, xf,
-                                half),
-                        }
-                        if let Some((t, n)) = hit_opt {
-                            if float.lt(t, best_t) {
-                                best_t = t
-                                best_ent = hp.entity_id
-                                best_zone = hp.zone
-                                best_n = n
-                            }
-                        }
+                if let Some(hit) = pose_segment_hit(frame, next, step_alpha, leg.start, leg.end,
+                    ignore_entity_id) {
+                    if float.lt(hit.fraction, 1.0) || (!leg.touches_world && float.eq(hit.fraction,
+                        1.0)) {
+                        let hit_pt = math.v3_lerp(leg.start, leg.end, hit.fraction)
+                        return RewindQueryResult(
+                            accepted: true,
+                            hit_entity: true,
+                            entity_id: hit.entity_id,
+                            hitbox_zone: hit.hitbox_zone,
+                            hit_tick: cur_tick,
+                            hit_point: hit_pt,
+                            hit_normal: hit.normal,
+                            world_contact: None,
+                            remaining_energy_j: leg.energy_j,
+                            final_pos: hit_pt,
+                            final_vel: leg.velocity,
+                        )
                     }
-                    ei += 1u32
-                }
-                if float.lt(best_t, 1.0) || (!leg.touches_world && float.eq(best_t, 1.0)) {
-                    let hit_pt = math.v3_lerp(leg.start, leg.end, best_t)
-                    return RewindQueryResult(
-                        accepted: true,
-                        hit_entity: true,
-                        entity_id: best_ent,
-                        hitbox_zone: best_zone,
-                        hit_tick: cur_tick,
-                        hit_point: hit_pt,
-                        hit_normal: best_n,
-                        world_contact: None,
-                        remaining_energy_j: leg.energy_j,
-                        final_pos: hit_pt,
-                        final_vel: leg.velocity,
-                    )
                 }
             }
         }
@@ -1038,6 +1252,8 @@ pub fn rewind_ballistic_query(
             break
         }
         cur_tick += 1u32
+        step_alpha = 0.0
+        step_dt = dt
     }
     RewindQueryResult(
         accepted: true,

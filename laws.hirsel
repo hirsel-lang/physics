@@ -2296,6 +2296,179 @@ fn law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel() -> Result[(), ()] {
     Ok(())
 }
 
+fn history_capsule(id: u32, zone: u8, x: f32, z: f32, radius: f32) ->
+    ballistics.HitboxPose noalloc {
+    ballistics.make_capsule_hitbox(id, zone, math3d.Capsule(
+        a: math3d.Vec3(x, y: 0.5, z),
+        b: math3d.Vec3(x, y: 1.5, z),
+        radius,
+    ))
+}
+
+@test
+fn law_fractional_history_samples_capsules_and_hulls() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(8u32)
+    let mut frame = ballistics.new_pose_frame(8u32)
+    let half = math3d.Vec3(x: 1.0, y: 0.5, z: 0.25)
+    let lo = math.Transform(p: math3d.Vec3(x: 4.0, y: 4.0, z: -2.0), q: math.QUAT_IDENTITY)
+    let hi = math.Transform(p: math3d.Vec3(x: 6.0, y: 4.0, z: 2.0),
+        q: math3d.Quat(x: 0.0, y: 1.0, z: 0.0, w: 0.0))
+    ballistics.push_hitbox(mut frame, history_capsule(7u32, 3u8, 3.0, -1.0, 0.25))
+    ballistics.push_hitbox(mut frame, history_capsule(8u32, 3u8, 3.0, -1.0, 0.25))
+    ballistics.push_hitbox(mut frame, history_capsule(9u32, 2u8, 1.0, 0.0, 0.25))
+    ballistics.push_hitbox(mut frame, history_capsule(10u32, 1u8, 1.0, 0.0, 0.25))
+    ballistics.push_hitbox(mut frame, history_capsule(11u32, 1u8, 1.0, 0.0, 0.25))
+    ballistics.push_hitbox(mut frame, ballistics.make_obb_hitbox(1007u32, 4u8, lo, half))
+    ballistics.record_pose_frame(mut ring, 63u32, frame)
+    ballistics.clear_pose_frame(mut frame)
+    ballistics.push_hitbox(mut frame, ballistics.make_obb_hitbox(1007u32, 4u8, hi, half))
+    ballistics.push_hitbox(mut frame, history_capsule(8u32, 3u8, 3.0, 1.0, 0.75))
+    ballistics.push_hitbox(mut frame, history_capsule(7u32, 3u8, 3.0, 1.0, 0.75))
+    ballistics.push_hitbox(mut frame, history_capsule(9u32, 3u8, 1.0, 0.0, 0.25))
+    ballistics.push_hitbox(mut frame, ballistics.make_obb_hitbox(10u32, 1u8, lo, half))
+    let mut inactive = history_capsule(11u32, 1u8, 1.0, 0.0, 0.25)
+    inactive.active = false
+    ballistics.push_hitbox(mut frame, inactive)
+    ballistics.push_hitbox(mut frame, history_capsule(12u32, 1u8, 1.0, 0.0, 0.25))
+    ballistics.record_pose_frame(mut ring, 64u32, frame)
+    // At halfway the two capsules tie at x = 2.5. The lower frame orders 7 first.
+    // The nearer wrong-zone, changed-shape, inactive and one-sided poses must all be absent.
+    let a = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+    let b = math3d.Vec3(x: 8.0, y: 1.0, z: 0.0)
+    for (ignore, id) in [(0u32, 7u32), (7u32, 8u32)] {
+        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 64u32, 63u32, 0.5, 1u32, a, b,
+            ignore) else {
+            return Error(())
+        }
+        assert(hit.entity_id == id && hit.hitbox_zone == 3u8 && near_f32(hit.fraction, 0.3125,
+            0.00001))
+        assert(near_f32(hit.normal.x, -1.0, 0.00001))
+    }
+    // The hull is halfway between centers and turned 90 degrees. Its -X face is at x = 4.75.
+    let Ok(Some(hull)) = ballistics.historical_segment_hit(ring, 64u32, 63u32, 0.5, 1u32,
+        math3d.Vec3(x: 0.0, y: 4.0, z: 0.0), math3d.Vec3(x: 8.0, y: 4.0, z: 0.0), 0u32) else {
+        return Error(())
+    }
+    assert(hull.entity_id == 1007u32 && hull.hitbox_zone == 4u8)
+    assert(near_f32(hull.fraction, 0.59375, 0.00001) && near_f32(hull.normal.x, -1.0, 0.00001))
+    Ok(())
+}
+
+@test
+fn law_fractional_history_refuses_unavailable_brackets() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(1u32)
+    let mut frame = ballistics.new_pose_frame(1u32)
+    let start = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+    let end = math3d.Vec3(x: 4.0, y: 1.0, z: 0.0)
+    ballistics.push_hitbox(mut frame, history_capsule(7u32, 3u8, 2.0, 0.0, 0.5))
+    ballistics.record_pose_frame(mut ring, 1u32, frame)
+    for (now, base, alpha, cap) in [
+        (1u32, 0u32, 0.5f32, 1u32), // unrecorded tick zero
+        (2u32, 1u32, 0.5f32, 1u32), // missing upper bound
+        (1u32, 1u32, 0.5f32, 1u32), // after server tick
+        (1u32, 2u32, 0.0f32, 1u32), // future base
+        (2u32, 1u32, 0.0f32, 0u32), // caller age
+        (65u32, 1u32, 0.0f32, 65u32), // ring age
+        (1u32, 0u32, -0.5f32, 1u32),
+        (1u32, 0u32, 1.25f32, 1u32),
+        (1u32, 0u32, float.from_bits32(0x7fc0_0000u32), 1u32),
+        (1u32, 0u32, float.from_bits32(0x7f80_0000u32), 1u32),
+    ] {
+        match ballistics.historical_segment_hit(ring, now, base, alpha, cap, start, end, 0u32) {
+            Error(_) => (),
+            Ok(_) => return Error(()),
+        }
+    }
+    // Exact samples need one frame. Alpha 1 is the upper tick even when the lower is absent.
+    for (base, alpha) in [(0u32, 1.0f32), (1u32, 0.0f32)] {
+        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 1u32, base, alpha, 0u32, start,
+            end, 0u32) else {
+            return Error(())
+        }
+        assert(hit.entity_id == 7u32 && near_f32(hit.fraction, 0.375, 0.00001))
+    }
+    ballistics.record_pose_frame(mut ring, 65u32, frame)
+    match ballistics.historical_segment_hit(ring, 64u32, 1u32, 0.0, 63u32, start, end, 0u32) {
+        Error(_) => Ok(()), // a reused slot is not the requested tick
+        Ok(_) => Error(()),
+    }
+}
+
+@test
+fn law_fractional_rewind_shortens_only_the_first_step() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(1u32)
+    let frame = ballistics.new_pose_frame(1u32)
+    ballistics.record_pose_frame(mut ring, 40u32, frame)
+    ballistics.record_pose_frame(mut ring, 41u32, frame)
+    let grid = voxel_collide.empty_voxel_grid()
+    let vel = math3d.Vec3(x: 4.0, y: 0.0, z: 0.0)
+    let gravity = math3d.Vec3(x: 2.0, y: 0.0, z: 0.0)
+    let mats = ballistics.empty_material_table()
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> Result[(),
+        ()] noalloc {
+        for (alpha, time) in [(0.0f32, 3.0f32), (0.75f32, 2.25f32), (1.0f32, 2.0f32)] {
+            let r = ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 42u32, 40u32,
+                alpha, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+            assert(r.accepted && !r.hit_entity && r.hit_tick == 42u32)
+            assert(float.eq(r.final_pos.x, 4.0 * time + time * time))
+            assert(float.eq(r.final_vel.x, 4.0 + 2.0 * time))
+            if !float.eq(alpha, 0.75) {
+                let tick = if float.eq(alpha, 1.0) {
+                    41u32
+                } else {
+                    40u32
+                }
+                let whole = ballistics.rewind_ballistic_query(ring, sw, mats, 42u32, tick, 2u32,
+                    math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+                assert(bits_eq(r.final_pos.x, float.to_bits32(whole.final_pos.x)))
+                assert(bits_eq(r.final_vel.x, float.to_bits32(whole.final_vel.x)))
+            }
+        }
+        let rejected = ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 42u32, 41u32,
+            0.5, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+        assert(!rejected.accepted && float.eq(rejected.final_pos.x, 0.0))
+        Ok(())
+    })
+}
+
+@test
+fn law_fractional_rewind_world_wins_contact_ties() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(1u32)
+    let mut frame = ballistics.new_pose_frame(1u32)
+    let half = math3d.Vec3(x: 0.5, y: 0.5, z: 0.5)
+    for (tick, z) in [(63u32, -0.375f32), (64u32, 3.625f32)] {
+        ballistics.clear_pose_frame(mut frame)
+        let xf = math.Transform(p: math3d.Vec3(x: 2.5, y: 1.125, z), q: math.QUAT_IDENTITY)
+        ballistics.push_hitbox(mut frame, ballistics.make_obb_hitbox(7u32, 4u8, xf, half))
+        ballistics.record_pose_frame(mut ring, tick, frame)
+    }
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let mats = test_ballistic_materials()
+    // At alpha 0.25 the hull's face is on x = 2. The shortened segment reaches x = 3.5.
+    for wall in [false, true] {
+        if wall {
+            voxel_collide.set_voxel(mut grid, 8i32, 4i32, 2i32, 2u8)
+            voxel_collide.rebuild_all_pyramids(mut grid)
+        }
+        let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
+            ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 64u32, 63u32, 0.25, 1u32,
+                math3d.Vec3(x: 0.5, y: 1.125, z: 0.625), math3d.Vec3(x: 4.0, y: 0.0, z: 0.0), 0.0,
+                100.0, 0u8, 0u32, math.VEC3_ZERO, 1.0)
+        })
+        assert(r.accepted && r.hit_tick == 63u32 && near_f32(r.hit_point.x, 2.0, 0.00001))
+        if wall {
+            let Some(hit) = r.world_contact else {
+                return Error(())
+            }
+            assert(!r.hit_entity && hit_is_voxel(hit, 8i32, 4i32, 2i32, 2u8))
+        } else {
+            assert(r.hit_entity && r.entity_id == 7u32 && r.hitbox_zone == 4u8)
+        }
+    }
+    Ok(())
+}
+
 fn rewind_ricochet_case(grid: voxel_collide.VoxelGrid, ring: ballistics.PoseRing) ->
     ballistics.RewindQueryResult {
     let mats = test_ballistic_materials()
