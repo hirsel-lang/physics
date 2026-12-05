@@ -1634,6 +1634,130 @@ fn steep_coyote_takeoffs(k: u32) -> u32 {
     takeoffs
 }
 
+// Flat voxel ground 1.25 m thick (top at y = 0) with a groove 0.5 m wide (x in [0, 0.5]) and 1 m
+// deep (floor at y = -1) running along z (Ramshoot bot-crater, lane 4475).
+fn groove_grid() -> voxel_collide.VoxelGrid {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let mut z = -4i32
+    while z <= 12i32 {
+        let mut x = -8i32
+        while x <= 8i32 {
+            let mut y = -5i32
+            while y <= -1i32 {
+                if y == -5i32 || (x != 0i32 && x != 1i32) {
+                    voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
+                }
+                y += 1i32
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+// The standing capsule (radius 0.35) dropped onto the 0.5 m groove's centreline. Its foot sphere
+// cannot pass the gap and rests on the two lip edges x = 0 and x = 0.5 at y = 0: the sphere centre
+// is sqrt(0.35^2 - 0.25^2) = 0.24495 m above them, so the foot rests at y = 0.24495 - 0.35 =
+// -0.10505, and each lip normal has cos = 0.24495 / 0.35 = 0.69985 < cos 45 = 0.70711: both steep.
+// The two normals (+-0.71414, 0.69985, 0) sum straight up, a valley that holds the capsule, so it
+// must stand OnGround. Returns (settled ground ordinal, settled foot y, jump rise above it).
+fn groove_settle_and_jump() -> (u32, f32, f32) {
+    let grid = groove_grid()
+    let mut w = new_world(default_world_config(0.25))
+    let c = add_character(mut w, math3d.Vec3(x: 0.25, y: 0.20, z: 1.0))
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let mut press_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut press_in, jump_idle_input(true))
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut s: u32 = 0u32
+    while s < 60u32 {
+        step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        s += 1u32
+    }
+    let settled = ground_ordinal(w.characters.ground_state[c])
+    let rest_y = w.characters.position[c].y
+    step_world_with_voxels(mut w, grid, press_in, empty_v, 1.0 / 60.0)
+    let mut max_y = w.characters.position[c].y
+    s = 0u32
+    while s < 60u32 {
+        step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        max_y = math.max_f32(max_y, w.characters.position[c].y)
+        s += 1u32
+    }
+    (settled, rest_y, max_y - rest_y)
+}
+
+// A single static face tilted 46 degrees (cos 46 = 0.69466 < cos 45: steep) with no opposing
+// contact. Box (4, 0.2, 4) at (2, 1.5, 0) rotated 46 degrees about z: its top face passes through
+// (1.85613, 1.63893, 0) with normal n = (-0.71934, 0.69466, 0) and downhill tangent
+// (-0.69466, -0.71934, 0). The foot sphere centre starts 0.5 m down the face and 1 cm off it, at
+// (1.24984, 1.52934, 0). Returns (steps that ended OnSteepGround of `steps`, foot y drop).
+fn single_steep_slide(steps: u32) -> (u32, f32) {
+    let mut w = new_world(default_world_config(0.25))
+    let mut ramp_def = body.default_body_def(Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    ramp_def.position = math3d.Vec3(x: 2.0, y: 1.5, z: 0.0)
+    ramp_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 46.0 * math.DEG_TO_RAD)
+    let _ = create_body(mut w, ramp_def)
+    let c = add_character(mut w, math3d.Vec3(x: 1.24984, y: 1.17934, z: 0.0))
+    w.characters.ground_state[c] = OnSteepGround
+    let start_y = w.characters.position[c].y
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut steep: u32 = 0u32
+    let mut s: u32 = 0u32
+    while s < steps {
+        step_world_with_inputs(mut w, idle_in, empty_v, 1.0 / 60.0)
+        if ground_ordinal(w.characters.ground_state[c]) == 1u32 {
+            steep += 1u32
+        }
+        s += 1u32
+    }
+    (steep, start_y - w.characters.position[c].y)
+}
+
+// An asymmetric V of two steep faces that meet at O = (0, 2, 0) but do not oppose: face A tilted
+// 60 degrees, normal nA = (0.86603, 0.5, 0); face B tilted 65 degrees, normal nB = (0, 0.42262,
+// 0.90631). The combined normal nA + nB = (0.86603, 0.92262, 0.90631) has length 1.55648, so its
+// cos to up is 0.59276 < cos 45: steeper than the slope limit. The crease nA x nB = (0.45316,
+// -0.78489, 0.36600) falls at 0.80301 of its length, so a downward slide along it is not blocked
+// (Jolt's test needs under 0.6 * dt). The foot sphere centre starts 1 cm off both faces at
+// O + 0.29720 (nA + nB) = (0.25738, 2.27420, 0.26936). Returns (steps that ended OnSteepGround,
+// foot y drop).
+fn asymmetric_v_slide(steps: u32) -> (u32, f32) {
+    let mut w = new_world(default_world_config(0.25))
+    let mut a_def = body.default_body_def(Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    a_def.position = math3d.Vec3(x: -0.17321, y: 1.9, z: 0.0)
+    a_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, -60.0 * math.DEG_TO_RAD)
+    let _ = create_body(mut w, a_def)
+    let mut b_def = body.default_body_def(Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    b_def.position = math3d.Vec3(x: 0.0, y: 1.91548, z: -0.18126)
+    b_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, 65.0 * math.DEG_TO_RAD)
+    let _ = create_body(mut w, b_def)
+    let c = add_character(mut w, math3d.Vec3(x: 0.25738, y: 1.92420, z: 0.26936))
+    w.characters.ground_state[c] = OnSteepGround
+    let start_y = w.characters.position[c].y
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut steep: u32 = 0u32
+    let mut s: u32 = 0u32
+    while s < steps {
+        step_world_with_inputs(mut w, idle_in, empty_v, 1.0 / 60.0)
+        if ground_ordinal(w.characters.ground_state[c]) == 1u32 {
+            steep += 1u32
+        }
+        s += 1u32
+    }
+    (steep, start_y - w.characters.position[c].y)
+}
+
 /// P4 — Character stairs (0.25 m / 0.50 m at 60/120 Hz), steep 55-deg slope rejection,
 /// low-lintel crouch/stand clearance block, moving vehicle platform tracking, the voxel query
 /// against a brute-force per-voxel oracle, and one voxel layout at two voxel sizes.
@@ -1918,6 +2042,23 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     // not.
     assert(steep_coyote_takeoffs(6u32) == 1u32)
     assert(steep_coyote_takeoffs(7u32) == 0u32)
+    // 13. Several steep contacts that hold the character are ground (Jolt CharacterVirtual). In the
+    // 0.5 m groove the capsule rests on both lips at foot y = -0.10505, stands OnGround, and a jump
+    // (5.2 m/s: apex 5.2^2 / (2 * 9.81) = 1.378 m) lifts it past the groove's 1 m depth.
+    let (groove_state, groove_y, groove_rise) = groove_settle_and_jump()
+    assert(groove_state == 0u32)
+    assert(near_f32(groove_y, -0.10505, 0.03))
+    assert(float.gt(groove_rise, 1.0))
+    // 14. One 46-degree face with nothing opposing stays OnSteepGround on every step and slides:
+    // 20 steps of g sin 46 = 7.06 m/s^2 along the face move the foot ~0.39 m, a drop of ~0.28 m.
+    let (single_steep, single_drop) = single_steep_slide(20u32)
+    assert(single_steep == 20u32)
+    assert(float.gt(single_drop, 0.1))
+    // 15. An asymmetric V whose combined normal is steeper than the slope limit stays OnSteepGround
+    // and slides down its crease.
+    let (v_steep, v_drop) = asymmetric_v_slide(20u32)
+    assert(v_steep == 20u32)
+    assert(float.gt(v_drop, 0.1))
     holds(true)
 }
 
@@ -2348,38 +2489,38 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] = [
-    0xd4u8,
-    0x9du8,
-    0x1eu8,
-    0x20u8,
-    0xa2u8,
-    0xbfu8,
-    0xbcu8,
-    0x28u8,
-    0x34u8,
-    0xd0u8,
-    0xabu8,
-    0x79u8,
-    0x15u8,
+    0x19u8,
+    0x93u8,
+    0x53u8,
     0x99u8,
-    0xdbu8,
-    0x10u8,
-    0x8au8,
-    0x25u8,
-    0x47u8,
-    0x67u8,
+    0xe5u8,
+    0x1au8,
+    0x06u8,
+    0xbeu8,
+    0x31u8,
+    0x89u8,
+    0xd1u8,
+    0x33u8,
+    0x08u8,
+    0xe6u8,
+    0x62u8,
+    0x90u8,
     0x5cu8,
-    0x3cu8,
-    0x30u8,
-    0xd4u8,
-    0x2au8,
-    0x25u8,
-    0xc9u8,
-    0x26u8,
-    0xc7u8,
-    0x45u8,
-    0x36u8,
-    0xeeu8,
+    0x73u8,
+    0x3bu8,
+    0x6au8,
+    0xa2u8,
+    0xa5u8,
+    0x97u8,
+    0x16u8,
+    0xd1u8,
+    0x1du8,
+    0x03u8,
+    0x04u8,
+    0x79u8,
+    0xaeu8,
+    0x93u8,
+    0x90u8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[

@@ -683,6 +683,108 @@ fn slide_move(
 
 // Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1). `config` supplies the
 // per-character tunables, including the coyote and jump-buffer windows.
+// Steep contacts that hold the character up count as ground. Port of Jolt CharacterVirtual
+// UpdateSupportingContact (CharacterVirtual.cpp:1213-1242, jrouwe/JoltPhysics 33df8bc): when every
+// contact is steep and the character is not moving up, it solves a unit move along -up against all
+// contact planes, and if the move is blocked (displacement under 0.6 * dt) the character stands on
+// ground. A V-groove blocks the move; a single steep face, or steep faces whose crease still runs
+// downhill, let it slide. Touching contacts block at once, so the move is the projection of -up onto
+// the cone the contact normals allow: slide along the most-opposing plane, then along the crease
+// of the next plane it violates, then stop at a third. Returns whether the contacts support the
+// character and the support normal (the mean of the distinct contact normals that oppose -up).
+fn steep_valley_support(
+    pos: math.Vec3,
+    radius: f32,
+    st: Stance,
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+    dt: f32,
+) -> (bool, math.Vec3) noalloc {
+    let (planes, _, cnt, _) = gather_capsule_contacts(pos, radius, st, static_world, bodies,
+        contact.BODY_INDEX_STATIC)
+    // Distinct normals that oppose a downward move. A manifold gives one plane per point with the
+    // same normal, and a voxel seam gives near-equal ones; a duplicate must not read as a crease.
+    let mut normals: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut n: u32 = 0u32
+    let mut i: u32 = 0u32
+    while i < cnt {
+        let nn = planes[i].plane.normal
+        if float.gt(nn.y, VALLEY_EPS) {
+            let mut dup = false
+            let mut j: u32 = 0u32
+            while j < n {
+                if float.gt(math.v3_dot(normals[j], nn), VALLEY_SAME_COS) {
+                    dup = true
+                }
+                j += 1u32
+            }
+            if !dup {
+                normals[n] = nn
+                n += 1u32
+            }
+        }
+        i += 1u32
+    }
+    if n < 2u32 {
+        return (false, math.VEC3_AXIS_Y)
+    }
+    let mut sum = math.VEC3_ZERO
+    i = 0u32
+    while i < n {
+        sum = math.v3_add(sum, normals[i])
+        i += 1u32
+    }
+    let support_normal = math.v3_normalize(sum)
+    let down = math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)
+    // First slide plane: the normal most opposed to -up (largest y).
+    let mut a: u32 = 0u32
+    i = 1u32
+    while i < n {
+        if float.gt(normals[i].y, normals[a].y) {
+            a = i
+        }
+        i += 1u32
+    }
+    let na = normals[a]
+    let v1 = math.v3_mul_sub(down, math.v3_dot(down, na), na)
+    // Second plane: the one the slide along `na` violates most.
+    let mut b: u32 = n
+    let mut worst: f32 = -VALLEY_EPS
+    i = 0u32
+    while i < n {
+        let d = math.v3_dot(v1, normals[i])
+        if i != a && float.lt(d, worst) {
+            worst = d
+            b = i
+        }
+        i += 1u32
+    }
+    let min_disp = 0.6 * dt
+    if b == n {
+        return (float.lt(math.v3_len(v1), min_disp), support_normal)
+    }
+    let crease = math.v3_cross(na, normals[b])
+    let crease_len = math.v3_len(crease)
+    if float.lt(crease_len, VALLEY_EPS) {
+        return (true, support_normal)
+    }
+    let dir = math.v3_scale(1.0 / crease_len, crease)
+    let v2 = math.v3_scale(math.v3_dot(down, dir), dir)
+    i = 0u32
+    while i < n {
+        if i != a && i != b && float.lt(math.v3_dot(v2, normals[i]), -VALLEY_EPS) {
+            return (true, support_normal)
+        }
+        i += 1u32
+    }
+    (float.lt(math.v3_len(v2), min_disp), support_normal)
+}
+
+// Contact normals within ~2.6 degrees are one plane for the valley test.
+const VALLEY_SAME_COS: f32 = 0.999
+
+const VALLEY_EPS: f32 = 1.0e-4
+
 pub fn step_character(
     mut ch: Character,
     input: CharacterInput,
@@ -1043,13 +1145,26 @@ pub fn step_character(
         bodies,
     )
     if ground_hit.hit && !jumped && float.le(next_vel.y, 0.1f32) {
-        if float.ge(ground_hit.normal.y, CHAR_MAX_SLOPE_COS) {
-            let drop_dist: f32 = ground_hit.fraction * probe_dist
+        let drop_dist: f32 = ground_hit.fraction * probe_dist
+        let walkable = float.ge(ground_hit.normal.y, CHAR_MAX_SLOPE_COS)
+        let (valley, valley_normal) = if walkable {
+            (false, ground_hit.normal)
+        } else {
+            steep_valley_support(
+                math3d.Vec3(x: pos.x, y: pos.y - drop_dist, z: pos.z),
+                ch.radius,
+                ch.stance,
+                static_world,
+                bodies,
+                dt,
+            )
+        }
+        if walkable || valley {
             if was_on_ground || float.le(drop_dist, 0.05f32) {
                 pos.y = pos.y - drop_dist
                 next_vel.y = 0.0
                 ch.ground_state = OnGround
-                ch.ground_normal = ground_hit.normal
+                ch.ground_normal = valley_normal
                 ch.ground_body_id = ground_hit.body_id
             } else {
                 ch.ground_state = InAir
