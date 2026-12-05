@@ -620,14 +620,14 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
     holds(true)
 }
 
-// A wheel ray that strikes a stair riser stands on nothing. The chassis is pitched 30 degrees nose
-// up, so the front wheels' rays (along -chassis up, max length 0.6 m + radius 0.4 m) lean forward
-// and first meet solid on the riser face z = 1.5 m, at y ~= 0.40 m: a face with normal -z, which
-// `min_ground_ny` = 0.7 rejects. With no ground there is no tire force, so over one driving tick
-// the chassis keeps its forward speed exactly and gains no sideways or angular velocity (gravity is
-// its only force; the chassis box stays 0.5 m clear of the step). Catches a wheel standing on a
-// riser and shoving the chassis back or sideways.
-fn wheel_on_riser_is_no_ground() {
+// A wheel ray that strikes a stair riser stands on the riser. The chassis is pitched 30 degrees
+// nose up, so the front wheels' rays (along -chassis up, max length 0.6 m + radius 0.4 m) lean
+// forward and first meet solid on the riser face z = 1.5 m, at y ~= 0.40 m, inside their travel.
+// Each front wheel then stands on that face at its true normal -z, and the face pushes the chassis
+// back: over one driving tick its forward speed drops below the 1 m/s it started with (gravity, the
+// only other force, has no z component; the chassis box stays 0.5 m clear of the step). Catches a
+// ray hit on a steep face read as no ground, so the wheel drops through the riser.
+fn wheel_on_riser_stands_on_its_face() {
     // A step 0.5 m high: solid voxels for x in [-2, 2) m, y in [0, 0.5) m, z in [1.5, 3) m.
     let mut grid = voxel_collide.empty_voxel_grid()
     let mut vz: i32 = 6i32
@@ -654,7 +654,7 @@ fn wheel_on_riser_is_no_ground() {
     cdef.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 1.0)
     cdef.enable_sleep = false
     let ch = create_body(mut w, cdef)
-    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(ch.index, 0.85, 1.35, -0.1, 0.7))
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(ch.index, 0.85, 1.35, -0.1))
     // The case is the riser: the front-left wheel's ray first meets voxel (-4, 1, 6) on its -z face.
     let xf = body.get_transform(w.bodies, ch)
     let mount = math.tf_point(xf, math3d.Vec3(x: -0.85, y: -0.1, z: 1.35))
@@ -669,31 +669,93 @@ fn wheel_on_riser_is_no_ground() {
     list.push(mut vin, drive)
     step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
     let tires = w.vehicles.tires[0u32]
-    assert(!tires[0u32].grounded && !tires[1u32].grounded)
-    let v = body.get_linear_velocity(w.bodies, ch)
-    let om = body.get_angular_velocity(w.bodies, ch)
-    assert(float.eq(v.z, 1.0) && float.eq(v.x, 0.0))
-    assert(float.eq(om.x, 0.0) && float.eq(om.y, 0.0) && float.eq(om.z, 0.0))
+    let mut wi: u32 = 0u32
+    while wi < 2u32 {
+        let tj = tires[wi]
+        assert(tj.grounded && tj.body_a == contact.BODY_INDEX_STATIC)
+        assert(float.eq(tj.local_normal.x, 0.0) && float.eq(tj.local_normal.y, 0.0) && float.eq(
+            tj.local_normal.z, -1.0))
+        assert(near_f32(tj.local_point_a.z, 1.5, 1.0e-5))
+        wi += 1u32
+    }
+    assert(float.lt(body.get_linear_velocity(w.bodies, ch).z, 1.0))
 }
 
-/// A single voxel supports a wheel from above, rejects its side, and gives no support on a miss.
+/// A single voxel supports a wheel at the normal of whichever face its ray hits, and gives no
+/// support on a miss.
 @test
-fn wheel_ground_query_supports_only_floor() -> Result[(), ()] {
+fn wheel_ground_query_returns_the_hit_face_normal() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(0i32, 0i32, 0i32, 0i32, 2u8)
     voxel_collide.with_static_world(grid, 0.25, fn(world: shape.StaticWorld) -> () noalloc {
         let above = math3d.Vec3(x: 0.125, y: 0.5, z: 0.125)
         let down = math3d.Ray(origin: above, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
         let floor = world.raycast(down, 1.0)
-        let normal = option.unwrap(vehicle.wheel_ground_normal(floor, world, 1.0))
+        let normal = option.unwrap(vehicle.wheel_ground_normal(floor, world))
         assert(float.eq(normal.x, 0.0) && float.eq(normal.y, 1.0) && float.eq(normal.z, 0.0))
         let side = world.raycast(
             math3d.Ray(origin: math3d.Vec3(x: -0.5, y: -0.125, z: 0.125), dir: math.VEC3_AXIS_X),
             1.0)
-        assert(side.hit && float.eq(side.normal.x, -1.0))
-        assert(option.is_none(vehicle.wheel_ground_normal(side, world, 0.7)))
+        assert(side.hit)
+        let side_n = option.unwrap(vehicle.wheel_ground_normal(side, world))
+        assert(float.eq(side_n.x, -1.0) && float.eq(side_n.y, 0.0) && float.eq(side_n.z, 0.0))
         let miss = world.raycast(down, 0.25)
-        assert(option.is_none(vehicle.wheel_ground_normal(miss, world, 0.7)))
+        assert(option.is_none(vehicle.wheel_ground_normal(miss, world)))
     })
+    Ok(())
+}
+
+// A wheel stands on whatever its ray hits inside its travel, at that surface's true normal, and
+// hangs at its suspension limit over nothing. A level chassis at y = 1 m has its front-left mount
+// at m = (-0.85, 0.9, 1.35); the wheel ray points straight down with length max_length + radius =
+// 1.0 m. Under it a static box (half 0.3, 0.2, 0.3) turned 60 degrees about +x has its top face
+// normal n = (0, cos 60, sin 60) = (0, 0.5, 0.8660254), and the face's centre is the point P =
+// (-0.85, 0.4, 1.35), so the box centre is c = P - 0.2 n. The ray meets the face plane at
+// t = (n.(m - c) - 0.2) / n.y = (0.5 * 0.5) / 0.5 = 0.5 m, at P. The other three wheels hang over
+// empty space: not grounded, at their 0.6 m suspension limit. Catches a ray hit on a steep face
+// read as no ground (the wheel drops through the face) and a wheel drooping past its limit.
+@test
+fn law_wheel_stands_on_a_steep_face_and_droops_to_its_limit() -> Result[(), ()] {
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let n = v3(0.0, 0.5, 0.8660254)
+    let face = v3(-0.85, 0.4, 1.35)
+    let mut gdef = body.default_body_def(Static,
+        shape.Shape(kind: Box(half_extents: v3(0.3, 0.2, 0.3)), material: mat))
+    gdef.position = math.v3_mul_sub(face, 0.2, n)
+    // (sin 30, 0, 0, cos 30): 60 degrees about +x, written out because the engine's own cos/sin
+    // approximation is good to only about 1e-3.
+    gdef.rotation = math3d.Quat(x: 0.5, y: 0.0, z: 0.0, w: 0.8660254)
+    let gid = create_body(mut w, gdef)
+    let mut cdef = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat))
+    cdef.position = v3(0.0, 1.0, 0.0)
+    cdef.enable_sleep = false
+    let ch = create_body(mut w, cdef)
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(ch.index, 0.85, 1.35, -0.1))
+    let mount = v3(-0.85, 0.9, 1.35)
+    let t = (math.v3_dot(n, math.v3_sub(mount, gdef.position)) - 0.2) / n.y
+    assert(near_f32(t, 0.5, 1.0e-6))
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    step_world_with_voxels(mut w, voxel_collide.empty_voxel_grid(), no_chars, vin, 1.0 / 60.0)
+    let tires = w.vehicles.tires[0u32]
+    let mut wi: u32 = 1u32
+    while wi < 4u32 {
+        assert(!tires[wi].grounded)
+        assert(float.eq(tires[wi].last_length, 0.6))
+        wi += 1u32
+    }
+    let fl = tires[0u32]
+    assert(fl.grounded && fl.body_a == gid.index)
+    let xf_g = body.get_transform(w.bodies, gid)
+    let got_n = math.q_rotate(xf_g.q, fl.local_normal)
+    assert(near_f32(got_n.x, n.x, 1.0e-5) && near_f32(got_n.y, n.y, 1.0e-5) && near_f32(got_n.z,
+        n.z, 1.0e-5))
+    let got_p = math.tf_point(xf_g, fl.local_point_a)
+    assert(near_f32(got_p.x, mount.x, 1.0e-5) && near_f32(got_p.y, mount.y - t, 1.0e-5) && near_f32(
+        got_p.z, mount.z, 1.0e-5))
     Ok(())
 }
 
@@ -780,7 +842,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     vdef.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Y, math.PI_OVER_TWO)
     vdef.enable_sleep = false
     let ch_id = create_body(mut w_veh, vdef)
-    let jeep = vehicle.make_wheeled_vehicle(ch_id.index, 0.85, 1.35, -0.1, 0.7)
+    let jeep = vehicle.make_wheeled_vehicle(ch_id.index, 0.85, 1.35, -0.1)
     let _ = add_vehicle(mut w_veh, jeep)
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
     let mut drive = vehicle.VEHICLE_INPUT_ZERO
@@ -794,7 +856,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
         step += 1u32
     }
     assert(float.gt(body.get_transform(w_veh.bodies, ch_id).p.x, 5.0))
-    wheel_on_riser_is_no_ground()
+    wheel_on_riser_stands_on_its_face()
     holds(true)
 }
 
@@ -2489,38 +2551,38 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] = [
+    0x9cu8,
+    0x9au8,
+    0xc1u8,
+    0x70u8,
+    0x8fu8,
+    0xceu8,
+    0x6eu8,
+    0x9du8,
     0x19u8,
-    0x93u8,
-    0x53u8,
-    0x99u8,
-    0xe5u8,
+    0x56u8,
+    0xe1u8,
+    0xb4u8,
+    0xdbu8,
+    0xecu8,
+    0xdfu8,
+    0x2eu8,
+    0x3fu8,
+    0x60u8,
+    0x81u8,
+    0x4au8,
+    0x68u8,
+    0xfcu8,
+    0xf7u8,
+    0x32u8,
+    0xe2u8,
+    0x46u8,
+    0x92u8,
+    0x1fu8,
+    0x39u8,
+    0xa2u8,
     0x1au8,
     0x06u8,
-    0xbeu8,
-    0x31u8,
-    0x89u8,
-    0xd1u8,
-    0x33u8,
-    0x08u8,
-    0xe6u8,
-    0x62u8,
-    0x90u8,
-    0x5cu8,
-    0x73u8,
-    0x3bu8,
-    0x6au8,
-    0xa2u8,
-    0xa5u8,
-    0x97u8,
-    0x16u8,
-    0xd1u8,
-    0x1du8,
-    0x03u8,
-    0x04u8,
-    0x79u8,
-    0xaeu8,
-    0x93u8,
-    0x90u8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
@@ -2552,13 +2614,13 @@ fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.Character
     wd.position = math3d.Vec3(x: 4.0, y: 0.9, z: 3.0)
     wd.enable_sleep = false
     let wb = create_body(mut w, wd)
-    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(wb.index, 0.85, 1.35, -0.1, 0.7))
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(wb.index, 0.85, 1.35, -0.1))
     let mut td = body.default_body_def(Dynamic,
         shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), vmat))
     td.position = math3d.Vec3(x: 4.0, y: 1.0, z: -3.0)
     td.enable_sleep = false
     let tb = create_body(mut w, td)
-    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tb.index, 1.2, 1.8, -0.15, 0.7))
+    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tb.index, 1.2, 1.8, -0.15))
     let mut hd = body.default_body_def(Dynamic,
         shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), vmat))
     hd.position = math3d.Vec3(x: 2.0, y: 4.0, z: 5.0)
@@ -2771,7 +2833,7 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         let fvz: f32 = float.from_int(i / 8u32)
         vd.position = math3d.Vec3(x: fvx * 1.1, y: 0.9, z: fvz * 1.8)
         let vb = create_body(mut w, vd)
-        let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(vb.index, 0.85, 1.35, -0.1, 0.7))
+        let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(vb.index, 0.85, 1.35, -0.1))
         let mut vi = vehicle.VEHICLE_INPUT_ZERO
         vi.throttle = 0.5
         list.push(mut v_in, vi)
@@ -3480,7 +3542,7 @@ fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32) -> (World, bod
     td.position = math3d.Vec3(x: 0.0, y: tank_y, z: 0.0)
     td.enable_sleep = false
     let tank_id = create_body(mut w, td)
-    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15, 0.7))
+    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15))
     (w, tank_id, crate_id)
 }
 
@@ -3911,4 +3973,92 @@ fn law_box_on_voxel_ledge_tips_only_past_the_edge() -> Result[(), ()] {
     assert(near_f32(inside.p.x, -0.15, 0.01))
     let past = settle_box(slab, false, h, v3(0.15, 0.25, 0.0), math.QUAT_IDENTITY, 120u32)
     holds(float.lt(past.p.y, 0.0))
+}
+
+// A thick voxel floor at 0.125 m: cells x, z in [-24, 24) and y in [-40, 0), so solid fills x, z
+// in [-3, 3) m and y in [-5, 0) m with its top at y = 0.
+fn deep_voxel_floor() -> voxel_collide.VoxelGrid {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -24i32, y: -40i32, z: -24i32),
+        voxel.VoxelCoord(x: 24i32, y: 0i32, z: 24i32), 2u8)
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+// One deep-sink case: `kind` at `p`, unrotated. It must give one manifold with normal `n` and
+// deepest separation `-depth`, and one step as a dynamic body must move it along `n`.
+fn sunk_body_is_pushed_out(grid: voxel_collide.VoxelGrid, kind: shape.ShapeKind, p: math.Vec3,
+    n: math.Vec3, depth: f32) -> bool {
+    let size: f32 = 0.125
+    let xf = math.Transform(p, q: math.QUAT_IDENTITY)
+    let set = voxel_collide.collide_shape_with_voxels(grid, size, kind, xf, xf.p)
+    if set.count != 1u32 {
+        return false
+    }
+    let m = set.manifolds[0].manifold
+    if !float.ge(math.v3_dot(m.normal, n), 0.9999) || !near_f32(min_separation(m), -depth, 1.0e-4) {
+        return false
+    }
+    let mut w = new_world(default_world_config(size))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut def = body.default_body_def(Dynamic, shape.Shape(kind: kind, material: mat))
+    def.position = p
+    def.enable_sleep = false
+    let id = create_body(mut w, def)
+    let empty_c: List[character.CharacterInput] = list.new()
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    step_world_with_voxels(mut w, grid, empty_c, empty_v, 1.0 / 60.0)
+    float.gt(math.v3_dot(math.v3_sub(body.get_transform(w.bodies, id).p, p), n), 0.0)
+}
+
+// Deep sink: a body sunk into a voxel floor, however deep, is pushed out the shortest way. A unit
+// box (half 0.5) and a tetrahedron (apex 0.5 m below its origin, base 0.5 m above) each sit with
+// their lowest point s below the floor top y = 0, so they overlap the floor by s along +y; up is
+// the shortest way out (s <= 1.5 m, against at least 2.6 m sideways and 3.5 m down). At s = 0.6,
+// 1.0 (top flush with the floor) and 1.5 (fully buried) each gives one manifold with normal +y and
+// deepest separation -s, and one solver step raises the body. The box buried 1.5 m at x = -2.4,
+// 0.6 m inside the floor's -x side x = -3, leaves sideways instead: normal -x, depth 1.1 m (its
+// +x face, at x = -1.9, must reach -3). Catches contacts dropped once the overlap passes about half
+// the body, no contacts at all for a buried body, and a buried body pushed out the wrong way.
+@test
+fn law_body_sunk_in_voxels_is_pushed_out() -> Result[(), ()] {
+    let grid = deep_voxel_floor()
+    let mut tet: List[math.Vec3] = list.with_capacity(4u64)
+    list.push(mut tet, v3(0.0, -0.5, 0.0))
+    list.push(mut tet, v3(-0.5, 0.5, -0.4))
+    list.push(mut tet, v3(0.5, 0.5, -0.4))
+    list.push(mut tet, v3(0.0, 0.5, 0.5))
+    let cube: shape.ShapeKind = Box(half_extents: v3(0.5, 0.5, 0.5))
+    let kinds: Inline[shape.ShapeKind, 2] = [cube, Hull(hull_of(tet))]
+    let sinks: Inline[f32, 3] = [0.6, 1.0, 1.5]
+    let mut failed = ""
+    let mut any_failed = false
+    let mut ki: u64 = 0
+    while ki < 2 {
+        let mut si: u64 = 0
+        while si < 3 {
+            let s = sinks[si]
+            if !sunk_body_is_pushed_out(grid, kinds[ki], v3(0.1, 0.5 - s, 0.05), math.VEC3_AXIS_Y,
+                s) {
+                string.push(mut failed, if ki == 0 {
+                    " box@"
+                } else {
+                    " tet@"
+                })
+                float.push_f64(mut failed, float.widen(s))
+                any_failed = true
+            }
+            si += 1
+        }
+        ki += 1
+    }
+    if !sunk_body_is_pushed_out(grid, cube, v3(-2.4, -1.0, 0.05), v3(-1.0, 0.0, 0.0), 1.1) {
+        string.push(mut failed, " box@-x")
+        any_failed = true
+    }
+    if any_failed {
+        fail(take failed)
+    }
+    Ok(())
 }
