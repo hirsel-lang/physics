@@ -2032,6 +2032,58 @@ fn pose_frame_holds_caller_capacity() {
     assert(shot.hitbox_zone == 3u8)
 }
 
+// Ballistic drop against closed-form constant-acceleration kinematics (Ramshoot report, 4455). A
+// round leaves the origin at 650 m/s along +X with g = (0, -9.81, 0), no drag, in an empty world,
+// stepped at 120 Hz (dt = 1/120 s). By hand: after t seconds x = 650 t, y = -0.5 * 9.81 * t^2 and
+// vy = -9.81 t. One step: x = 5.4166667 m, y = -9.81 / 28800 = -0.000340625 m (341 um), vy =
+// -0.08175 m/s. 120 steps (t = 1 s): x = 650 m, y = -4.905 m, vy = -9.81 m/s. Tolerances cover f32
+// rounding over 120 additions (x near 650 m has a 61 um ulp). Catches a segment that walks the
+// chord along the end-of-tick velocity, which drops g * dt^2 per tick (682 um for one step, 41 mm
+// over 120), in the world stage and in the rewind catch-up.
+fn ballistic_drop_matches_closed_form() {
+    let dt: f32 = 1.0 / 120.0
+    let g = math3d.Vec3(x: 0.0, y: -9.81, z: 0.0)
+    let grid = voxel_collide.empty_voxel_grid()
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = g
+    let mut w = new_world(cfg)
+    let mut p = ballistics.PROJECTILE_INACTIVE
+    p.pos = math.VEC3_ZERO
+    p.vel = math3d.Vec3(x: 650.0, y: 0.0, z: 0.0)
+    p.drag_k = 0.0
+    p.energy_j = 3300.0
+    let _ = ballistics.spawn_projectile(mut w.projectiles, p)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    step_world_with_voxels(mut w, grid, no_chars, no_vehicles, dt)
+    let p1 = w.projectiles.items.pos[0u64]
+    let v1 = w.projectiles.items.vel[0u64]
+    assert(near_f32(p1.x, 5.4166667, 0.00001) && near_f32(p1.y, -0.000340625, 0.000001))
+    assert(near_f32(p1.z, 0.0, 0.000001) && near_f32(v1.y, -0.08175, 0.000001))
+    let mut n: u32 = 1u32
+    while n < 120u32 {
+        step_world_with_voxels(mut w, grid, no_chars, no_vehicles, dt)
+        n += 1u32
+    }
+    assert(shot_is_active(w, 0u32))
+    let pn = w.projectiles.items.pos[0u64]
+    let vn = w.projectiles.items.vel[0u64]
+    assert(near_f32(pn.x, 650.0, 0.01) && near_f32(pn.y, -4.905, 0.001))
+    assert(near_f32(vn.x, 650.0, 0.0001) && near_f32(vn.y, -9.81, 0.0001))
+    // The rewind catch-up steps the same round once (rewind_tick = server_tick) with no hitboxes.
+    let mats = test_ballistic_materials()
+    let ring = ballistics.new_pose_ring(1u32)
+    let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
+        ballistics.RewindQueryResult noalloc {
+        ballistics.rewind_ballistic_query(ring, sw, mats, 5u32, 5u32, 11u32, math.VEC3_ZERO,
+            math3d.Vec3(x: 650.0, y: 0.0, z: 0.0), 0.0, 3300.0, 0u8, 99u32, g, dt)
+    })
+    assert(r.accepted && !r.hit_entity)
+    assert(near_f32(r.final_pos.x, 5.4166667, 0.00001) && near_f32(r.final_pos.y, -0.000340625,
+        0.000001))
+    assert(near_f32(r.final_vel.y, -0.08175, 0.000001))
+}
+
 /// P5 — Ballistics DDA material penetration, grazing steel ricochet, and 64-tick PoseRing rewind.
 /// Catches wall penetration attenuation bugs, ricochet angle bugs, rewind cap bypass, and wrong,
 /// missing or repeated per-shot hit reports.
@@ -2197,44 +2249,45 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     // 5. One hit event per shot, against a voxel wall and against bodies
     projectile_hits_match_hand_placed_shots()
     pose_frame_holds_caller_capacity()
+    ballistic_drop_matches_closed_form()
     holds(true)
 }
 
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] = [
-    0x82u8,
-    0xe5u8,
-    0x94u8,
-    0x66u8,
-    0x26u8,
+    0xe6u8,
+    0x9cu8,
+    0x91u8,
+    0x23u8,
+    0xc8u8,
+    0xd9u8,
+    0xc9u8,
+    0x60u8,
+    0x87u8,
+    0xf6u8,
+    0x3cu8,
+    0x01u8,
+    0x7eu8,
+    0xb0u8,
+    0xb1u8,
+    0xd2u8,
+    0x36u8,
     0x4au8,
-    0x1eu8,
-    0x22u8,
-    0xc1u8,
-    0x88u8,
-    0x38u8,
-    0xe9u8,
-    0x93u8,
-    0x9bu8,
-    0xc1u8,
-    0x49u8,
-    0x83u8,
-    0x0eu8,
-    0x6fu8,
-    0x49u8,
-    0x56u8,
-    0xa5u8,
-    0xe9u8,
+    0x25u8,
+    0x29u8,
+    0xeeu8,
+    0x3eu8,
+    0x6au8,
+    0x50u8,
+    0x64u8,
     0x7bu8,
-    0x97u8,
-    0x08u8,
-    0xc3u8,
-    0xc1u8,
-    0xc4u8,
-    0x0au8,
-    0x9bu8,
-    0xedu8,
+    0x0eu8,
+    0x15u8,
+    0xf7u8,
+    0x52u8,
+    0x9du8,
+    0x32u8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[

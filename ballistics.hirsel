@@ -493,6 +493,9 @@ fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyR
     best
 }
 
+// Traces one tick's path from start_pos to end_pos (the integrated chord) through the static world.
+// start_vel is the round's velocity at end_pos; it only scales and orients the reported velocity,
+// never the path, so the round lands exactly where the integrator put it.
 pub fn trace_ballistic_segment(
     start_pos: math.Vec3,
     end_pos: math.Vec3,
@@ -520,9 +523,9 @@ pub fn trace_ballistic_segment(
     let mut legs: Inline[BallisticLeg, 4] = [BALLISTIC_LEG_NONE; 4]
     let mut leg_count: u32 = 0u32
     let mut seg_iter: u32 = 0u32
+    let mut dir = math.v3_normalize(math.v3_sub(end_pos, start_pos))
     while seg_iter < 4u32 && float.gt(rem_dist, 1.0e-5) && float.gt(energy, 0.0) {
-        let dir = math.v3_normalize(cur_vel)
-        if float.le(math.v3_len_sq(dir), 0.5) {
+        if float.le(math.v3_len_sq(cur_vel), 0.0) {
             return SegmentResult(
                 stopped: true,
                 final_pos: cur_pos,
@@ -540,6 +543,8 @@ pub fn trace_ballistic_segment(
         let hit = static_world.raycast(math3d.Ray(origin: cur_pos, dir), rem_dist)
         let leg_end = if hit.hit {
             hit.point
+        } else if leg_count == 0u32 {
+            end_pos
         } else {
             math.v3_mul_add(cur_pos, rem_dist, dir)
         }
@@ -581,9 +586,9 @@ pub fn trace_ballistic_segment(
         // 1. Ricochet check at grazing angle
         let cos_inc = math.abs_f32(math.v3_dot(dir, hit.normal))
         if bounces > 0u8 && float.lt(cos_inc, mat.ricochet_cos) {
-            let refl_dir = math.v3_mul_sub(dir, 2.0 * math.v3_dot(dir, hit.normal), hit.normal)
-            let speed = math.v3_len(cur_vel) * 0.55
-            cur_vel = math.v3_scale(speed, refl_dir)
+            dir = math.v3_mul_sub(dir, 2.0 * math.v3_dot(dir, hit.normal), hit.normal)
+            cur_vel = math.v3_scale(0.55,
+                math.v3_mul_sub(cur_vel, 2.0 * math.v3_dot(cur_vel, hit.normal), hit.normal))
             energy = energy * 0.3025
             bounces = bounces - 1u8
             cur_pos = math.v3_mul_add(entry_pos, 0.002, hit.normal)
