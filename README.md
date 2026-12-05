@@ -21,7 +21,7 @@ Additional algorithmic mechanisms studied from:
 - `contact` — Canonical `u64` contact ordering, fixed-capacity open-addressing warm-start cache, and 4-wide SoA `ContactWide4` bundles with `Simd[f32, 4]` inner kernels.
 - `joint` — Box3D `TireJoint`, `RevoluteJoint`, `WeldJoint`, and `DistanceJoint`.
 - `solver` — Box3D Soft Step substep pipeline (`IntegrateVelocities` → `WarmStart` → `Push` → `IntegratePositions` → `Relax` → `Restitution` → `Finalize` + TOI continuous sweep + island sleeping).
-- `character` — Kinematic swept-capsule controller (`b3SolvePlanes`, 4-bump/5-plane slide, 0.50 m stairs with progress check, slope limit, stance clearance, vaulting, moving-platform tracking).
+- `character` — Kinematic swept-capsule controller (`b3SolvePlanes`, 4-bump/5-plane slide, 0.50 m stairs with progress check, slope limit, stance clearance, vaulting, moving-platform tracking, and configurable coyote and jump-buffer jump windows that only the jump decision reads).
 - `vehicle` — Wheeled (`TireJoint` + anti-roll + pitch/roll guard), Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model with ground effect). A wheel ray stands only on faces whose normal has `y >= min_ground_ny`, set by the caller per wheel; a steeper hit (a stair riser, a wall) is no ground.
 - `ballistics` — Fixed-step gravity + quadratic drag, multi-segment DDA material penetration & ricochet, one `ProjectileHit` per shot per tick (shot, point, normal, voxel or body struck), and 64-tick `PoseRing` hitbox rewind queries over frames whose hitbox capacity the caller sets (`new_pose_frame`, `new_pose_ring`).
 - `snapshot` — Rollback-exact flat `PhysicsSnapshot` and bit-identical cross-architecture `SHA-256` state hashing.

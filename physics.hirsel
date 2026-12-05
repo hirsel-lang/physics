@@ -19,6 +19,9 @@ pub type WorldConfig {
     // Edge length of one voxel of the grids this world steps against, in metres.
     voxel_size_m: f32,
     solver: solver.SolverConfig,
+    // Tunables for every character this world steps (the same config a direct caller passes to
+    // `character.step_character`).
+    character_config: character.CharacterConfig,
 }
 
 pub fn default_world_config(voxel_size_m: f32) -> WorldConfig noalloc {
@@ -30,6 +33,7 @@ pub fn default_world_config(voxel_size_m: f32) -> WorldConfig noalloc {
         projectile_capacity: DEFAULT_PROJECTILE_CAP,
         voxel_size_m,
         solver: solver.default_solver_config(),
+        character_config: character.default_character_config(),
     )
 }
 
@@ -491,7 +495,8 @@ fn step_character_at(
         character.CHARACTER_INPUT_ZERO
     }
     let mut ch = character.get_character(w.characters, ci)
-    character.step_character(mut ch, inp, static_world, w.bodies, w.config.solver.gravity, dt)
+    character.step_character(mut ch, inp, static_world, w.bodies, w.config.solver.gravity,
+        w.config.character_config, dt)
 }
 
 // The character stage of a tick for characters `first .. end`, as one shard. It reads the world

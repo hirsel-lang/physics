@@ -1045,9 +1045,12 @@ fn characters_same(a: character.Character, b: character.Character) -> bool noall
     v3_same_bits(a.position, b.position) && v3_same_bits(a.velocity, b.velocity) && v3_same_bits(
         a.ground_normal, b.ground_normal) && v3_same_bits(a.vault_end, b.vault_end) &&
         float.to_bits32(a.vault_t) == float.to_bits32(b.vault_t) && float.to_bits32(
-        a.step_height_offset) == float.to_bits32(b.step_height_offset) && stance_ordinal(
-        a.stance) == stance_ordinal(b.stance) && ground_ordinal(a.ground_state) == ground_ordinal(
-        b.ground_state) && a.ground_body_id == b.ground_body_id
+        a.step_height_offset) == float.to_bits32(b.step_height_offset) && float.to_bits32(
+        a.time_since_grounded) == float.to_bits32(b.time_since_grounded) && float.to_bits32(
+        a.buffered_jump_time) == float.to_bits32(b.buffered_jump_time) && a.jumped_since_grounded ==
+        b.jumped_since_grounded && stance_ordinal(a.stance) == stance_ordinal(b.stance) &&
+        ground_ordinal(a.ground_state) == ground_ordinal(b.ground_state) && a.ground_body_id ==
+        b.ground_body_id
 }
 
 fn eq_walk(
@@ -1061,7 +1064,8 @@ fn eq_walk(
     let mut t: u32 = 0u32
     while t < 6u32 {
         let mut cur = ch
-        ch = character.step_character(mut cur, input, sw, bodies, gravity, 1.0 / 60.0)
+        ch = character.step_character(mut cur, input, sw, bodies, gravity,
+            character.CHARACTER_CONFIG_DEFAULT, 1.0 / 60.0)
         t += 1u32
     }
     ch
@@ -1291,6 +1295,158 @@ fn voxel_scene_scales_with_size(size: f32) {
     assert(hit.vx == 4i32 && hit.vy == 1i32 && hit.vz == 0i32)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Coyote time and jump buffering (lane 4429)
+// ---------------------------------------------------------------------------------------------
+// A ledge whose solid top ends at z = 0.25 m. Walking +Z off it starts the coyote clock.
+fn jump_ledge_grid() -> voxel_collide.VoxelGrid {
+    build_flat_voxel_floor(-4i32, 8i32, -8i32, 0i32, 2u8)
+}
+
+fn jump_ledge_character() -> character.Character noalloc {
+    let mut ch = character.CHARACTER_DEFAULT
+    ch.active = true
+    ch.position = math3d.Vec3(x: 0.5, y: 0.0, z: -1.0)
+    ch.ground_state = OnGround
+    ch
+}
+
+fn jump_walk_input(press: bool) -> character.CharacterInput noalloc {
+    character.CharacterInput(
+        move_x: 0i8,
+        move_y: 127i8,
+        yaw: 0.0,
+        jump: press,
+        sprint: false,
+        desired_stance: Stand,
+    )
+}
+
+fn jump_idle_input(press: bool) -> character.CharacterInput noalloc {
+    character.CharacterInput(
+        move_x: 0i8,
+        move_y: 0i8,
+        yaw: 0.0,
+        jump: press,
+        sprint: false,
+        desired_stance: Stand,
+    )
+}
+
+// A takeoff is one step that starts with downward (or zero) vertical speed and ends at jump speed.
+fn is_takeoff(before_vy: f32, after_vy: f32) -> bool noalloc {
+    float.le(before_vy, 0.0) && float.ge(after_vy, 4.0)
+}
+
+// Walks off `jump_ledge_grid` and presses jump on air step `k` (air step 1 is the first step whose
+// ground state is InAir). `hold` keeps the press down from air step 1 instead. Returns takeoffs.
+fn coyote_takeoffs(coyote: f32, k: u32, hold: bool) -> u32 {
+    let grid = jump_ledge_grid()
+    let free = new_world(default_world_config(0.25))
+    let mut cfg = character.CHARACTER_CONFIG_DEFAULT
+    cfg.coyote_time = coyote
+    let dt: f32 = 1.0 / 60.0
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
+        let mut ch = jump_ledge_character()
+        let mut takeoffs: u32 = 0u32
+        let mut air_step: u32 = 0u32
+        let mut t: u32 = 0u32
+        while t < 200u32 {
+            let start_air = match ch.ground_state {
+                InAir => true,
+                _ => false
+            }
+            if start_air {
+                air_step += 1u32
+            }
+            let press = if hold {
+                air_step >= 1u32
+            } else {
+                start_air && air_step == k
+            }
+            let before = ch.velocity.y
+            let mut cur = ch
+            ch = character.step_character(mut cur, jump_walk_input(press), sw, free.bodies,
+                free.config.solver.gravity, cfg, dt)
+            if is_takeoff(before, ch.velocity.y) {
+                takeoffs += 1u32
+            }
+            if air_step >= k + 3u32 {
+                break
+            }
+            t += 1u32
+        }
+        takeoffs
+    })
+}
+
+// Steps an idle character dropped from 1 m onto a flat floor until it first begins a step on the
+// ground. Returns that step index (the step a buffered press fires on), or `limit` if it never
+// lands.
+fn buffer_landing_step(limit: u32) -> u32 {
+    let grid = build_flat_voxel_floor(-4i32, 8i32, -4i32, 8i32, 2u8)
+    let free = new_world(default_world_config(0.25))
+    let mut cfg = character.CHARACTER_CONFIG_DEFAULT
+    cfg.jump_buffer_time = 0.1
+    let dt: f32 = 1.0 / 60.0
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
+        let mut ch = character.CHARACTER_DEFAULT
+        ch.active = true
+        ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
+        let idle = jump_idle_input(false)
+        let mut landed: u32 = limit
+        let mut t: u32 = 0u32
+        while t < limit {
+            let mut cur = ch
+            ch = character.step_character(mut cur, idle, sw, free.bodies,
+                free.config.solver.gravity, cfg, dt)
+            if (match ch.ground_state {
+                OnGround => true,
+                _ => false
+            }) {
+                // The next step is the first that starts on the ground.
+                landed = t + 1u32
+                break
+            }
+            t += 1u32
+        }
+        landed
+    })
+}
+
+// Presses jump `press_ahead` steps before the landing step `landing`, releases it, and counts
+// takeoffs over the landing step and the three steps after it.
+fn buffer_takeoffs(landing: u32, press_ahead: u32) -> u32 {
+    let grid = build_flat_voxel_floor(-4i32, 8i32, -4i32, 8i32, 2u8)
+    let free = new_world(default_world_config(0.25))
+    let mut cfg = character.CHARACTER_CONFIG_DEFAULT
+    cfg.jump_buffer_time = 0.1
+    let dt: f32 = 1.0 / 60.0
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
+        let mut ch = character.CHARACTER_DEFAULT
+        ch.active = true
+        ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
+        let press_step = if landing >= press_ahead {
+            landing - press_ahead
+        } else {
+            0u32
+        }
+        let mut takeoffs: u32 = 0u32
+        let mut t: u32 = 0u32
+        while t <= landing + 3u32 {
+            let before = ch.velocity.y
+            let mut cur = ch
+            ch = character.step_character(mut cur, jump_idle_input(t == press_step), sw,
+                free.bodies, free.config.solver.gravity, cfg, dt)
+            if is_takeoff(before, ch.velocity.y) {
+                takeoffs += 1u32
+            }
+            t += 1u32
+        }
+        takeoffs
+    })
+}
+
 /// P4 — Character stairs (0.25 m / 0.50 m at 60/120 Hz), steep 55-deg slope rejection,
 /// low-lintel crouch/stand clearance block, moving vehicle platform tracking, the voxel query
 /// against a brute-force per-voxel oracle, and one voxel layout at two voxel sizes.
@@ -1450,6 +1606,118 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     // 5. The same voxel layout at two voxel sizes
     voxel_scene_scales_with_size(0.25)
     voxel_scene_scales_with_size(0.5)
+    // 6. Law 1: defaults are 0.0 / 0.0, so the jump is today's: it needs real ground at the start of
+    // the step. Walking off the ledge gives no takeoff from any air step, holding jump included,
+    // while the same press from the ground jumps once.
+    assert(coyote_takeoffs(0.0, 1u32, false) == 0u32)
+    assert(coyote_takeoffs(0.0, 6u32, true) == 0u32)
+    let grid_g = build_flat_voxel_floor(-4i32, 8i32, -4i32, 8i32, 2u8)
+    let mut w_g = new_world(default_world_config(0.25))
+    let c_g = add_character(mut w_g, math3d.Vec3(x: 0.5, y: 0.0, z: 0.5))
+    w_g.characters.ground_state[c_g] = OnGround
+    let mut in_g: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut in_g, jump_idle_input(true))
+    let empty_vg: List[vehicle.VehicleInput] = list.new()
+    step_world_with_voxels(mut w_g, grid_g, in_g, empty_vg, 1.0 / 60.0)
+    assert(float.ge(w_g.characters.velocity[c_g].y, 5.0))
+    let mut w_def = new_world(default_world_config(0.25))
+    let c_def = add_character(mut w_def, math3d.Vec3(x: 0.5, y: 1.0, z: 0.5))
+    w_def.characters.ground_state[c_def] = InAir
+    w_def.characters.time_since_grounded[c_def] = 0.0
+    let mut def_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut def_in, jump_idle_input(true))
+    let empty_vdef: List[vehicle.VehicleInput] = list.new()
+    let mut dk: u32 = 0u32
+    while dk < 10u32 {
+        step_world_with_inputs(mut w_def, def_in, empty_vdef, 1.0 / 60.0)
+        dk += 1u32
+    }
+    assert(ground_ordinal(w_def.characters.ground_state[c_def]) == 2u32)
+    assert(float.lt(w_def.characters.velocity[c_def].y, 0.0))
+    // 7. Law 2: coyote 0.1 s at 60 Hz. A press on air step k jumps for k <= 6 and not for k = 7;
+    // a press held through the window still gives exactly one jump.
+    assert(coyote_takeoffs(0.1, 1u32, false) == 1u32)
+    assert(coyote_takeoffs(0.1, 6u32, false) == 1u32)
+    assert(coyote_takeoffs(0.1, 7u32, false) == 0u32)
+    assert(coyote_takeoffs(0.1, 1u32, true) == 1u32)
+    // 8. Law 3: jump buffer 0.1 s. A released press 4 steps before landing fires on the landing
+    // step; a press 7 steps before landing does not.
+    let landing = buffer_landing_step(120u32)
+    assert(landing > 7u32 && landing < 120u32)
+    assert(buffer_takeoffs(landing, 4u32) == 1u32)
+    assert(buffer_takeoffs(landing, 7u32) == 0u32)
+    // 9. Law 4: snapshot mid-coyote, restore and re-step, and the run matches the uninterrupted one
+    // bit for bit, including both counters and the one-jump guard.
+    let grid_rb = jump_ledge_grid()
+    let mut w_rb = new_world(default_world_config(0.25))
+    w_rb.config.character_config.coyote_time = 0.1
+    let c_rb = add_character(mut w_rb, math3d.Vec3(x: 0.5, y: 0.0, z: -1.0))
+    w_rb.characters.ground_state[c_rb] = OnGround
+    let empty_vrb: List[vehicle.VehicleInput] = list.new()
+    let mut walk_rb: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut walk_rb, jump_walk_input(false))
+    let mut jump_rb: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut jump_rb, jump_walk_input(true))
+    let dt_rb: f32 = 1.0 / 60.0
+    let mut air_seen: u32 = 0u32
+    let mut rk: u32 = 0u32
+    while air_seen < 2u32 && rk < 200u32 {
+        step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+        if ground_ordinal(w_rb.characters.ground_state[c_rb]) == 2u32 {
+            air_seen += 1u32
+        }
+        rk += 1u32
+    }
+    let mid = character.get_character(w_rb.characters, c_rb)
+    let snap = capture_world_snapshot(w_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, jump_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    let cont = character.get_character(w_rb.characters, c_rb)
+    assert(cont.jumped_since_grounded && float.gt(cont.velocity.y, 1.0))
+    restore_world_snapshot(mut w_rb, snap)
+    let mid_again = character.get_character(w_rb.characters, c_rb)
+    assert(characters_same(mid, mid_again))
+    assert(float.to_bits32(mid.yaw) == float.to_bits32(mid_again.yaw))
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, jump_rb, empty_vrb, dt_rb)
+    step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
+    let replayed = character.get_character(w_rb.characters, c_rb)
+    assert(characters_same(cont, replayed))
+    assert(float.to_bits32(cont.yaw) == float.to_bits32(replayed.yaw))
+    // 10. Law 5: faked ground is not needed. A character inside the coyote window but really InAir
+    // is not carried by the body it last stood on and is not snapped to a floor 10 cm below it.
+    let mut w_car = new_world(default_world_config(0.25))
+    w_car.config.character_config.coyote_time = 0.1
+    let mut coyote_truck_def = body.default_body_def(Kinematic,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), shape.default_material()))
+    coyote_truck_def.position = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
+    coyote_truck_def.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 15.0)
+    let coyote_truck = create_body(mut w_car, coyote_truck_def)
+    let c_car = add_character(mut w_car, math3d.Vec3(x: 0.0, y: 2.0, z: 0.0))
+    w_car.characters.ground_state[c_car] = InAir
+    w_car.characters.ground_body_id[c_car] = coyote_truck.index
+    w_car.characters.time_since_grounded[c_car] = 0.0
+    let mut idle_car: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_car, character.CHARACTER_INPUT_ZERO)
+    let empty_vcar: List[vehicle.VehicleInput] = list.new()
+    step_world_with_inputs(mut w_car, idle_car, empty_vcar, 1.0 / 60.0)
+    assert(bits_eq(w_car.characters.position[c_car].z, float.to_bits32(0.0)))
+    assert(ground_ordinal(w_car.characters.ground_state[c_car]) == 2u32)
+    let grid_snap = build_flat_voxel_floor(-4i32, 8i32, -4i32, 8i32, 2u8)
+    let mut w_snap = new_world(default_world_config(0.25))
+    w_snap.config.character_config.coyote_time = 0.1
+    let c_snap = add_character(mut w_snap, math3d.Vec3(x: 0.5, y: 0.10, z: 0.5))
+    w_snap.characters.ground_state[c_snap] = InAir
+    w_snap.characters.time_since_grounded[c_snap] = 0.0
+    let mut idle_snap: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_snap, character.CHARACTER_INPUT_ZERO)
+    let empty_vsnap: List[vehicle.VehicleInput] = list.new()
+    step_world_with_voxels(mut w_snap, grid_snap, idle_snap, empty_vsnap, 1.0 / 60.0)
+    assert(ground_ordinal(w_snap.characters.ground_state[c_snap]) == 2u32)
+    assert(float.lt(w_snap.characters.position[c_snap].y, 0.10))
     holds(true)
 }
 

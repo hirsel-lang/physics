@@ -25,6 +25,10 @@ pub type CharacterConfig {
     air_max_wish: f32,
     jump_speed: f32,
     vault_duration: f32,
+    /// Seconds after leaving the ground during which a jump is still allowed.
+    coyote_time: f32,
+    /// Seconds a jump press stays latched while airborne, so it fires on landing.
+    jump_buffer_time: f32,
 }
 
 pub const CHARACTER_CONFIG_DEFAULT: CharacterConfig = CharacterConfig(
@@ -50,6 +54,8 @@ pub const CHARACTER_CONFIG_DEFAULT: CharacterConfig = CharacterConfig(
     air_max_wish: 1.2,
     jump_speed: 5.2,
     vault_duration: 0.35,
+    coyote_time: 0.0,
+    jump_buffer_time: 0.0,
 )
 
 pub fn default_character_config() -> CharacterConfig noalloc {
@@ -91,6 +97,10 @@ pub const CHAR_AIR_MAX_WISH: f32 = 1.2
 pub const CHAR_JUMP_SPEED: f32 = 5.2
 
 pub const CHAR_VAULT_DURATION: f32 = 0.35
+
+pub const CHAR_COYOTE_TIME: f32 = 0.0
+
+pub const CHAR_JUMP_BUFFER_TIME: f32 = 0.0
 
 // Exact Box3D b3CollisionPlane / b3PlaneSolverResult (mover.c:9-70).
 pub type CollisionPlane {
@@ -194,6 +204,13 @@ pub type Character {
     yaw: f32,
     stance: Stance,
     ground_state: GroundState,
+    // Seconds since the character last began a step on the ground. The coyote window reads this;
+    // it never changes engine ground contact.
+    time_since_grounded: f32,
+    // Seconds left on the latched jump press (jump buffer).
+    buffered_jump_time: f32,
+    // A jump already fired since the character left the ground, so coyote grace is spent.
+    jumped_since_grounded: bool,
     ground_normal: math.Vec3,
     ground_body_id: u32,
     seated_body_id: u32,
@@ -212,6 +229,9 @@ pub const CHARACTER_DEFAULT: Character = Character(
     yaw: 0.0,
     stance: Stand,
     ground_state: InAir,
+    time_since_grounded: 0.0,
+    buffered_jump_time: 0.0,
+    jumped_since_grounded: false,
     ground_normal: math.VEC3_AXIS_Y,
     ground_body_id: contact.BODY_INDEX_STATIC,
     seated_body_id: contact.BODY_INDEX_STATIC,
@@ -231,6 +251,9 @@ pub fn get_character(cols: Columns[Character], idx: u32) -> Character noalloc {
         yaw: cols.yaw[idx],
         stance: cols.stance[idx],
         ground_state: cols.ground_state[idx],
+        time_since_grounded: cols.time_since_grounded[idx],
+        buffered_jump_time: cols.buffered_jump_time[idx],
+        jumped_since_grounded: cols.jumped_since_grounded[idx],
         ground_normal: cols.ground_normal[idx],
         ground_body_id: cols.ground_body_id[idx],
         seated_body_id: cols.seated_body_id[idx],
@@ -250,6 +273,9 @@ pub fn set_character(mut cols: Columns[Character], idx: u32, ch: Character) noal
     cols.yaw[idx] = ch.yaw
     cols.stance[idx] = ch.stance
     cols.ground_state[idx] = ch.ground_state
+    cols.time_since_grounded[idx] = ch.time_since_grounded
+    cols.buffered_jump_time[idx] = ch.buffered_jump_time
+    cols.jumped_since_grounded[idx] = ch.jumped_since_grounded
     cols.ground_normal[idx] = ch.ground_normal
     cols.ground_body_id[idx] = ch.ground_body_id
     cols.seated_body_id[idx] = ch.seated_body_id
@@ -655,13 +681,15 @@ fn slide_move(
     (pos, vel, blocked_wall, wall_normal)
 }
 
-// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1).
+// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1). `config` supplies the
+// per-character tunables, including the coyote and jump-buffer windows.
 pub fn step_character(
     mut ch: Character,
     input: CharacterInput,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
     gravity: math.Vec3,
+    config: CharacterConfig,
     dt: f32,
 ) -> Character noalloc {
     if !ch.active {
@@ -687,6 +715,8 @@ pub fn step_character(
                 ch.velocity = math.VEC3_ZERO
                 ch.ground_state = OnGround
                 ch.vault_t = 0.0
+                ch.time_since_grounded = 0.0
+                ch.jumped_since_grounded = false
                 return ch
             }
             let t = ch.vault_t
@@ -714,6 +744,13 @@ pub fn step_character(
     // 1c. Moving platform / vehicle deck velocity inheritance (Jolt CharacterVirtual.cpp:1501-1515)
     let was_on_ground = match ch.ground_state {
         OnGround => true,
+        _ => false,
+    }
+    // The coyote clock advances only on a step that starts fully airborne. The step that leaves the
+    // ground (a ledge or a steep face) reports InAir only at its end, so it does not spend any of
+    // the window: the clock starts at zero on the first step the character begins in the air.
+    let started_in_air = match ch.ground_state {
+        InAir => true,
         _ => false,
     }
     if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
@@ -811,37 +848,46 @@ pub fn step_character(
     }
     let mut vel = ch.velocity
     let mut jumped = false
-    if was_on_ground {
-        if input.jump {
-            vel.y = CHAR_JUMP_SPEED
-            ch.ground_state = InAir
-            ch.ground_body_id = contact.BODY_INDEX_STATIC
-            jumped = true
+    // Jump decision: real ground contact, or coyote grace spent once since leaving the ground. The
+    // input presses, or a still-latched press, requests the jump. Nothing else reads the windows.
+    if input.jump {
+        ch.buffered_jump_time = config.jump_buffer_time
+    }
+    let within_coyote = float.lt(ch.time_since_grounded, config.coyote_time)
+    let jumpable = was_on_ground || (within_coyote && !ch.jumped_since_grounded)
+    let wants_jump = input.jump || float.gt(ch.buffered_jump_time, 0.0)
+    if jumpable && wants_jump {
+        vel.y = CHAR_JUMP_SPEED
+        ch.ground_state = InAir
+        ch.ground_body_id = contact.BODY_INDEX_STATIC
+        jumped = true
+        // One press gives one jump: the jump spends the coyote grace and the buffer.
+        ch.jumped_since_grounded = true
+        ch.buffered_jump_time = 0.0
+    } else if was_on_ground {
+        // Ground friction
+        let horiz = math3d.Vec3(x: vel.x, y: 0.0, z: vel.z)
+        let speed = math.v3_len(horiz)
+        if float.gt(speed, 1.0e-5) {
+            let control = math.max_f32(speed, CHAR_STOP_SPEED)
+            let speed_drop = control * CHAR_GROUND_FRICTION * dt
+            let new_speed = math.max_f32(0.0, speed - speed_drop)
+            let ratio = new_speed / speed
+            vel.x = vel.x * ratio
+            vel.z = vel.z * ratio
         } else {
-            // Ground friction
-            let horiz = math3d.Vec3(x: vel.x, y: 0.0, z: vel.z)
-            let speed = math.v3_len(horiz)
-            if float.gt(speed, 1.0e-5) {
-                let control = math.max_f32(speed, CHAR_STOP_SPEED)
-                let speed_drop = control * CHAR_GROUND_FRICTION * dt
-                let new_speed = math.max_f32(0.0, speed - speed_drop)
-                let ratio = new_speed / speed
-                vel.x = vel.x * ratio
-                vel.z = vel.z * ratio
-            } else {
-                vel.x = 0.0
-                vel.z = 0.0
-            }
-            // Ground acceleration
-            let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
-            let add_speed = wish_speed - cur_speed
-            if float.gt(add_speed, 0.0) {
-                let accel_speed = math.min_f32(CHAR_GROUND_ACCEL * dt * wish_speed, add_speed)
-                vel.x = vel.x + accel_speed * wish_dir.x
-                vel.z = vel.z + accel_speed * wish_dir.z
-            }
-            vel.y = 0.0
+            vel.x = 0.0
+            vel.z = 0.0
         }
+        // Ground acceleration
+        let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
+        let add_speed = wish_speed - cur_speed
+        if float.gt(add_speed, 0.0) {
+            let accel_speed = math.min_f32(CHAR_GROUND_ACCEL * dt * wish_speed, add_speed)
+            vel.x = vel.x + accel_speed * wish_dir.x
+            vel.z = vel.z + accel_speed * wish_dir.z
+        }
+        vel.y = 0.0
     } else {
         // Air / steep slope control
         let wish_air = math.min_f32(wish_speed, CHAR_AIR_MAX_WISH)
@@ -866,6 +912,9 @@ pub fn step_character(
             _ => {},
         }
         vel = math.v3_mul_add(vel, dt, gravity)
+    }
+    if !jumped && float.gt(ch.buffered_jump_time, 0.0) {
+        ch.buffered_jump_time = math.max_f32(0.0, ch.buffered_jump_time - dt)
     }
     let old_pos = ch.position
     let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0, z: vel.z * dt)
@@ -975,6 +1024,8 @@ pub fn step_character(
         ch.ground_state = OnGround
         ch.ground_normal = math.VEC3_AXIS_Y
         ch.ground_body_id = contact.BODY_INDEX_STATIC
+        ch.time_since_grounded = 0.0
+        ch.jumped_since_grounded = false
         ch.position = pos
         ch.velocity = next_vel
         return ch
@@ -1014,6 +1065,18 @@ pub fn step_character(
     } else {
         ch.ground_state = InAir
         ch.ground_body_id = contact.BODY_INDEX_STATIC
+    }
+    // Coyote bookkeeping. The counter is the time since the last step that began on the ground, so
+    // the step that leaves the ground leaves it at zero: the first fully airborne step is step 1.
+    // Landing resets it and re-arms the one-jump-per-leave guard.
+    if (match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }) {
+        ch.time_since_grounded = 0.0
+        ch.jumped_since_grounded = false
+    } else if started_in_air {
+        ch.time_since_grounded = ch.time_since_grounded + dt
     }
     ch.position = pos
     ch.velocity = next_vel
