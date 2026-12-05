@@ -795,6 +795,8 @@ pub fn step_projectiles(
 pub type HitboxShape =
     HitCapsule(math.Capsule)
     | HitObb(xf: math.Transform, half_extents: math.Vec3)
+    // A convex hull (`shape.make_convex_hull`) placed at `xf`.
+    | HitHull(xf: math.Transform, hull: shape.SmallHull)
 
 pub type HitboxPose {
     active: bool,
@@ -888,6 +890,12 @@ pub fn make_obb_hitbox(entity_id: u32, zone: u8, xf: math.Transform, half_extent
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitObb(xf, half_extents))
 }
 
+pub fn make_hull_hitbox(entity_id: u32, zone: u8, xf: math.Transform, hull: shape.SmallHull) ->
+    HitboxPose noalloc {
+    let aabb = shape.shape_aabb(Hull(hull), xf)
+    HitboxPose(active: true, entity_id, zone, aabb, shape: HitHull(xf, hull))
+}
+
 fn pose_slot(tick: u32) -> u64 noalloc {
     int.widen(tick & POSE_RING_MASK)
 }
@@ -951,11 +959,14 @@ fn valid_capsule(cap: math.Capsule) -> bool noalloc {
         float.ge(cap.radius, 0.0)
 }
 
-fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
+fn valid_transform(xf: math.Transform) -> bool noalloc {
     let norm_sq = math.q_dot(xf.q, xf.q)
-    math.is_valid_vec3(xf.p) && math.is_valid_vec3(half) && float.ge(half.x, 0.0) && float.ge(
-        half.y, 0.0) && float.ge(half.z, 0.0) && math.is_finite_f32(norm_sq) && float.gt(norm_sq,
-        0.0)
+    math.is_valid_vec3(xf.p) && math.is_finite_f32(norm_sq) && float.gt(norm_sq, 0.0)
+}
+
+fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
+    valid_transform(xf) && math.is_valid_vec3(half) && float.ge(half.x, 0.0) && float.ge(half.y,
+        0.0) && float.ge(half.z, 0.0)
 }
 
 fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noalloc {
@@ -980,6 +991,15 @@ fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noal
             let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
                 q: math.q_nlerp(x0.q, x1.q, alpha))
             make_obb_hitbox(a.entity_id, a.zone, xf, math.v3_lerp(h0, h1, alpha))
+        },
+        // A hull does not morph: the lower frame's hull moves along the interpolated transform.
+        (HitHull(xf: x0, hull), HitHull(xf: x1, hull: _)) => {
+            if !valid_transform(x0) || !valid_transform(x1) {
+                return HITBOX_POSE_EMPTY
+            }
+            let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
+                q: math.q_nlerp(x0.q, x1.q, alpha))
+            make_hull_hitbox(a.entity_id, a.zone, xf, hull)
         },
         _ => HITBOX_POSE_EMPTY,
     }
@@ -1016,6 +1036,7 @@ fn pose_segment_hit(
             let hit = match pose.shape {
                 HitCapsule(cap) => ray_vs_capsule(start, end, cap),
                 HitObb(xf, half_extents: half) => ray_vs_obb(start, end, xf, half),
+                HitHull(xf, hull) => ray_vs_hull(start, end, xf, hull),
             }
             if let Some((t, n)) = hit {
                 if float.lt(t, best_t) {

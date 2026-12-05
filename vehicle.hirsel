@@ -112,6 +112,23 @@ pub const HELI_CONFIG_DEFAULT: HeliConfig = HeliConfig(
     acrobatic: false,
 )
 
+/// The collective in [0, 1] at which rotor lift equals the heli's weight in still air at density 1
+/// (at or below y = 0) out of ground effect: (1 - min_lift_ratio) / (max_lift_ratio -
+/// min_lift_ratio). None when no collective in [0, 1] hovers: lift does not rise with collective
+/// (`max_lift_ratio <= min_lift_ratio`), or the weight lies outside the lift range.
+pub fn hover_collective(heli: HeliConfig) -> Option[f32] noalloc {
+    let span = heli.max_lift_ratio - heli.min_lift_ratio
+    if !float.gt(span, 0.0) {
+        return None
+    }
+    let c = (1.0 - heli.min_lift_ratio) / span
+    if float.ge(c, 0.0) && float.le(c, 1.0) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
 pub type Vehicle {
     active: bool,
     kind: VehicleKind,
@@ -338,6 +355,56 @@ fn cast_support(static_world: shape.StaticWorld, bodies: body.BodyStore, skip: u
     }
 }
 
+/// What one wheel of a ground vehicle stands on, in world space. `grounded` is false when the wheel
+/// ray (from the wheel mount, down the chassis, `max_length + radius` long) meets nothing; the other
+/// fields then hold the ray's unobstructed end, `normal` is world up and `body_index` is
+/// `contact.BODY_INDEX_STATIC`.
+pub type WheelSupport {
+    grounded: bool,
+    // `contact.BODY_INDEX_STATIC` for the voxel world, otherwise the supporting body's index.
+    body_index: u32,
+    // The ray's hit point.
+    point: math.Vec3,
+    // The ground normal the wheel stands on; voxel seams are clamped as in `wheel_ground_normal`.
+    normal: math.Vec3,
+    // Distance from the wheel mount to `point` along the ray.
+    distance: f32,
+}
+
+/// The support wheel `wheel` of the ground vehicle `veh` stands on in this world: exactly what the
+/// server's vehicle step uses for that wheel when it steps from the same bodies and voxels. Call it
+/// inside `voxel_collide.with_static_world` with the world's voxel size.
+pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore,
+    static_world: shape.StaticWorld) -> WheelSupport noalloc {
+    assert(wheel < veh.wheel_count && veh.body_id != contact.BODY_INDEX_STATIC)
+    let bid = veh.body_id
+    let xf = bodies.sims.transform[bid]
+    let down_dir = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
+    let wc = veh.wheel_configs[wheel]
+    let mount_world = math.tf_point(xf, wc.mount_local)
+    let cast_len = wc.max_length + wc.radius
+    let support = cast_support(static_world, bodies, bid,
+        math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
+    let hit = support.hit
+    // Any hit within the cast is ground at the hit face's normal, as in Jolt's VehicleConstraint;
+    // the tire joint takes the slope through its cosine.
+    let ground: Option[math.Vec3] = if support.body_index == contact.BODY_INDEX_STATIC {
+        wheel_ground_normal(hit, static_world)
+    } else if hit.hit {
+        Some(hit.normal)
+    } else {
+        None
+    }
+    if let Some(n) = ground {
+        WheelSupport(grounded: true, body_index: support.body_index, point: hit.point, normal: n,
+            distance: hit.fraction * cast_len)
+    } else {
+        WheelSupport(grounded: false, body_index: contact.BODY_INDEX_STATIC,
+            point: math.v3_mul_add(mount_world, cast_len, down_dir), normal: math.VEC3_AXIS_Y,
+            distance: cast_len)
+    }
+}
+
 /// Return the support normal for a wheel ray hit, after clamping voxel seams: any hit is ground
 /// at its face's normal, however steep, and only a miss returns None. Use the same world as the
 /// raycast.
@@ -458,7 +525,6 @@ pub fn pre_step_vehicle(
     // Ground vehicles (Wheeled & Tracked)
     let chassis_up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
     let chassis_fwd = math.q_rotate(xf.q, math.VEC3_AXIS_Z)
-    let down_dir = math.v3_neg(chassis_up)
     let v_fwd = math.v3_dot(lin_vel, chassis_fwd)
     let abs_v_fwd = math.abs_f32(v_fwd)
     let is_tracked = match veh.kind {
@@ -511,10 +577,7 @@ pub fn pre_step_vehicle(
     while wi < veh.wheel_count {
         let wc = veh.wheel_configs[wi]
         let mount_world = math.tf_point(xf, wc.mount_local)
-        let cast_len = wc.max_length + wc.radius
-        let support = cast_support(static_world, bodies, bid,
-            math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
-        let hit = support.hit
+        let support = wheel_support(veh, wi, bodies, static_world)
         let mut tj = veh.tires[wi]
         tj.active = true
         tj.body_b = bid
@@ -575,16 +638,7 @@ pub fn pre_step_vehicle(
             tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
                 inv_driven + hb_force
         }
-        // Any hit within the cast is ground at the hit face's normal, as in Jolt's
-        // VehicleConstraint; the tire joint takes the slope through its cosine.
-        let ground: Option[math.Vec3] = if support.body_index == contact.BODY_INDEX_STATIC {
-            wheel_ground_normal(hit, static_world)
-        } else if hit.hit {
-            Some(hit.normal)
-        } else {
-            None
-        }
-        if let Some(n) = ground {
+        if support.grounded {
             let a = support.body_index
             if tj.body_a != a {
                 // Impulses accumulated against another support do not carry over.
@@ -596,14 +650,14 @@ pub fn pre_step_vehicle(
             tj.body_a = a
             tj.grounded = true
             if a == contact.BODY_INDEX_STATIC {
-                tj.local_point_a = hit.point
-                tj.local_normal = n
+                tj.local_point_a = support.point
+                tj.local_normal = support.normal
             } else {
                 // The joint keeps its support point and normal in the supporting body's frame, and
                 // the support takes the equal and opposite impulse, so a sleeping one wakes.
                 let xf_a = bodies.sims.transform[a]
-                tj.local_point_a = math.tf_inv_point(xf_a, hit.point)
-                tj.local_normal = math.q_inv_rotate(xf_a.q, n)
+                tj.local_point_a = math.tf_inv_point(xf_a, support.point)
+                tj.local_normal = math.q_inv_rotate(xf_a.q, support.normal)
                 if body.is_awake_dynamic(bodies, bid) {
                     body.wake_index(mut bodies, a)
                 }

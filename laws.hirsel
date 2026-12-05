@@ -4062,3 +4062,169 @@ fn law_body_sunk_in_voxels_is_pushed_out() -> Result[(), ()] {
     }
     Ok(())
 }
+
+/// The hover collective solves lift = weight from the heli's lift range alone. For min 0.3 and max
+/// 1.9 (asymmetric, so an inverted formula is caught) it is (1 - 0.3) / (1.9 - 0.3) = 0.4375, and
+/// one 60 Hz tick from rest at that collective, in still air at y = 0 with no ground under the
+/// rotor, leaves v.y at 0. No collective hovers when lift does not rise with collective or when the
+/// weight lies outside the lift range.
+@test
+fn law_heli_hover_collective_balances_weight() -> Result[(), ()] {
+    let mut heli = vehicle.HELI_CONFIG_DEFAULT
+    heli.min_lift_ratio = 0.3
+    heli.max_lift_ratio = 1.9
+    let Some(c) = vehicle.hover_collective(heli) else {
+        return Error(())
+    }
+    assert(near_f32(c, 0.4375, 1.0e-6))
+    for (lo, hi) in [(0.4f32, 0.4f32), (1.6f32, 0.4f32), (1.2f32, 2.0f32), (0.1f32, 0.9f32)] {
+        let mut bad = vehicle.HELI_CONFIG_DEFAULT
+        bad.min_lift_ratio = lo
+        bad.max_lift_ratio = hi
+        if let Some(_) = vehicle.hover_collective(bad) {
+            return Error(())
+        }
+    }
+    let grid = voxel_collide.empty_voxel_grid()
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let mut hd = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat))
+    hd.enable_sleep = false
+    let hb = create_body(mut w, hd)
+    let mut heli_veh = vehicle.make_helicopter(hb.index)
+    heli_veh.heli = heli
+    let _ = add_vehicle(mut w, heli_veh)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    let mut hover = vehicle.VEHICLE_INPUT_ZERO
+    hover.collective = c
+    list.push(mut vin, hover)
+    step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    let v = body.get_linear_velocity(w.bodies, hb)
+    holds(float.le(math.abs_f32(v.y), 1.0e-5))
+}
+
+/// A client asking `vehicle.wheel_support` gets the support the server's step gives each wheel.
+/// Zero gravity; a tracked chassis at y = 1.2 m with mounts 0.15 m below its centre (y = 1.05 m)
+/// and 1.1 m wheel rays. Left wheels (x = -1.2 m) are over a voxel floor whose top is y = 0 and
+/// which ends at z = 1.0 m; right wheels (x = 1.2 m) are over a free crate whose top is y = 0.
+/// By hand: wheel 0 (z = 1.8 m) is past the floor's end, so its ray misses; wheel 2 stands on the
+/// floor at (-1.2, 0, -1.8 * 0.3333) with normal +y, 1.05 m down; wheel 4 stands on the crate at
+/// (1.2, 0, 1.8). Catches a client cast that differs from the server's (static-only rays, no seam
+/// clamp, the wrong support body or frame).
+@test
+fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    for z in -16i32 .. 4i32 {
+        for x in -16i32 .. 0i32 {
+            voxel_collide.set_voxel(mut grid, x, -1i32, z, 2u8)
+        }
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(cfg)
+    let crate_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 100.0)
+    let mut cd = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.0, y: 0.5, z: 3.0), crate_mat))
+    cd.position = math3d.Vec3(x: 1.5, y: -0.5, z: 0.0)
+    let crate_id = create_body(mut w, cd)
+    let tank_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let mut td = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat))
+    td.position = math3d.Vec3(x: 0.0, y: 1.2, z: 0.0)
+    td.enable_sleep = false
+    let tank_id = create_body(mut w, td)
+    let vi = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15))
+    let veh = vehicle.get_vehicle(w.vehicles, vi)
+    let crate_xf = body.get_transform(w.bodies, crate_id)
+    let mut supports: List[vehicle.WheelSupport] = list.with_capacity(8u64)
+    for wi in 0u32 .. 8u32 {
+        list.push(mut supports, voxel_collide.with_static_world(grid, 0.25, fn(
+            sw: shape.StaticWorld) -> vehicle.WheelSupport noalloc {
+            vehicle.wheel_support(veh, wi, w.bodies, sw)
+        }))
+    }
+    let up = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+    let s0 = supports[0u64]
+    let s2 = supports[2u64]
+    let s4 = supports[4u64]
+    assert(!s0.grounded && near_f32(s0.distance, 1.1, 1.0e-6))
+    assert(s2.grounded && s2.body_index == contact.BODY_INDEX_STATIC && v3_near(s2.point,
+        v3(-1.2, 0.0, -0.59994), 1.0e-5) && v3_near(s2.normal, up, 0.0) && near_f32(s2.distance,
+        1.05, 1.0e-5))
+    assert(s4.grounded && s4.body_index == crate_id.index && v3_near(s4.point, v3(1.2, 0.0, 1.8),
+        1.0e-5) && v3_near(s4.normal, up, 1.0e-6))
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    let stepped = vehicle.get_vehicle(w.vehicles, vi)
+    for wi in 0u32 .. 8u32 {
+        let s = supports[int.widen(wi)]
+        let tj = stepped.tires[wi]
+        assert(tj.grounded == s.grounded)
+        if s.grounded {
+            assert(tj.body_a == s.body_index)
+            let (pt, n) = if s.body_index == contact.BODY_INDEX_STATIC {
+                (s.point, s.normal)
+            } else {
+                (math.tf_inv_point(crate_xf, s.point), math.q_inv_rotate(crate_xf.q, s.normal))
+            }
+            assert(v3_near(tj.local_point_a, pt, 0.0) && v3_near(tj.local_normal, n, 0.0))
+        }
+    }
+    Ok(())
+}
+
+/// A convex-hull hitbox answers rays exactly. The tetrahedron (0,0,0), (1,0,0), (0,1,0), (0,0,1),
+/// turned 90 degrees about z ((x, y, z) -> (-y, x, z)) and moved to (5, 0, 0), meets the ray from
+/// (4.8, 0.2, 5) to (4.8, 0.2, -5) (local x = y = 0.2) on its slanted face x + y + z = 1 at local
+/// z = 0.6: fraction 0.44, point (4.8, 0.2, 0.6), normal (-1, 1, 1) / sqrt 3 (the turned (1, 1, 1)).
+/// The ray at (4.4, 0.6) is inside the hull's bounds but at local x + y = 1.2 misses it. Halfway
+/// to the next tick's pose at (5, 0, 2) the hull sits at z + 1, so the hit moves to z = 1.6,
+/// fraction 0.34. Catches a hull hitbox that is skipped, tested unrotated or in the wrong frame,
+/// or dropped when the rewind interpolates.
+@test
+fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
+    let mut pts: List[math.Vec3] = list.with_capacity(4u64)
+    list.push(mut pts, v3(0.0, 0.0, 0.0))
+    list.push(mut pts, v3(1.0, 0.0, 0.0))
+    list.push(mut pts, v3(0.0, 1.0, 0.0))
+    list.push(mut pts, v3(0.0, 0.0, 1.0))
+    let tet = hull_of(pts)
+    let q = math3d.Quat(x: 0.0, y: 0.0, z: 0.70710678, w: 0.70710678)
+    let mut ring = ballistics.new_pose_ring(1u32)
+    let mut frame = ballistics.new_pose_frame(1u32)
+    ballistics.push_hitbox(mut frame,
+        ballistics.make_hull_hitbox(9u32, 2u8, math.Transform(p: v3(5.0, 0.0, 0.0), q), tet))
+    ballistics.record_pose_frame(mut ring, 10u32, frame)
+    ballistics.clear_pose_frame(mut frame)
+    ballistics.push_hitbox(mut frame,
+        ballistics.make_hull_hitbox(9u32, 2u8, math.Transform(p: v3(5.0, 0.0, 2.0), q), tet))
+    ballistics.record_pose_frame(mut ring, 11u32, frame)
+    let start = v3(4.8, 0.2, 5.0)
+    let end = v3(4.8, 0.2, -5.0)
+    let n = v3(-0.57735027, 0.57735027, 0.57735027)
+    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.0, 4u32, start, end,
+        0u32) else {
+        return Error(())
+    }
+    let point = math.v3_lerp(start, end, hit.fraction)
+    assert(hit.entity_id == 9u32 && hit.hitbox_zone == 2u8 && near_f32(hit.fraction, 0.44, 1.0e-5))
+    assert(v3_near(point, v3(4.8, 0.2, 0.6), 1.0e-4) && v3_near(hit.normal, n, 1.0e-5))
+    match ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.0, 4u32, v3(4.4, 0.6, 5.0),
+        v3(4.4, 0.6, -5.0), 0u32) {
+        Ok(None) => (),
+        _ => return Error(()),
+    }
+    let Ok(Some(mid)) = ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.5, 4u32, start, end,
+        0u32) else {
+        return Error(())
+    }
+    holds(near_f32(mid.fraction, 0.34, 1.0e-5) && v3_near(mid.normal, n, 1.0e-5))
+}
