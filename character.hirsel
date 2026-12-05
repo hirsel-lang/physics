@@ -746,13 +746,6 @@ pub fn step_character(
         OnGround => true,
         _ => false,
     }
-    // The coyote clock advances only on a step that starts fully airborne. The step that leaves the
-    // ground (a ledge or a steep face) reports InAir only at its end, so it does not spend any of
-    // the window: the clock starts at zero on the first step the character begins in the air.
-    let started_in_air = match ch.ground_state {
-        InAir => true,
-        _ => false,
-    }
     if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
         let bid = ch.ground_body_id
         if body.is_enabled(bodies, bid) {
@@ -806,8 +799,15 @@ pub fn step_character(
     let (wish_mag, wish_dir) = math.v3_get_length_and_normalize(wish_vec)
     let max_speed = stance_speed(ch.stance, input.sprint)
     let wish_speed = math.min_f32(wish_mag, 1.0) * max_speed
-    // Vault / mantle probe when pressing jump toward a 0.50..1.25 m obstacle
-    if input.jump && was_on_ground && float.gt(wish_mag, 0.25) {
+    // A press latches the jump buffer. A jump is requested by a fresh press or a still-latched one,
+    // and a requested jump behaves the same either way: the vault below and the jump decision both
+    // read `wants_jump`, never `input.jump`.
+    if input.jump {
+        ch.buffered_jump_time = config.jump_buffer_time
+    }
+    let wants_jump = input.jump || float.gt(ch.buffered_jump_time, 0.0)
+    // Vault / mantle probe when a jump is requested toward a 0.50..1.25 m obstacle
+    if wants_jump && was_on_ground && float.gt(wish_mag, 0.25) {
         let chest_ray = math3d.Ray(
             origin: math3d.Vec3(x: ch.position.x, y: ch.position.y + 0.65, z: ch.position.z),
             dir: wish_dir,
@@ -840,6 +840,8 @@ pub fn step_character(
                         ch.vault_end = land_pos
                         ch.vault_t = 0.0
                         ch.ground_state = Vaulting
+                        // The vault spends the press, like a jump does.
+                        ch.buffered_jump_time = 0.0
                         return ch
                     }
                 }
@@ -848,14 +850,10 @@ pub fn step_character(
     }
     let mut vel = ch.velocity
     let mut jumped = false
-    // Jump decision: real ground contact, or coyote grace spent once since leaving the ground. The
-    // input presses, or a still-latched press, requests the jump. Nothing else reads the windows.
-    if input.jump {
-        ch.buffered_jump_time = config.jump_buffer_time
-    }
+    // Jump decision: real ground contact, or coyote grace spent once since leaving the ground. Only
+    // this decision and the vault above read the windows.
     let within_coyote = float.lt(ch.time_since_grounded, config.coyote_time)
     let jumpable = was_on_ground || (within_coyote && !ch.jumped_since_grounded)
-    let wants_jump = input.jump || float.gt(ch.buffered_jump_time, 0.0)
     if jumpable && wants_jump {
         vel.y = CHAR_JUMP_SPEED
         ch.ground_state = InAir
@@ -1066,16 +1064,18 @@ pub fn step_character(
         ch.ground_state = InAir
         ch.ground_body_id = contact.BODY_INDEX_STATIC
     }
-    // Coyote bookkeeping. The counter is the time since the last step that began on the ground, so
-    // the step that leaves the ground leaves it at zero: the first fully airborne step is step 1.
-    // Landing resets it and re-arms the one-jump-per-leave guard.
+    // Coyote bookkeeping. The counter is the time since the last step that began on walkable ground.
+    // It advances on every step that does not begin there, in the air or on steep contact alike, so
+    // the window closes on a steep face too. The step that leaves the ground began on it and leaves
+    // the counter at zero: the first step begun off walkable ground is step 1. Landing resets it and
+    // re-arms the one-jump-per-leave guard.
     if (match ch.ground_state {
         OnGround => true,
         _ => false,
     }) {
         ch.time_since_grounded = 0.0
         ch.jumped_since_grounded = false
-    } else if started_in_air {
+    } else if !was_on_ground {
         ch.time_since_grounded = ch.time_since_grounded + dt
     }
     ch.position = pos

@@ -1338,8 +1338,9 @@ fn is_takeoff(before_vy: f32, after_vy: f32) -> bool noalloc {
     float.le(before_vy, 0.0) && float.ge(after_vy, 4.0)
 }
 
-// Walks off `jump_ledge_grid` and presses jump on air step `k` (air step 1 is the first step whose
-// ground state is InAir). `hold` keeps the press down from air step 1 instead. Returns takeoffs.
+// Walks off `jump_ledge_grid` and presses jump on off-ground step `k` (off-ground step 1 is the
+// first step begun off walkable ground: on the ledge lip's steep contact or in the air). `hold`
+// keeps the press down from off-ground step 1 instead. Returns takeoffs.
 fn coyote_takeoffs(coyote: f32, k: u32, hold: bool) -> u32 {
     let grid = jump_ledge_grid()
     let free = new_world(default_world_config(0.25))
@@ -1349,20 +1350,17 @@ fn coyote_takeoffs(coyote: f32, k: u32, hold: bool) -> u32 {
     voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
         let mut ch = jump_ledge_character()
         let mut takeoffs: u32 = 0u32
-        let mut air_step: u32 = 0u32
+        let mut off_step: u32 = 0u32
         let mut t: u32 = 0u32
         while t < 200u32 {
-            let start_air = match ch.ground_state {
-                InAir => true,
-                _ => false
-            }
-            if start_air {
-                air_step += 1u32
+            let start_off = ground_ordinal(ch.ground_state) != 0u32
+            if start_off {
+                off_step += 1u32
             }
             let press = if hold {
-                air_step >= 1u32
+                off_step >= 1u32
             } else {
-                start_air && air_step == k
+                start_off && off_step == k
             }
             let before = ch.velocity.y
             let mut cur = ch
@@ -1371,7 +1369,7 @@ fn coyote_takeoffs(coyote: f32, k: u32, hold: bool) -> u32 {
             if is_takeoff(before, ch.velocity.y) {
                 takeoffs += 1u32
             }
-            if air_step >= k + 3u32 {
+            if off_step >= k + 3u32 {
                 break
             }
             t += 1u32
@@ -1445,6 +1443,103 @@ fn buffer_takeoffs(landing: u32, press_ahead: u32) -> u32 {
         }
         takeoffs
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// A fired buffered jump vaults, and coyote time runs out on steep contact (lane 4443)
+// ---------------------------------------------------------------------------------------------
+// A floor with a 1.0 m block (vy 0..3) whose face is at z = 0.75 m. A character standing within
+// 0.70 m of the face and pushing +Z sees a 1.0 m obstacle with a clear top, so a jump vaults.
+fn vault_block_grid() -> voxel_collide.VoxelGrid {
+    let mut grid = build_flat_voxel_floor(-4i32, 8i32, -4i32, 8i32, 2u8)
+    let mut vz: i32 = 3i32
+    while vz <= 8i32 {
+        let mut vx: i32 = -4i32
+        while vx <= 8i32 {
+            let mut vy: i32 = 0i32
+            while vy <= 3i32 {
+                voxel_collide.set_voxel(mut grid, vx, vy, vz, 2u8)
+                vy += 1i32
+            }
+            vx += 1i32
+        }
+        vz += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+// Drops a character from 0.5 m just in front of the block's face while it pushes +Z, presses jump
+// once on step `press` (no press when `press` >= `limit`) and returns the first step that ends
+// Vaulting, or `limit`. `landed_out` mode instead returns the first step that starts on the
+// ground with no press at all.
+fn vault_drop_step(buffer: f32, press: u32, limit: u32, landed_out: bool) -> u32 {
+    let grid = vault_block_grid()
+    let free = new_world(default_world_config(0.25))
+    let mut cfg = character.CHARACTER_CONFIG_DEFAULT
+    cfg.jump_buffer_time = buffer
+    let dt: f32 = 1.0 / 60.0
+    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
+        let mut ch = character.CHARACTER_DEFAULT
+        ch.active = true
+        ch.position = math3d.Vec3(x: 0.5, y: 0.5, z: 0.35)
+        let mut t: u32 = 0u32
+        while t < limit {
+            if landed_out && ground_ordinal(ch.ground_state) == 0u32 {
+                return t
+            }
+            let mut cur = ch
+            ch = character.step_character(mut cur, jump_walk_input(t == press), sw, free.bodies,
+                free.config.solver.gravity, cfg, dt)
+            if !landed_out && ground_ordinal(ch.ground_state) == 4u32 {
+                return t
+            }
+            t += 1u32
+        }
+        limit
+    })
+}
+
+// A character resting on the steep 55-degree face of a ramp body, one step after it left walkable
+// ground: OnSteepGround with the coyote counter at zero. It idles and presses jump once, on steep
+// step `k` (steep step 1 is the first step it begins off walkable ground). Returns takeoffs, or
+// 99 if it ever began a step on walkable ground, which would void the case.
+fn steep_coyote_takeoffs(k: u32) -> u32 {
+    let mut w = new_world(default_world_config(0.25))
+    w.config.character_config.coyote_time = 0.1
+    let mut ramp_def = body.default_body_def(Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    ramp_def.position = math3d.Vec3(x: 2.0, y: 1.5, z: 0.0)
+    ramp_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 55.0 * math.DEG_TO_RAD)
+    let _ = create_body(mut w, ramp_def)
+    // The ramp's top face passes through (1.836, 1.615, 0) with normal (-sin 55, cos 55, 0); the
+    // capsule's foot sphere sits 1 cm off it.
+    let c = add_character(mut w, math3d.Vec3(x: 1.54, y: 1.47, z: 0.0))
+    w.characters.ground_state[c] = OnSteepGround
+    w.characters.time_since_grounded[c] = 0.0
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let mut press_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut press_in, jump_idle_input(true))
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut takeoffs: u32 = 0u32
+    let mut s: u32 = 1u32
+    while s <= k + 2u32 {
+        if s <= k && ground_ordinal(w.characters.ground_state[c]) == 0u32 {
+            return 99u32
+        }
+        let before = w.characters.velocity[c].y
+        if s == k {
+            step_world_with_inputs(mut w, press_in, empty_v, 1.0 / 60.0)
+        } else {
+            step_world_with_inputs(mut w, idle_in, empty_v, 1.0 / 60.0)
+        }
+        if is_takeoff(before, w.characters.velocity[c].y) {
+            takeoffs += 1u32
+        }
+        s += 1u32
+    }
+    takeoffs
 }
 
 /// P4 — Character stairs (0.25 m / 0.50 m at 60/120 Hz), steep 55-deg slope rejection,
@@ -1634,8 +1729,8 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     }
     assert(ground_ordinal(w_def.characters.ground_state[c_def]) == 2u32)
     assert(float.lt(w_def.characters.velocity[c_def].y, 0.0))
-    // 7. Law 2: coyote 0.1 s at 60 Hz. A press on air step k jumps for k <= 6 and not for k = 7;
-    // a press held through the window still gives exactly one jump.
+    // 7. Law 2: coyote 0.1 s at 60 Hz. A press on off-ground step k jumps for k <= 6 and not for
+    // k = 7; a press held through the window still gives exactly one jump.
     assert(coyote_takeoffs(0.1, 1u32, false) == 1u32)
     assert(coyote_takeoffs(0.1, 6u32, false) == 1u32)
     assert(coyote_takeoffs(0.1, 7u32, false) == 0u32)
@@ -1718,6 +1813,19 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     step_world_with_voxels(mut w_snap, grid_snap, idle_snap, empty_vsnap, 1.0 / 60.0)
     assert(ground_ordinal(w_snap.characters.ground_state[c_snap]) == 2u32)
     assert(float.lt(w_snap.characters.position[c_snap].y, 0.10))
+    // 11. A fired buffered press behaves like a fresh one, vault included. With buffer 0.1 s, a press
+    // 4 steps before the first step that begins on the ground (the buffer holds 0.1 - 4/60 > 0
+    // there) vaults on exactly that step. With buffer 0 the same input never vaults.
+    let vault_landing = vault_drop_step(0.1, 1000u32, 120u32, true)
+    assert(vault_landing > 4u32 && vault_landing < 120u32)
+    assert(vault_drop_step(0.1, vault_landing - 4u32, vault_landing + 4u32, false) == vault_landing)
+    assert(vault_drop_step(0.0, vault_landing - 4u32, vault_landing + 4u32, false) ==
+        vault_landing + 4u32)
+    // 12. Coyote 0.1 s at 60 Hz on steep contact: the counter advances on every step begun off
+    // walkable ground, so the arithmetic of law 2 holds. A press on steep step 6 jumps; step 7 does
+    // not.
+    assert(steep_coyote_takeoffs(6u32) == 1u32)
+    assert(steep_coyote_takeoffs(7u32) == 0u32)
     holds(true)
 }
 
