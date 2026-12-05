@@ -1431,8 +1431,7 @@ pub fn finish_or_deep_exit(
             mi += 1u32
         }
         let moved = math.Transform(p: math.v3_add(xf.p, shift), q: xf.q)
-        if option.is_none(
-            penetrated_voxel(grid, voxel_size_m, kind, moved, math.v3_add(body_center, shift))) {
+        if option.is_none(first_overlapping_voxel(grid, voxel_size_m, kind, moved).voxel) {
             return set
         }
     }
@@ -1454,50 +1453,38 @@ fn overlapped_cells(lo: f32, hi: f32, inv_voxel_size: f32) -> (i32, i32) noalloc
     (math.floor_to_i32(lo * inv_voxel_size + slop), ceil_to_i32(hi * inv_voxel_size - slop) - 1i32)
 }
 
-// The first solid voxel, in Y, Z, X order, that the shape penetrates by more than `LINEAR_SLOP`.
-fn penetrated_voxel(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Transform,
-    body_center: math.Vec3) -> Option[(i32, i32, i32)] noalloc {
-    let inv = 1.0 / size
+// The first solid voxel, in Y, Z, X order, that a shape penetrates by more than `LINEAR_SLOP`,
+// and how many voxel narrow phases the search ran to find it.
+pub type VoxelOverlap {
+    voxel: Option[voxel.VoxelCoord],
+    narrowphase_tests: u32,
+}
+
+// The overlap rule of `collide_shape_with_voxels`: the shape at `xf` overlaps the voxel world when
+// some solid voxel holds it deeper than `LINEAR_SLOP`, as one box-vs-shape narrow phase measures
+// it. A shape that only touches a voxel, or lies within contact range of one, does not overlap it.
+// The scan stops at the first such voxel, in Y, Z, X order, and never runs the deep exit.
+pub fn first_overlapping_voxel(grid: VoxelGrid, voxel_size_m: f32, kind: shape.ShapeKind,
+    xf: math.Transform) -> VoxelOverlap noalloc {
+    let size = voxel_size_m
+    let mut out = VoxelOverlap(voxel: None, narrowphase_tests: 0u32)
     let aabb = shape.shape_aabb(kind, xf)
-    let amin: Inline[f32, 3] = [aabb.min.x, aabb.min.y, aabb.min.z]
-    let amax: Inline[f32, 3] = [aabb.max.x, aabb.max.y, aabb.max.z]
-    let mut clo: Inline[i32, 3] = [0i32; 3]
-    let mut chi: Inline[i32, 3] = [0i32; 3]
-    let mut ax: u64 = 0
-    while ax < 3 {
-        let (l, h) = overlapped_cells(amin[ax], amax[ax], inv)
-        clo[ax] = l
-        chi[ax] = h
-        ax += 1
-    }
-    if clo[0u64] > chi[0u64] || clo[1u64] > chi[1u64] || clo[2u64] > chi[2u64] ||
-        !voxel.world_box_has_solid(grid, voxel.VoxelCoord(x: clo[0u64], y: clo[1u64], z: clo[2u64]),
-        voxel.VoxelCoord(x: chi[0u64] + 1i32, y: chi[1u64] + 1i32, z: chi[2u64] + 1i32)) {
-        return None
+    let Some((clo, chi)) = overlapped_solid_range(grid, 1.0 / size, [aabb.min.x, aabb.min.y,
+        aabb.min.z], [aabb.max.x, aabb.max.y, aabb.max.z]) else {
+        return out
     }
     let half = 0.5 * size
-    let mut found = false
-    let mut hx = 0i32
-    let mut hy = 0i32
-    let mut hz = 0i32
     let mut vy = clo[1u64]
-    while !found && vy <= chi[1u64] {
+    while vy <= chi[1u64] {
         let mut vz = clo[2u64]
-        while !found && vz <= chi[2u64] {
+        while vz <= chi[2u64] {
             let mut vx = clo[0u64]
-            while !found && vx <= chi[0u64] {
+            while vx <= chi[0u64] {
                 if voxel.world_is_solid(grid, vx, vy, vz) {
-                    let fx: f32 = float.from_int(vx)
-                    let fy: f32 = float.from_int(vy)
-                    let fz: f32 = float.from_int(vz)
-                    let vc = math3d.Vec3(x: (fx + 0.5) * size, y: (fy + 0.5) * size, z: (fz + 0.5) *
-                        size)
-                    if float.lt(cell_separation(vc, half, kind, xf, body_center), 0.0 -
-                        math.LINEAR_SLOP) {
-                        found = true
-                        hx = vx
-                        hy = vy
-                        hz = vz
+                    out.narrowphase_tests += 1u32
+                    if cell_penetrated(cell_center(size, vx, vy, vz), half, kind, xf) {
+                        out.voxel = Some(voxel.VoxelCoord(x: vx, y: vy, z: vz))
+                        return out
                     }
                 }
                 vx += 1i32
@@ -1506,27 +1493,39 @@ fn penetrated_voxel(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.
         }
         vy += 1i32
     }
-    if found {
-        Some((hx, hy, hz))
-    } else {
-        None
-    }
+    out
 }
 
-// The deepest separation of the shape against the solid voxel box centred at `vc`, or
-// `FLT_MAX` when the narrow phase finds no point.
-fn cell_separation(vc: math.Vec3, half: f32, kind: shape.ShapeKind, xf: math.Transform,
-    body_center: math.Vec3) -> f32 noalloc {
+// Whether the shape at `xf` overlaps a solid voxel by `collide_shape_with_voxels`' overlap rule
+// (`first_overlapping_voxel`): a yes/no support or clearance test that stops at the first
+// overlapping voxel and builds no contacts.
+pub fn shape_overlaps_voxels(grid: VoxelGrid, voxel_size_m: f32, kind: shape.ShapeKind,
+    xf: math.Transform) -> bool noalloc {
+    option.is_some(first_overlapping_voxel(grid, voxel_size_m, kind, xf).voxel)
+}
+
+// The centre of cell (vx, vy, vz), as the deep exit measures it: (v + 0.5) * size per axis.
+fn cell_center(size: f32, vx: i32, vy: i32, vz: i32) -> math.Vec3 noalloc {
+    let fx: f32 = float.from_int(vx)
+    let fy: f32 = float.from_int(vy)
+    let fz: f32 = float.from_int(vz)
+    math3d.Vec3(x: (fx + 0.5) * size, y: (fy + 0.5) * size, z: (fz + 0.5) * size)
+}
+
+// Whether the solid voxel box centred at `vc` holds the shape deeper than `LINEAR_SLOP`: the
+// deepest point of one box-vs-shape narrow phase.
+fn cell_penetrated(vc: math.Vec3, half: f32, kind: shape.ShapeKind, xf: math.Transform) ->
+    bool noalloc {
     let vox_kind: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: half, y: half, z: half))
     let wm = narrowphase.collide_shapes(vox_kind, math.Transform(p: vc, q: math.QUAT_IDENTITY), vc,
-        kind, xf, body_center)
+        kind, xf, xf.p)
     let mut sep: f32 = math.FLT_MAX
     let mut k: u32 = 0u32
     while k < wm.point_count {
         sep = math.min_f32(sep, wm.points[k].separation)
         k += 1u32
     }
-    sep
+    float.lt(sep, 0.0 - math.LINEAR_SLOP)
 }
 
 // The world face normals of a box or hull, the separating axes besides the voxel axes along which
@@ -1553,24 +1552,17 @@ fn shape_face_normals(kind: shape.ShapeKind, xf: math.Transform, mut out: Inline
     }
 }
 
-// How far the shape, already moved `t` along axis `a` in direction `sgn`, must move on until no
-// solid voxel holds it deeper than `LINEAR_SLOP`: `t` itself when none does, otherwise the largest
-// time at which one of the voxels it penetrates separates from it. A voxel separates at the first
-// time one of the separating axes (the voxel's own axes and the shape's face normals) opens a gap,
-// and stays separated after it, so no exit lies before that largest time.
-fn deep_exit_step(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Transform,
-    body_center: math.Vec3, a: u64, sgn: f32, normals: Inline[math.Vec3, 28], normal_count: u32,
-    t: f32) -> f32 noalloc {
+// The unit voxel axis direction `sgn` along axis `a`.
+fn axis_dir(a: u64, sgn: f32) -> math.Vec3 noalloc {
     let mut dv: Inline[f32, 3] = [0.0; 3]
     dv[a] = sgn
-    let d = math3d.Vec3(x: dv[0u64], y: dv[1u64], z: dv[2u64])
-    let moved = math.Transform(p: math.v3_mul_add(xf.p, t, d), q: xf.q)
-    let center = math.v3_mul_add(body_center, t, d)
-    let inv = 1.0 / size
-    let half = 0.5 * size
-    let aabb = shape.shape_aabb(kind, moved)
-    let amin: Inline[f32, 3] = [aabb.min.x, aabb.min.y, aabb.min.z]
-    let amax: Inline[f32, 3] = [aabb.max.x, aabb.max.y, aabb.max.z]
+    math3d.Vec3(x: dv[0u64], y: dv[1u64], z: dv[2u64])
+}
+
+// The shape's box at its current pose as the inclusive cell range it overlaps, or `None` when that
+// range holds no solid voxel.
+fn overlapped_solid_range(grid: VoxelGrid, inv: f32, amin: Inline[f32, 3], amax: Inline[f32, 3]) ->
+    Option[(Inline[i32, 3], Inline[i32, 3])] noalloc {
     let mut clo: Inline[i32, 3] = [0i32; 3]
     let mut chi: Inline[i32, 3] = [0i32; 3]
     let mut ax: u64 = 0
@@ -1583,18 +1575,76 @@ fn deep_exit_step(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Tr
     if clo[0u64] > chi[0u64] || clo[1u64] > chi[1u64] || clo[2u64] > chi[2u64] ||
         !voxel.world_box_has_solid(grid, voxel.VoxelCoord(x: clo[0u64], y: clo[1u64], z: clo[2u64]),
         voxel.VoxelCoord(x: chi[0u64] + 1i32, y: chi[1u64] + 1i32, z: chi[2u64] + 1i32)) {
-        return t
+        return None
     }
-    // The shape's extent along each face normal at the moved pose.
-    let mut s_lo: Inline[f32, 28] = [0.0; 28]
-    let mut s_hi: Inline[f32, 28] = [0.0; 28]
+    Some((clo, chi))
+}
+
+// How far the shape (box `amin`/`amax`, extents `s_lo`/`s_hi` along its face normals) must move
+// along `d` = axis `a` in direction `sgn` before the solid voxel `cell` (centre `vc`) it penetrates
+// opens a gap: the first time one of the separating axes (the voxel's own axes and the shape's
+// face normals) opens one. Along the motion axis that is when the shape's trailing extent passes
+// the voxel's far face.
+fn cell_exit_distance(cell: Inline[i32, 3], vc: math.Vec3, size: f32, half: f32, a: u64, sgn: f32,
+    d: math.Vec3, amin: Inline[f32, 3], amax: Inline[f32, 3], normals: Inline[math.Vec3, 28],
+    normal_count: u32, s_lo: Inline[f32, 28], s_hi: Inline[f32, 28]) -> f32 noalloc {
+    let fa: f32 = float.from_int(cell[a])
+    let mut u = if float.gt(sgn, 0.0) {
+        (fa + 1.0) * size - amin[a]
+    } else {
+        amax[a] - fa * size
+    }
     let mut ni: u32 = 0u32
     while ni < normal_count {
         let n = normals[ni]
-        s_hi[ni] = math.v3_dot(shape.shape_support(kind, moved, n), n)
-        s_lo[ni] = math.v3_dot(shape.shape_support(kind, moved, math.v3_neg(n)), n)
+        let dn = math.v3_dot(n, d)
+        let c_mid = math.v3_dot(vc, n)
+        let c_ext = half * (math.abs_f32(n.x) + math.abs_f32(n.y) + math.abs_f32(n.z))
+        let gap_at = if float.gt(dn, 1.0e-6) {
+            (c_mid + c_ext - s_lo[ni]) / dn
+        } else if float.lt(dn, -1.0e-6) {
+            (c_mid - c_ext - s_hi[ni]) / dn
+        } else {
+            math.FLT_MAX
+        }
+        if float.ge(gap_at, 0.0) && float.lt(gap_at, u) {
+            u = gap_at
+        }
         ni += 1u32
     }
+    u
+}
+
+// The shape's extents along each of its face normals at `xf`.
+fn face_extents(kind: shape.ShapeKind, xf: math.Transform, normals: Inline[math.Vec3, 28],
+    normal_count: u32, mut s_lo: Inline[f32, 28], mut s_hi: Inline[f32, 28]) noalloc {
+    let mut ni: u32 = 0u32
+    while ni < normal_count {
+        let n = normals[ni]
+        s_hi[ni] = math.v3_dot(shape.shape_support(kind, xf, n), n)
+        s_lo[ni] = math.v3_dot(shape.shape_support(kind, xf, math.v3_neg(n)), n)
+        ni += 1u32
+    }
+}
+
+// How far the shape, already moved `t` along axis `a` in direction `sgn`, must move on until no
+// solid voxel holds it deeper than `LINEAR_SLOP`: `t` itself when none does, otherwise the largest
+// time at which one of the voxels it penetrates separates from it (`cell_exit_distance`). A voxel
+// stays separated once a separating axis opens, so no exit lies before that largest time.
+fn deep_exit_step(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Transform, a: u64,
+    sgn: f32, normals: Inline[math.Vec3, 28], normal_count: u32, t: f32) -> f32 noalloc {
+    let d = axis_dir(a, sgn)
+    let moved = math.Transform(p: math.v3_mul_add(xf.p, t, d), q: xf.q)
+    let half = 0.5 * size
+    let aabb = shape.shape_aabb(kind, moved)
+    let amin: Inline[f32, 3] = [aabb.min.x, aabb.min.y, aabb.min.z]
+    let amax: Inline[f32, 3] = [aabb.max.x, aabb.max.y, aabb.max.z]
+    let Some((clo, chi)) = overlapped_solid_range(grid, 1.0 / size, amin, amax) else {
+        return t
+    }
+    let mut s_lo: Inline[f32, 28] = [0.0; 28]
+    let mut s_hi: Inline[f32, 28] = [0.0; 28]
+    face_extents(kind, moved, normals, normal_count, mut s_lo, mut s_hi)
     let mut t_next = t
     let mut vy = clo[1u64]
     while vy <= chi[1u64] {
@@ -1603,41 +1653,10 @@ fn deep_exit_step(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Tr
             let mut vx = clo[0u64]
             while vx <= chi[0u64] {
                 if voxel.world_is_solid(grid, vx, vy, vz) {
-                    let cell: Inline[i32, 3] = [vx, vy, vz]
-                    let fx: f32 = float.from_int(vx)
-                    let fy: f32 = float.from_int(vy)
-                    let fz: f32 = float.from_int(vz)
-                    let vc = math3d.Vec3(x: (fx + 0.5) * size, y: (fy + 0.5) * size, z: (fz + 0.5) *
-                        size)
-                    if float.lt(cell_separation(vc, half, kind, moved, center), 0.0 -
-                        math.LINEAR_SLOP) {
-                        // Along the motion axis the voxel opens a gap once the shape's trailing
-                        // extent passes its far face.
-                        let fa: f32 = float.from_int(cell[a])
-                        let mut u = if float.gt(sgn, 0.0) {
-                            (fa + 1.0) * size - amin[a]
-                        } else {
-                            amax[a] - fa * size
-                        }
-                        ni = 0u32
-                        while ni < normal_count {
-                            let n = normals[ni]
-                            let dn = math.v3_dot(n, d)
-                            let c_mid = math.v3_dot(vc, n)
-                            let c_ext = half * (math.abs_f32(n.x) + math.abs_f32(n.y) +
-                                math.abs_f32(n.z))
-                            let gap_at = if float.gt(dn, 1.0e-6) {
-                                (c_mid + c_ext - s_lo[ni]) / dn
-                            } else if float.lt(dn, -1.0e-6) {
-                                (c_mid - c_ext - s_hi[ni]) / dn
-                            } else {
-                                math.FLT_MAX
-                            }
-                            if float.ge(gap_at, 0.0) && float.lt(gap_at, u) {
-                                u = gap_at
-                            }
-                            ni += 1u32
-                        }
+                    let vc = cell_center(size, vx, vy, vz)
+                    if cell_penetrated(vc, half, kind, moved) {
+                        let u = cell_exit_distance([vx, vy, vz], vc, size, half, a, sgn, d, amin,
+                            amax, normals, normal_count, s_lo, s_hi)
                         t_next = math.max_f32(t_next, t + u)
                     }
                 }
@@ -1650,24 +1669,76 @@ fn deep_exit_step(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Tr
     t_next
 }
 
+// `deep_exit_step` at `t` = 0 for all six directions (+x, -x, +y, -y, +z, -z) at once. At t = 0
+// every direction tests the same pose, so each voxel's narrow phase runs once, not six times.
+fn deep_exit_first_steps(grid: VoxelGrid, size: f32, kind: shape.ShapeKind, xf: math.Transform,
+    normals: Inline[math.Vec3, 28], normal_count: u32) -> Inline[f32, 6] noalloc {
+    let t: f32 = 0.0
+    let mut next: Inline[f32, 6] = [t; 6]
+    let half = 0.5 * size
+    let aabb = shape.shape_aabb(kind, xf)
+    let amin: Inline[f32, 3] = [aabb.min.x, aabb.min.y, aabb.min.z]
+    let amax: Inline[f32, 3] = [aabb.max.x, aabb.max.y, aabb.max.z]
+    let Some((clo, chi)) = overlapped_solid_range(grid, 1.0 / size, amin, amax) else {
+        return next
+    }
+    let mut s_lo: Inline[f32, 28] = [0.0; 28]
+    let mut s_hi: Inline[f32, 28] = [0.0; 28]
+    face_extents(kind, xf, normals, normal_count, mut s_lo, mut s_hi)
+    let mut vy = clo[1u64]
+    while vy <= chi[1u64] {
+        let mut vz = clo[2u64]
+        while vz <= chi[2u64] {
+            let mut vx = clo[0u64]
+            while vx <= chi[0u64] {
+                if voxel.world_is_solid(grid, vx, vy, vz) {
+                    let vc = cell_center(size, vx, vy, vz)
+                    if cell_penetrated(vc, half, kind, xf) {
+                        let mut di: u64 = 0
+                        while di < 6 {
+                            let a = di / 2
+                            let sgn: f32 = if di % 2 == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                            let u = cell_exit_distance([vx, vy, vz], vc, size, half, a, sgn,
+                                axis_dir(a, sgn), amin, amax, normals, normal_count, s_lo, s_hi)
+                            next[di] = math.max_f32(next[di], t + u)
+                            di += 1
+                        }
+                    }
+                }
+                vx += 1i32
+            }
+            vz += 1i32
+        }
+        vy += 1i32
+    }
+    next
+}
+
 // The contact of a shape that penetrates solid voxels when the faces near it gave none: sunk so
 // deep that parry's guard dropped every face point, or buried with no voxel in range exposed. It is
 // the minimum translation out of the solid along the six axis directions: for each, the least move
 // after which no solid voxel holds the shape deeper than `LINEAR_SLOP` (`deep_exit_step`, repeated
 // until it stands still). A direction's bound only grows, so directions advance best-first on it
-// and the first to stand still is the minimum; ties go +x, -x, +y, -y, +z, -z. One point, on the
-// shape's trailing plane under the body centre, carries the whole depth. Returns no contact when
-// the shape penetrates no solid voxel by more than `LINEAR_SLOP`. Missing chunks are air, so every
-// direction ends.
+// and the first to stand still is the minimum; ties go +x, -x, +y, -y, +z, -z, so the first six
+// steps are all six directions from t = 0 (`deep_exit_first_steps`). One point, on the shape's
+// trailing plane under the body centre, carries the whole depth. Returns no contact when the shape
+// penetrates no solid voxel by more than `LINEAR_SLOP`. Missing chunks are air, so every direction
+// ends.
 fn deep_exit_contacts(grid: VoxelGrid, voxel_size_m: f32, kind: shape.ShapeKind, xf: math.Transform,
     body_center: math.Vec3) -> VoxelManifoldSet noalloc {
     let size = voxel_size_m
-    let Some((hx, hy, hz)) = penetrated_voxel(grid, size, kind, xf, body_center) else {
+    let Some(hit) = first_overlapping_voxel(grid, size, kind, xf).voxel else {
         return VOXEL_MANIFOLD_SET_EMPTY
     }
     let mut normals: Inline[math.Vec3, 28] = [math.VEC3_ZERO; 28]
     let normal_count = shape_face_normals(kind, xf, mut normals)
+    let first = deep_exit_first_steps(grid, size, kind, xf, normals, normal_count)
     let mut bound: Inline[f32, 6] = [0.0; 6]
+    let mut seeded: u64 = 0
     loop {
         let mut best: u64 = 0
         let mut di: u64 = 1
@@ -1684,22 +1755,24 @@ fn deep_exit_contacts(grid: VoxelGrid, voxel_size_m: f32, kind: shape.ShapeKind,
             -1.0
         }
         let t = bound[best]
-        let next = deep_exit_step(grid, size, kind, xf, body_center, a, sgn, normals, normal_count,
-            t)
+        let next = if seeded < 6 {
+            seeded += 1
+            first[best]
+        } else {
+            deep_exit_step(grid, size, kind, xf, a, sgn, normals, normal_count, t)
+        }
         if float.le(next, t) {
-            let mut nv: Inline[f32, 3] = [0.0; 3]
-            nv[a] = sgn
-            let n = math3d.Vec3(x: nv[0u64], y: nv[1u64], z: nv[2u64])
+            let n = axis_dir(a, sgn)
             let trail = math.v3_dot(shape.shape_support(kind, xf, math.v3_neg(n)), n)
             let pt = math.v3_mul_add(body_center, trail - math.v3_dot(body_center, n), n)
             let axis_b = normal_axis_bucket(n)
             let mut g = VOXEL_CONTACT_GROUPS_EMPTY
             let gi = group_for_plane(mut g, axis_b, trail + t, n,
-                voxel.world_material(grid, hx, hy, hz))
+                voxel.world_material(grid, hit.x, hit.y, hit.z))
             push_group_point(mut g, gi, narrowphase.LocalManifoldPoint(
                 point: pt,
                 separation: 0.0 - t,
-                feature_id: pack_voxel_feature(hx, hy, hz, axis_b, 0u32),
+                feature_id: pack_voxel_feature(hit.x, hit.y, hit.z, axis_b, 0u32),
             ))
             return finish_voxel_contacts(g, 1.0 / size, body_center)
         }

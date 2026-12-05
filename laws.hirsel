@@ -4278,6 +4278,85 @@ fn law_body_sunk_in_voxels_is_pushed_out() -> Result[(), ()] {
     Ok(())
 }
 
+// Overlap query: `shape_overlaps_voxels` says yes exactly when `collide_shape_with_voxels` holds
+// a contact deeper than `LINEAR_SLOP` (5 mm), and stops at the first overlapping voxel without the
+// deep exit. Floor: 0.5 m voxels x, z in [-24, 24), y in [-40, 0) (top at y = 0), with cell
+// (0, -1, 0) carved out: a hole x, z in [0, 0.5) m, y in [-0.5, 0) m. A unit cube hull (half 0.5)
+// at x = -4.9, z = 0.05:
+// - 1 cm above (y = 0.51) gives one speculative contact at separation +0.01 and no overlap;
+// - touching (y = 0.5) gives contact at separation 0 and no overlap (touching a face is not
+//   overlap);
+// - sunk 1 m (y = -0.5, top flush) overlaps. The scan's first solid cell in Y, Z, X order is its
+//   lowest corner cell (-11, -2, -1): x in [-5.5, -5), y in [-1, -0.5), z in [-0.5, 0), which the
+//   cube (x from -5.4, y from -1, z from -0.45) fills 0.4 by 0.5 by 0.45 m. So the query runs
+//   exactly 1 narrow phase, while the contact set's deep exit leaves up by 1 m.
+// A cube of half 0.2 inside the hole at (0.25, -0.2, 0.25) clears its walls by 5 cm and its floor by
+// 10 cm: no contact, no overlap. Moved to x = 0.5 it straddles the hole's +x wall: the first cell
+// in scan order, (0, -1, 0), is the hole's air, and the next, (1, -1, 0), is solid and holds it
+// 0.2 m along x (x in [0.5, 0.7)), so the query reports that cell after 1 narrow phase; the
+// shortest exit is 0.2 m along -x, back into the hole.
+@test
+fn law_voxel_overlap_query_matches_contacts_and_stops_early() -> Result[(), ()] {
+    let size: f32 = 0.5
+    let mut grid = deep_voxel_floor()
+    voxel_collide.carve_voxel_noalloc(mut grid, 0i32, -1i32, 0i32)
+    let cube: shape.ShapeKind = Hull(hull_of(box_cloud(v3(0.5, 0.5, 0.5))))
+    let small: shape.ShapeKind = Hull(hull_of(box_cloud(v3(0.2, 0.2, 0.2))))
+    let kinds: Inline[shape.ShapeKind, 5] = [cube, cube, cube, small, small]
+    let at: Inline[math.Vec3, 5] = [v3(-4.9, 0.51, 0.05), v3(-4.9, 0.5, 0.05), v3(-4.9, -0.5, 0.05),
+        v3(0.25, -0.2, 0.25), v3(0.5, -0.2, 0.25)]
+    let overlaps: Inline[bool, 5] = [false, false, true, false, true]
+    // Deepest contact separation, or FLT_MAX for no contact.
+    let deepest: Inline[f32, 5] = [0.01, 0.0, -1.0, math.FLT_MAX, -0.2]
+    let first_cell: Inline[voxel.VoxelCoord, 5] = [
+        voxel.VoxelCoord(x: 0i32, y: 0i32, z: 0i32),
+        voxel.VoxelCoord(x: 0i32, y: 0i32, z: 0i32),
+        voxel.VoxelCoord(x: -11i32, y: -2i32, z: -1i32),
+        voxel.VoxelCoord(x: 0i32, y: 0i32, z: 0i32),
+        voxel.VoxelCoord(x: 1i32, y: -1i32, z: 0i32),
+    ]
+    let mut failed = ""
+    let mut any_failed = false
+    let mut i: u64 = 0
+    while i < 5 {
+        let xf = math.Transform(p: at[i], q: math.QUAT_IDENTITY)
+        let set = voxel_collide.collide_shape_with_voxels(grid, size, kinds[i], xf, xf.p)
+        let mut sep: f32 = math.FLT_MAX
+        let mut mi: u32 = 0u32
+        while mi < set.count {
+            sep = math.min_f32(sep, min_separation(set.manifolds[mi].manifold))
+            mi += 1u32
+        }
+        let yes = voxel_collide.shape_overlaps_voxels(grid, size, kinds[i], xf)
+        let probe = voxel_collide.first_overlapping_voxel(grid, size, kinds[i], xf)
+        let mut ok = yes == overlaps[i] && yes == float.lt(sep, 0.0 - math.LINEAR_SLOP) &&
+            option.is_some(probe.voxel) == yes && near_f32(sep, deepest[i], 1.0e-4)
+        if let Some(c) = probe.voxel {
+            let want = first_cell[i]
+            ok = ok && c.x == want.x && c.y == want.y && c.z == want.z && probe.narrowphase_tests ==
+                1u32
+        }
+        if !ok {
+            string.push(mut failed, " case")
+            float.push_f64(mut failed, float.from_int(i))
+            failed_any_case(mut failed, sep, probe.narrowphase_tests)
+            any_failed = true
+        }
+        i += 1
+    }
+    if any_failed {
+        fail(take failed)
+    }
+    Ok(())
+}
+
+fn failed_any_case(mut failed: String, sep: f32, tests: u32) {
+    string.push(mut failed, " sep=")
+    float.push_f64(mut failed, float.widen(sep))
+    string.push(mut failed, " tests=")
+    float.push_f64(mut failed, float.from_int(tests))
+}
+
 /// The hover collective solves lift = weight from the heli's lift range alone. For min 0.3 and max
 /// 1.9 (asymmetric, so an inverted formula is caught) it is (1 - 0.3) / (1.9 - 0.3) = 0.4375, and
 /// one 60 Hz tick from rest at that collective, in still air at y = 0 with no ground under the
