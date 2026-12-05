@@ -3122,6 +3122,74 @@ fn law_fractional_history_refuses_unavailable_brackets() -> Result[(), ()] {
     }
 }
 
+/// `historical_sample_ready` accepts exactly the samples `historical_segment_hit` accepts. With
+/// ticks 1 ..= 64 recorded and the server at 64 (cap 63): base 64 and the interior 63.5 are in the
+/// ring; base 1 at alpha 0 and base 0 at alpha 1 (tick 1) sit on its old edge, age 63; base 63 at
+/// alpha 1 is tick 64, the new edge. Base 0 at alpha 0 or 0.5 is 64 ticks old, one older than the
+/// ring; base 65, and base 64 at alpha 1 (tick 65), are in the future.
+@test
+fn law_historical_sample_ready_matches_segment_refusal() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(1u32)
+    let mut frame = ballistics.new_pose_frame(1u32)
+    ballistics.push_hitbox(mut frame, history_capsule(7u32, 3u8, 2.0, 0.0, 0.5))
+    for tick in 1u32 .. 65u32 {
+        ballistics.record_pose_frame(mut ring, tick, frame)
+    }
+    let start = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+    let end = math3d.Vec3(x: 4.0, y: 1.0, z: 0.0)
+    for (base, alpha, ready) in [
+        (64u32, 0.0f32, true),
+        (63u32, 0.5f32, true),
+        (1u32, 0.0f32, true),
+        (0u32, 1.0f32, true),
+        (63u32, 1.0f32, true),
+        (0u32, 0.0f32, false),
+        (0u32, 0.5f32, false),
+        (65u32, 0.0f32, false),
+        (64u32, 1.0f32, false),
+    ] {
+        let accepted = match ballistics.historical_segment_hit(ring, 64u32, base, alpha, 63u32,
+            start, end, 0u32) {
+            Ok(_) => true,
+            Error(_) => false,
+        }
+        assert(accepted == ready)
+        assert(ballistics.historical_sample_ready(ring, 64u32, base, alpha, 63u32) == ready)
+    }
+    Ok(())
+}
+
+/// A hit reports the struck shape's row in the sampled frame and the pose it was tested at.
+/// Entity 5 has a head (zone 1, row 0) at x = 0 and a body (zone 2, row 1) at x = 2; the next
+/// frame lists them in the other order. The body capsule runs y 0.5 .. 1.5 at z = 0, radius 0.25,
+/// then at z = 2, radius 0.75. At alpha 0.5 it is at z = 1 with radius 0.5, so the ray down -z at
+/// x = 2, y = 1 from z = 5 to z = -5 meets it at z = 1.5: fraction 0.35, normal +z. A row taken
+/// from the upper frame reads 0; an unlerped pose reads z = 0 and radius 0.25.
+@test
+fn law_historical_hit_reports_shape_row_and_lerped_pose() -> Result[(), ()] {
+    let mut ring = ballistics.new_pose_ring(2u32)
+    let mut frame = ballistics.new_pose_frame(2u32)
+    ballistics.push_hitbox(mut frame, history_capsule(5u32, 1u8, 0.0, 0.0, 0.25))
+    ballistics.push_hitbox(mut frame, history_capsule(5u32, 2u8, 2.0, 0.0, 0.25))
+    ballistics.record_pose_frame(mut ring, 20u32, frame)
+    ballistics.clear_pose_frame(mut frame)
+    ballistics.push_hitbox(mut frame, history_capsule(5u32, 2u8, 2.0, 2.0, 0.75))
+    ballistics.push_hitbox(mut frame, history_capsule(5u32, 1u8, 0.0, 2.0, 0.75))
+    ballistics.record_pose_frame(mut ring, 21u32, frame)
+    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 21u32, 20u32, 0.5, 4u32,
+        v3(2.0, 1.0, 5.0), v3(2.0, 1.0, -5.0), 0u32) else {
+        return Error(())
+    }
+    assert(hit.entity_id == 5u32 && hit.hitbox_zone == 2u8 && hit.hitbox_index == 1u32)
+    assert(near_f32(hit.fraction, 0.35, 1.0e-5) && v3_near(hit.normal, v3(0.0, 0.0, 1.0), 1.0e-5))
+    assert(hit.pose.active && hit.pose.entity_id == 5u32 && hit.pose.zone == 2u8)
+    let HitCapsule(cap) = hit.pose.shape else {
+        return Error(())
+    }
+    holds(v3_near(cap.a, v3(2.0, 0.5, 1.0), 0.0) && v3_near(cap.b, v3(2.0, 1.5, 1.0), 0.0) &&
+        near_f32(cap.radius, 0.5, 0.0))
+}
+
 @test
 fn law_fractional_rewind_shortens_only_the_first_step() -> Result[(), ()] {
     let mut ring = ballistics.new_pose_ring(1u32)

@@ -42,7 +42,7 @@ Pass Netcode's `base_tick`, `subtick_alpha` and `max_rewind_ticks` directly to `
 
 Catch-up uses `(1 - alpha) * dt` and the sampled poses for the first step of an interior sample. Hits during that step report the base tick. Later steps use their recorded poses and the original `dt` through the server tick, inclusive. Voxel contacts take precedence over a hitbox at the same fraction on a ballistic leg. Whole-tick callers can keep using `rewind_ballistic_query`.
 
-A caller that integrates and raycasts its own projectile segments can pass the same policy fields to `ballistics.historical_segment_hit` with its segment endpoints and ignored entity. `Ok(Some(hit))` gives the closest hitbox and fraction to compare with the world's raycast. `Ok(None)` means the sampled history contains no hit on that segment. `Error(())` means the sample is invalid or its history is unavailable. Neither query allocates.
+A caller that integrates and raycasts its own projectile segments can pass the same policy fields to `ballistics.historical_segment_hit` with its segment endpoints and ignored entity. `Ok(Some(hit))` gives the closest hitbox, its row in the sampled frame and the pose it was tested at (interpolated for a fractional sample), and the fraction to compare with the world's raycast. `Ok(None)` means the sampled history contains no hit on that segment. `Error(())` means the sample is invalid or its history is unavailable; `ballistics.historical_sample_ready` answers that question alone, so a shot can be refused before it spends ammo. Neither query allocates.
 
 ## Verification Laws (`P0–P7`)
 

@@ -934,6 +934,21 @@ fn historical_sample(
     Some((tick, fraction))
 }
 
+/// Whether `historical_segment_hit` and `rewind_ballistic_query_fractional` accept this sample:
+/// the same rule they apply, so a caller can refuse a shot before it spends ammo or a reload.
+pub fn historical_sample_ready(
+    ring: PoseRing,
+    server_tick: u32,
+    base_tick: u32,
+    alpha: f32,
+    max_rewind_ticks: u32,
+) -> bool noalloc {
+    match historical_sample(ring, server_tick, base_tick, alpha, max_rewind_ticks) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn same_hitbox(a: HitboxPose, b: HitboxPose) -> bool noalloc {
     b.active && a.entity_id == b.entity_id && a.zone == b.zone
 }
@@ -1005,9 +1020,14 @@ fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noal
     }
 }
 
+// `hitbox_index` is the hit pose's row in the sampled tick's frame (the lower frame for an
+// interior sample). `pose` is the hitbox exactly as the segment was tested: interpolated for an
+// interior sample, recorded otherwise.
 pub type HistoricalSegmentHit {
     entity_id: u32,
     hitbox_zone: u8,
+    hitbox_index: u32,
+    pose: HitboxPose,
     fraction: f32,
     normal: math.Vec3,
 }
@@ -1042,7 +1062,7 @@ fn pose_segment_hit(
                 if float.lt(t, best_t) {
                     best_t = t
                     best = Some(HistoricalSegmentHit(entity_id: pose.entity_id,
-                        hitbox_zone: pose.zone, fraction: t, normal: n))
+                        hitbox_zone: pose.zone, hitbox_index: i, pose, fraction: t, normal: n))
                 }
             }
         }
