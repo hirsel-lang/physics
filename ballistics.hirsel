@@ -449,15 +449,17 @@ pub fn ray_vs_hull(p0: math.Vec3, p1: math.Vec3, xf: math.Transform, hull: shape
     Some((tmin, math.q_rotate(xf.q, local_n)))
 }
 
-type BodyRayHit {
+pkg type BodyRayHit {
     hit: bool,
     fraction: f32,
     normal: math.Vec3,
     body_id: u32,
 }
 
-// Nearest rigid body the segment p0 -> p1 enters; ties go to the lower body index.
-fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyRayHit noalloc {
+// Nearest enabled rigid body other than `skip` that the segment p0 -> p1 enters; ties go to the
+// lower body index. Pass `contact.BODY_INDEX_STATIC` to skip none.
+pkg fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3, skip: u32) ->
+    BodyRayHit noalloc {
     let mut best = BodyRayHit(hit: false, fraction: 2.0, normal: math.VEC3_AXIS_Y, body_id: 0u32)
     let seg_box = math3d.Aabb(
         min: math3d.Vec3(x: math.min_f32(p0.x, p1.x), y: math.min_f32(p0.y, p1.y),
@@ -467,7 +469,8 @@ fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3) -> BodyR
     )
     let mut bi: u32 = 0u32
     while bi < bodies.count {
-        if body.is_enabled(bodies, bi) && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
+        if bi != skip && body.is_enabled(bodies, bi) && math.aabb_overlaps(seg_box,
+            bodies.metas.aabb[bi]) {
             let xf = bodies.sims.transform[bi]
             let found = match bodies.metas.shape[bi].kind {
                 Sphere(center: c, radius: r) => {
@@ -733,7 +736,7 @@ pub fn step_projectiles(
             // A body on the straight path ends this tick's trace at its surface. If the static
             // world is struck first, the shot keeps what that leaves it and meets the body on a
             // later tick.
-            let body_hit = raycast_bodies(bodies, pos, next_pos)
+            let body_hit = raycast_bodies(bodies, pos, next_pos, contact.BODY_INDEX_STATIC)
             let trace_end = if body_hit.hit {
                 math.v3_lerp(pos, next_pos, body_hit.fraction)
             } else {

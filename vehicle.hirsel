@@ -8,7 +8,8 @@ pub type VehicleInput {
     brake: f32,
     steer: f32,
     handbrake: bool,
-    // Helicopter controls (collective in [-1, 1], cyclic pitch/roll, tail yaw)
+    // Helicopter controls: collective in [0, 1] (0 is least lift, 1 most; the hover point lies between,
+    // see `HeliConfig`), cyclic pitch/roll and tail yaw in [-1, 1]
     collective: f32,
     pitch: f32,
     roll: f32,
@@ -78,7 +79,12 @@ pub const ANTI_ROLL_BAR_ZERO: AntiRollBar = AntiRollBar(left_wheel: 0u8, right_w
     stiffness: 0.0)
 
 pub type HeliConfig {
-    collective_gain: f32,
+    // Rotor lift as a multiple of m g, in still air out of ground effect, at collective 0 and 1. Lift
+    // is linear between them, so the heli hovers at (1 - min) / (max - min). Keep
+    // `min_lift_ratio * 1.18` (the strongest ground effect) below 1 so a heli at collective 0 also
+    // sinks onto its pad.
+    min_lift_ratio: f32,
+    max_lift_ratio: f32,
     max_altitude: f32,
     rotor_radius: f32,
     max_tilt_rad: f32,
@@ -94,7 +100,8 @@ pub type HeliConfig {
 }
 
 pub const HELI_CONFIG_DEFAULT: HeliConfig = HeliConfig(
-    collective_gain: 0.55,
+    min_lift_ratio: 0.45,
+    max_lift_ratio: 1.55,
     max_altitude: 450.0,
     rotor_radius: 6.0,
     max_tilt_rad: 55.0 * math.DEG_TO_RAD,
@@ -316,6 +323,32 @@ fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc
     math.Transform(p: mount, q: math.q_mul(steer_q, base_q))
 }
 
+// What a downward vehicle ray stands on: the hit, and the body it hit (`contact.BODY_INDEX_STATIC`
+// for the static world). A body hit carries no voxel coordinates or material.
+type RaySupport {
+    hit: shape.StaticRayHit,
+    body_index: u32,
+}
+
+// Cast `ray` against the static world and every enabled body except the vehicle's own `skip` body;
+// the nearer hit wins, and the static world wins a tie.
+fn cast_support(static_world: shape.StaticWorld, bodies: body.BodyStore, skip: u32, ray: math.Ray,
+    max_dist: f32) -> RaySupport noalloc {
+    let world_hit = static_world.raycast(ray, max_dist)
+    let p1 = math.v3_mul_add(ray.origin, max_dist, ray.dir)
+    let body_hit = ballistics.raycast_bodies(bodies, ray.origin, p1, skip)
+    if body_hit.hit && (!world_hit.hit || float.lt(body_hit.fraction, world_hit.fraction)) {
+        let mut hit = shape.STATIC_RAY_MISS
+        hit.hit = true
+        hit.fraction = body_hit.fraction
+        hit.point = math.v3_mul_add(ray.origin, body_hit.fraction * max_dist, ray.dir)
+        hit.normal = body_hit.normal
+        RaySupport(hit, body_index: body_hit.body_id)
+    } else {
+        RaySupport(hit: world_hit, body_index: contact.BODY_INDEX_STATIC)
+    }
+}
+
 /// Return the support normal for a wheel ray hit, after clamping voxel seams. A miss or a
 /// surface with normal Y below `min_ground_ny` returns None. Use the same world as the raycast.
 pub fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld,
@@ -385,9 +418,12 @@ pub fn pre_step_vehicle(
             // Altitude ceiling density rho(y) = clamp(1 - (y / y_max)^2, 0.25, 1.0)
             let alt_ratio = math.max_f32(0.0, xf.p.y) / math.max_f32(1.0, veh.heli.max_altitude)
             let rho = math.clamp_f32(1.0 - alt_ratio * alt_ratio, 0.25, 1.0)
-            // Ground-effect cushion via 1 downward raycast against StaticWorld
+            // Ground-effect cushion from one downward ray against the static world and other bodies.
+            // The cushion pushes nothing back: the rotor's downwash on what lies below is not
+            // modelled, for a body as for the ground.
             let agl_ray = math3d.Ray(origin: xf.p, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
-            let agl_hit = static_world.raycast(agl_ray, veh.heli.rotor_radius)
+            let agl_hit = cast_support(static_world, bodies, bid, agl_ray,
+                veh.heli.rotor_radius).hit
             let h_agl: f32 = if agl_hit.hit {
                 agl_hit.fraction * veh.heli.rotor_radius
             } else {
@@ -395,8 +431,10 @@ pub fn pre_step_vehicle(
             }
             let ground_eff = 1.0 + 0.18 * math.max_f32(0.0,
                 1.0 - h_agl / math.max_f32(0.1, veh.heli.rotor_radius))
-            let lift_mag = mass * g_mag * (1.0 + veh.heli.collective_gain * math.clamp_f32(
-                input.collective, -1.0, 1.0)) * rho * ground_eff
+            let collective = math.clamp_f32(input.collective, 0.0, 1.0)
+            let lift_ratio = veh.heli.min_lift_ratio + (veh.heli.max_lift_ratio -
+                veh.heli.min_lift_ratio) * collective
+            let lift_mag = mass * g_mag * lift_ratio * rho * ground_eff
             let lift_force = math.v3_scale(lift_mag, up)
             // Quadratic aerodynamic drag
             let speed = math.v3_len(lin_vel)
@@ -489,10 +527,11 @@ pub fn pre_step_vehicle(
         let wc = veh.wheel_configs[wi]
         let mount_world = math.tf_point(xf, wc.mount_local)
         let cast_len = wc.max_length + wc.radius
-        let hit = static_world.raycast(math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
+        let support = cast_support(static_world, bodies, bid,
+            math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
+        let hit = support.hit
         let mut tj = veh.tires[wi]
         tj.active = true
-        tj.body_a = contact.BODY_INDEX_STATIC
         tj.body_b = bid
         tj.radius = wc.radius
         tj.half_width = wc.half_width
@@ -551,12 +590,39 @@ pub fn pre_step_vehicle(
             tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
                 inv_driven + hb_force
         }
-        let ground = wheel_ground_normal(hit, static_world, wc.min_ground_ny)
-        if let Some(n) = ground {
-            tj.grounded = true
-            tj.local_point_a = hit.point
-            tj.local_normal = n
+        let ground: Option[math.Vec3] = if support.body_index == contact.BODY_INDEX_STATIC {
+            wheel_ground_normal(hit, static_world, wc.min_ground_ny)
+        } else if hit.hit && float.ge(hit.normal.y, wc.min_ground_ny) {
+            Some(hit.normal)
         } else {
+            None
+        }
+        if let Some(n) = ground {
+            let a = support.body_index
+            if tj.body_a != a {
+                // Impulses accumulated against another support do not carry over.
+                tj.suspension_impulse = 0.0
+                tj.stop_impulse = 0.0
+                tj.lateral_impulse = 0.0
+                tj.rolling_impulse = 0.0
+            }
+            tj.body_a = a
+            tj.grounded = true
+            if a == contact.BODY_INDEX_STATIC {
+                tj.local_point_a = hit.point
+                tj.local_normal = n
+            } else {
+                // The joint keeps its support point and normal in the supporting body's frame, and
+                // the support takes the equal and opposite impulse, so a sleeping one wakes.
+                let xf_a = bodies.sims.transform[a]
+                tj.local_point_a = math.tf_inv_point(xf_a, hit.point)
+                tj.local_normal = math.q_inv_rotate(xf_a.q, n)
+                if body.is_awake_dynamic(bodies, bid) {
+                    body.wake_index(mut bodies, a)
+                }
+            }
+        } else {
+            tj.body_a = contact.BODY_INDEX_STATIC
             tj.grounded = false
             tj.last_length = wc.max_length
         }

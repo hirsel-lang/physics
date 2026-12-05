@@ -2362,7 +2362,7 @@ fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.Character
     vi1.steer = -0.3
     list.push(mut v_in, vi1)
     let mut vi2 = vehicle.VEHICLE_INPUT_ZERO
-    vi2.collective = 0.15
+    vi2.collective = 0.575
     vi2.pitch = 0.2
     vi2.yaw = 0.1
     list.push(mut v_in, vi2)
@@ -3225,4 +3225,106 @@ fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
         assert(float.lt(body.get_transform(w.bodies, base).p.y, before))
     }
     Ok(())
+}
+
+// The tank and crate of the wheel-support laws: a tracked chassis 2.6 x 0.9 x 4.4 m at density
+// 200 (2059.2 kg) above a 4 x 1 x 6 m crate at density 100 (2400 kg), on no voxel ground.
+fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32) -> (World, body.BodyId,
+    body.BodyId) {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = gravity
+    let mut w = new_world(cfg)
+    let crate_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 100.0)
+    let mut cd = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 3.0), crate_mat))
+    cd.position = math3d.Vec3(x: 0.0, y: crate_y, z: 0.0)
+    let crate_id = create_body(mut w, cd)
+    let tank_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let mut td = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat))
+    td.position = math3d.Vec3(x: 0.0, y: tank_y, z: 0.0)
+    td.enable_sleep = false
+    let tank_id = create_body(mut w, td)
+    let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15, 0.7))
+    (w, tank_id, crate_id)
+}
+
+/// A tank parked on a crate stands on its tracks: the wheel rays see the crate. Catches wheel rays
+/// that query only the static world, which drop the chassis onto the crate.
+@test
+fn law_tank_stands_on_a_crate() -> Result[(), ()] {
+    // The crate rests on a voxel floor (top at y = 1.0 m). Each wheel contact sits length + 0.45 m
+    // (radius) below its mount, and the mount sits 0.3 m above the chassis bottom, so a supported
+    // chassis bottom stays at least 0.15 m (the bottomed-out suspension) above the crate top:
+    // centre y >= 1.0 + 0.15 + 0.45 = 1.6 m. A chassis lying on the crate has its centre at 1.45 m.
+    let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
+    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95)
+    let mut w = w0
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    for _ in 0u32 .. 240u32 {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    }
+    let tank_p = body.get_transform(w.bodies, tank_id).p
+    let tank_v = body.get_linear_velocity(w.bodies, tank_id)
+    let crate_p = body.get_transform(w.bodies, crate_id).p
+    holds(float.ge(tank_p.y, 1.6 - math.LINEAR_SLOP) && float.lt(math.abs_f32(tank_v.y), 0.05) &&
+        near_f32(crate_p.y, 0.5, 0.02))
+}
+
+/// A wheel pushing on a body pushes the body back: with no gravity and no ground, a tank whose
+/// compressed suspension rests on a free crate drives the two apart with zero net linear momentum.
+/// Catches wheel support that never reaches the body hit, or reaches it with the wrong impulse.
+@test
+fn law_wheel_reaction_reaches_the_crate() -> Result[(), ()] {
+    // Crate top at y = 0.5 m; mounts at 1.5 - 0.15 = 1.35 m, so each 1.1 m wheel ray meets the crate
+    // 0.85 m down: suspension length 0.85 - 0.45 = 0.40 m, under the 0.50 m rest length.
+    let grid = voxel_collide.empty_voxel_grid()
+    let (w0, tank_id, crate_id) = tank_over_crate(math.VEC3_ZERO, 0.0, 1.5)
+    let mut w = w0
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    for _ in 0u32 .. 6u32 {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    }
+    let m_tank: f32 = 200.0 * 2.6 * 0.9 * 4.4
+    let m_crate: f32 = 100.0 * 4.0 * 1.0 * 6.0
+    let vt = body.get_linear_velocity(w.bodies, tank_id)
+    let vc = body.get_linear_velocity(w.bodies, crate_id)
+    let p_tank = math.v3_scale(m_tank, vt)
+    let p_net = math.v3_add(p_tank, math.v3_scale(m_crate, vc))
+    // The chassis never reaches the crate in 6 ticks, so the wheels are the only link between them.
+    let tank_bottom = body.get_transform(w.bodies, tank_id).p.y - 0.45
+    let crate_top = body.get_transform(w.bodies, crate_id).p.y + 0.5
+    holds(float.gt(tank_bottom - crate_top, 0.1) && float.gt(vt.y, 0.05) && float.lt(vc.y, -0.05) &&
+        float.le(math.v3_len(p_net), 1.0e-3 * p_tank.y))
+}
+
+/// A helicopter at minimum collective sinks. In still air at y = 0 (air density 1) with no ground
+/// under its rotor (no ground effect), minimum-collective lift is 0.45 m g, so one 60 Hz tick from
+/// rest gives v.y = (0.45 - 1) * 9.81 / 60 = -0.0899275 m/s. Catches a collective range whose
+/// lowest setting still lifts at least m g, which leaves the pilot no way down.
+@test
+fn law_heli_sinks_at_minimum_collective() -> Result[(), ()] {
+    let grid = voxel_collide.empty_voxel_grid()
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let mut hd = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat))
+    hd.enable_sleep = false
+    let hb = create_body(mut w, hd)
+    let _ = add_vehicle(mut w, vehicle.make_helicopter(hb.index))
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    let mut down = vehicle.VEHICLE_INPUT_ZERO
+    down.collective = 0.0
+    list.push(mut vin, down)
+    step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    let v = body.get_linear_velocity(w.bodies, hb)
+    holds(near_f32(v.y, -0.0899275, 1.0e-5) && float.eq(v.x, 0.0) && float.eq(v.z, 0.0))
 }
