@@ -376,19 +376,24 @@ pub type WheelSupport {
     distance: f32,
 }
 
-/// The support wheel `wheel` of the ground vehicle `veh` stands on in this world: exactly what the
-/// server's vehicle step uses for that wheel when it steps from the same bodies and voxels. Call it
-/// inside `voxel_collide.with_static_world` with the world's voxel size.
-pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore,
+/// The support wheel `wheel` of the ground vehicle `veh` stands on among `bodies` and the voxels:
+/// exactly what the server's vehicle step uses for that wheel, which passes `Some(veh.body_id)`, when
+/// it steps from the same bodies and voxels. The wheel ray starts from body `veh.body_id`'s pose in
+/// `bodies` and sees every enabled body but `ignore`; nothing in `bodies` changes. Call it inside
+/// `voxel_collide.with_static_world` with the world's voxel size.
+pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore, ignore: Option[u32],
     static_world: shape.StaticWorld) -> WheelSupport noalloc {
-    assert(wheel < veh.wheel_count && veh.body_id != contact.BODY_INDEX_STATIC)
-    let bid = veh.body_id
-    let xf = bodies.sims.transform[bid]
+    assert(wheel < veh.wheel_count && veh.body_id < bodies.count)
+    let xf = bodies.sims.transform[veh.body_id]
     let down_dir = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
     let wc = veh.wheel_configs[wheel]
     let mount_world = math.tf_point(xf, wc.mount_local)
     let cast_len = wc.max_length + wc.radius
-    let support = cast_support(static_world, bodies, bid,
+    let skip = match ignore {
+        Some(bi) => bi,
+        None => contact.BODY_INDEX_STATIC,
+    }
+    let support = cast_support(static_world, bodies, skip,
         math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
     let hit = support.hit
     // A hit within the cast is ground at the hit face's normal unless the face is a wall, steeper
@@ -593,7 +598,7 @@ pub fn pre_step_vehicle(
     while wi < veh.wheel_count {
         let wc = veh.wheel_configs[wi]
         let mount_world = math.tf_point(xf, wc.mount_local)
-        let support = wheel_support(veh, wi, bodies, static_world)
+        let support = wheel_support(veh, wi, bodies, Some(bid), static_world)
         let mut tj = veh.tires[wi]
         tj.active = true
         tj.body_b = bid

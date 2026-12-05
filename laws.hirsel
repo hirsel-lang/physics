@@ -12,6 +12,11 @@ fn bits_eq(got: f32, want_bits: u32) -> bool noalloc {
     float.to_bits32(got) == want_bits
 }
 
+// A hull table for rings whose hitboxes are capsules and OBBs only.
+fn no_hulls() -> ballistics.HullTable noalloc {
+    ballistics.new_hull_table(list.new())
+}
+
 fn near_f32(a: f32, b: f32, tol: f32) -> bool noalloc {
     float.le(math.abs_f32(a - b), tol)
 }
@@ -2273,7 +2278,19 @@ fn projectile_hits_match_hand_placed_shots() {
 // a ring of 200-hitbox frames and read back unchanged, and a shot along +x at z = 99.5 m, the
 // position of hitbox 199, strikes exactly that hitbox. Catches a frame or ring that drops the
 // hitboxes past a fixed count.
+// A slot is one `HitboxPose`, sized by MEM-24 (a record sums its fields, a variant is 8 plus its
+// largest payload): HitCapsule's capsule is 12 + 12 + 4 = 28, HitHull's transform (12 + 16) and
+// hull id 32, HitObb's transform and half extents 40, so the shape is 48 and, with active (1),
+// entity_id (4), zone (1) and the bounds (24), a slot is 78 bytes. 1.7.0's inline SmallHull
+// (1119 bytes) made every slot 1185. `new_pose_ring(270)` reserves the 64-frame list (tick, count
+// and a List header: 32 bytes each, 2048) and 64 slot lists of 270 * 78 = 21060 bytes rounded up
+// to 21064: 1350144 bytes. Catches a hitbox that carries its hull again.
 fn pose_frame_holds_caller_capacity() {
+    assert(bytes[ballistics.HitboxPose] == 78u64)
+    let reserved = result.unwrap(bound bytes 1350144 {
+        ballistics.pose_frame_capacity(ballistics.new_pose_ring(270u32).frames[63u64])
+    })
+    assert(reserved == 270u32)
     let n: u32 = 200u32
     let mut frame = ballistics.new_pose_frame(n)
     let mut i: u32 = 0u32
@@ -2312,6 +2329,7 @@ fn pose_frame_holds_caller_capacity() {
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
             ring,
+            no_hulls(),
             sw,
             mats,
             7u32,
@@ -2374,8 +2392,8 @@ fn ballistic_drop_matches_closed_form() {
     let ring = ballistics.new_pose_ring(1u32)
     let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
         ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(ring, sw, mats, 5u32, 5u32, 11u32, math.VEC3_ZERO,
-            math3d.Vec3(x: 650.0, y: 0.0, z: 0.0), 0.0, 3300.0, 0u8, 99u32, g, dt)
+        ballistics.rewind_ballistic_query(ring, no_hulls(), sw, mats, 5u32, 5u32, 11u32,
+            math.VEC3_ZERO, math3d.Vec3(x: 650.0, y: 0.0, z: 0.0), 0.0, 3300.0, 0u8, 99u32, g, dt)
     })
     assert(r.accepted && !r.hit_entity)
     assert(near_f32(r.final_pos.x, 5.4166667, 0.00001) && near_f32(r.final_pos.y, -0.000340625,
@@ -2504,6 +2522,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
             ring,
+            no_hulls(),
             sw,
             mats,
             30u32,
@@ -2529,6 +2548,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     ) -> ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
             ring,
+            no_hulls(),
             sw,
             mats,
             30u32,
@@ -3064,8 +3084,8 @@ fn law_fractional_history_samples_capsules_and_hulls() -> Result[(), ()] {
     let a = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
     let b = math3d.Vec3(x: 8.0, y: 1.0, z: 0.0)
     for (ignore, id) in [(0u32, 7u32), (7u32, 8u32)] {
-        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 64u32, 63u32, 0.5, 1u32, a, b,
-            ignore) else {
+        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 63u32, 0.5,
+            1u32, a, b, ignore) else {
             return Error(())
         }
         assert(hit.entity_id == id && hit.hitbox_zone == 3u8 && near_f32(hit.fraction, 0.3125,
@@ -3073,8 +3093,8 @@ fn law_fractional_history_samples_capsules_and_hulls() -> Result[(), ()] {
         assert(near_f32(hit.normal.x, -1.0, 0.00001))
     }
     // The hull is halfway between centers and turned 90 degrees. Its -X face is at x = 4.75.
-    let Ok(Some(hull)) = ballistics.historical_segment_hit(ring, 64u32, 63u32, 0.5, 1u32,
-        math3d.Vec3(x: 0.0, y: 4.0, z: 0.0), math3d.Vec3(x: 8.0, y: 4.0, z: 0.0), 0u32) else {
+    let Ok(Some(hull)) = ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 63u32, 0.5,
+        1u32, math3d.Vec3(x: 0.0, y: 4.0, z: 0.0), math3d.Vec3(x: 8.0, y: 4.0, z: 0.0), 0u32) else {
         return Error(())
     }
     assert(hull.entity_id == 1007u32 && hull.hitbox_zone == 4u8)
@@ -3102,21 +3122,23 @@ fn law_fractional_history_refuses_unavailable_brackets() -> Result[(), ()] {
         (1u32, 0u32, float.from_bits32(0x7fc0_0000u32), 1u32),
         (1u32, 0u32, float.from_bits32(0x7f80_0000u32), 1u32),
     ] {
-        match ballistics.historical_segment_hit(ring, now, base, alpha, cap, start, end, 0u32) {
+        match ballistics.historical_segment_hit(ring, no_hulls(), now, base, alpha, cap, start, end,
+            0u32) {
             Error(_) => (),
             Ok(_) => return Error(()),
         }
     }
     // Exact samples need one frame. Alpha 1 is the upper tick even when the lower is absent.
     for (base, alpha) in [(0u32, 1.0f32), (1u32, 0.0f32)] {
-        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 1u32, base, alpha, 0u32, start,
-            end, 0u32) else {
+        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 1u32, base, alpha,
+            0u32, start, end, 0u32) else {
             return Error(())
         }
         assert(hit.entity_id == 7u32 && near_f32(hit.fraction, 0.375, 0.00001))
     }
     ballistics.record_pose_frame(mut ring, 65u32, frame)
-    match ballistics.historical_segment_hit(ring, 64u32, 1u32, 0.0, 63u32, start, end, 0u32) {
+    match ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 1u32, 0.0, 63u32, start, end,
+        0u32) {
         Error(_) => Ok(()), // a reused slot is not the requested tick
         Ok(_) => Error(()),
     }
@@ -3148,8 +3170,8 @@ fn law_historical_sample_ready_matches_segment_refusal() -> Result[(), ()] {
         (65u32, 0.0f32, false),
         (64u32, 1.0f32, false),
     ] {
-        let accepted = match ballistics.historical_segment_hit(ring, 64u32, base, alpha, 63u32,
-            start, end, 0u32) {
+        let accepted = match ballistics.historical_segment_hit(ring, no_hulls(), 64u32, base, alpha,
+            63u32, start, end, 0u32) {
             Ok(_) => true,
             Error(_) => false,
         }
@@ -3176,7 +3198,7 @@ fn law_historical_hit_reports_shape_row_and_lerped_pose() -> Result[(), ()] {
     ballistics.push_hitbox(mut frame, history_capsule(5u32, 2u8, 2.0, 2.0, 0.75))
     ballistics.push_hitbox(mut frame, history_capsule(5u32, 1u8, 0.0, 2.0, 0.75))
     ballistics.record_pose_frame(mut ring, 21u32, frame)
-    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 21u32, 20u32, 0.5, 4u32,
+    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 21u32, 20u32, 0.5, 4u32,
         v3(2.0, 1.0, 5.0), v3(2.0, 1.0, -5.0), 0u32) else {
         return Error(())
     }
@@ -3203,8 +3225,8 @@ fn law_fractional_rewind_shortens_only_the_first_step() -> Result[(), ()] {
     voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> Result[(),
         ()] noalloc {
         for (alpha, time) in [(0.0f32, 3.0f32), (0.75f32, 2.25f32), (1.0f32, 2.0f32)] {
-            let r = ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 42u32, 40u32,
-                alpha, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+            let r = ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats, 42u32,
+                40u32, alpha, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
             assert(r.accepted && !r.hit_entity && r.hit_tick == 42u32)
             assert(float.eq(r.final_pos.x, 4.0 * time + time * time))
             assert(float.eq(r.final_vel.x, 4.0 + 2.0 * time))
@@ -3214,14 +3236,14 @@ fn law_fractional_rewind_shortens_only_the_first_step() -> Result[(), ()] {
                 } else {
                     40u32
                 }
-                let whole = ballistics.rewind_ballistic_query(ring, sw, mats, 42u32, tick, 2u32,
-                    math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+                let whole = ballistics.rewind_ballistic_query(ring, no_hulls(), sw, mats, 42u32,
+                    tick, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
                 assert(bits_eq(r.final_pos.x, float.to_bits32(whole.final_pos.x)))
                 assert(bits_eq(r.final_vel.x, float.to_bits32(whole.final_vel.x)))
             }
         }
-        let rejected = ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 42u32, 41u32,
-            0.5, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
+        let rejected = ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats,
+            42u32, 41u32, 0.5, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
         assert(!rejected.accepted && float.eq(rejected.final_pos.x, 0.0))
         Ok(())
     })
@@ -3248,9 +3270,9 @@ fn law_fractional_rewind_world_wins_contact_ties() -> Result[(), ()] {
         }
         let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
             ballistics.RewindQueryResult noalloc {
-            ballistics.rewind_ballistic_query_fractional(ring, sw, mats, 64u32, 63u32, 0.25, 1u32,
-                math3d.Vec3(x: 0.5, y: 1.125, z: 0.625), math3d.Vec3(x: 4.0, y: 0.0, z: 0.0), 0.0,
-                100.0, 0u8, 0u32, math.VEC3_ZERO, 1.0)
+            ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats, 64u32, 63u32,
+                0.25, 1u32, math3d.Vec3(x: 0.5, y: 1.125, z: 0.625),
+                math3d.Vec3(x: 4.0, y: 0.0, z: 0.0), 0.0, 100.0, 0u8, 0u32, math.VEC3_ZERO, 1.0)
         })
         assert(r.accepted && r.hit_tick == 63u32 && near_f32(r.hit_point.x, 2.0, 0.00001))
         if wall {
@@ -3272,6 +3294,7 @@ fn rewind_ricochet_case(grid: voxel_collide.VoxelGrid, ring: ballistics.PoseRing
         ballistics.RewindQueryResult noalloc {
         ballistics.rewind_ballistic_query(
             ring,
+            no_hulls(),
             sw,
             mats,
             1u32,
@@ -4338,7 +4361,7 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
     for wi in 0u32 .. 8u32 {
         list.push(mut supports, voxel_collide.with_static_world(grid, 0.25, fn(
             sw: shape.StaticWorld) -> vehicle.WheelSupport noalloc {
-            vehicle.wheel_support(veh, wi, w.bodies, sw)
+            vehicle.wheel_support(veh, wi, w.bodies, Some(tank_id.index), sw)
         }))
     }
     let up = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
@@ -4370,7 +4393,46 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
             assert(v3_near(tj.local_point_a, pt, 0.0) && v3_near(tj.local_normal, n, 0.0))
         }
     }
-    Ok(())
+    wheel_support_ignores_one_body()
+}
+
+// `wheel_support` over caller-owned bodies, no World. A 1 m wide plate chassis (half extents
+// (1, 0.05, 1.5)) is body 1 at (0, 1, 0) with wheel 0 mounted 0.25 m above its centre at
+// (-0.5, 0.25, 1): the wheel ray starts at y = 1.25 and runs 1.1 m (0.65 m travel + 0.45 m
+// radius) down. A ground slab (half extents (5, 0.25, 5)) is body 0 at the origin, top y = 0.25.
+// By hand: ignoring the chassis, the ray stands on the slab at (-0.5, 0.25, 1), normal +y, 1.0 m
+// down; ignoring nothing, it first meets the plate's top at (-0.5, 1.05, 1), 0.2 m down. Catches a
+// query that skips the vehicle's own body whatever the caller asks, or ignores the wrong body.
+fn wheel_support_ignores_one_body() -> Result[(), ()] {
+    let mut bodies = body.new_body_store(2u32)
+    let mat = shape.default_material()
+    let ground = body.add_body(mut bodies,
+        body.default_body_def(Static, shape.make_box(v3(5.0, 0.25, 5.0), mat)))
+    let mut cd = body.default_body_def(Kinematic, shape.make_box(v3(1.0, 0.05, 1.5), mat))
+    cd.position = v3(0.0, 1.0, 0.0)
+    let chassis = body.add_body(mut bodies, cd)
+    let veh = vehicle.make_tracked_vehicle(chassis.index, 0.5, 1.0, 0.25)
+    let grid = voxel_collide.empty_voxel_grid()
+    let (on_ground, on_chassis) = voxel_collide.with_static_world(grid, 0.25, fn(
+        sw: shape.StaticWorld) -> (vehicle.WheelSupport, vehicle.WheelSupport) noalloc {
+        (vehicle.wheel_support(veh, 0u32, bodies, Some(chassis.index), sw), vehicle.wheel_support(
+            veh, 0u32, bodies, None, sw))
+    })
+    let up = v3(0.0, 1.0, 0.0)
+    assert(on_ground.grounded && on_ground.body_index == ground.index && v3_near(on_ground.point,
+        v3(-0.5, 0.25, 1.0), 1.0e-5) && v3_near(on_ground.normal, up, 1.0e-6) && near_f32(
+        on_ground.distance, 1.0, 1.0e-5))
+    holds(on_chassis.grounded && on_chassis.body_index == chassis.index && v3_near(on_chassis.point,
+        v3(-0.5, 1.05, 1.0), 1.0e-5) && v3_near(on_chassis.normal, up, 1.0e-6) && near_f32(
+        on_chassis.distance, 0.2, 1.0e-5))
+}
+
+// Whether `hit` was tested against table hull 1 placed at (5, 0, z).
+fn tested_tet_at(hit: ballistics.HistoricalSegmentHit, z: f32) -> bool noalloc {
+    match hit.pose.shape {
+        HitHull(xf, hull) => hull == 1u32 && v3_near(xf.p, v3(5.0, 0.0, z), 1.0e-6),
+        _ => false,
+    }
 }
 
 /// A convex-hull hitbox answers rays exactly. The tetrahedron (0,0,0), (1,0,0), (0,1,0), (0,0,1),
@@ -4379,8 +4441,11 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
 /// z = 0.6: fraction 0.44, point (4.8, 0.2, 0.6), normal (-1, 1, 1) / sqrt 3 (the turned (1, 1, 1)).
 /// The ray at (4.4, 0.6) is inside the hull's bounds but at local x + y = 1.2 misses it. Halfway
 /// to the next tick's pose at (5, 0, 2) the hull sits at z + 1, so the hit moves to z = 1.6,
-/// fraction 0.34. Catches a hull hitbox that is skipped, tested unrotated or in the wrong frame,
-/// or dropped when the rewind interpolates.
+/// fraction 0.34. The tetrahedron is hull 1 of a table whose hull 0 is a 3 m cube, and row 1 of its
+/// frames behind a capsule far off the ray: through the table the hit is row 1, at the tested
+/// transform (z = 0, then z = 1 halfway), where the cube would be met first at z = 3 (fraction 0.2).
+/// Catches a hull hitbox that is skipped, tested unrotated, in the wrong frame or with another
+/// table hull, or dropped when the rewind interpolates.
 @test
 fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
     let mut pts: List[math.Vec3] = list.with_capacity(4u64)
@@ -4388,35 +4453,47 @@ fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
     list.push(mut pts, v3(1.0, 0.0, 0.0))
     list.push(mut pts, v3(0.0, 1.0, 0.0))
     list.push(mut pts, v3(0.0, 0.0, 1.0))
-    let tet = hull_of(pts)
+    let mut table: List[shape.SmallHull] = list.with_capacity(2u64)
+    list.push(mut table, shape.make_box_hull(v3(3.0, 3.0, 3.0)))
+    list.push(mut table, hull_of(pts))
+    let hulls = ballistics.new_hull_table(take table)
     let q = math3d.Quat(x: 0.0, y: 0.0, z: 0.70710678, w: 0.70710678)
-    let mut ring = ballistics.new_pose_ring(1u32)
-    let mut frame = ballistics.new_pose_frame(1u32)
-    ballistics.push_hitbox(mut frame,
-        ballistics.make_hull_hitbox(9u32, 2u8, math.Transform(p: v3(5.0, 0.0, 0.0), q), tet))
+    let far = ballistics.make_capsule_hitbox(4u32, 1u8,
+        math3d.Capsule(a: v3(-20.0, 0.0, 0.0), b: v3(-20.0, 2.0, 0.0), radius: 0.5))
+    let mut ring = ballistics.new_pose_ring(2u32)
+    let mut frame = ballistics.new_pose_frame(2u32)
+    ballistics.push_hitbox(mut frame, far)
+    ballistics.push_hitbox(mut frame, ballistics.make_hull_hitbox(9u32, 2u8,
+        math.Transform(p: v3(5.0, 0.0, 0.0), q), hulls, 1u32))
     ballistics.record_pose_frame(mut ring, 10u32, frame)
     ballistics.clear_pose_frame(mut frame)
-    ballistics.push_hitbox(mut frame,
-        ballistics.make_hull_hitbox(9u32, 2u8, math.Transform(p: v3(5.0, 0.0, 2.0), q), tet))
+    ballistics.push_hitbox(mut frame, far)
+    ballistics.push_hitbox(mut frame, ballistics.make_hull_hitbox(9u32, 2u8,
+        math.Transform(p: v3(5.0, 0.0, 2.0), q), hulls, 1u32))
     ballistics.record_pose_frame(mut ring, 11u32, frame)
     let start = v3(4.8, 0.2, 5.0)
     let end = v3(4.8, 0.2, -5.0)
     let n = v3(-0.57735027, 0.57735027, 0.57735027)
-    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.0, 4u32, start, end,
-        0u32) else {
+    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.0, 4u32,
+        start, end, 0u32) else {
         return Error(())
     }
     let point = math.v3_lerp(start, end, hit.fraction)
-    assert(hit.entity_id == 9u32 && hit.hitbox_zone == 2u8 && near_f32(hit.fraction, 0.44, 1.0e-5))
+    assert(hit.entity_id == 9u32 && hit.hitbox_zone == 2u8 && hit.hitbox_index == 1u32 && near_f32(
+        hit.fraction, 0.44, 1.0e-5))
     assert(v3_near(point, v3(4.8, 0.2, 0.6), 1.0e-4) && v3_near(hit.normal, n, 1.0e-5))
-    match ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.0, 4u32, v3(4.4, 0.6, 5.0),
+    assert(tested_tet_at(hit, 0.0))
+    match ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.0, 4u32, v3(4.4, 0.6, 5.0),
         v3(4.4, 0.6, -5.0), 0u32) {
         Ok(None) => (),
         _ => return Error(()),
     }
-    let Ok(Some(mid)) = ballistics.historical_segment_hit(ring, 11u32, 10u32, 0.5, 4u32, start, end,
-        0u32) else {
+    let Ok(Some(mid)) = ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.5, 4u32,
+        start, end, 0u32) else {
         return Error(())
     }
+    let mid_point = math.v3_lerp(start, end, mid.fraction)
+    assert(mid.hitbox_index == 1u32 && tested_tet_at(mid, 1.0) && v3_near(mid_point,
+        v3(4.8, 0.2, 1.6), 1.0e-4))
     holds(near_f32(mid.fraction, 0.34, 1.0e-5) && v3_near(mid.normal, n, 1.0e-5))
 }

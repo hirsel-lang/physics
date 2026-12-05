@@ -792,11 +792,29 @@ pub fn step_projectiles(
 }
 
 // 64-tick PoseRing for lag-compensated hitbox rewind queries (PROSPECT-PHYSICS §6.3).
+// The convex hulls hitboxes may take, each held once. Built once, before any frame names one of
+// its hulls, and never changed after; pass the same table to every ring query whose frames name
+// its hulls. Rings that share hulls share one table.
+pub opaque type HullTable {
+    hulls: List[shape.SmallHull],
+}
+
+// A table holding `hulls`; hull id `i` is `hulls[i]`.
+pub fn new_hull_table(take hulls: List[shape.SmallHull]) -> HullTable noalloc {
+    HullTable(hulls)
+}
+
+fn table_hull(table: HullTable, hull: u32) -> shape.SmallHull noalloc {
+    let id: u64 = int.widen(hull)
+    assert(id < list.len(table.hulls))
+    table.hulls[id]
+}
+
 pub type HitboxShape =
     HitCapsule(math.Capsule)
     | HitObb(xf: math.Transform, half_extents: math.Vec3)
-    // A convex hull (`shape.make_convex_hull`) placed at `xf`.
-    | HitHull(xf: math.Transform, hull: shape.SmallHull)
+    // The convex hull `hull` of the ring's `HullTable` placed at `xf`.
+    | HitHull(xf: math.Transform, hull: u32)
 
 pub type HitboxPose {
     active: bool,
@@ -890,10 +908,22 @@ pub fn make_obb_hitbox(entity_id: u32, zone: u8, xf: math.Transform, half_extent
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitObb(xf, half_extents))
 }
 
-pub fn make_hull_hitbox(entity_id: u32, zone: u8, xf: math.Transform, hull: shape.SmallHull) ->
-    HitboxPose noalloc {
-    let aabb = shape.shape_aabb(Hull(hull), xf)
+// A hitbox of hull `hull` of `hulls` placed at `xf`; refuses an id past the table.
+pub fn make_hull_hitbox(entity_id: u32, zone: u8, xf: math.Transform, hulls: HullTable,
+    hull: u32) -> HitboxPose noalloc {
+    let aabb = shape.shape_aabb(Hull(table_hull(hulls, hull)), xf)
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitHull(xf, hull))
+}
+
+/// The entry fraction and world normal of the segment p0 -> p1 into the hitbox `shape`, whose hull,
+/// if any, is in `hulls`; None when it misses.
+pub fn ray_vs_hitbox(p0: math.Vec3, p1: math.Vec3, shape: HitboxShape, hulls: HullTable) -> Option[(
+    f32, math.Vec3)] noalloc {
+    match shape {
+        HitCapsule(cap) => ray_vs_capsule(p0, p1, cap),
+        HitObb(xf, half_extents: half) => ray_vs_obb(p0, p1, xf, half),
+        HitHull(xf, hull) => ray_vs_hull(p0, p1, xf, table_hull(hulls, hull)),
+    }
 }
 
 fn pose_slot(tick: u32) -> u64 noalloc {
@@ -984,7 +1014,8 @@ fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
         0.0) && float.ge(half.z, 0.0)
 }
 
-fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noalloc {
+fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32, hulls: HullTable) ->
+    HitboxPose noalloc {
     if !b.active {
         return HITBOX_POSE_EMPTY
     }
@@ -1014,7 +1045,7 @@ fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32) -> HitboxPose noal
             }
             let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
                 q: math.q_nlerp(x0.q, x1.q, alpha))
-            make_hull_hitbox(a.entity_id, a.zone, xf, hull)
+            make_hull_hitbox(a.entity_id, a.zone, xf, hulls, hull)
         },
         _ => HITBOX_POSE_EMPTY,
     }
@@ -1033,6 +1064,7 @@ pub type HistoricalSegmentHit {
 }
 
 fn pose_segment_hit(
+    hulls: HullTable,
     frame: PoseFrame,
     next: PoseFrame,
     alpha: f32,
@@ -1050,15 +1082,10 @@ fn pose_segment_hit(
             continue
         }
         if fractional {
-            pose = interpolate_pose(pose, matching_pose(next, i, pose), alpha)
+            pose = interpolate_pose(pose, matching_pose(next, i, pose), alpha, hulls)
         }
         if pose.active && math.aabb_overlaps(seg_aabb, pose.aabb) {
-            let hit = match pose.shape {
-                HitCapsule(cap) => ray_vs_capsule(start, end, cap),
-                HitObb(xf, half_extents: half) => ray_vs_obb(start, end, xf, half),
-                HitHull(xf, hull) => ray_vs_hull(start, end, xf, hull),
-            }
-            if let Some((t, n)) = hit {
+            if let Some((t, n)) = ray_vs_hitbox(start, end, pose.shape, hulls) {
                 if float.lt(t, best_t) {
                     best_t = t
                     best = Some(HistoricalSegmentHit(entity_id: pose.entity_id,
@@ -1078,6 +1105,7 @@ fn pose_segment_hit(
 /// The caller can compare the returned fraction against its own world trace.
 pub fn historical_segment_hit(
     ring: PoseRing,
+    hulls: HullTable,
     server_tick: u32,
     base_tick: u32,
     alpha: f32,
@@ -1097,7 +1125,7 @@ pub fn historical_segment_hit(
         } else {
             frame
         }
-        return Ok(pose_segment_hit(frame, next, fraction, start, end, ignore_entity_id))
+        return Ok(pose_segment_hit(hulls, frame, next, fraction, start, end, ignore_entity_id))
     }
     Error(())
 }
@@ -1134,6 +1162,7 @@ pub type RewindQueryResult {
 // penetration and rewound PoseRing hitboxes at each tick.
 pub fn rewind_ballistic_query(
     ring: PoseRing,
+    hulls: HullTable,
     static_world: shape.StaticWorld,
     materials: Inline[MaterialBallistics, 16],
     server_tick: u32,
@@ -1153,7 +1182,7 @@ pub fn rewind_ballistic_query(
     } else {
         None
     }
-    rewind_ballistic_query_from_sample(ring, static_world, materials, server_tick, sample,
+    rewind_ballistic_query_from_sample(ring, hulls, static_world, materials, server_tick, sample,
         start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
 }
 
@@ -1163,6 +1192,7 @@ pub fn rewind_ballistic_query(
 /// A contact during the shortened step reports base_tick. Alpha 0 and 1 select an exact tick.
 pub fn rewind_ballistic_query_fractional(
     ring: PoseRing,
+    hulls: HullTable,
     static_world: shape.StaticWorld,
     materials: Inline[MaterialBallistics, 16],
     server_tick: u32,
@@ -1185,12 +1215,13 @@ pub fn rewind_ballistic_query_fractional(
     } else {
         None
     }
-    rewind_ballistic_query_from_sample(ring, static_world, materials, server_tick, sample,
+    rewind_ballistic_query_from_sample(ring, hulls, static_world, materials, server_tick, sample,
         start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
 }
 
 fn rewind_ballistic_query_from_sample(
     ring: PoseRing,
+    hulls: HullTable,
     static_world: shape.StaticWorld,
     materials: Inline[MaterialBallistics, 16],
     server_tick: u32,
@@ -1244,8 +1275,8 @@ fn rewind_ballistic_query_from_sample(
             }
             for leg_i in 0u32 .. seg.leg_count {
                 let leg = seg.legs[leg_i]
-                if let Some(hit) = pose_segment_hit(frame, next, step_alpha, leg.start, leg.end,
-                    ignore_entity_id) {
+                if let Some(hit) = pose_segment_hit(hulls, frame, next, step_alpha, leg.start,
+                    leg.end, ignore_entity_id) {
                     if float.lt(hit.fraction, 1.0) || (!leg.touches_world && float.eq(hit.fraction,
                         1.0)) {
                         let hit_pt = math.v3_lerp(leg.start, leg.end, hit.fraction)
