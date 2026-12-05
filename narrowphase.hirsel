@@ -624,13 +624,17 @@ fn clip_polygon(
     (out, out_count)
 }
 
-fn build_face_a_contact(
+// The incident face of B clipped by the side planes of A's reference face, each point halfway
+// between the two faces, in A's frame. No point when the clip leaves fewer than 3 vertices, and
+// then the smallest separation is `FLT_MAX`.
+fn face_clip_points(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     ref_face: u32,
     support_b: u32,
-) -> (LocalManifold, f32, bool) noalloc {
+) -> (Inline[LocalManifoldPoint, 32], u32, f32) noalloc {
+    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
     let ref_plane = hull_a.planes[ref_face]
     let ref_normal_in_b = math.q_inv_rotate(xf_b_to_a.q, ref_plane.normal)
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, support_b)
@@ -679,7 +683,7 @@ fn build_face_a_contact(
         poly = clipped
         poly_count = next_count
         if poly_count < 3u32 {
-            return (LOCAL_MANIFOLD_EMPTY, math.FLT_MAX, false)
+            return (pts, 0u32, math.FLT_MAX)
         }
         re_idx = next_re_idx
         guard += 1u32
@@ -687,7 +691,6 @@ fn build_face_a_contact(
             break
         }
     }
-    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
     let mut min_sep: f32 = math.FLT_MAX
     let mut i: u32 = 0u32
     while i < poly_count {
@@ -701,19 +704,47 @@ fn build_face_a_contact(
         min_sep = math.min_f32(min_sep, cp.separation)
         i += 1u32
     }
-    if float.ge(min_sep, math.SPECULATIVE_DISTANCE) {
-        return (LOCAL_MANIFOLD_EMPTY, min_sep, false)
-    }
-    let m = reduce_manifold_points(ref_plane.normal, mut pts, poly_count)
-    (m, min_sep, m.point_count > 0u32)
+    (pts, poly_count, min_sep)
 }
 
-// Hull A vs Hull B SAT + Sutherland-Hodgman + Gauss-map edge-edge (exact Box3D convex_manifold.c).
-pub fn collide_hulls(
+fn build_face_a_contact(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
-) -> LocalManifold noalloc {
+    ref_face: u32,
+    support_b: u32,
+) -> (LocalManifold, f32, bool) noalloc {
+    let (pts0, poly_count, min_sep) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face,
+        support_b)
+    if poly_count == 0u32 {
+        return (LOCAL_MANIFOLD_EMPTY, math.FLT_MAX, false)
+    }
+    if float.ge(min_sep, math.SPECULATIVE_DISTANCE) {
+        return (LOCAL_MANIFOLD_EMPTY, min_sep, false)
+    }
+    let mut pts = pts0
+    let m = reduce_manifold_points(hull_a.planes[ref_face].normal, mut pts, poly_count)
+    (m, min_sep, m.point_count > 0u32)
+}
+
+// The separating-axis queries of two hulls: the deepest face of each against the other's support
+// vertex, and the deepest Gauss-map edge pair. None when any axis separates them by more than the
+// speculative distance.
+type HullSat {
+    face_a_sep: f32,
+    face_a: u32,
+    support_b: u32,
+    face_b_sep: f32,
+    face_b: u32,
+    support_a: u32,
+    edge_sep: f32,
+    edge_a: u32,
+    edge_b: u32,
+    edge_normal: math.Vec3,
+}
+
+fn hull_sat(hull_a: shape.SmallHull, hull_b: shape.SmallHull, xf_b_to_a: math.Transform) -> Option[
+    HullSat] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
     // 1. Face A query
     let mut best_face_a_sep: f32 = -math.FLT_MAX
@@ -728,7 +759,7 @@ pub fn collide_hulls(
         let support = math.tf_point(xf_b_to_a, hull_b.points[v_idx])
         let sep = math.plane_separation(plane, support)
         if float.gt(sep, spec) {
-            return LOCAL_MANIFOLD_EMPTY
+            return None
         }
         if float.gt(sep, best_face_a_sep) {
             best_face_a_sep = sep
@@ -751,7 +782,7 @@ pub fn collide_hulls(
         let support = math.tf_point(xf_a_to_b, hull_a.points[v_idx])
         let sep = math.plane_separation(plane, support)
         if float.gt(sep, spec) {
-            return LOCAL_MANIFOLD_EMPTY
+            return None
         }
         if float.gt(sep, best_face_b_sep) {
             best_face_b_sep = sep
@@ -797,7 +828,7 @@ pub fn collide_hulls(
                     let axis = math.v3_normalize(math.v3_lerp(u_b, v_b, frac))
                     let sep = math.v3_dot(axis, math.v3_sub(q_a, q_b))
                     if float.gt(sep, spec) {
-                        return LOCAL_MANIFOLD_EMPTY
+                        return None
                     }
                     if float.gt(sep, best_edge_sep) {
                         best_edge_sep = sep
@@ -811,17 +842,78 @@ pub fn collide_hulls(
         }
         ia += 2u32
     }
-    // 4. Build best face contact
+    Some(HullSat(
+        face_a_sep: best_face_a_sep,
+        face_a: best_face_a,
+        support_b: best_support_b,
+        face_b_sep: best_face_b_sep,
+        face_b: best_face_b,
+        support_a: best_support_a,
+        edge_sep: best_edge_sep,
+        edge_a: best_edge_a,
+        edge_b: best_edge_b,
+        edge_normal: best_edge_normal,
+    ))
+}
+
+// The edge-pair contact that replaces the face contact when the face clip found nothing and the
+// edge axis separates more, or when the edge axis beats the clipped face by more than the linear
+// slop (Box3D convex_manifold.c:1570-1595).
+fn hull_edge_contact(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    sat: HullSat,
+    face_point_count: u32,
+    clip_sep: f32,
+) -> Option[LocalManifoldPoint] noalloc {
+    if sat.edge_a == 0xffff_ffffu32 {
+        return None
+    }
+    let face_sep = math.max_f32(sat.face_a_sep, sat.face_b_sep)
+    if !((face_point_count == 0u32 && float.gt(sat.edge_sep, face_sep)) || float.gt(sat.edge_sep,
+        clip_sep + math.LINEAR_SLOP)) {
+        return None
+    }
+    let e1 = hull_a.edges[sat.edge_a]
+    let t1 = hull_a.edges[e1.twin]
+    let p_a = hull_a.points[e1.origin]
+    let vec_a = math.v3_sub(hull_a.points[t1.origin], p_a)
+    let e2 = hull_b.edges[sat.edge_b]
+    let t2 = hull_b.edges[e2.twin]
+    let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
+    let vec_b = math.v3_sub(math.tf_point(xf_b_to_a, hull_b.points[t2.origin]), p_b)
+    let res = math.line_distance(p_a, vec_a, p_b, vec_b)
+    if float.ge(res.fraction1, 0.0) && float.le(res.fraction1, 1.0) && float.ge(res.fraction2,
+        0.0) && float.le(res.fraction2, 1.0) {
+        Some(LocalManifoldPoint(
+            point: math.v3_scale(0.5, math.v3_add(res.point1, res.point2)),
+            separation: math.v3_dot(sat.edge_normal, math.v3_sub(res.point2, res.point1)),
+            feature_id: pack_feature(0u8, int.truncate(sat.edge_a), 1u8, int.truncate(sat.edge_b)),
+        ))
+    } else {
+        None
+    }
+}
+
+// Hull A vs Hull B SAT + Sutherland-Hodgman + Gauss-map edge-edge (exact Box3D convex_manifold.c).
+pub fn collide_hulls(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+) -> LocalManifold noalloc {
+    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a) else {
+        return LOCAL_MANIFOLD_EMPTY
+    }
     let mut manifold = LOCAL_MANIFOLD_EMPTY
     let mut clip_sep: f32 = -math.FLT_MAX
-    if float.ge(best_face_a_sep + 1.0e-5, best_face_b_sep) {
-        let (m, ms, _) = build_face_a_contact(hull_a, hull_b, xf_b_to_a, best_face_a,
-            best_support_b)
+    if float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep) {
+        let (m, ms, _) = build_face_a_contact(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
         manifold = m
         clip_sep = ms
     } else {
-        let (m_in_b, ms, ok) = build_face_a_contact(hull_b, hull_a, xf_a_to_b, best_face_b,
-            best_support_a)
+        let (m_in_b, ms, ok) = build_face_a_contact(hull_b, hull_a, math.tf_invert(xf_b_to_a),
+            sat.face_b, sat.support_a)
         clip_sep = ms
         if ok {
             let mat = math.m3_from_quat(xf_b_to_a.q)
@@ -839,37 +931,76 @@ pub fn collide_hulls(
             }
         }
     }
-    // 5. Edge contact override if face empty or edge significantly better (Box3D convex_manifold.c:1570-1595)
-    if best_edge_a != 0xffff_ffffu32 {
-        let face_sep = math.max_f32(best_face_a_sep, best_face_b_sep)
-        if (manifold.point_count == 0u32 && float.gt(best_edge_sep, face_sep)) || float.gt(
-            best_edge_sep, clip_sep + math.LINEAR_SLOP) {
-            let e1 = hull_a.edges[best_edge_a]
-            let t1 = hull_a.edges[e1.twin]
-            let p_a = hull_a.points[e1.origin]
-            let vec_a = math.v3_sub(hull_a.points[t1.origin], p_a)
-            let e2 = hull_b.edges[best_edge_b]
-            let t2 = hull_b.edges[e2.twin]
-            let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
-            let vec_b = math.v3_sub(math.tf_point(xf_b_to_a, hull_b.points[t2.origin]), p_b)
-            let res = math.line_distance(p_a, vec_a, p_b, vec_b)
-            if float.ge(res.fraction1, 0.0) && float.le(res.fraction1, 1.0) && float.ge(
-                res.fraction2, 0.0) && float.le(res.fraction2, 1.0) {
-                let sep = math.v3_dot(best_edge_normal, math.v3_sub(res.point2, res.point1))
-                let pt = math.v3_scale(0.5, math.v3_add(res.point1, res.point2))
-                manifold = LOCAL_MANIFOLD_EMPTY
-                manifold.normal = best_edge_normal
-                manifold.point_count = 1u32
-                manifold.points[0] = LocalManifoldPoint(
-                    point: pt,
-                    separation: sep,
-                    feature_id: pack_feature(0u8, int.truncate(best_edge_a), 1u8,
-                        int.truncate(best_edge_b)),
+    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, manifold.point_count,
+        clip_sep) {
+        manifold = LOCAL_MANIFOLD_EMPTY
+        manifold.normal = sat.edge_normal
+        manifold.point_count = 1u32
+        manifold.points[0] = ep
+    }
+    manifold
+}
+
+// A hull-hull contact before the 4-point reduction: every point of the clipped face, or the single
+// edge-pair point, in A's frame with the normal from A to B.
+pub type ClipManifold {
+    normal: math.Vec3,
+    point_count: u32,
+    points: Inline[LocalManifoldPoint, 32],
+}
+
+pub const CLIP_MANIFOLD_EMPTY: ClipManifold = ClipManifold(
+    normal: math.VEC3_AXIS_Y,
+    point_count: 0u32,
+    points: [LOCAL_MANIFOLD_POINT_ZERO; 32],
+)
+
+// `collide_hulls` without the reduction, for callers that discard points before reducing.
+pub fn collide_hulls_unreduced(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+) -> ClipManifold noalloc {
+    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a) else {
+        return CLIP_MANIFOLD_EMPTY
+    }
+    let mut out = CLIP_MANIFOLD_EMPTY
+    let mut clip_sep: f32 = -math.FLT_MAX
+    if float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep) {
+        let (pts, n, ms) = face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
+        clip_sep = ms
+        if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
+            out.normal = hull_a.planes[sat.face_a].normal
+            out.point_count = n
+            out.points = pts
+        }
+    } else {
+        let (pts, n, ms) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), sat.face_b,
+            sat.support_a)
+        clip_sep = ms
+        if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
+            let mat = math.m3_from_quat(xf_b_to_a.q)
+            out.normal = math.v3_neg(math.m3_mul_v(mat, hull_b.planes[sat.face_b].normal))
+            out.point_count = n
+            let mut k: u32 = 0u32
+            while k < n {
+                let pt = pts[k]
+                out.points[k] = LocalManifoldPoint(
+                    point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
+                    separation: pt.separation,
+                    feature_id: flip_feature(pt.feature_id),
                 )
+                k += 1u32
             }
         }
     }
-    manifold
+    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, out.point_count, clip_sep) {
+        out = CLIP_MANIFOLD_EMPTY
+        out.normal = sat.edge_normal
+        out.point_count = 1u32
+        out.points[0] = ep
+    }
+    out
 }
 
 // Exact Box A vs Capsule B in frame A: computes exact closest point between segment and AABB

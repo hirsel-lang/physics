@@ -955,9 +955,11 @@ fn eq_voxels(cells: List[u8]) -> List[EqVoxel] {
     out
 }
 
-// The brute-force query: the exact narrow phase on every solid voxel whose box is within `margin`
-// of the shape's box. No chunk index, occupancy pyramid, voxel range or capsule reject.
+// The brute-force query. A sphere or capsule runs the exact narrow phase on every solid voxel whose
+// box is within `margin` of the shape's box: no chunk index, occupancy pyramid, voxel range or
+// capsule reject. A box or hull goes to `eq_oracle_canonical`.
 fn eq_oracle_contacts(
+    cells: List[u8],
     vox: List[EqVoxel],
     size: f32,
     margin: f32,
@@ -966,6 +968,17 @@ fn eq_oracle_contacts(
     center: math.Vec3,
     mut out: shape.StaticContactBatch,
 ) noalloc {
+    match kind {
+        Box(half_extents: h) => {
+            eq_oracle_canonical(cells, vox, size, shape.make_box_hull(h), kind, xf, center, mut out)
+            return
+        },
+        Hull(h) => {
+            eq_oracle_canonical(cells, vox, size, h, kind, xf, center, mut out)
+            return
+        },
+        _ => {},
+    }
     let reach = math.aabb_inflate(shape.shape_aabb(kind, xf), margin)
     let half = 0.5 * size
     let mut groups = voxel_collide.VOXEL_CONTACT_GROUPS_EMPTY
@@ -995,6 +1008,81 @@ fn eq_oracle_contacts(
             )
         }
         i += 1u64
+    }
+    voxel_collide.push_manifold_contacts(
+        voxel_collide.finish_voxel_contacts(groups, 1.0 / size, center), mut out)
+}
+
+const EQ_KEY_CAP: u64 = 1024
+
+// The brute-force box and hull query: every exposed voxel of the list in the query range, its
+// canonical shape, the distinct shapes collected by linear search with their first voxel in Y, Z, X
+// order, insertion-sorted, and one narrow phase each. No chunk index, occupancy pyramid, bounded
+// key table or rescan.
+fn eq_oracle_canonical(
+    cells: List[u8],
+    vox: List[EqVoxel],
+    size: f32,
+    shape_hull: shape.SmallHull,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    center: math.Vec3,
+    mut out: shape.StaticContactBatch,
+) noalloc {
+    let r = voxel_collide.voxel_query_range(kind, xf, size)
+    let mut keys: Inline[voxel_collide.VoxelKey, 1024] = [voxel_collide.VOXEL_KEY_ZERO; 1024]
+    let mut first: Inline[(i32, i32, i32), 1024] = [(0i32, 0i32, 0i32); 1024]
+    let mut mats: Inline[u8, 1024] = [0u8; 1024]
+    let mut n: u64 = 0
+    let nv = list.len(vox)
+    let mut i: u64 = 0
+    while i < nv {
+        let v = vox[i]
+        if voxel_collide.voxel_in_range(r, v.vx, v.vy, v.vz) && v.neighbors !=
+            voxel_collide.NEIGHBORS_ALL_SOLID {
+            let k = voxel_collide.voxel_key(r, v.vx, v.vy, v.vz, v.neighbors)
+            let mut j: u64 = 0
+            while j < n && voxel_collide.voxel_key_cmp(keys[j], k) != 0i32 {
+                j += 1
+            }
+            if j == n {
+                assert(n < EQ_KEY_CAP)
+                keys[n] = k
+                first[n] = (v.vx, v.vy, v.vz)
+                mats[n] = v.mat
+                n += 1
+            } else {
+                let (fx, fy, fz) = first[j]
+                if voxel_collide.voxel_before(v.vx, v.vy, v.vz, fx, fy, fz) {
+                    first[j] = (v.vx, v.vy, v.vz)
+                    mats[j] = v.mat
+                }
+            }
+        }
+        i += 1
+    }
+    let mut a: u64 = 1
+    while a < n {
+        let mut b = a
+        while b > 0 && voxel_collide.voxel_key_cmp(keys[b - 1], keys[b]) > 0i32 {
+            let tk = keys[b]
+            keys[b] = keys[b - 1]
+            keys[b - 1] = tk
+            let tm = mats[b]
+            mats[b] = mats[b - 1]
+            mats[b - 1] = tm
+            b -= 1
+        }
+        a += 1
+    }
+    let mut groups = voxel_collide.VOXEL_CONTACT_GROUPS_EMPTY
+    let mut q: u64 = 0
+    while q < n {
+        voxel_collide.add_canonical_contacts(mut groups, r, size, keys[q], mats[q], shape_hull,
+            kind, xf, fn(x: i32, y: i32, z: i32) -> bool noalloc {
+            eq_solid(cells, x, y, z)
+        })
+        q += 1
     }
     voxel_collide.push_manifold_contacts(
         voxel_collide.finish_voxel_contacts(groups, 1.0 / size, center), mut out)
@@ -1073,9 +1161,10 @@ fn eq_walk(
 
 // Character query equivalence: in 400 random voxel scenes, half at 0.25 m and half at 0.5 m voxels,
 // the voxel query returns the contacts of the brute-force oracle bit for bit (an upright capsule, a
-// tilted capsule and a rotated box), and a character walked for 6 ticks ends in the same state
-// against either. Catches a broad phase, chunk lookup, neighbour mask or capsule reject that drops
-// or reorders a touching voxel.
+// tilted capsule, a rotated box, and a rotated crate whose box holds more canonical voxel shapes
+// than one scan keeps), and a character walked for 6 ticks ends in the same state against either.
+// Catches a broad phase, chunk lookup, neighbour mask, capsule reject, canonical shape or rescan
+// that drops or reorders a touching voxel.
 fn character_query_matches_brute_force() {
     let free = new_world(default_world_config(0.25))
     let gravity = free.config.solver.gravity
@@ -1116,15 +1205,18 @@ fn character_query_matches_brute_force() {
         let capsule: shape.ShapeKind = Capsule(
             character.character_capsule(math.VEC3_ZERO, character.CHAR_RADIUS, stance))
         let slab: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: 0.3, y: 0.2, z: 0.45))
-        let kinds: Inline[shape.ShapeKind, 3] = [capsule, capsule, slab]
-        let turns: Inline[math.Quat, 3] = [math.QUAT_IDENTITY, tilt, tilt]
+        // Over the rough terrain the crate's box holds more than the 64 canonical shapes one scan
+        // of the query keeps, so the query rescans for the rest.
+        let crate_box: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: 1.1, y: 0.6, z: 0.9))
+        let kinds: Inline[shape.ShapeKind, 4] = [capsule, capsule, slab, crate_box]
+        let turns: Inline[math.Quat, 4] = [math.QUAT_IDENTITY, tilt, tilt, tilt]
         let mut qi: u32 = 0u32
-        while qi < 3u32 {
+        while qi < 4u32 {
             let xf = math.Transform(p: pos, q: turns[qi])
             let mut got = shape.STATIC_CONTACT_BATCH_EMPTY
             voxel_collide.collide_shape_into_batch(grid, size, kinds[qi], xf, pos, mut got)
             let mut want = shape.STATIC_CONTACT_BATCH_EMPTY
-            eq_oracle_contacts(vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
+            eq_oracle_contacts(cells, vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
             assert(batches_same(got, want))
             if want.count > 0u32 {
                 touching += 1u32
@@ -1178,7 +1270,7 @@ fn character_query_matches_brute_force() {
                 c: math.Vec3,
                 mut out: shape.StaticContactBatch,
             ) noalloc {
-                eq_oracle_contacts(vox, size, 0.1, k, xf, c, mut out)
+                eq_oracle_contacts(cells, vox, size, 0.1, k, xf, c, mut out)
             },
             box_has_solid: fn(box: math.Aabb) -> bool noalloc {
                 true
@@ -2256,38 +2348,38 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] = [
-    0xe6u8,
-    0x9cu8,
-    0x91u8,
-    0x23u8,
-    0xc8u8,
-    0xd9u8,
-    0xc9u8,
-    0x60u8,
-    0x87u8,
-    0xf6u8,
-    0x3cu8,
-    0x01u8,
-    0x7eu8,
-    0xb0u8,
-    0xb1u8,
-    0xd2u8,
-    0x36u8,
-    0x4au8,
-    0x25u8,
-    0x29u8,
-    0xeeu8,
-    0x3eu8,
-    0x6au8,
-    0x50u8,
-    0x64u8,
-    0x7bu8,
-    0x0eu8,
-    0x15u8,
-    0xf7u8,
-    0x52u8,
+    0xd4u8,
     0x9du8,
-    0x32u8,
+    0x1eu8,
+    0x20u8,
+    0xa2u8,
+    0xbfu8,
+    0xbcu8,
+    0x28u8,
+    0x34u8,
+    0xd0u8,
+    0xabu8,
+    0x79u8,
+    0x15u8,
+    0x99u8,
+    0xdbu8,
+    0x10u8,
+    0x8au8,
+    0x25u8,
+    0x47u8,
+    0x67u8,
+    0x5cu8,
+    0x3cu8,
+    0x30u8,
+    0xd4u8,
+    0x2au8,
+    0x25u8,
+    0xc9u8,
+    0x26u8,
+    0xc7u8,
+    0x45u8,
+    0x36u8,
+    0xeeu8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
@@ -3403,7 +3495,8 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
     assert(m3_near(tm.inertia, want_t, 1.0e-5))
     // Inner radius: the centre lies a quarter of each leg in, so the slanted face is nearest:
     // (1 - 3/4) / |(1/a, 1/b, 1/c)| = 0.25 / sqrt(1/4 + 1 + 1/9).
-    assert(near_f32(tm.min_extent, 0.25 / float.sqrt(0.25 + 1.0 + 1.0 / 9.0), 1.0e-5))
+    let inv_legs_sq: f32 = 0.25 + 1.0 + 1.0 / 9.0
+    assert(near_f32(tm.min_extent, 0.25 / float.sqrt(inv_legs_sq), 1.0e-5))
     // A box from its 27-point lattice: only the corners survive, and coplanar triangles merge.
     let h = v3(0.4, 0.25, 0.7)
     let bh = hull_of(box_cloud(h))
@@ -3559,4 +3652,122 @@ fn law_convex_hull_box_behaves_like_box() -> Result[(), ()] {
     let up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
     assert(float.ge(math.abs_f32(up.y), 0.9999))
     holds(near_f32(xf.p.y, h.y, math.LINEAR_SLOP))
+}
+
+// Resting-hull voxel cost: a box, and the same box built as a convex hull, resting on a one-voxel
+// slab patch that it overhangs on every side runs one narrow phase per distinct canonical voxel
+// shape under it. The patch has 9: its top face, its 4 edge rows and its 4 corners, on a 4×4 patch
+// and a 64×64 one alike. A per-voxel query runs one per voxel, 16 and 4096.
+@test
+fn law_resting_hull_voxel_tests_do_not_grow_with_the_patch() -> Result[(), ()] {
+    let size: f32 = 0.25
+    let sides: Inline[i32, 2] = [4i32, 64i32]
+    let mut si: u64 = 0
+    while si < 2 {
+        let n = sides[si]
+        let grid = build_flat_voxel_floor(0i32, n - 1i32, 0i32, n - 1i32, 2u8)
+        let nf: f32 = float.from_int(n)
+        let half_w = 0.5 * nf * size + 0.1
+        let h = v3(half_w, 0.3, half_w)
+        let xf = math.Transform(p: v3(0.5 * nf * size, 0.3, 0.5 * nf * size), q: math.QUAT_IDENTITY)
+        let as_box: shape.ShapeKind = Box(half_extents: h)
+        let as_hull: shape.ShapeKind = Hull(hull_of(box_cloud(h)))
+        let kinds: Inline[shape.ShapeKind, 2] = [as_box, as_hull]
+        let mut ki: u64 = 0
+        while ki < 2 {
+            let set = voxel_collide.collide_shape_with_voxels(grid, size, kinds[ki], xf, xf.p)
+            assert(set.count > 0u32)
+            assert(set.narrowphase_tests == 9u32)
+            ki += 1
+        }
+        si += 1
+    }
+    Ok(())
+}
+
+fn settle_box(grid: voxel_collide.VoxelGrid, ground: bool, h: math.Vec3, p: math.Vec3, q: math.Quat,
+    ticks: u32) -> math.Transform {
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    if ground {
+        let mut gdef = body.default_body_def(Static,
+            shape.Shape(kind: Box(half_extents: v3(2.0, 0.5, 2.0)), material: mat))
+        gdef.position = v3(0.0, -0.5, 0.0)
+        let _ = create_body(mut w, gdef)
+    }
+    let mut def = body.default_body_def(Dynamic,
+        shape.Shape(kind: Box(half_extents: h), material: mat))
+    def.position = p
+    def.rotation = q
+    let id = create_body(mut w, def)
+    let empty_c: List[character.CharacterInput] = list.new()
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut step: u32 = 0u32
+    while step < ticks {
+        step_world_with_voxels(mut w, grid, empty_c, empty_v, 1.0 / 60.0)
+        step += 1u32
+    }
+    body.get_transform(w.bodies, id)
+}
+
+// Resting contact on a voxel patch: a box dropped tilted onto a 16×16 voxel slab, and onto a
+// static box with the same top, settles on a face with its centre at the top (y = 0) plus its half
+// height. At rest the slab gives one merged manifold of 4 points, one under each corner of the
+// box's bottom face, however many voxels lie under it.
+@test
+fn law_box_rests_on_voxel_patch_as_on_plane() -> Result[(), ()] {
+    let h = v3(0.5, 0.3, 0.4)
+    let start = v3(0.1, 0.8, -0.2)
+    let tilt = math.q_from_axis_angle(math.v3_normalize(v3(1.0, 0.0, 0.5)), 0.35)
+    let slab = build_flat_voxel_floor(-8i32, 7i32, -8i32, 7i32, 2u8)
+    let on_slab = settle_box(slab, false, h, start, tilt, 240u32)
+    let on_plane = settle_box(voxel_collide.empty_voxel_grid(), true, h, start, tilt, 240u32)
+    let poses: Inline[math.Transform, 2] = [on_slab, on_plane]
+    let mut i: u64 = 0
+    while i < 2 {
+        let up = math.q_rotate(poses[i].q, math.VEC3_AXIS_Y)
+        assert(float.ge(up.y, 0.9999))
+        assert(near_f32(poses[i].p.y, h.y, math.LINEAR_SLOP))
+        i += 1
+    }
+    let set = voxel_collide.collide_shape_with_voxels(slab, 0.25, Box(half_extents: h), on_slab,
+        on_slab.p)
+    assert(set.count == 1u32)
+    let m = set.manifolds[0].manifold
+    assert(m.point_count == 4u32)
+    assert(float.ge(m.normal.y, 0.9999))
+    let signs: Inline[(f32, f32), 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+    let mut c: u64 = 0
+    while c < 4 {
+        let (sx, sz) = signs[c]
+        let corner = math.tf_point(on_slab, v3(sx * h.x, -h.y, sz * h.z))
+        let mut hit = false
+        let mut k: u32 = 0u32
+        while k < 4u32 {
+            if float.le(math.v3_len(math.v3_sub(m.points[k].point, corner)), math.LINEAR_SLOP) {
+                hit = true
+            }
+            k += 1u32
+        }
+        assert(hit)
+        c += 1
+    }
+    Ok(())
+}
+
+// No support over air: a box resting across the edge of a voxel slab stays where it is while its
+// centre of mass is over the slab, and tips off when its centre is past the edge. A rigid box on
+// an edge tips exactly when its centre passes the edge; here it is 0.15 m to either side.
+@test
+fn law_box_on_voxel_ledge_tips_only_past_the_edge() -> Result[(), ()] {
+    // Slab cells x -8 .. -1 at 0.25 m: its edge is the plane x = 0.
+    let slab = build_flat_voxel_floor(-8i32, -1i32, -8i32, 7i32, 2u8)
+    let h = v3(0.5, 0.25, 0.5)
+    let inside = settle_box(slab, false, h, v3(-0.15, 0.25, 0.0), math.QUAT_IDENTITY, 120u32)
+    assert(float.ge(math.q_rotate(inside.q, math.VEC3_AXIS_Y).y, 0.9999))
+    assert(near_f32(inside.p.y, h.y, math.LINEAR_SLOP))
+    assert(near_f32(inside.p.x, -0.15, 0.01))
+    let past = settle_box(slab, false, h, v3(0.15, 0.25, 0.0), math.QUAT_IDENTITY, 120u32)
+    holds(float.lt(past.p.y, 0.0))
 }

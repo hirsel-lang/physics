@@ -284,21 +284,28 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     vertex_edges[5] = 3u8
     vertex_edges[6] = 5u8
     vertex_edges[7] = 11u8
-    hull_with_bulk(SmallHull(
+    // A box's bulk in closed form: volume 8xyz, central inertia V/3 * (y²+z², x²+z², x²+y²).
+    let volume = 8.0 * h.x * h.y * h.z
+    let third = volume / 3.0
+    SmallHull(
         vertex_count: 8u8,
         face_count: 6u8,
         edge_count: 24u8,
         center: math.VEC3_ZERO,
-        volume: 0.0,
-        central_inertia: math.MAT3_ZERO,
-        min_extent: 0.0,
-        max_extent: math.VEC3_ZERO,
+        volume,
+        central_inertia: math.Mat3(
+            cx: math3d.Vec3(x: third * (h.y * h.y + h.z * h.z), y: 0.0, z: 0.0),
+            cy: math3d.Vec3(x: 0.0, y: third * (h.x * h.x + h.z * h.z), z: 0.0),
+            cz: math3d.Vec3(x: 0.0, y: 0.0, z: third * (h.x * h.x + h.y * h.y)),
+        ),
+        min_extent: math.min_f32(h.x, math.min_f32(h.y, h.z)),
+        max_extent: h,
         points,
         vertex_edges,
         planes,
         faces,
         edges,
-    ))
+    )
 }
 
 // Box3D b3UpdateHullBulkProperties (hull.c:2104, after Kallay): fan each face into tetrahedra
@@ -743,18 +750,19 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
     let mut ecount: u64 = 0
     let mut f: u64 = 0
     while f < ccount {
+        let fc: u8 = int.truncate(f)
         let mut start: u64 = tcount
         let mut start_k: u64 = 0
         ti = 0
         while ti < tcount && start == tcount {
-            if int.widen(cluster[ti]) == f {
+            if cluster[ti] == fc {
                 let t = tris[ti]
                 let froms: Inline[u8, 3] = [t.a, t.b, t.c]
                 let tos: Inline[u8, 3] = [t.b, t.c, t.a]
                 let mut k: u64 = 0
                 while k < 3 {
                     let nb = hull_find_edge(tris, tcount, tos[k], froms[k])
-                    if int.widen(cluster[nb]) != f {
+                    if cluster[nb] != fc {
                         start = ti
                         start_k = k
                         break
@@ -787,7 +795,7 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
             let mut nxt: u8 = 0xffu8
             ti = 0
             while ti < tcount && nxt == 0xffu8 {
-                if int.widen(cluster[ti]) == f {
+                if cluster[ti] == fc {
                     let t = tris[ti]
                     let froms: Inline[u8, 3] = [t.a, t.b, t.c]
                     let tos: Inline[u8, 3] = [t.b, t.c, t.a]
@@ -795,7 +803,7 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
                     while k < 3 {
                         if froms[k] == cur {
                             let nb = hull_find_edge(tris, tcount, tos[k], froms[k])
-                            if int.widen(cluster[nb]) != f {
+                            if cluster[nb] != fc {
                                 nxt = tos[k]
                             }
                         }
