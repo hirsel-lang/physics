@@ -2,9 +2,10 @@
 // Convex shapes (Sphere, Capsule, Box/OBB, SmallHull) and the pluggable StaticWorld interface.
 pub const MAX_SMALL_HULL_VERTS: u64 = 16
 
-pub const MAX_SMALL_HULL_FACES: u64 = 12
+// Any convex polyhedron with 16 corners fits: at most 2V - 4 = 28 faces and 3V - 6 = 42 edges.
+pub const MAX_SMALL_HULL_FACES: u64 = 28
 
-pub const MAX_SMALL_HULL_HALF_EDGES: u64 = 48
+pub const MAX_SMALL_HULL_HALF_EDGES: u64 = 84
 
 pub type HullHalfEdge {
     origin: u8,
@@ -18,19 +19,29 @@ pub type HullFace {
     count: u8,
 }
 
+// Convex polyhedron in Box3D half-edge form: twins are adjacent (2k, 2k + 1), faces wind
+// counter-clockwise seen from outside, and `vertex_edges[v]` is an edge leaving vertex v.
 pub type SmallHull {
     vertex_count: u8,
     face_count: u8,
     edge_count: u8,
-    centroid: math.Vec3,
+    // Centroid of the solid, its volume, and its inertia about `center` at unit density.
+    center: math.Vec3,
+    volume: f32,
+    central_inertia: math.Mat3,
+    // Distance from `center` to the nearest face plane.
     min_extent: f32,
+    // Per-axis largest distance from `center` to a vertex.
     max_extent: math.Vec3,
     points: Inline[math.Vec3, 16],
     vertex_edges: Inline[u8, 16],
-    planes: Inline[math.Plane, 12],
-    faces: Inline[HullFace, 12],
-    edges: Inline[HullHalfEdge, 48],
+    planes: Inline[math.Plane, 28],
+    faces: Inline[HullFace, 28],
+    edges: Inline[HullHalfEdge, 84],
 }
+
+// Why `make_convex_hull` refused a point set.
+pub type HullError = TooManyVertices | Degenerate
 
 pub type ShapeKind =
     Sphere(center: math.Vec3, radius: f32)
@@ -207,7 +218,7 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     points[5] = math3d.Vec3(x: -hx, y: hy, z: -hz)
     points[6] = math3d.Vec3(x: -hx, y: -hy, z: -hz)
     points[7] = math3d.Vec3(x: hx, y: -hy, z: -hz)
-    let mut planes: Inline[math.Plane, 12] = [zp, zp, zp, zp, zp, zp, zp, zp, zp, zp, zp, zp]
+    let mut planes: Inline[math.Plane, 28] = [zp; 28]
     // Face 0: -X, Face 1: +X, Face 2: -Y, Face 3: +Y, Face 4: -Z, Face 5: +Z
     planes[0] = math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: hx)
     planes[1] = math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: hx)
@@ -215,57 +226,8 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     planes[3] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: hy)
     planes[4] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: hz)
     planes[5] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: hz)
-    let mut faces: Inline[HullFace, 12] = [zf, zf, zf, zf, zf, zf, zf, zf, zf, zf, zf, zf]
-    let mut edges: Inline[HullHalfEdge, 48] = [
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-        ze,
-    ]
+    let mut faces: Inline[HullFace, 28] = [zf; 28]
+    let mut edges: Inline[HullHalfEdge, 84] = [ze; 84]
     edges[0] = HullHalfEdge(origin: 2u8, twin: 1u8, face: 0u8, next: 2u8)
     edges[1] = HullHalfEdge(origin: 1u8, twin: 0u8, face: 5u8, next: 17u8)
     edges[2] = HullHalfEdge(origin: 1u8, twin: 3u8, face: 0u8, next: 4u8)
@@ -322,20 +284,611 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     vertex_edges[5] = 3u8
     vertex_edges[6] = 5u8
     vertex_edges[7] = 11u8
-    let min_ext = math.min_f32(hx, math.min_f32(hy, hz))
-    SmallHull(
+    hull_with_bulk(SmallHull(
         vertex_count: 8u8,
         face_count: 6u8,
         edge_count: 24u8,
-        centroid: math.VEC3_ZERO,
-        min_extent: min_ext,
-        max_extent: h,
+        center: math.VEC3_ZERO,
+        volume: 0.0,
+        central_inertia: math.MAT3_ZERO,
+        min_extent: 0.0,
+        max_extent: math.VEC3_ZERO,
         points,
         vertex_edges,
         planes,
         faces,
         edges,
+    ))
+}
+
+// Box3D b3UpdateHullBulkProperties (hull.c:2104, after Kallay): fan each face into tetrahedra
+// from points[0] for volume, center, and unit-density inertia about the center. The inner radius
+// is the distance from the center to the nearest face plane.
+fn hull_with_bulk(h0: SmallHull) -> SmallHull noalloc {
+    let mut h = h0
+    let origin = h.points[0]
+    let mut det_sum: f32 = 0.0
+    let mut csum = math.VEC3_ZERO
+    let mut xx: f32 = 0.0
+    let mut yy: f32 = 0.0
+    let mut zz: f32 = 0.0
+    let mut xy: f32 = 0.0
+    let mut xz: f32 = 0.0
+    let mut yz: f32 = 0.0
+    let fc: u64 = int.widen(h.face_count)
+    let mut fi: u64 = 0
+    while fi < fc {
+        let face = h.faces[fi]
+        let e1 = h.edges[face.edge]
+        let v1 = math.v3_sub(h.points[e1.origin], origin)
+        let mut e2 = h.edges[e1.next]
+        let mut e3_idx: u8 = e2.next
+        while e3_idx != face.edge {
+            let e3 = h.edges[e3_idx]
+            let v2 = math.v3_sub(h.points[e2.origin], origin)
+            let v3 = math.v3_sub(h.points[e3.origin], origin)
+            let det = math.v3_dot(v1, math.v3_cross(v2, v3))
+            det_sum += det
+            let v4 = math.v3_add(v1, math.v3_add(v2, v3))
+            csum = math.v3_add(csum, math.v3_scale(det, v4))
+            xx += det * (v1.x * v1.x + v2.x * v2.x + v3.x * v3.x + v4.x * v4.x)
+            yy += det * (v1.y * v1.y + v2.y * v2.y + v3.y * v3.y + v4.y * v4.y)
+            zz += det * (v1.z * v1.z + v2.z * v2.z + v3.z * v3.z + v4.z * v4.z)
+            xy += det * (v1.x * v1.y + v2.x * v2.y + v3.x * v3.y + v4.x * v4.y)
+            xz += det * (v1.x * v1.z + v2.x * v2.z + v3.x * v3.z + v4.x * v4.z)
+            yz += det * (v1.y * v1.z + v2.y * v2.z + v3.y * v3.z + v4.y * v4.z)
+            e2 = e3
+            e3_idx = e3.next
+        }
+        fi += 1
+    }
+    let volume = det_sum / 6.0
+    let local_center: math.Vec3 = if float.gt(det_sum, 0.0) {
+        math.v3_scale(0.25 / det_sum, csum)
+    } else {
+        math.VEC3_ZERO
+    }
+    let center = math.v3_add(local_center, origin)
+    let raw = math.Mat3(
+        cx: math3d.Vec3(x: yy + zz, y: -xy, z: -xz),
+        cy: math3d.Vec3(x: -xy, y: xx + zz, z: -yz),
+        cz: math3d.Vec3(x: -xz, y: -yz, z: xx + yy),
     )
+    let c = local_center
+    let steiner = math.Mat3(
+        cx: math3d.Vec3(x: volume * (c.y * c.y + c.z * c.z), y: -volume * c.x * c.y, z: -volume *
+            c.x * c.z),
+        cy: math3d.Vec3(x: -volume * c.x * c.y, y: volume * (c.x * c.x + c.z * c.z), z: -volume *
+            c.y * c.z),
+        cz: math3d.Vec3(x: -volume * c.x * c.z, y: -volume * c.y * c.z, z: volume * (c.x * c.x +
+            c.y * c.y)),
+    )
+    let mut radius: f32 = math.FLT_MAX
+    fi = 0
+    while fi < fc {
+        radius = math.min_f32(radius, -math.plane_separation(h.planes[fi], center))
+        fi += 1
+    }
+    let mut ext = math.VEC3_ZERO
+    let vc: u64 = int.widen(h.vertex_count)
+    let mut vi: u64 = 0
+    while vi < vc {
+        ext = math.v3_max(ext, math.v3_abs(math.v3_sub(h.points[vi], center)))
+        vi += 1
+    }
+    h.center = center
+    h.volume = volume
+    h.central_inertia = math.m3_sub(math.m3_scale(1.0 / 120.0, raw), steiner)
+    h.min_extent = radius
+    h.max_extent = ext
+    h
+}
+
+// Working triangle of the hull under construction, wound counter-clockwise seen from outside.
+type HullTri {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+const HULL_TRI_ZERO: HullTri = HullTri(a: 0u8, b: 0u8, c: 0u8)
+
+fn hull_tri_plane(pts: Inline[math.Vec3, 16], t: HullTri) -> math.Plane noalloc {
+    let pa = pts[t.a]
+    let n = math.v3_normalize(math.v3_cross(math.v3_sub(pts[t.b], pa), math.v3_sub(pts[t.c], pa)))
+    math.plane_from_normal_point(n, pa)
+}
+
+fn lex_greater(a: math.Vec3, b: math.Vec3) -> bool noalloc {
+    if !float.eq(a.x, b.x) {
+        return float.gt(a.x, b.x)
+    }
+    if !float.eq(a.y, b.y) {
+        return float.gt(a.y, b.y)
+    }
+    float.gt(a.z, b.z)
+}
+
+// Score of point `p` for one extreme-point search: 0 = distance from `a`, 1 = distance from the
+// line through `a` along unit `dir`, 2 = |separation| from `plane`, 3 = signed separation.
+fn hull_score(mode: u32, p: math.Vec3, a: math.Vec3, dir: math.Vec3, plane: math.Plane) ->
+    f32 noalloc {
+    if mode == 0u32 {
+        return math.v3_len(math.v3_sub(p, a))
+    }
+    if mode == 1u32 {
+        let d = math.v3_sub(p, a)
+        return math.v3_len(math.v3_mul_sub(d, math.v3_dot(d, dir), dir))
+    }
+    let s = math.plane_separation(plane, p)
+    if mode == 2u32 {
+        return math.abs_f32(s)
+    }
+    s
+}
+
+// The point with the highest score; among points within `band` of it, the lexicographically
+// greatest, so exact ties (a box edge midpoint against its corners) resolve to a hull corner.
+fn hull_extreme(
+    points: List[math.Vec3],
+    mode: u32,
+    a: math.Vec3,
+    dir: math.Vec3,
+    plane: math.Plane,
+    band: f32,
+) -> (u64, f32) noalloc {
+    let n = list.len(points)
+    let mut best: f32 = -math.FLT_MAX
+    let mut i: u64 = 0
+    while i < n {
+        best = math.max_f32(best, hull_score(mode, points[i], a, dir, plane))
+        i += 1
+    }
+    let mut pick: u64 = 0
+    let mut found = false
+    i = 0
+    while i < n {
+        let p = points[i]
+        if float.ge(hull_score(mode, p, a, dir, plane), best - band) {
+            if !found || lex_greater(p, points[pick]) {
+                pick = i
+                found = true
+            }
+        }
+        i += 1
+    }
+    (pick, best)
+}
+
+fn hull_tri_has_edge(t: HullTri, from: u8, to: u8) -> bool noalloc {
+    (t.a == from && t.b == to) || (t.b == from && t.c == to) || (t.c == from && t.a == to)
+}
+
+// Index of the triangle holding directed edge from -> to, or `count` when none does.
+fn hull_find_edge(tris: Inline[HullTri, 28], count: u64, from: u8, to: u8) -> u64 noalloc {
+    let mut i: u64 = 0
+    while i < count {
+        if hull_tri_has_edge(tris[i], from, to) {
+            return i
+        }
+        i += 1
+    }
+    count
+}
+
+// Builds the convex hull of model-space points as a SmallHull with exact volume-integral mass.
+// Points within a scale-relative tolerance of the hull are treated as on it, and coplanar
+// triangles merge into polygon faces. Refuses hulls with more than MAX_SMALL_HULL_VERTS corners
+// and point sets with no volume (fewer than four points, or all nearly coplanar).
+pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError] noalloc {
+    let n = list.len(points)
+    if n < 4 {
+        return Error(Degenerate)
+    }
+    // Box3D b3HullBuilder_ComputeTolerance (hull.c:637).
+    let mut max_abs = math.VEC3_ZERO
+    let mut i: u64 = 0
+    while i < n {
+        max_abs = math.v3_max(max_abs, math.v3_abs(points[i]))
+        i += 1
+    }
+    let max_sum = max_abs.x + max_abs.y + max_abs.z
+    let max_coord = math.max_f32(max_abs.x, math.max_f32(max_abs.y, max_abs.z))
+    let max_distance = math.min_f32(1.7320508 * max_coord, max_sum)
+    let tol = (3.0 * max_distance * 1.01 + max_coord) * math.FLT_EPSILON
+    let min_outside = 8.0 * tol
+    let no_plane = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
+    // Initial tetrahedron from extreme points.
+    let mut pts: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut i0: u64 = 0
+    i = 1
+    while i < n {
+        if lex_greater(points[i], points[i0]) {
+            i0 = i
+        }
+        i += 1
+    }
+    let p0 = points[i0]
+    let (i1, d1) = hull_extreme(points, 0u32, p0, math.VEC3_ZERO, no_plane, tol)
+    if float.le(d1, min_outside) {
+        return Error(Degenerate)
+    }
+    let p1 = points[i1]
+    let axis = math.v3_normalize(math.v3_sub(p1, p0))
+    let (i2, d2) = hull_extreme(points, 1u32, p0, axis, no_plane, tol)
+    if float.le(d2, min_outside) {
+        return Error(Degenerate)
+    }
+    let p2 = points[i2]
+    let base = math.plane_from_normal_point(
+        math.v3_normalize(math.v3_cross(math.v3_sub(p1, p0), math.v3_sub(p2, p0))), p0)
+    let (i3, d3) = hull_extreme(points, 2u32, p0, axis, base, tol)
+    if float.le(d3, min_outside) {
+        return Error(Degenerate)
+    }
+    let p3 = points[i3]
+    pts[0] = p0
+    pts[1] = p1
+    pts[2] = p2
+    pts[3] = p3
+    let mut tris: Inline[HullTri, 28] = [HULL_TRI_ZERO; 28]
+    if float.gt(math.plane_separation(base, p3), 0.0) {
+        tris[0] = HullTri(a: 0u8, b: 2u8, c: 1u8)
+        tris[1] = HullTri(a: 0u8, b: 1u8, c: 3u8)
+        tris[2] = HullTri(a: 1u8, b: 2u8, c: 3u8)
+        tris[3] = HullTri(a: 2u8, b: 0u8, c: 3u8)
+    } else {
+        tris[0] = HullTri(a: 0u8, b: 1u8, c: 2u8)
+        tris[1] = HullTri(a: 1u8, b: 0u8, c: 3u8)
+        tris[2] = HullTri(a: 2u8, b: 1u8, c: 3u8)
+        tris[3] = HullTri(a: 0u8, b: 2u8, c: 3u8)
+    }
+    let mut vcount: u64 = 4
+    let mut tcount: u64 = 4
+    // Grow by the farthest point beyond the first face that has one; it is a corner of the hull.
+    loop {
+        let mut add: u64 = n
+        let mut ti: u64 = 0
+        while ti < tcount {
+            let (pi, d) = hull_extreme(points, 3u32, p0, axis, hull_tri_plane(pts, tris[ti]), tol)
+            if float.gt(d, min_outside) {
+                add = pi
+                break
+            }
+            ti += 1
+        }
+        if add == n {
+            break
+        }
+        if vcount == MAX_SMALL_HULL_VERTS {
+            return Error(TooManyVertices)
+        }
+        let p = points[add]
+        let pv: u8 = int.truncate(vcount)
+        pts[vcount] = p
+        vcount += 1
+        let mut visible: Inline[bool, 28] = [false; 28]
+        ti = 0
+        while ti < tcount {
+            visible[ti] = float.gt(math.plane_separation(hull_tri_plane(pts, tris[ti]), p), tol)
+            ti += 1
+        }
+        // Horizon: edges of visible triangles whose neighbour stays.
+        let mut hor_from: Inline[u8, 32] = [0u8; 32]
+        let mut hor_to: Inline[u8, 32] = [0u8; 32]
+        let mut hcount: u64 = 0
+        ti = 0
+        while ti < tcount {
+            if visible[ti] {
+                let t = tris[ti]
+                let froms: Inline[u8, 3] = [t.a, t.b, t.c]
+                let tos: Inline[u8, 3] = [t.b, t.c, t.a]
+                let mut k: u64 = 0
+                while k < 3 {
+                    let nb = hull_find_edge(tris, tcount, tos[k], froms[k])
+                    if nb == tcount {
+                        return Error(Degenerate)
+                    }
+                    if !visible[nb] {
+                        if hcount == 32 {
+                            return Error(Degenerate)
+                        }
+                        hor_from[hcount] = froms[k]
+                        hor_to[hcount] = tos[k]
+                        hcount += 1
+                    }
+                    k += 1
+                }
+            }
+            ti += 1
+        }
+        // A sound horizon is one simple loop: each vertex starts at most one horizon edge.
+        let mut hi: u64 = 0
+        while hi < hcount {
+            let mut hj: u64 = hi + 1
+            while hj < hcount {
+                if hor_from[hi] == hor_from[hj] {
+                    return Error(Degenerate)
+                }
+                hj += 1
+            }
+            hi += 1
+        }
+        let mut kept: u64 = 0
+        ti = 0
+        while ti < tcount {
+            if !visible[ti] {
+                tris[kept] = tris[ti]
+                kept += 1
+            }
+            ti += 1
+        }
+        if kept + hcount > MAX_SMALL_HULL_FACES {
+            return Error(Degenerate)
+        }
+        hi = 0
+        while hi < hcount {
+            tris[kept] = HullTri(a: hor_from[hi], b: hor_to[hi], c: pv)
+            kept += 1
+            hi += 1
+        }
+        tcount = kept
+        // Drop vertices the new apex swallowed.
+        let mut remap: Inline[u8, 16] = [0xffu8; 16]
+        ti = 0
+        while ti < tcount {
+            let t = tris[ti]
+            remap[t.a] = 0u8
+            remap[t.b] = 0u8
+            remap[t.c] = 0u8
+            ti += 1
+        }
+        let mut live: u64 = 0
+        let mut vi: u64 = 0
+        while vi < vcount {
+            if remap[vi] == 0u8 {
+                remap[vi] = int.truncate(live)
+                pts[live] = pts[vi]
+                live += 1
+            }
+            vi += 1
+        }
+        vcount = live
+        ti = 0
+        while ti < tcount {
+            let t = tris[ti]
+            tris[ti] = HullTri(a: remap[t.a], b: remap[t.b], c: remap[t.c])
+            ti += 1
+        }
+        if tcount != 2 * vcount - 4 {
+            return Error(Degenerate)
+        }
+    }
+    // Merge coplanar triangles into faces.
+    let mut cluster: Inline[u8, 28] = [0u8; 28]
+    let mut cplane: Inline[math.Plane, 28] = [no_plane; 28]
+    let mut ccount: u64 = 0
+    let mut ti: u64 = 0
+    while ti < tcount {
+        let t = tris[ti]
+        let tp = hull_tri_plane(pts, t)
+        let mut k: u64 = 0
+        while k < ccount {
+            let cp = cplane[k]
+            if float.gt(math.v3_dot(cp.normal, tp.normal), 0.0) && float.le(
+                math.abs_f32(math.plane_separation(cp, pts[t.a])), min_outside) && float.le(
+                math.abs_f32(math.plane_separation(cp, pts[t.b])), min_outside) && float.le(
+                math.abs_f32(math.plane_separation(cp, pts[t.c])), min_outside) {
+                break
+            }
+            k += 1
+        }
+        if k == ccount {
+            cplane[k] = tp
+            ccount += 1
+        }
+        cluster[ti] = int.truncate(k)
+        ti += 1
+    }
+    // Corners touch at least three faces; other vertices sit inside a face or along an edge.
+    let mut corner: Inline[u8, 16] = [0xffu8; 16]
+    let mut out_v: u64 = 0
+    let mut vi: u64 = 0
+    while vi < vcount {
+        let mut seen: Inline[bool, 28] = [false; 28]
+        let mut faces_at: u32 = 0u32
+        ti = 0
+        while ti < tcount {
+            let t = tris[ti]
+            let v: u8 = int.truncate(vi)
+            if (t.a == v || t.b == v || t.c == v) && !seen[cluster[ti]] {
+                seen[cluster[ti]] = true
+                faces_at += 1u32
+            }
+            ti += 1
+        }
+        if faces_at >= 3u32 {
+            corner[vi] = int.truncate(out_v)
+            out_v += 1
+        }
+        vi += 1
+    }
+    let zp = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
+    let zf = HullFace(edge: 0u8, count: 0u8)
+    let ze = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
+    let mut hull = SmallHull(
+        vertex_count: int.truncate(out_v),
+        face_count: int.truncate(ccount),
+        edge_count: 0u8,
+        center: math.VEC3_ZERO,
+        volume: 0.0,
+        central_inertia: math.MAT3_ZERO,
+        min_extent: 0.0,
+        max_extent: math.VEC3_ZERO,
+        points: [math.VEC3_ZERO; 16],
+        vertex_edges: [0xffu8; 16],
+        planes: [zp; 28],
+        faces: [zf; 28],
+        edges: [ze; 84],
+    )
+    vi = 0
+    while vi < vcount {
+        if corner[vi] != 0xffu8 {
+            hull.points[corner[vi]] = pts[vi]
+        }
+        vi += 1
+    }
+    // Each face's boundary loop, reduced to corners, becomes its half-edge cycle.
+    let mut has_face: Inline[bool, 84] = [false; 84]
+    let mut ecount: u64 = 0
+    let mut f: u64 = 0
+    while f < ccount {
+        let mut start: u64 = tcount
+        let mut start_k: u64 = 0
+        ti = 0
+        while ti < tcount && start == tcount {
+            if int.widen(cluster[ti]) == f {
+                let t = tris[ti]
+                let froms: Inline[u8, 3] = [t.a, t.b, t.c]
+                let tos: Inline[u8, 3] = [t.b, t.c, t.a]
+                let mut k: u64 = 0
+                while k < 3 {
+                    let nb = hull_find_edge(tris, tcount, tos[k], froms[k])
+                    if int.widen(cluster[nb]) != f {
+                        start = ti
+                        start_k = k
+                        break
+                    }
+                    k += 1
+                }
+            }
+            ti += 1
+        }
+        if start == tcount {
+            return Error(Degenerate)
+        }
+        let st = tris[start]
+        let st_froms: Inline[u8, 3] = [st.a, st.b, st.c]
+        let first: u8 = st_froms[start_k]
+        let mut loop_v: Inline[u8, 16] = [0u8; 16]
+        let mut loop_n: u64 = 0
+        let mut cur: u8 = first
+        let mut steps: u64 = 0
+        loop {
+            if steps == 16 {
+                return Error(Degenerate)
+            }
+            steps += 1
+            if corner[cur] != 0xffu8 {
+                loop_v[loop_n] = corner[cur]
+                loop_n += 1
+            }
+            // Next boundary vertex: the edge cur -> w of this face whose twin lies outside it.
+            let mut nxt: u8 = 0xffu8
+            ti = 0
+            while ti < tcount && nxt == 0xffu8 {
+                if int.widen(cluster[ti]) == f {
+                    let t = tris[ti]
+                    let froms: Inline[u8, 3] = [t.a, t.b, t.c]
+                    let tos: Inline[u8, 3] = [t.b, t.c, t.a]
+                    let mut k: u64 = 0
+                    while k < 3 {
+                        if froms[k] == cur {
+                            let nb = hull_find_edge(tris, tcount, tos[k], froms[k])
+                            if int.widen(cluster[nb]) != f {
+                                nxt = tos[k]
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                ti += 1
+            }
+            if nxt == 0xffu8 {
+                return Error(Degenerate)
+            }
+            cur = nxt
+            if cur == first {
+                break
+            }
+        }
+        if loop_n < 3 {
+            return Error(Degenerate)
+        }
+        // Newell normal and centroid offset of the corner polygon.
+        let mut nn = math.VEC3_ZERO
+        let mut cen = math.VEC3_ZERO
+        let mut k: u64 = 0
+        while k < loop_n {
+            let p = hull.points[loop_v[k]]
+            let q = hull.points[loop_v[(k + 1) % loop_n]]
+            nn = math.v3_add(nn, math3d.Vec3(
+                x: (p.y - q.y) * (p.z + q.z),
+                y: (p.z - q.z) * (p.x + q.x),
+                z: (p.x - q.x) * (p.y + q.y),
+            ))
+            cen = math.v3_add(cen, p)
+            k += 1
+        }
+        let fl: f32 = float.from_int(loop_n)
+        let normal = math.v3_normalize(nn)
+        hull.planes[f] = math.Plane(normal,
+            offset: math.v3_dot(normal, math.v3_scale(1.0 / fl, cen)))
+        // Half-edges: a new edge claims the pair (2k, 2k + 1); its twin waits for its own face.
+        let mut face_edges: Inline[u8, 16] = [0u8; 16]
+        k = 0
+        while k < loop_n {
+            let from = loop_v[k]
+            let to = loop_v[(k + 1) % loop_n]
+            let mut e: u64 = 0
+            while e < ecount {
+                if hull.edges[e].origin == from && hull.edges[hull.edges[e].twin].origin == to {
+                    break
+                }
+                e += 1
+            }
+            if e == ecount {
+                if ecount + 2 > MAX_SMALL_HULL_HALF_EDGES {
+                    return Error(Degenerate)
+                }
+                hull.edges[ecount] = HullHalfEdge(origin: from, twin: int.truncate(ecount + 1),
+                    face: 0u8, next: 0u8)
+                hull.edges[ecount + 1] = HullHalfEdge(origin: to, twin: int.truncate(ecount),
+                    face: 0u8, next: 0u8)
+                ecount += 2
+            }
+            if has_face[e] {
+                return Error(Degenerate)
+            }
+            has_face[e] = true
+            hull.edges[e].face = int.truncate(f)
+            if hull.vertex_edges[from] == 0xffu8 {
+                hull.vertex_edges[from] = int.truncate(e)
+            }
+            face_edges[k] = int.truncate(e)
+            k += 1
+        }
+        k = 0
+        while k < loop_n {
+            hull.edges[face_edges[k]].next = face_edges[(k + 1) % loop_n]
+            k += 1
+        }
+        hull.faces[f] = HullFace(edge: face_edges[0], count: int.truncate(loop_n))
+        f += 1
+    }
+    let mut e: u64 = 0
+    while e < ecount {
+        if !has_face[e] {
+            return Error(Degenerate)
+        }
+        e += 1
+    }
+    hull.edge_count = int.truncate(ecount)
+    let built = hull_with_bulk(hull)
+    if !float.gt(built.volume, 0.0) || !float.gt(built.min_extent, 0.0) {
+        return Error(Degenerate)
+    }
+    Ok(built)
 }
 
 pub fn shape_aabb(kind: ShapeKind, xf: math.Transform) -> math.Aabb noalloc {
@@ -404,20 +957,13 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             MassProperties(mass, center: math.VEC3_ZERO, inertia, min_extent: min_ext,
                 max_extent: h)
         },
-        Hull(hull) => {
-            // Compute bounding-box mass approximation for general small hull; exact for box hulls.
-            let h = hull.max_extent
-            let vol = 8.0 * h.x * h.y * h.z
-            let mass = density * vol
-            let inertia = math.box_inertia(mass, h)
-            MassProperties(
-                mass,
-                center: hull.centroid,
-                inertia,
-                min_extent: hull.min_extent,
-                max_extent: hull.max_extent,
-            )
-        },
+        Hull(hull) => MassProperties(
+            mass: density * hull.volume,
+            center: hull.center,
+            inertia: math.m3_scale(density, hull.central_inertia),
+            min_extent: hull.min_extent,
+            max_extent: hull.max_extent,
+        ),
     }
 }
 

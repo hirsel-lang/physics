@@ -365,7 +365,13 @@ pub const VOXEL_CONTACT_GROUPS_EMPTY: VoxelContactGroups = VoxelContactGroups(
 // several voxels is deepest in the middle of its patch, not on its outline.
 fn reduce_group_points(normal: math.Vec3, pts: Inline[narrowphase.LocalManifoldPoint, 16],
     cnt: u32) -> narrowphase.LocalManifold noalloc {
-    let mut work = pts
+    let mut work: Inline[narrowphase.LocalManifoldPoint, 32] =
+        [narrowphase.LOCAL_MANIFOLD_POINT_ZERO; 32]
+    let mut wi: u32 = 0u32
+    while wi < cnt {
+        work[wi] = pts[wi]
+        wi += 1u32
+    }
     let mut reduced = narrowphase.reduce_manifold_points(normal, mut work, cnt)
     if cnt <= 4u32 || reduced.point_count == 0u32 {
         return reduced

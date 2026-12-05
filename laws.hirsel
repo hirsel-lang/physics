@@ -3328,3 +3328,235 @@ fn law_heli_sinks_at_minimum_collective() -> Result[(), ()] {
     let v = body.get_linear_velocity(w.bodies, hb)
     holds(near_f32(v.y, -0.0899275, 1.0e-5) && float.eq(v.x, 0.0) && float.eq(v.z, 0.0))
 }
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 noalloc {
+    math3d.Vec3(x, y, z)
+}
+
+fn m3_near(m: math.Mat3, want: math.Mat3, tol: f32) -> bool noalloc {
+    near_f32(m.cx.x, want.cx.x, tol) && near_f32(m.cx.y, want.cx.y, tol) && near_f32(m.cx.z,
+        want.cx.z, tol) && near_f32(m.cy.x, want.cy.x, tol) && near_f32(m.cy.y, want.cy.y, tol) &&
+        near_f32(m.cy.z, want.cy.z, tol) && near_f32(m.cz.x, want.cz.x, tol) && near_f32(m.cz.y,
+        want.cz.y, tol) && near_f32(m.cz.z, want.cz.z, tol)
+}
+
+fn v3_near(a: math.Vec3, b: math.Vec3, tol: f32) -> bool noalloc {
+    near_f32(a.x, b.x, tol) && near_f32(a.y, b.y, tol) && near_f32(a.z, b.z, tol)
+}
+
+fn at_pos(p: math.Vec3) -> math.Transform noalloc {
+    math.Transform(p, q: math.QUAT_IDENTITY)
+}
+
+fn hull_of(points: List[math.Vec3]) -> shape.SmallHull {
+    match shape.make_convex_hull(points) {
+        Ok(h) => h,
+        Error(_) => {
+            assert(false)
+            shape.make_box_hull(v3(1.0, 1.0, 1.0))
+        },
+    }
+}
+
+// Box corners, edge midpoints, face centres and the centre, interleaved so corners are not first.
+fn box_cloud(h: math.Vec3) -> List[math.Vec3] {
+    let mut pts: List[math.Vec3] = list.with_capacity(27u64)
+    let steps: Inline[f32, 3] = [0.0, 1.0, -1.0]
+    let mut i: u64 = 0
+    while i < 27 {
+        let sx = steps[i % 3]
+        let sy = steps[(i / 3) % 3]
+        let sz = steps[i / 9]
+        list.push(mut pts, v3(sx * h.x, sy * h.y, sz * h.z))
+        i += 1
+    }
+    pts
+}
+
+/// Convex hull mass — a SmallHull's mass, centre and inertia come from its volume integral, so a
+/// tetrahedron and a box built from model points match their closed forms. Catches a bounding-box
+/// mass stand-in, an unshifted centre, and a Steiner term with the wrong sign. The tetrahedron
+/// oracle is the simplex moment ∫x_i x_j dV = V/20 (Σ v_i v_j + Σv_i Σv_j) by hand.
+@test
+fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
+    // Right tetrahedron at o with legs a = 2, b = 1, c = 3 along the axes: V = abc / 6 = 1.
+    let o = v3(1.5, -0.75, 2.0)
+    let mut tet: List[math.Vec3] = list.with_capacity(5u64)
+    list.push(mut tet, math.v3_add(o, v3(0.3, 0.2, 0.4)))
+    list.push(mut tet, math.v3_add(o, v3(2.0, 0.0, 0.0)))
+    list.push(mut tet, math.v3_add(o, v3(0.0, 1.0, 0.0)))
+    list.push(mut tet, math.v3_add(o, v3(0.0, 0.0, 3.0)))
+    list.push(mut tet, o)
+    let th = hull_of(tet)
+    assert(th.vertex_count == 4u8 && th.face_count == 4u8 && th.edge_count == 12u8)
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 2.5)
+    let tm = shape.shape_mass_properties(shape.Shape(kind: Hull(th), material: mat))
+    assert(near_f32(tm.mass, 2.5, 1.0e-5))
+    assert(v3_near(tm.center, v3(2.0, -0.5, 2.75), 1.0e-5))
+    // Central inertia: I_xx = 3 rho V (b^2 + c^2) / 80, I_xy = rho V a b / 80, and so on.
+    let want_t = math.Mat3(
+        cx: v3(0.9375, 0.0625, 0.1875),
+        cy: v3(0.0625, 1.21875, 0.09375),
+        cz: v3(0.1875, 0.09375, 0.46875),
+    )
+    assert(m3_near(tm.inertia, want_t, 1.0e-5))
+    // Inner radius: the centre lies a quarter of each leg in, so the slanted face is nearest:
+    // (1 - 3/4) / |(1/a, 1/b, 1/c)| = 0.25 / sqrt(1/4 + 1 + 1/9).
+    assert(near_f32(tm.min_extent, 0.25 / float.sqrt(0.25 + 1.0 + 1.0 / 9.0), 1.0e-5))
+    // A box from its 27-point lattice: only the corners survive, and coplanar triangles merge.
+    let h = v3(0.4, 0.25, 0.7)
+    let bh = hull_of(box_cloud(h))
+    assert(bh.vertex_count == 8u8 && bh.face_count == 6u8 && bh.edge_count == 24u8)
+    let bm = shape.shape_mass_properties(shape.Shape(kind: Hull(bh), material: mat))
+    let m = 2.5 * 8.0 * h.x * h.y * h.z
+    assert(near_f32(bm.mass, m, 1.0e-5))
+    assert(v3_near(bm.center, math.VEC3_ZERO, 1.0e-6))
+    let want_b = math.Mat3(
+        cx: v3(m / 3.0 * (h.y * h.y + h.z * h.z), 0.0, 0.0),
+        cy: v3(0.0, m / 3.0 * (h.x * h.x + h.z * h.z), 0.0),
+        cz: v3(0.0, 0.0, m / 3.0 * (h.x * h.x + h.y * h.y)),
+    )
+    assert(m3_near(bm.inertia, want_b, 1.0e-6))
+    assert(near_f32(bm.min_extent, 0.25, 1.0e-6) && v3_near(bm.max_extent, h, 1.0e-6))
+    // A 15-gon pyramid has 16 corners and fits: V = (1/3) (15/2) r^2 sin(2 pi / 15) h.
+    let mut cone: List[math.Vec3] = list.with_capacity(17u64)
+    let mut k: u32 = 0u32
+    while k < 15u32 {
+        let fk: f32 = float.from_int(k)
+        let ang: f64 = float.widen(fk * 2.0 * math.PI / 15.0)
+        list.push(mut cone, v3(float.narrow(float.cos(ang)), 0.0, float.narrow(float.sin(ang))))
+        k += 1u32
+    }
+    list.push(mut cone, v3(0.0, 1.0, 0.0))
+    list.push(mut cone, v3(0.1, 0.3, -0.2))
+    let ch = hull_of(cone)
+    assert(ch.vertex_count == 16u8 && ch.face_count == 16u8 && ch.edge_count == 60u8)
+    assert(near_f32(ch.volume, 2.5 * 0.40673664, 1.0e-5))
+    // Refusals: a 17-gon pyramid has 18 corners; a flat point set has no volume.
+    let mut wide: List[math.Vec3] = list.with_capacity(18u64)
+    k = 0u32
+    while k < 17u32 {
+        let fk: f32 = float.from_int(k)
+        let ang: f64 = float.widen(fk * 2.0 * math.PI / 17.0)
+        list.push(mut wide, v3(float.narrow(float.cos(ang)), 0.0, float.narrow(float.sin(ang))))
+        k += 1u32
+    }
+    list.push(mut wide, v3(0.0, 1.0, 0.0))
+    let too_many = match shape.make_convex_hull(wide) {
+        Error(TooManyVertices) => true,
+        _ => false,
+    }
+    assert(too_many)
+    let mut flat: List[math.Vec3] = list.with_capacity(5u64)
+    list.push(mut flat, v3(0.0, 0.0, 0.0))
+    list.push(mut flat, v3(1.0, 0.0, 0.0))
+    list.push(mut flat, v3(0.0, 0.0, 1.0))
+    list.push(mut flat, v3(1.0, 0.0, 1.0))
+    list.push(mut flat, v3(0.5, 0.0, 0.5))
+    let degenerate = match shape.make_convex_hull(flat) {
+        Error(Degenerate) => true,
+        _ => false,
+    }
+    holds(degenerate)
+}
+
+fn min_separation(m: narrowphase.WorldManifold) -> f32 noalloc {
+    let mut s: f32 = math.FLT_MAX
+    let mut i: u32 = 0u32
+    while i < m.point_count {
+        s = math.min_f32(s, m.points[i].separation)
+        i += 1u32
+    }
+    s
+}
+
+// Same touching verdict; when touching, the same normal and the same deepest separation.
+fn manifolds_agree(a: narrowphase.WorldManifold, b: narrowphase.WorldManifold) -> bool noalloc {
+    if (a.point_count == 0u32) != (b.point_count == 0u32) {
+        return false
+    }
+    a.point_count == 0u32 || (float.ge(math.v3_dot(a.normal, b.normal), 0.99999) && near_f32(
+        min_separation(a), min_separation(b), 1.0e-4))
+}
+
+/// Convex-hull box ≡ box — a SmallHull built from a box's points touches spheres, capsules and
+/// boxes exactly as the analytic Box shape does, in either argument order, and settles on a voxel
+/// floor at its half height. Catches hull-vs-round paths that take a face separation for the
+/// distance: a sphere off a box corner at 0.433 m was reported touching at -0.05 m, and one off
+/// an edge got the face normal instead of the diagonal.
+@test
+fn law_convex_hull_box_behaves_like_box() -> Result[(), ()] {
+    let h = v3(0.5, 0.3, 0.4)
+    let as_box: shape.ShapeKind = Box(half_extents: h)
+    let as_hull: shape.ShapeKind = Hull(hull_of(box_cloud(h)))
+    let mut partners: List[shape.ShapeKind] = list.with_capacity(12u64)
+    let mut poses: List[math.Transform] = list.with_capacity(12u64)
+    let zero = math.VEC3_ZERO
+    // Spheres: off a corner (0.433 m away), off an edge, over a face, and deep inside.
+    list.push(mut partners, Sphere(center: zero, radius: 0.3))
+    list.push(mut poses, at_pos(v3(0.75, 0.55, 0.65)))
+    list.push(mut partners, Sphere(center: zero, radius: 0.3))
+    list.push(mut poses, at_pos(v3(0.7, 0.5, 0.0)))
+    list.push(mut partners, Sphere(center: zero, radius: 0.3))
+    list.push(mut poses, at_pos(v3(0.0, 0.55, 0.1)))
+    list.push(mut partners, Sphere(center: zero, radius: 0.2))
+    list.push(mut poses, at_pos(v3(0.1, 0.1, 0.05)))
+    // Capsules: along an edge out of reach, flat on the top face, half beside a side face, and
+    // along an edge within reach.
+    list.push(mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.3), b: v3(0.0, 0.0, 0.3), radius: 0.3)))
+    list.push(mut poses, at_pos(v3(0.75, 0.55, 0.0)))
+    list.push(mut partners,
+        Capsule(math3d.Capsule(a: v3(-0.3, 0.0, 0.0), b: v3(0.3, 0.0, 0.0), radius: 0.3)))
+    list.push(mut poses, at_pos(v3(0.0, 0.55, 0.0)))
+    list.push(mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, -0.2, 0.0), b: v3(0.0, 0.2, 0.0), radius: 0.35)))
+    list.push(mut poses, at_pos(v3(0.8, 0.4, 0.0)))
+    list.push(mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.2), b: v3(0.0, 0.0, 0.2), radius: 0.25)))
+    list.push(mut poses, at_pos(v3(0.65, 0.45, 0.0)))
+    // Boxes: face on face, tilted onto an edge, and out of reach.
+    list.push(mut partners, Box(half_extents: v3(0.2, 0.2, 0.2)))
+    list.push(mut poses, at_pos(v3(0.1, 0.49, 0.05)))
+    list.push(mut partners, Box(half_extents: v3(0.2, 0.15, 0.25)))
+    list.push(mut poses, math.Transform(p: v3(0.62, 0.5, 0.1), q: math.q_mul(
+        math.q_from_axis_angle(math.VEC3_AXIS_Z, 0.7),
+        math.q_from_axis_angle(math.VEC3_AXIS_X, 0.4))))
+    list.push(mut partners, Box(half_extents: v3(0.2, 0.2, 0.2)))
+    list.push(mut poses, at_pos(v3(2.0, 0.0, 0.0)))
+    let home = math.Transform(p: v3(0.3, -0.2, 0.1),
+        q: math.q_from_axis_angle(math.v3_normalize(v3(1.0, 2.0, 0.5)), 0.6))
+    let mut i: u64 = 0
+    while i < list.len(partners) {
+        // Poses are relative to the box; move the whole pair by `home`.
+        let xf_b = math.tf_mul(home, poses[i])
+        let by_box = narrowphase.collide_shapes(as_box, home, home.p, partners[i], xf_b, xf_b.p)
+        let by_hull = narrowphase.collide_shapes(as_hull, home, home.p, partners[i], xf_b, xf_b.p)
+        assert(manifolds_agree(by_box, by_hull))
+        let rev_box = narrowphase.collide_shapes(partners[i], xf_b, xf_b.p, as_box, home, home.p)
+        let rev_hull = narrowphase.collide_shapes(partners[i], xf_b, xf_b.p, as_hull, home, home.p)
+        assert(manifolds_agree(rev_box, rev_hull))
+        i += 1
+    }
+    // Dropped tilted onto a voxel floor, the hull box settles on a face at its half height.
+    let grid = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 2u8)
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1.0)
+    let mut def = body.default_body_def(Dynamic, shape.Shape(kind: as_hull, material: mat))
+    def.position = v3(0.1, 0.8, -0.2)
+    def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, 0.35)
+    let id = create_body(mut w, def)
+    let empty_c: List[character.CharacterInput] = list.new()
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut step: u32 = 0u32
+    while step < 240u32 {
+        step_world_with_voxels(mut w, grid, empty_c, empty_v, 1.0 / 60.0)
+        step += 1u32
+    }
+    let xf = body.get_transform(w.bodies, id)
+    let up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
+    assert(float.ge(math.abs_f32(up.y), 0.9999))
+    holds(near_f32(xf.p.y, h.y, math.LINEAR_SLOP))
+}

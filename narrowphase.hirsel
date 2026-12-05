@@ -89,11 +89,16 @@ fn pack_feature(owner1: u8, index1: u8, owner2: u8, index2: u8) -> u32 noalloc {
     (a << 24u32) | (b << 16u32) | (c << 8u32) | d
 }
 
+// Box3D b3FlipPair for a packed feature pair. Single-point round-shape ids (0x4000, 0x8000) are not
+// pairs and stay as they are.
 fn flip_feature(f: u32) -> u32 noalloc {
     let o1: u32 = (f >> 24u32) & 0xffu32
     let i1: u32 = (f >> 16u32) & 0xffu32
     let o2: u32 = (f >> 8u32) & 0xffu32
     let i2: u32 = f & 0xffu32
+    if o1 > 1u32 || o2 > 1u32 {
+        return f
+    }
     let no1: u32 = 1u32 - o2
     let no2: u32 = 1u32 - o1
     (no1 << 24u32) | (i2 << 16u32) | (no2 << 8u32) | i1
@@ -102,7 +107,7 @@ fn flip_feature(f: u32) -> u32 noalloc {
 // Exact Box3D b3ReduceManifoldPoints (convex_manifold.c:792-952).
 pub fn reduce_manifold_points(
     normal: math.Vec3,
-    mut pts: Inline[LocalManifoldPoint, 16],
+    mut pts: Inline[LocalManifoldPoint, 32],
     in_count: u32,
 ) -> LocalManifold noalloc {
     let mut out = LOCAL_MANIFOLD_EMPTY
@@ -410,7 +415,9 @@ pub fn collide_box_sphere(
     out
 }
 
-// Hull A vs Sphere B in frame A (exact face separation + closest point via GJK-style check).
+// Hull A vs Sphere B in frame A (Box3D b3CollideHullAndSphere, convex_manifold.c:303). Outside the
+// hull the normal runs from the closest hull point, which is the projection onto a face whose
+// polygon holds it or the closest point on an edge; inside, the least-penetrated face wins.
 pub fn collide_hull_sphere(
     hull_a: shape.SmallHull,
     center_b: math.Vec3,
@@ -435,6 +442,73 @@ pub fn collide_hull_sphere(
         }
         fi += 1u32
     }
+    if float.gt(max_sep, 0.0) {
+        let mut best_dsq: f32 = math.FLT_MAX
+        let mut closest = c
+        fi = 0u32
+        while fi < fc {
+            let plane = hull_a.planes[fi]
+            let sep = math.plane_separation(plane, c)
+            if float.gt(sep, 0.0) && float.lt(sep * sep, best_dsq) {
+                let q = math.v3_mul_sub(c, sep, plane.normal)
+                let face = hull_a.faces[fi]
+                let mut inside = true
+                let mut e_idx: u8 = face.edge
+                let mut guard: u32 = 0u32
+                while guard < 32u32 {
+                    let e = hull_a.edges[e_idx]
+                    let v1 = hull_a.points[e.origin]
+                    let v2 = hull_a.points[hull_a.edges[e.next].origin]
+                    let side = math.v3_cross(math.v3_sub(v2, v1), plane.normal)
+                    if float.gt(math.v3_dot(side, math.v3_sub(q, v1)), 0.0) {
+                        inside = false
+                        break
+                    }
+                    e_idx = e.next
+                    guard += 1u32
+                    if e_idx == face.edge {
+                        break
+                    }
+                }
+                if inside {
+                    best_dsq = sep * sep
+                    closest = q
+                }
+            }
+            fi += 1u32
+        }
+        let ec: u32 = int.widen(hull_a.edge_count)
+        let mut ei: u32 = 0u32
+        while ei < ec {
+            let p1 = hull_a.points[hull_a.edges[ei].origin]
+            let p2 = hull_a.points[hull_a.edges[ei + 1u32].origin]
+            let d = math.v3_sub(p2, p1)
+            let t = math.clamp_f32(math.v3_dot(math.v3_sub(c, p1), d) / math.v3_dot(d, d), 0.0, 1.0)
+            let q = math.v3_mul_add(p1, t, d)
+            let dsq = math.v3_dist_sq(c, q)
+            if float.lt(dsq, best_dsq) {
+                best_dsq = dsq
+                closest = q
+            }
+            ei += 2u32
+        }
+        if float.gt(best_dsq, max_dist * max_dist) {
+            return out
+        }
+        if float.gt(best_dsq, 1000.0 * math.FLT_MIN) {
+            let dist = float.sqrt(best_dsq)
+            let normal = math.v3_scale(1.0 / dist, math.v3_sub(c, closest))
+            let p_b = math.v3_mul_sub(c, radius_b, normal)
+            out.normal = normal
+            out.point_count = 1u32
+            out.points[0] = LocalManifoldPoint(
+                point: math.v3_scale(0.5, math.v3_add(closest, p_b)),
+                separation: dist - radius_b,
+                feature_id: 2u32,
+            )
+            return out
+        }
+    }
     let plane = hull_a.planes[best_face]
     let normal = plane.normal
     let p_a = math.v3_mul_sub(c, max_sep, normal)
@@ -444,7 +518,7 @@ pub fn collide_hull_sphere(
     out.points[0] = LocalManifoldPoint(
         point: math.v3_scale(0.5, math.v3_add(p_a, p_b)),
         separation: max_sep - radius_b,
-        feature_id: best_face,
+        feature_id: 3u32,
     )
     out
 }
@@ -488,30 +562,13 @@ fn find_incident_face(hull: shape.SmallHull, ref_normal: math.Vec3, vertex_idx: 
 
 // Sutherland-Hodgman polygon clipping (exact Box3D b3ClipPolygon, manifold.c:131-196).
 fn clip_polygon(
-    poly: Inline[ClipVertex, 16],
+    poly: Inline[ClipVertex, 32],
     count: u32,
     clip_plane: math.Plane,
     edge_id: u8,
     ref_plane: math.Plane,
-) -> (Inline[ClipVertex, 16], u32) noalloc {
-    let mut out: Inline[ClipVertex, 16] = [
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-    ]
+) -> (Inline[ClipVertex, 32], u32) noalloc {
+    let mut out: Inline[ClipVertex, 32] = [CLIP_VERTEX_ZERO; 32]
     if count < 3u32 {
         return (out, 0u32)
     }
@@ -523,14 +580,14 @@ fn clip_polygon(
         let v2 = poly[i]
         let d2 = math.plane_separation(clip_plane, v2.position)
         if float.le(d1, 0.0) && float.le(d2, 0.0) {
-            if out_count < 16u32 {
+            if out_count < 32u32 {
                 out[out_count] = v2
                 out_count += 1u32
             }
         } else if float.le(d1, 0.0) && float.gt(d2, 0.0) {
             let frac = d1 / (d1 - d2)
             let pos = math.v3_mul_add(v1.position, frac, math.v3_sub(v2.position, v1.position))
-            if out_count < 16u32 {
+            if out_count < 32u32 {
                 out[out_count] = ClipVertex(
                     position: pos,
                     separation: math.plane_separation(ref_plane, pos),
@@ -544,7 +601,7 @@ fn clip_polygon(
         } else if float.le(d2, 0.0) && float.gt(d1, 0.0) {
             let frac = d1 / (d1 - d2)
             let pos = math.v3_mul_add(v1.position, frac, math.v3_sub(v2.position, v1.position))
-            if out_count < 16u32 {
+            if out_count < 32u32 {
                 out[out_count] = ClipVertex(
                     position: pos,
                     separation: math.plane_separation(ref_plane, pos),
@@ -555,7 +612,7 @@ fn clip_polygon(
                 )
                 out_count += 1u32
             }
-            if out_count < 16u32 {
+            if out_count < 32u32 {
                 out[out_count] = v2
                 out_count += 1u32
             }
@@ -577,35 +634,18 @@ fn build_face_a_contact(
     let ref_plane = hull_a.planes[ref_face]
     let ref_normal_in_b = math.q_inv_rotate(xf_b_to_a.q, ref_plane.normal)
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, support_b)
-    let mut poly: Inline[ClipVertex, 16] = [
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-        CLIP_VERTEX_ZERO,
-    ]
+    let mut poly: Inline[ClipVertex, 32] = [CLIP_VERTEX_ZERO; 32]
     let mat_b = math.m3_from_quat(xf_b_to_a.q)
     let f_inc = hull_b.faces[inc_face]
     let mut e_idx: u8 = f_inc.edge
     let mut poly_count: u32 = 0u32
     let mut guard: u32 = 0u32
-    while guard < 16u32 {
+    while guard < 32u32 {
         let e = hull_b.edges[e_idx]
         let next_idx = e.next
         let next_e = hull_b.edges[next_idx]
         let pos = math.v3_add(math.m3_mul_v(mat_b, hull_b.points[next_e.origin]), xf_b_to_a.p)
-        if poly_count < 16u32 {
+        if poly_count < 32u32 {
             poly[poly_count] = ClipVertex(
                 position: pos,
                 separation: math.plane_separation(ref_plane, pos),
@@ -626,7 +666,7 @@ fn build_face_a_contact(
     let f_ref = hull_a.faces[ref_face]
     let mut re_idx: u8 = f_ref.edge
     guard = 0u32
-    while guard < 16u32 {
+    while guard < 32u32 {
         let re = hull_a.edges[re_idx]
         let next_re_idx = re.next
         let next_re = hull_a.edges[next_re_idx]
@@ -647,24 +687,7 @@ fn build_face_a_contact(
             break
         }
     }
-    let mut pts: Inline[LocalManifoldPoint, 16] = [
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-        LOCAL_MANIFOLD_POINT_ZERO,
-    ]
+    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
     let mut min_sep: f32 = math.FLT_MAX
     let mut i: u32 = 0u32
     while i < poly_count {

@@ -677,6 +677,10 @@ pub fn m3_sub(a: Mat3, b: Mat3) -> Mat3 noalloc {
     Mat3(cx: v3_sub(a.cx, b.cx), cy: v3_sub(a.cy, b.cy), cz: v3_sub(a.cz, b.cz))
 }
 
+pub fn m3_scale(s: f32, m: Mat3) -> Mat3 noalloc {
+    Mat3(cx: v3_scale(s, m.cx), cy: v3_scale(s, m.cy), cz: v3_scale(s, m.cz))
+}
+
 pub fn m3_mul(a: Mat3, b: Mat3) -> Mat3 noalloc {
     Mat3(cx: m3_mul_v(a, b.cx), cy: m3_mul_v(a, b.cy), cz: m3_mul_v(a, b.cz))
 }
