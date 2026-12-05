@@ -620,14 +620,15 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
     holds(true)
 }
 
-// A wheel ray that strikes a stair riser stands on the riser. The chassis is pitched 30 degrees
-// nose up, so the front wheels' rays (along -chassis up, max length 0.6 m + radius 0.4 m) lean
-// forward and first meet solid on the riser face z = 1.5 m, at y ~= 0.40 m, inside their travel.
-// Each front wheel then stands on that face at its true normal -z, and the face pushes the chassis
-// back: over one driving tick its forward speed drops below the 1 m/s it started with (gravity, the
-// only other force, has no z component; the chassis box stays 0.5 m clear of the step). Catches a
-// ray hit on a steep face read as no ground, so the wheel drops through the riser.
-fn wheel_on_riser_stands_on_its_face() {
+// A wheel ray that strikes a stair riser stands on nothing. The chassis is pitched 30 degrees nose
+// up, so the front wheels' rays (along -chassis up, max length 0.6 m + radius 0.4 m) lean forward
+// and first meet solid on the riser face z = 1.5 m, at y ~= 0.40 m: a face with normal -z, at 90
+// degrees from world up, a wall past the wheel's 80-degree slope limit. With no ground there is no
+// tire force, so over one driving tick the chassis keeps its forward speed exactly and gains no
+// sideways or angular velocity (gravity is its only force; the chassis box stays 0.5 m clear of the
+// step): the impulse is zero, below the 1 m/s closing speed it may at most cancel. Catches a wheel
+// standing on a riser, whose spring and bottom-out stop then shove the chassis back along -z.
+fn wheel_on_riser_is_no_ground() {
     // A step 0.5 m high: solid voxels for x in [-2, 2) m, y in [0, 0.5) m, z in [1.5, 3) m.
     let mut grid = voxel_collide.empty_voxel_grid()
     let mut vz: i32 = 6i32
@@ -669,20 +670,15 @@ fn wheel_on_riser_stands_on_its_face() {
     list.push(mut vin, drive)
     step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
     let tires = w.vehicles.tires[0u32]
-    let mut wi: u32 = 0u32
-    while wi < 2u32 {
-        let tj = tires[wi]
-        assert(tj.grounded && tj.body_a == contact.BODY_INDEX_STATIC)
-        assert(float.eq(tj.local_normal.x, 0.0) && float.eq(tj.local_normal.y, 0.0) && float.eq(
-            tj.local_normal.z, -1.0))
-        assert(near_f32(tj.local_point_a.z, 1.5, 1.0e-5))
-        wi += 1u32
-    }
-    assert(float.lt(body.get_linear_velocity(w.bodies, ch).z, 1.0))
+    assert(!tires[0u32].grounded && !tires[1u32].grounded)
+    let v = body.get_linear_velocity(w.bodies, ch)
+    let om = body.get_angular_velocity(w.bodies, ch)
+    assert(float.eq(v.z, 1.0) && float.eq(v.x, 0.0))
+    assert(float.eq(om.x, 0.0) && float.eq(om.y, 0.0) && float.eq(om.z, 0.0))
 }
 
-/// A single voxel supports a wheel at the normal of whichever face its ray hits, and gives no
-/// support on a miss.
+/// A wheel ray hit on a single voxel gives the normal of whichever face it hits, and a miss gives
+/// none.
 @test
 fn wheel_ground_query_returns_the_hit_face_normal() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(0i32, 0i32, 0i32, 0i32, 2u8)
@@ -771,13 +767,18 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     while seam_x < 100i32 {
         let vc = voxel_collide.voxel_center(0.25, seam_x, -1i32, 0i32)
         let raw_n = math.v3_normalize(math3d.Vec3(x: -0.35, y: 0.9367, z: 0.0))
-        let supp = math3d.Vec3(x: vc.x - 0.12, y: 0.002, z: vc.z)
+        // A 0.1 m ball whose lowest point is 2 mm above the floor, 0.12 m behind the seam voxel's
+        // centre.
+        let ball: shape.ShapeKind = Sphere(center: math.VEC3_ZERO, radius: 0.1)
+        let ball_xf = math.Transform(p: math3d.Vec3(x: vc.x - 0.12, y: 0.102, z: vc.z),
+            q: math.QUAT_IDENTITY)
         let clamped_opt = voxel_collide.clamp_voxel_contact_normal(
             0.5 * 0.25,
             voxel_collide.solid_neighbor_mask(grid, seam_x, -1i32, 0i32),
             raw_n,
             vc,
-            supp,
+            ball,
+            ball_xf,
         )
         let Some((cn, _)) = clamped_opt else {
             return Error(())
@@ -856,7 +857,7 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
         step += 1u32
     }
     assert(float.gt(body.get_transform(w_veh.bodies, ch_id).p.x, 5.0))
-    wheel_on_riser_stands_on_its_face()
+    wheel_on_riser_is_no_ground()
     holds(true)
 }
 
@@ -1021,6 +1022,7 @@ fn eq_voxels(cells: List[u8]) -> List[EqVoxel] {
 // box is within `margin` of the shape's box: no chunk index, occupancy pyramid, voxel range or
 // capsule reject. A box or hull goes to `eq_oracle_canonical`.
 fn eq_oracle_contacts(
+    grid: voxel_collide.VoxelGrid,
     cells: List[u8],
     vox: List[EqVoxel],
     size: f32,
@@ -1032,11 +1034,12 @@ fn eq_oracle_contacts(
 ) noalloc {
     match kind {
         Box(half_extents: h) => {
-            eq_oracle_canonical(cells, vox, size, shape.make_box_hull(h), kind, xf, center, mut out)
+            eq_oracle_canonical(grid, cells, vox, size, shape.make_box_hull(h), kind, xf, center,
+                mut out)
             return
         },
         Hull(h) => {
-            eq_oracle_canonical(cells, vox, size, h, kind, xf, center, mut out)
+            eq_oracle_canonical(grid, cells, vox, size, h, kind, xf, center, mut out)
             return
         },
         _ => {},
@@ -1072,7 +1075,7 @@ fn eq_oracle_contacts(
         i += 1u64
     }
     voxel_collide.push_manifold_contacts(
-        voxel_collide.finish_voxel_contacts(groups, 1.0 / size, center), mut out)
+        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center), mut out)
 }
 
 const EQ_KEY_CAP: u64 = 1024
@@ -1082,6 +1085,7 @@ const EQ_KEY_CAP: u64 = 1024
 // order, insertion-sorted, and one narrow phase each. No chunk index, occupancy pyramid, bounded
 // key table or rescan.
 fn eq_oracle_canonical(
+    grid: voxel_collide.VoxelGrid,
     cells: List[u8],
     vox: List[EqVoxel],
     size: f32,
@@ -1147,7 +1151,7 @@ fn eq_oracle_canonical(
         q += 1
     }
     voxel_collide.push_manifold_contacts(
-        voxel_collide.finish_voxel_contacts(groups, 1.0 / size, center), mut out)
+        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center), mut out)
 }
 
 fn v3_same_bits(a: math.Vec3, b: math.Vec3) -> bool noalloc {
@@ -1278,7 +1282,7 @@ fn character_query_matches_brute_force() {
             let mut got = shape.STATIC_CONTACT_BATCH_EMPTY
             voxel_collide.collide_shape_into_batch(grid, size, kinds[qi], xf, pos, mut got)
             let mut want = shape.STATIC_CONTACT_BATCH_EMPTY
-            eq_oracle_contacts(cells, vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
+            eq_oracle_contacts(grid, cells, vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
             assert(batches_same(got, want))
             if want.count > 0u32 {
                 touching += 1u32
@@ -1332,7 +1336,7 @@ fn character_query_matches_brute_force() {
                 c: math.Vec3,
                 mut out: shape.StaticContactBatch,
             ) noalloc {
-                eq_oracle_contacts(cells, vox, size, 0.1, k, xf, c, mut out)
+                eq_oracle_contacts(grid, cells, vox, size, 0.1, k, xf, c, mut out)
             },
             box_has_solid: fn(box: math.Aabb) -> bool noalloc {
                 true
@@ -2551,38 +2555,38 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 const P6_PINNED_SHA256: Inline[u8, 32] = [
-    0x9cu8,
-    0x9au8,
-    0xc1u8,
-    0x70u8,
-    0x8fu8,
-    0xceu8,
-    0x6eu8,
-    0x9du8,
     0x19u8,
-    0x56u8,
-    0xe1u8,
-    0xb4u8,
-    0xdbu8,
-    0xecu8,
-    0xdfu8,
-    0x2eu8,
-    0x3fu8,
-    0x60u8,
-    0x81u8,
-    0x4au8,
-    0x68u8,
-    0xfcu8,
-    0xf7u8,
-    0x32u8,
-    0xe2u8,
-    0x46u8,
-    0x92u8,
-    0x1fu8,
-    0x39u8,
-    0xa2u8,
+    0x93u8,
+    0x53u8,
+    0x99u8,
+    0xe5u8,
     0x1au8,
     0x06u8,
+    0xbeu8,
+    0x31u8,
+    0x89u8,
+    0xd1u8,
+    0x33u8,
+    0x08u8,
+    0xe6u8,
+    0x62u8,
+    0x90u8,
+    0x5cu8,
+    0x73u8,
+    0x3bu8,
+    0x6au8,
+    0xa2u8,
+    0xa5u8,
+    0x97u8,
+    0x16u8,
+    0xd1u8,
+    0x1du8,
+    0x03u8,
+    0x04u8,
+    0x79u8,
+    0xaeu8,
+    0x93u8,
+    0x90u8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
@@ -3983,6 +3987,126 @@ fn deep_voxel_floor() -> voxel_collide.VoxelGrid {
         voxel.VoxelCoord(x: 24i32, y: 0i32, z: 24i32), 2u8)
     voxel_collide.rebuild_all_pyramids(mut grid)
     grid
+}
+
+// A deck one 0.5 m voxel thick with a rail on it: deck cells x, z in [-4, 4), y = 0 (solid for
+// y in [0, 0.5) m), and a rail two cells high along z = 2 (z in [1, 1.5) m, y in [0.5, 1.5) m).
+fn thin_deck_with_rail() -> voxel_collide.VoxelGrid {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -4i32, y: 0i32, z: -4i32),
+        voxel.VoxelCoord(x: 4i32, y: 1i32, z: 4i32), 2u8)
+    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -4i32, y: 1i32, z: 2i32),
+        voxel.VoxelCoord(x: 4i32, y: 3i32, z: 3i32), 2u8)
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+// A plank rolled across a step edge touches the edge. Voxels x in [0, 4), y in [-4, 0), z in
+// [-8, 8) (0.5 m) make a step whose edge runs along z at x = y = 0, with air at -x and +y. A box of
+// half extents (0.5, 0.05, 1.0) is rolled 0.05 rad either way about x, then turned 45 degrees about
+// z, so its bottom face leans over the edge, tilted along it. Along c = (-1, 1, 0)/sqrt 2 its
+// vertices nearest the step, at the low end of the face, lie k = 0.05 cos 0.05 + sin 0.05 below the
+// centre; the centre sits on the edge's diagonal at k - 0.03 along c, so those vertices are 0.03 m
+// inside the step. The only normal the step's exposed faces allow at the edge is c (its z part
+// would point into the solid voxels along the edge), so the voxel query gives one manifold with
+// normal c whose deepest point lies inside the step by at least LINEAR_SLOP and at most 0.03 m.
+// Catches a clamped normal's separation taken from the support along the raw normal, the face
+// normal, which any vertex of the face ties for: for one roll it is the face's high end, which
+// reads clear of the step, and the edge contact is dropped for the riser's -x.
+@test
+fn law_plank_rolled_across_a_step_edge_touches_the_edge() -> Result[(), ()] {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: 0i32, y: -8i32, z: -16i32),
+        voxel.VoxelCoord(x: 8i32, y: 0i32, z: 16i32), 2u8)
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let eighth: f64 = 0.125 * float.widen(math.PI)
+    let turn = math3d.Quat(x: 0.0, y: 0.0, z: float.narrow(float.sin(eighth)),
+        w: float.narrow(float.cos(eighth)))
+    let r: f32 = float.sqrt(0.5)
+    let plank: shape.ShapeKind = Box(half_extents: v3(0.5, 0.05, 1.0))
+    let rolls: Inline[f64, 2] = [0.05, -0.05]
+    for roll in rolls {
+        let lean = math3d.Quat(x: float.narrow(float.sin(0.5 * roll)), y: 0.0, z: 0.0,
+            w: float.narrow(float.cos(0.5 * roll)))
+        let k: f32 = float.narrow(0.05 * float.cos(roll) + float.sin(float.abs(roll)))
+        let d = k - 0.03
+        let center = v3(0.0 - d * r, d * r, 0.0)
+        let set = voxel_collide.collide_shape_with_voxels(grid, 0.5, plank,
+            math.Transform(p: center, q: math.q_mul(turn, lean)), center)
+        assert(set.count == 1u32)
+        let m = set.manifolds[0u32].manifold
+        assert(near_f32(m.normal.x, 0.0 - r, 1.0e-4) && near_f32(m.normal.y, r, 1.0e-4) && near_f32(
+            m.normal.z, 0.0, 1.0e-6))
+        let s = min_separation(m)
+        assert(float.ge(s, -0.03 - 1.0e-4) && float.le(s, 0.0 - math.LINEAR_SLOP))
+    }
+    Ok(())
+}
+
+// A box resting on a one-voxel deck against a rail stays on the deck top. On `thin_deck_with_rail`
+// a 0.5 m cube centred at (0, 0.75, 0.75) has its bottom on the deck top y = 0.5 and its +z face
+// on the rail face z = 1. The deck cell under the rail has solid above it and air below, so its
+// canonical shape reaches from the deck underside y = 0 up through the rail and holds the cube; once
+// the cube dips into the deck, that shape's deepest axis says -y, out the far side of a deck the
+// cube never crossed. The voxel
+// query must give the deck top: a +y manifold at separation 0 (no deeper than LINEAR_SLOP) and no
+// -y manifold. Stepped for 4 s, the cube sleeps with its centre within LINEAR_SLOP of 0.75. With a
+// second cube on it, centred at (0, 1.25, 0.75), the top cube never rises above 1.25 + LINEAR_SLOP
+// and both sleep. Catches a far-face exit kept on a thin deck, which sinks the cube into the deck
+// and launches the one stacked on it.
+@test
+fn law_box_on_thin_deck_by_a_rail_rests_on_the_deck() -> Result[(), ()] {
+    let grid = thin_deck_with_rail()
+    let size: f32 = 0.5
+    let cube: shape.ShapeKind = Box(half_extents: v3(0.25, 0.25, 0.25))
+    let low = v3(0.0, 0.75, 0.75)
+    let xf = math.Transform(p: low, q: math.QUAT_IDENTITY)
+    let set = voxel_collide.collide_shape_with_voxels(grid, size, cube, xf, low)
+    let mut up = false
+    let mut mi: u32 = 0u32
+    while mi < set.count {
+        let m = set.manifolds[mi].manifold
+        assert(float.ge(m.normal.y, 0.0))
+        if float.ge(m.normal.y, 0.9999) {
+            up = true
+            assert(float.ge(min_separation(m), 0.0 - math.LINEAR_SLOP))
+        }
+        mi += 1u32
+    }
+    assert(up)
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 200.0)
+    let empty_c: List[character.CharacterInput] = list.new()
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut stack: u32 = 1u32
+    while stack <= 2u32 {
+        let mut w = new_world(default_world_config(size))
+        let mut def = body.default_body_def(Dynamic, shape.Shape(kind: cube, material: mat))
+        def.position = low
+        let bottom = create_body(mut w, def)
+        let mut top = bottom
+        if stack == 2u32 {
+            def.position = v3(0.0, 1.25, 0.75)
+            top = create_body(mut w, def)
+        }
+        let rest_y: f32 = if stack == 2u32 {
+            1.25
+        } else {
+            0.75
+        }
+        let mut peak: f32 = 0.0
+        let mut step: u32 = 0u32
+        while step < 240u32 {
+            step_world_with_voxels(mut w, grid, empty_c, empty_v, 1.0 / 60.0)
+            peak = math.max_f32(peak, body.get_transform(w.bodies, top).p.y)
+            step += 1u32
+        }
+        assert(float.le(peak, rest_y + math.LINEAR_SLOP))
+        assert(near_f32(body.get_transform(w.bodies, bottom).p.y, 0.75, math.LINEAR_SLOP))
+        assert(body.is_sleeping(w.bodies, bottom.index) && body.is_sleeping(w.bodies, top.index))
+        stack += 1u32
+    }
+    Ok(())
 }
 
 // One deep-sink case: `kind` at `p`, unrotated. It must give one manifold with normal `n` and

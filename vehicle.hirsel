@@ -355,8 +355,13 @@ fn cast_support(static_world: shape.StaticWorld, bodies: body.BodyStore, skip: u
     }
 }
 
+// The cosine of the steepest slope, from world up, a wheel stands on: 80 degrees, Jolt's
+// VehicleCollisionTesterRay default. Steeper faces are walls, not ground.
+const WHEEL_MAX_SLOPE_COS: f32 = 0.17364818
+
 /// What one wheel of a ground vehicle stands on, in world space. `grounded` is false when the wheel
-/// ray (from the wheel mount, down the chassis, `max_length + radius` long) meets nothing; the other
+/// ray (from the wheel mount, down the chassis, `max_length + radius` long) meets nothing or first
+/// meets a wall steeper than 80 degrees from world up; the other
 /// fields then hold the ray's unobstructed end, `normal` is world up and `body_index` is
 /// `contact.BODY_INDEX_STATIC`.
 pub type WheelSupport {
@@ -386,14 +391,25 @@ pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore,
     let support = cast_support(static_world, bodies, bid,
         math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
     let hit = support.hit
-    // Any hit within the cast is ground at the hit face's normal, as in Jolt's VehicleConstraint;
-    // the tire joint takes the slope through its cosine.
-    let ground: Option[math.Vec3] = if support.body_index == contact.BODY_INDEX_STATIC {
+    // A hit within the cast is ground at the hit face's normal unless the face is a wall, steeper
+    // than `WHEEL_MAX_SLOPE_COS` from world up, as in Jolt's VehicleCollisionTesterRay. A wall
+    // would give the tire joint a contact its suspension cannot push along: a riser face meets the
+    // suspension axis far below `TIRE_MIN_COSINE`, so its spring and bottom-out stop would shove the
+    // chassis back along the face normal.
+    let face: Option[math.Vec3] = if support.body_index == contact.BODY_INDEX_STATIC {
         wheel_ground_normal(hit, static_world)
     } else if hit.hit {
         Some(hit.normal)
     } else {
         None
+    }
+    let ground: Option[math.Vec3] = match face {
+        Some(n) => if float.gt(n.y, WHEEL_MAX_SLOPE_COS) {
+            Some(n)
+        } else {
+            None
+        },
+        None => None,
     }
     if let Some(n) = ground {
         WheelSupport(grounded: true, body_index: support.body_index, point: hit.point, normal: n,
@@ -405,8 +421,8 @@ pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore,
     }
 }
 
-/// Return the support normal for a wheel ray hit, after clamping voxel seams: any hit is ground
-/// at its face's normal, however steep, and only a miss returns None. Use the same world as the
+/// Return the face normal of a wheel ray hit, after clamping voxel seams; a miss returns None.
+/// Whether the face is too steep to stand on is `wheel_support`'s call. Use the same world as the
 /// raycast.
 pub fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld) -> Option[
     math.Vec3] noalloc {
