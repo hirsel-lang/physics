@@ -71,8 +71,11 @@ pub type AntiRollBar {
     stiffness: f32,
 }
 
-pub const ANTI_ROLL_BAR_ZERO: AntiRollBar = AntiRollBar(left_wheel: 0u8, right_wheel: 1u8,
-    stiffness: 0.0)
+pub const ANTI_ROLL_BAR_ZERO: AntiRollBar = AntiRollBar(
+    left_wheel: 0u8,
+    right_wheel: 1u8,
+    stiffness: 0.0,
+)
 
 pub type HeliConfig {
     // Rotor lift as a multiple of m g, in still air out of ground effect, at collective 0 and 1. Lift
@@ -159,8 +162,12 @@ pub const VEHICLE_DEFAULT: Vehicle = Vehicle(
     enable_pitch_roll_guard: true,
     max_tilt_rad: 55.0 * math.DEG_TO_RAD,
     anti_roll_count: 0u32,
-    anti_roll_bars: [ANTI_ROLL_BAR_ZERO, ANTI_ROLL_BAR_ZERO, ANTI_ROLL_BAR_ZERO,
-        ANTI_ROLL_BAR_ZERO],
+    anti_roll_bars: [
+        ANTI_ROLL_BAR_ZERO,
+        ANTI_ROLL_BAR_ZERO,
+        ANTI_ROLL_BAR_ZERO,
+        ANTI_ROLL_BAR_ZERO,
+    ],
     wheel_configs: [
         WHEEL_CONFIG_ZERO,
         WHEEL_CONFIG_ZERO,
@@ -338,8 +345,13 @@ type RaySupport {
 
 // Cast `ray` against the static world and every enabled body except the vehicle's own `skip` body;
 // the nearer hit wins, and the static world wins a tie.
-fn cast_support(static_world: shape.StaticWorld, bodies: body.BodyStore, skip: u32, ray: math.Ray,
-    max_dist: f32) -> RaySupport noalloc {
+fn cast_support(
+    static_world: shape.StaticWorld,
+    bodies: body.BodyStore,
+    skip: u32,
+    ray: math.Ray,
+    max_dist: f32,
+) -> RaySupport noalloc {
     let world_hit = static_world.raycast(ray, max_dist)
     let p1 = math.v3_mul_add(ray.origin, max_dist, ray.dir)
     let body_hit = ballistics.raycast_bodies(bodies, ray.origin, p1, skip)
@@ -381,8 +393,13 @@ pub type WheelSupport {
 /// it steps from the same bodies and voxels. The wheel ray starts from body `veh.body_id`'s pose in
 /// `bodies` and sees every enabled body but `ignore`; nothing in `bodies` changes. Call it inside
 /// `voxel_collide.with_static_world` with the world's voxel size.
-pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore, ignore: Option[u32],
-    static_world: shape.StaticWorld) -> WheelSupport noalloc {
+pub fn wheel_support(
+    veh: Vehicle,
+    wheel: u32,
+    bodies: body.BodyStore,
+    ignore: Option[u32],
+    static_world: shape.StaticWorld,
+) -> WheelSupport noalloc {
     assert(wheel < veh.wheel_count && veh.body_id < bodies.count)
     let xf = bodies.sims.transform[veh.body_id]
     let down_dir = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
@@ -393,8 +410,13 @@ pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore, ignore: O
         Some(bi) => bi,
         None => contact.BODY_INDEX_STATIC,
     }
-    let support = cast_support(static_world, bodies, skip,
-        math3d.Ray(origin: mount_world, dir: down_dir), cast_len)
+    let support = cast_support(
+        static_world,
+        bodies,
+        skip,
+        math3d.Ray(origin: mount_world, dir: down_dir),
+        cast_len,
+    )
     let hit = support.hit
     // A hit within the cast is ground at the hit face's normal unless the face is a wall, steeper
     // than `WHEEL_MAX_SLOPE_COS` from world up, as in Jolt's VehicleCollisionTesterRay. A wall
@@ -417,20 +439,31 @@ pub fn wheel_support(veh: Vehicle, wheel: u32, bodies: body.BodyStore, ignore: O
         None => None,
     }
     if let Some(n) = ground {
-        WheelSupport(grounded: true, body_index: support.body_index, point: hit.point, normal: n,
-            distance: hit.fraction * cast_len)
+        WheelSupport(
+            grounded: true,
+            body_index: support.body_index,
+            point: hit.point,
+            normal: n,
+            distance: hit.fraction * cast_len,
+        )
     } else {
-        WheelSupport(grounded: false, body_index: contact.BODY_INDEX_STATIC,
-            point: math.v3_mul_add(mount_world, cast_len, down_dir), normal: math.VEC3_AXIS_Y,
-            distance: cast_len)
+        WheelSupport(
+            grounded: false,
+            body_index: contact.BODY_INDEX_STATIC,
+            point: math.v3_mul_add(mount_world, cast_len, down_dir),
+            normal: math.VEC3_AXIS_Y,
+            distance: cast_len,
+        )
     }
 }
 
 /// Return the face normal of a wheel ray hit, after clamping voxel seams; a miss returns None.
 /// Whether the face is too steep to stand on is `wheel_support`'s call. Use the same world as the
 /// raycast.
-pub fn wheel_ground_normal(hit: shape.StaticRayHit, static_world: shape.StaticWorld) -> Option[
-    math.Vec3] noalloc {
+pub fn wheel_ground_normal(
+    hit: shape.StaticRayHit,
+    static_world: shape.StaticWorld,
+) -> Option[math.Vec3] noalloc {
     if !hit.hit {
         return None
     }
@@ -500,8 +533,9 @@ pub fn pre_step_vehicle(
 ) -> Vehicle noalloc {
     // A sleeping chassis applies no force and casts no rays; its tires keep their supports, which
     // stay island edges that wake it.
-    if !veh.active || veh.body_id == contact.BODY_INDEX_STATIC || body.is_sleeping(bodies,
-        veh.body_id) {
+    if !veh.active
+        || veh.body_id == contact.BODY_INDEX_STATIC
+        || body.is_sleeping(bodies, veh.body_id) {
         return veh
     }
     let bid = veh.body_id
@@ -523,42 +557,49 @@ pub fn pre_step_vehicle(
             // The cushion pushes nothing back: the rotor's downwash on what lies below is not
             // modelled, for a body as for the ground.
             let agl_ray = math3d.Ray(origin: xf.p, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
-            let agl_hit = cast_support(static_world, bodies, bid, agl_ray,
-                veh.heli.rotor_radius).hit
+            let agl_hit = cast_support(static_world, bodies, bid, agl_ray, veh.heli.rotor_radius)
+                .hit
             let h_agl: f32 = if agl_hit.hit {
                 agl_hit.fraction * veh.heli.rotor_radius
             } else {
                 veh.heli.rotor_radius
             }
-            let ground_eff = 1.0 + 0.18 * math.max_f32(0.0,
-                1.0 - h_agl / math.max_f32(0.1, veh.heli.rotor_radius))
+            let ground_eff = 1.0
+                + 0.18 * math.max_f32(0.0, 1.0 - h_agl / math.max_f32(0.1, veh.heli.rotor_radius))
             let collective = math.clamp_f32(input.collective, 0.0, 1.0)
-            let lift_ratio = veh.heli.min_lift_ratio + (veh.heli.max_lift_ratio -
-                veh.heli.min_lift_ratio) * collective
+            let lift_ratio = veh.heli.min_lift_ratio
+                + (veh.heli.max_lift_ratio - veh.heli.min_lift_ratio) * collective
             let lift_mag = mass * g_mag * lift_ratio * rho * ground_eff
             let lift_force = math.v3_scale(lift_mag, up)
             // Quadratic aerodynamic drag
             let speed = math.v3_len(lin_vel)
             let drag_force = math.v3_scale(-veh.heli.air_drag * mass * speed, lin_vel)
-            body.apply_force(mut bodies, body.BodyId(index: bid, generation: 1u32),
-                math.v3_add(lift_force, drag_force))
+            body.apply_force(
+                mut bodies,
+                body.BodyId(index: bid, generation: 1u32),
+                math.v3_add(lift_force, drag_force),
+            )
             // Cyclic pitch/roll with auto-leveling assist
             let cur_pitch = math.b3_atan2(-fwd.y, float.sqrt(fwd.x * fwd.x + fwd.z * fwd.z))
             let cur_roll = math.b3_atan2(right.y, math.max_f32(0.01, up.y))
             let target_pitch = math.clamp_f32(input.pitch, -1.0, 1.0) * veh.heli.max_tilt_rad
             let target_roll = math.clamp_f32(input.roll, -1.0, 1.0) * veh.heli.max_tilt_rad
             let local_w = math.q_inv_rotate(xf.q, ang_vel)
-            let pitch_acc = veh.heli.cyclic_kp * (target_pitch - cur_pitch) - veh.heli.cyclic_kd *
-                local_w.x
-            let roll_acc = veh.heli.cyclic_kp * (target_roll - cur_roll) - veh.heli.cyclic_kd *
-                local_w.z
+            let pitch_acc = veh.heli.cyclic_kp * (target_pitch - cur_pitch) -
+                veh.heli.cyclic_kd * local_w.x
+            let roll_acc = veh.heli.cyclic_kp * (target_roll - cur_roll) -
+                veh.heli.cyclic_kd * local_w.z
             // Tail rotor yaw + weathervane stability
             let fwd_horiz = math.v3_normalize(math3d.Vec3(x: fwd.x, y: 0.0, z: fwd.z))
             let vel_horiz = math3d.Vec3(x: lin_vel.x, y: 0.0, z: lin_vel.z)
             let vane = math.v3_cross(fwd_horiz, vel_horiz).y
             let il = bodies.sims.inertia_local[bid]
-            let yaw_torque_ctrl = il.yy * (veh.heli.yaw_kp * math.clamp_f32(input.yaw, -1.0, 1.0) -
-                veh.heli.yaw_kd * local_w.y) + veh.heli.weathervane_gain * il.yy * vane
+            let yaw_torque_ctrl = il.yy
+                * (
+                    veh.heli.yaw_kp * math.clamp_f32(input.yaw, -1.0, 1.0) -
+                        veh.heli.yaw_kd * local_w.y
+                )
+                + veh.heli.weathervane_gain * il.yy * vane
             let yaw_torque: f32 = if float.le(veh.heli.tail_hp, 0.0) {
                 veh.heli.tail_fail_torque
             } else {
@@ -667,15 +708,23 @@ pub fn pre_step_vehicle(
             let v_wheel = math.v3_add(lin_vel, math.v3_cross(ang_vel, r_wheel))
             let v_track = math.v3_dot(v_wheel, chassis_fwd)
             let err = v_target - v_track
-            tj.drive_force = math.clamp_f32(err * 2500.0, -veh.max_drive_force * inv_driven,
-                veh.max_drive_force * inv_driven)
-            tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
-                inv_driven
+            tj
+                .drive_force = math.clamp_f32(
+                err * 2500.0,
+                -veh.max_drive_force * inv_driven,
+                veh.max_drive_force * inv_driven,
+            )
+            tj
+                .brake_force = math.clamp_f32(input.brake, 0.0, 1.0)
+                * veh.max_brake_force
+                * inv_driven
         } else {
             let speed_factor = math.max_f32(0.0, 1.0 - abs_v_fwd / math.max_f32(1.0, veh.max_speed))
             tj.drive_force = if wc.driven {
-                math.clamp_f32(input.throttle, -1.0, 1.0) * veh.max_drive_force * speed_factor *
-                    inv_driven
+                math.clamp_f32(input.throttle, -1.0, 1.0)
+                    * veh.max_drive_force
+                    * speed_factor
+                    * inv_driven
             } else {
                 0.0
             }
@@ -684,8 +733,11 @@ pub fn pre_step_vehicle(
             } else {
                 0.0
             }
-            tj.brake_force = math.clamp_f32(input.brake, 0.0, 1.0) * veh.max_brake_force *
-                inv_driven + hb_force
+            tj
+                .brake_force = math.clamp_f32(input.brake, 0.0, 1.0)
+                * veh.max_brake_force
+                * inv_driven
+                + hb_force
         }
         if support.grounded {
             let a = support.body_index
@@ -724,8 +776,10 @@ pub fn pre_step_vehicle(
         let bar = veh.anti_roll_bars[ai]
         let li: u32 = int.widen(bar.left_wheel)
         let ri: u32 = int.widen(bar.right_wheel)
-        if li < veh.wheel_count && ri < veh.wheel_count && veh.tires[li].grounded &&
-            veh.tires[ri].grounded {
+        if li < veh.wheel_count
+            && ri < veh.wheel_count
+            && veh.tires[li].grounded
+            && veh.tires[ri].grounded {
             let p_arb = (veh.tires[ri].last_length - veh.tires[li].last_length) * bar.stiffness * h
             veh.tires[li].arb_impulse_bias = veh.tires[li].arb_impulse_bias - p_arb
             veh.tires[ri].arb_impulse_bias = veh.tires[ri].arb_impulse_bias + p_arb
@@ -741,8 +795,11 @@ pub fn pre_step_vehicle(
             if float.gt(math.v3_len_sq(corr_axis), 0.5) {
                 let err_rad = (min_cos - cos_tilt) * 2.0
                 let corr_torque = math.v3_scale(err_rad * 25000.0, corr_axis)
-                body.apply_torque(mut bodies, body.BodyId(index: bid, generation: 1u32),
-                    corr_torque)
+                body.apply_torque(
+                    mut bodies,
+                    body.BodyId(index: bid, generation: 1u32),
+                    corr_torque,
+                )
             }
         }
     }
@@ -754,16 +811,22 @@ fn support_moves(bodies: body.BodyStore, idx: u32) -> bool noalloc {
     if body.is_dynamic(bodies, idx) {
         return body.is_awake_dynamic(bodies, idx)
     }
-    body.is_enabled(bodies, idx) && (float.gt(math.v3_len_sq(bodies.states.linear_velocity[idx]),
-        0.0) || float.gt(math.v3_len_sq(bodies.states.angular_velocity[idx]), 0.0))
+    body.is_enabled(bodies, idx)
+        && (
+            float.gt(math.v3_len_sq(bodies.states.linear_velocity[idx]), 0.0)
+                || float.gt(math.v3_len_sq(bodies.states.angular_velocity[idx]), 0.0)
+        )
 }
 
 /// Wake across the grounded tires of `veh`, each an island edge between its chassis and the body
 /// the wheel stands on: an awake chassis wakes a sleeping support, and, when `wake_chassis`, a
 /// support that moves (an awake dynamic body, or a kinematic one with a velocity) wakes a sleeping
 /// chassis. Returns whether it woke a body.
-pkg fn wake_across_tires(veh: Vehicle, mut bodies: body.BodyStore, wake_chassis: bool) ->
-    bool noalloc {
+pkg fn wake_across_tires(
+    veh: Vehicle,
+    mut bodies: body.BodyStore,
+    wake_chassis: bool,
+) -> bool noalloc {
     if !veh.active || veh.body_id == contact.BODY_INDEX_STATIC {
         return false
     }
@@ -774,8 +837,9 @@ pkg fn wake_across_tires(veh: Vehicle, mut bodies: body.BodyStore, wake_chassis:
         let tj = veh.tires[wi]
         let a = tj.body_a
         if tj.grounded && a != contact.BODY_INDEX_STATIC {
-            if body.is_awake_dynamic(bodies, bid) && body.is_dynamic(bodies, a) && body.is_sleeping(
-                bodies, a) {
+            if body.is_awake_dynamic(bodies, bid)
+                && body.is_dynamic(bodies, a)
+                && body.is_sleeping(bodies, a) {
                 body.wake_index(mut bodies, a)
                 woke = true
             } else if wake_chassis && body.is_sleeping(bodies, bid) && support_moves(bodies, a) {
@@ -788,9 +852,45 @@ pkg fn wake_across_tires(veh: Vehicle, mut bodies: body.BodyStore, wake_chassis:
     woke
 }
 
+/// Detach any grounded tire standing on slot `idx` and wake its vehicle's chassis.
+pkg fn forget_support_body(
+    mut vehicles: Columns[Vehicle],
+    veh_count: u32,
+    mut bodies: body.BodyStore,
+    idx: u32,
+) noalloc {
+    let mut vi: u32 = 0u32
+    while vi < veh_count {
+        if vehicles.active[vi] {
+            let mut tires = vehicles.tires[vi]
+            let wheel_count = vehicles.wheel_count[vi]
+            let mut detached = false
+            let mut wi: u32 = 0u32
+            while wi < wheel_count {
+                if tires[wi].grounded && tires[wi].body_a == idx {
+                    tires[wi].body_a = contact.BODY_INDEX_STATIC
+                    tires[wi].grounded = false
+                    detached = true
+                }
+                wi += 1u32
+            }
+            if detached {
+                vehicles.tires[vi] = tires
+                let bid = vehicles.body_id[vi]
+                if bid != contact.BODY_INDEX_STATIC {
+                    body.wake_index(mut bodies, bid)
+                }
+            }
+        }
+        vi += 1u32
+    }
+}
+
 pub fn warm_start_vehicle(veh: Vehicle, mut bodies: body.BodyStore) noalloc {
-    if !veh.active || veh.wheel_count == 0u32 || veh.body_id == contact.BODY_INDEX_STATIC ||
-        body.is_sleeping(bodies, veh.body_id) {
+    if !veh.active
+        || veh.wheel_count == 0u32
+        || veh.body_id == contact.BODY_INDEX_STATIC
+        || body.is_sleeping(bodies, veh.body_id) {
         return
     }
     let mut wi: u32 = 0u32
@@ -810,14 +910,18 @@ pub fn solve_vehicle_substep(
     contact_speed: f32,
     use_bias: bool,
 ) -> Vehicle noalloc {
-    if !veh.active || veh.wheel_count == 0u32 || veh.body_id == contact.BODY_INDEX_STATIC ||
-        body.is_sleeping(bodies, veh.body_id) {
+    if !veh.active
+        || veh.wheel_count == 0u32
+        || veh.body_id == contact.BODY_INDEX_STATIC
+        || body.is_sleeping(bodies, veh.body_id) {
         return veh
     }
     let mut wi: u32 = 0u32
     while wi < veh.wheel_count {
         let mut tj = veh.tires[wi]
-        veh.tires[wi] = joint.solve_tire_joint(
+        veh.tires[
+            wi
+        ] = joint.solve_tire_joint(
             mut tj,
             mut bodies,
             h,

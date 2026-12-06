@@ -189,8 +189,10 @@ pub fn make_contact_key(body_a: u32, body_b: u32, sub_key: u32, is_static: bool)
     } else {
         0u64
     }
-    let raw = st_bit | ((lo & 0x7fffu64) << 45u64) | ((hi & 0x7fffu64) << 30u64) | (s64 &
-        0x3fff_ffffu64)
+    let raw = st_bit
+        | ((lo & 0x7fffu64) << 45u64)
+        | ((hi & 0x7fffu64) << 30u64)
+        | (s64 & 0x3fff_ffffu64)
     if raw == 0u64 {
         1u64
     } else {
@@ -221,8 +223,11 @@ pub fn get_warm_start_entry(entries: Columns[WarmStartEntry], slot: u32) -> Warm
     )
 }
 
-pub fn set_warm_start_entry(mut entries: Columns[WarmStartEntry], slot: u32,
-    e: WarmStartEntry) noalloc {
+pub fn set_warm_start_entry(
+    mut entries: Columns[WarmStartEntry],
+    slot: u32,
+    e: WarmStartEntry,
+) noalloc {
     entries.key[slot] = e.key
     entries.stamp[slot] = e.stamp
     entries.point_count[slot] = e.point_count
@@ -381,7 +386,8 @@ pub fn match_warm_start(
         }
         i += 1u32
     }
-    contact.friction_impulse = math3d.Vec2(
+    contact
+        .friction_impulse = math3d.Vec2(
         x: math.v3_dot(entry.friction_impulse, contact.tangent1),
         y: math.v3_dot(entry.friction_impulse, contact.tangent2),
     )
@@ -405,13 +411,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     let wide_cap64: u64 = (cap64 + 3u64) / 4u64
     let mut wide4: Columns[ContactWide4] = columns.with_capacity(wide_cap64)
     columns.fill(mut wide4, wide_cap64, CONTACT_WIDE4_ZERO)
-    ContactPool(
-        contacts,
-        wide4,
-        count: 0u32,
-        capacity: cap,
-        warm_start: new_warm_start_table(),
-    )
+    ContactPool(contacts, wide4, count: 0u32, capacity: cap, warm_start: new_warm_start_table())
 }
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
@@ -445,6 +445,61 @@ pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
     while wi < WARM_START_CAP {
         let k = pool.warm_start.entries.key[wi]
         if k != 0u64 && key_names_body(k, body_index) {
+            pool.warm_start.entries.stamp[wi] = 0u32
+        }
+        wi += 1u32
+    }
+}
+
+// Drop every active contact and live warm-start entry naming `body_index`, waking every partner
+// body that shared a contact with it.
+pkg fn forget_body_and_wake(
+    mut pool: ContactPool,
+    mut bodies: body.BodyStore,
+    body_index: u32,
+) noalloc {
+    let mut kept: u32 = 0u32
+    let mut ci: u32 = 0u32
+    while ci < pool.count {
+        let a = pool.contacts.body_a[ci]
+        let b = pool.contacts.body_b[ci]
+        if a != body_index && b != body_index {
+            if kept != ci {
+                let c = get_contact(pool.contacts, ci)
+                set_contact(mut pool.contacts, kept, c)
+            }
+            kept += 1u32
+        } else {
+            let other = if a == body_index {
+                b
+            } else {
+                a
+            }
+            if other != BODY_INDEX_STATIC && other < bodies.count {
+                body.wake_index(mut bodies, other)
+            }
+        }
+        ci += 1u32
+    }
+    pool.count = kept
+    // A stale stamp frees the slot without breaking the probe chains through it.
+    let masked: u32 = body_index & 0x7fffu32
+    let mut wi: u32 = 0u32
+    while wi < WARM_START_CAP {
+        let k = pool.warm_start.entries.key[wi]
+        if k != 0u64 && key_names_body(k, body_index) {
+            if pool.warm_start.entries.stamp[wi] != 0u32 {
+                let lo: u32 = int.truncate((k >> 45u64) & 0x7fffu64)
+                let hi: u32 = int.truncate((k >> 30u64) & 0x7fffu64)
+                let other: u32 = if lo == masked {
+                    hi
+                } else {
+                    lo
+                }
+                if other != 0x7fffu32 && other < bodies.count {
+                    body.wake_index(mut bodies, other)
+                }
+            }
             pool.warm_start.entries.stamp[wi] = 0u32
         }
         wi += 1u32
@@ -536,18 +591,22 @@ pub fn pack_wide4_bundles(mut pool: ContactPool) -> u32 noalloc {
             impulse_scale[k] = soft.impulse_scale
             k += 1u32
         }
-        set_wide4(mut pool.wide4, bundle_idx, ContactWide4(
-            lane_count: lanes,
-            normal_x: simd.from(normal_x),
-            normal_y: simd.from(normal_y),
-            normal_z: simd.from(normal_z),
-            base_sep: simd.from(base_sep),
-            normal_mass: simd.from(normal_mass),
-            normal_impulse: simd.from(normal_impulse),
-            bias_rate: simd.from(bias_rate),
-            mass_scale: simd.from(mass_scale),
-            impulse_scale: simd.from(impulse_scale),
-        ))
+        set_wide4(
+            mut pool.wide4,
+            bundle_idx,
+            ContactWide4(
+                lane_count: lanes,
+                normal_x: simd.from(normal_x),
+                normal_y: simd.from(normal_y),
+                normal_z: simd.from(normal_z),
+                base_sep: simd.from(base_sep),
+                normal_mass: simd.from(normal_mass),
+                normal_impulse: simd.from(normal_impulse),
+                bias_rate: simd.from(bias_rate),
+                mass_scale: simd.from(mass_scale),
+                impulse_scale: simd.from(impulse_scale),
+            ),
+        )
         bundle_idx += 1u32
         i += 4u32
     }

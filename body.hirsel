@@ -193,8 +193,14 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut island_id, cap64, 0u32)
     let mut free_slots: List[u32] = list.with_capacity(cap64)
     list.fill(mut free_slots, cap64, 0u32)
-    let life = BodyLife(state, generation, sleep_time: sleep_times, island_id, free_slots,
-        free_count: 0u32)
+    let life = BodyLife(
+        state,
+        generation,
+        sleep_time: sleep_times,
+        island_id,
+        free_slots,
+        free_count: 0u32,
+    )
     BodyStore(sims, states, metas, life, count: 0u32, capacity: cap)
 }
 
@@ -385,8 +391,9 @@ pub fn is_sleeping(store: BodyStore, idx: u32) -> bool noalloc {
 
 // Whether `id` names the body now in its slot: a recycled slot's old ids no longer do.
 pub fn is_current(store: BodyStore, id: BodyId) -> bool noalloc {
-    id.index < store.count && is_alive(store, id.index) && store.life.generation[int.widen(
-        id.index)] == id.generation
+    id.index < store.count
+        && is_alive(store, id.index)
+        && store.life.generation[int.widen(id.index)] == id.generation
 }
 
 // The island root the last step linked slot `idx` to (`idx` itself for a body in no island).
@@ -400,10 +407,11 @@ pub fn island_of(store: BodyStore, idx: u32) -> u32 noalloc {
 
 // A dynamic body the solver integrates this step.
 pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
-    (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32 && match store.life.state[int.widen(idx)] {
-        Awake => true,
-        _ => false,
-    }
+    (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32
+        && match store.life.state[int.widen(idx)] {
+            Awake => true,
+            _ => false,
+        }
 }
 
 // The body's flags with its lifecycle, as the state hash covers them.
@@ -475,13 +483,19 @@ pkg fn sleep_island(mut store: BodyStore, idx: u32) noalloc {
     }
 }
 
-// Take slot `idx` out of its island: the other members of the island lose it as a support, so they
-// wake, and every member becomes its own island until the next step links them again.
+// Take slot `idx` out of its island: the other members of the island and any sleeping body whose
+// bounds overlap it lose it as a support, so they wake, and every member becomes its own island
+// until the next step links them again.
 fn leave_island(mut store: BodyStore, idx: u32) noalloc {
     let r = island_of(store, idx)
+    let aabb = store.metas.aabb[idx]
     let mut j: u32 = 0u32
     while j < store.count {
-        if j != idx && island_of(store, j) == r {
+        if j != idx
+            && (
+                island_of(store, j) == r
+                    || (is_sleeping(store, j) && math.aabb_overlaps(aabb, store.metas.aabb[j]))
+            ) {
             wake_index(mut store, j)
         }
         j += 1u32
@@ -544,8 +558,14 @@ pkg fn capture_life(store: BodyStore) -> BodyLife {
         list.push(mut free_slots, store.life.free_slots[i])
         i += 1u64
     }
-    BodyLife(state, generation, sleep_time: sleep_times, island_id, free_slots,
-        free_count: store.life.free_count)
+    BodyLife(
+        state,
+        generation,
+        sleep_time: sleep_times,
+        island_id,
+        free_slots,
+        free_count: store.life.free_count,
+    )
 }
 
 // Restore a lifecycle `capture_life` took from a store of the same capacity.
@@ -576,8 +596,12 @@ pub fn apply_torque(mut store: BodyStore, id: BodyId, torque: math.Vec3) noalloc
     store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], torque)
 }
 
-pub fn apply_force_at_point(mut store: BodyStore, id: BodyId, force: math.Vec3,
-    world_point: math.Vec3) noalloc {
+pub fn apply_force_at_point(
+    mut store: BodyStore,
+    id: BodyId,
+    force: math.Vec3,
+    world_point: math.Vec3,
+) noalloc {
     let idx = id.index
     wake_index(mut store, idx)
     store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
@@ -592,30 +616,42 @@ pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noall
     }
     wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
-    store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
-        impulse)
+    store.states.linear_velocity[
+        idx
+    ] = math.v3_mul_add(store.states.linear_velocity[idx], m, impulse)
 }
 
-pub fn apply_impulse_at_point(mut store: BodyStore, id: BodyId, impulse: math.Vec3,
-    world_point: math.Vec3) noalloc {
+pub fn apply_impulse_at_point(
+    mut store: BodyStore,
+    id: BodyId,
+    impulse: math.Vec3,
+    world_point: math.Vec3,
+) noalloc {
     let idx = id.index
     if !is_dynamic(store, idx) {
         return
     }
     wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
-    store.states.linear_velocity[idx] = math.v3_mul_add(store.states.linear_velocity[idx], m,
-        impulse)
+    store.states.linear_velocity[
+        idx
+    ] = math.v3_mul_add(store.states.linear_velocity[idx], m, impulse)
     let r = math.v3_sub(world_point, store.sims.center[idx])
     let i_world = store.sims.inv_inertia_world[idx]
-    store.states.angular_velocity[idx] = math.v3_add(
+    store.states.angular_velocity[
+        idx
+    ] = math.v3_add(
         store.states.angular_velocity[idx],
         math.sym3_mul_v(i_world, math.v3_cross(r, impulse)),
     )
 }
 
-pub fn set_velocity(mut store: BodyStore, id: BodyId, linear: math.Vec3,
-    angular: math.Vec3) noalloc {
+pub fn set_velocity(
+    mut store: BodyStore,
+    id: BodyId,
+    linear: math.Vec3,
+    angular: math.Vec3,
+) noalloc {
     let idx = id.index
     wake_index(mut store, idx)
     store.states.linear_velocity[idx] = linear
@@ -635,13 +671,18 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
         store.sims.inv_inertia_world[idx] = math.sym3_rotate(q, store.sims.inv_inertia_local[idx])
     }
     let sh = store.metas.shape[idx]
-    store.metas.aabb[idx] = math.aabb_inflate(shape.shape_aabb(sh.kind, xf),
-        math.SPECULATIVE_DISTANCE)
+    store.metas.aabb[
+        idx
+    ] = math.aabb_inflate(shape.shape_aabb(sh.kind, xf), math.SPECULATIVE_DISTANCE)
     wake_index(mut store, idx)
 }
 
-pub fn set_mass_and_inertia(mut store: BodyStore, id: BodyId, mass: f32,
-    local_inertia: math.Mat3) noalloc {
+pub fn set_mass_and_inertia(
+    mut store: BodyStore,
+    id: BodyId,
+    mass: f32,
+    local_inertia: math.Mat3,
+) noalloc {
     let idx = id.index
     if !is_dynamic(store, idx) {
         return

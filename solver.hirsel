@@ -148,8 +148,10 @@ pub fn prepare_single_contact(
         let base_sep = s - math.v3_dot(math.v3_sub(r_b, r_a), normal)
         let rn_a = math.v3_cross(r_a, normal)
         let rn_b = math.v3_cross(r_b, normal)
-        let k_normal = m_a + m_b + math.v3_dot(rn_a, math.sym3_mul_v(i_a, rn_a)) + math.v3_dot(rn_b,
-            math.sym3_mul_v(i_b, rn_b))
+        let k_normal = m_a
+            + m_b
+            + math.v3_dot(rn_a, math.sym3_mul_v(i_a, rn_a))
+            + math.v3_dot(rn_b, math.sym3_mul_v(i_b, rn_b))
         let normal_mass: f32 = if float.gt(k_normal, 0.0) {
             1.0 / k_normal
         } else {
@@ -162,7 +164,9 @@ pub fn prepare_single_contact(
         } else {
             0.0
         }
-        c.points[pi] = contact.ContactPointState(
+        c.points[
+            pi
+        ] = contact.ContactPointState(
             r_a,
             r_b,
             base_separation: base_sep,
@@ -196,12 +200,16 @@ pub fn prepare_single_contact(
     let rt_a2 = math.v3_cross(center_a, tangent2)
     let rt_b1 = math.v3_cross(center_b, tangent1)
     let rt_b2 = math.v3_cross(center_b, tangent2)
-    let kxx = m_a + m_b + math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a1)) + math.v3_dot(rt_b1,
-        math.sym3_mul_v(i_b, rt_b1))
-    let kyy = m_a + m_b + math.v3_dot(rt_a2, math.sym3_mul_v(i_a, rt_a2)) + math.v3_dot(rt_b2,
-        math.sym3_mul_v(i_b, rt_b2))
-    let kxy = math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a2)) + math.v3_dot(rt_b1,
-        math.sym3_mul_v(i_b, rt_b2))
+    let kxx = m_a
+        + m_b
+        + math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a1))
+        + math.v3_dot(rt_b1, math.sym3_mul_v(i_b, rt_b1))
+    let kyy = m_a
+        + m_b
+        + math.v3_dot(rt_a2, math.sym3_mul_v(i_a, rt_a2))
+        + math.v3_dot(rt_b2, math.sym3_mul_v(i_b, rt_b2))
+    let kxy = math.v3_dot(rt_a1, math.sym3_mul_v(i_a, rt_a2))
+        + math.v3_dot(rt_b1, math.sym3_mul_v(i_b, rt_b2))
     c.tangent_mass = math.sym2_invert(math.SymMat2(xx: kxx, xy: kxy, yy: kyy))
     let k_twist = math.v3_dot(normal, math.m3_mul_v(i_sum_mat, normal))
     c.twist_mass = if float.gt(k_twist, 0.0) {
@@ -316,33 +324,35 @@ pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore
         let ang_a = math.v3_add(
             math.v3_add(
                 math.v3_add(math.v3_cross(moment_a, normal), math.v3_cross(c.center_a, fric_imp)),
-                twist_imp),
+                twist_imp,
+            ),
             c.rolling_impulse,
         )
         let ang_b = math.v3_add(
             math.v3_add(
                 math.v3_add(math.v3_cross(moment_b, normal), math.v3_cross(c.center_b, fric_imp)),
-                twist_imp),
+                twist_imp,
+            ),
             c.rolling_impulse,
         )
         if c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a) {
-            bodies.states.linear_velocity[c.body_a] = math.v3_mul_sub(
-                bodies.states.linear_velocity[c.body_a],
-                c.inv_mass_a,
-                lin_imp,
-            )
-            bodies.states.angular_velocity[c.body_a] = math.v3_sub(
+            bodies.states.linear_velocity[
+                c.body_a
+            ] = math.v3_mul_sub(bodies.states.linear_velocity[c.body_a], c.inv_mass_a, lin_imp)
+            bodies.states.angular_velocity[
+                c.body_a
+            ] = math.v3_sub(
                 bodies.states.angular_velocity[c.body_a],
                 math.sym3_mul_v(c.inv_i_a, ang_a),
             )
         }
         if c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b) {
-            bodies.states.linear_velocity[c.body_b] = math.v3_mul_add(
-                bodies.states.linear_velocity[c.body_b],
-                c.inv_mass_b,
-                lin_imp,
-            )
-            bodies.states.angular_velocity[c.body_b] = math.v3_add(
+            bodies.states.linear_velocity[
+                c.body_b
+            ] = math.v3_mul_add(bodies.states.linear_velocity[c.body_b], c.inv_mass_b, lin_imp)
+            bodies.states.angular_velocity[
+                c.body_b
+            ] = math.v3_add(
                 bodies.states.angular_velocity[c.body_b],
                 math.sym3_mul_v(c.inv_i_b, ang_b),
             )
@@ -352,8 +362,12 @@ pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore
 }
 
 // Step 2c: Push Pass — soft non-penetration only (exact Box3D contact_solver.c:370-484).
-pub fn push_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore, inv_h: f32,
-    contact_speed: f32) noalloc {
+pub fn push_contacts(
+    mut pool: contact.ContactPool,
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+    contact_speed: f32,
+) noalloc {
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
@@ -392,8 +406,10 @@ pub fn push_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore, 
             let mut cp = c.points[pi]
             let r_a = cp.r_a
             let r_b = cp.r_b
-            let ds = math.v3_add(dp,
-                math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)))
+            let ds = math.v3_add(
+                dp,
+                math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)),
+            )
             let s = math.v3_dot(ds, normal) + cp.base_separation
             let mut v_bias: f32 = 0.0
             let mut ms: f32 = 1.0
@@ -436,8 +452,12 @@ pub fn push_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore, 
 }
 
 // Step 2d: Integrate positions into delta_position / delta_rotation (exact Box3D solver.c:166-209).
-pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
-    max_linear_speed: f32) noalloc {
+pub fn integrate_positions(
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_dt: f32,
+    max_linear_speed: f32,
+) noalloc {
     let max_ang_speed = math.MAX_ROTATION * inv_dt
     let max_lin_sq = max_linear_speed * max_linear_speed
     let max_ang_sq = max_ang_speed * max_ang_speed
@@ -453,8 +473,8 @@ pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
                 v = math.v3_scale(ratio, v)
                 st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
             }
-            if float.gt(math.v3_dot(w, w), max_ang_sq) && (st_flags &
-                body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+            if float.gt(math.v3_dot(w, w), max_ang_sq)
+                && (st_flags & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
                 let ratio = max_ang_speed / math.v3_len(w)
                 w = math.v3_scale(ratio, w)
                 st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
@@ -463,10 +483,9 @@ pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
             bodies.states.angular_velocity[i] = w
             bodies.states.flags[i] = st_flags
             bodies.states.delta_position[i] = math.v3_mul_add(bodies.states.delta_position[i], h, v)
-            bodies.states.delta_rotation[i] = math.b3_integrate_rotation(
-                bodies.states.delta_rotation[i],
-                math.v3_scale(h, w),
-            )
+            bodies.states.delta_rotation[
+                i
+            ] = math.b3_integrate_rotation(bodies.states.delta_rotation[i], math.v3_scale(h, w))
         }
         i += 1u32
     }
@@ -474,8 +493,11 @@ pub fn integrate_positions(mut bodies: body.BodyStore, h: f32, inv_dt: f32,
 
 // Step 2e: Relax Pass — normal (no overlap bias), central twist, rolling resistance, coupled 2D friction cone.
 // Exact port of Box3D b3SolveContacts_Overflow (contact_solver.c:487-672).
-pub fn relax_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore,
-    inv_h: f32) noalloc {
+pub fn relax_contacts(
+    mut pool: contact.ContactPool,
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+) noalloc {
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
@@ -518,8 +540,10 @@ pub fn relax_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore,
             let mut cp = c.points[pi]
             let r_a = cp.r_a
             let r_b = cp.r_b
-            let ds = math.v3_add(dp,
-                math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)))
+            let ds = math.v3_add(
+                dp,
+                math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)),
+            )
             let s = math.v3_dot(ds, normal) + cp.base_separation
             let v_bias: f32 = if float.gt(s, 0.0) {
                 s * inv_h
@@ -579,8 +603,10 @@ pub fn relax_contacts(mut pool: contact.ContactPool, mut bodies: body.BodyStore,
         let vr = math.v3_sub(vr_b, vr_a)
         let vt = math3d.Vec2(x: math.v3_dot(vr, t1), y: math.v3_dot(vr, t2))
         let tm = math.sym2_mul_v(c.tangent_mass, vt)
-        let mut new_fric = math3d.Vec2(x: c.friction_impulse.x - tm.x, y: c.friction_impulse.y -
-            tm.y)
+        let mut new_fric = math3d.Vec2(
+            x: c.friction_impulse.x - tm.x,
+            y: c.friction_impulse.y - tm.y,
+        )
         let max_fric = friction * total_normal_imp
         let len_sq = math.v2_dot(new_fric, new_fric)
         if float.gt(len_sq, max_fric * max_fric) {
@@ -657,13 +683,16 @@ pub fn apply_restitution(
             let r_a = cp.r_a
             let r_b = cp.r_b
             let comp_imp = cp.total_normal_impulse - cp.restitution_impulse
-            let armed = float.gt(rest, 0.0f32) && float.lt(cp.relative_velocity, -threshold) &&
-                float.gt(comp_imp, 0.0f32)
+            let armed = float.gt(rest, 0.0f32)
+                && float.lt(cp.relative_velocity, -threshold)
+                && float.gt(comp_imp, 0.0f32)
             let v_bias: f32 = if armed {
                 rest * cp.relative_velocity
             } else {
-                let ds = math.v3_add(dp,
-                    math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)))
+                let ds = math.v3_add(
+                    dp,
+                    math.v3_sub(math.q_rotate(dq_b, r_b), math.q_rotate(dq_a, r_a)),
+                )
                 let s = math.v3_dot(ds, normal) + cp.base_separation
                 if float.gt(s, 0.0) {
                     s * inv_h
@@ -677,8 +706,10 @@ pub fn apply_restitution(
             let mut imp = -cp.normal_mass * (vn + v_bias)
             let new_imp = math.max_f32(cp.normal_impulse + imp, 0.0)
             imp = new_imp - cp.normal_impulse
-            let approach = math.min_f32(math.max_f32(-cp.normal_mass * vn, 0.0),
-                math.max_f32(imp, 0.0))
+            let approach = math.min_f32(
+                math.max_f32(-cp.normal_mass * vn, 0.0),
+                math.max_f32(imp, 0.0),
+            )
             if armed {
                 let allowance = rest * (comp_imp + approach) - cp.restitution_impulse
                 imp = math.min_f32(imp, approach + math.max_f32(allowance, 0.0))
@@ -713,8 +744,10 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     let mut ci: u32 = 0u32
     while ci < n {
         let c = contact.get_contact(pool.contacts, ci)
-        let mut fids: Inline[u32, 4] = [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32,
-            0xffff_ffffu32]
+        let mut fids: Inline[
+            u32,
+            4,
+        ] = [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32]
         let mut nimps: Inline[f32, 4] = [0.0, 0.0, 0.0, 0.0]
         let mut j: u32 = 0u32
         while j < c.point_count {
@@ -722,8 +755,12 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
             nimps[j] = c.points[j].normal_impulse
             j += 1u32
         }
-        let world_fric = math.v3_blend2(c.friction_impulse.x, c.tangent1, c.friction_impulse.y,
-            c.tangent2)
+        let world_fric = math.v3_blend2(
+            c.friction_impulse.x,
+            c.tangent1,
+            c.friction_impulse.y,
+            c.tangent2,
+        )
         let entry = contact.WarmStartEntry(
             key: c.sort_key,
             stamp: 0u32,
@@ -748,14 +785,24 @@ pub fn finalize_bodies(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
-    finalize_bodies_with_joints(mut bodies, pool, list.new(), columns.new(), 0u32, static_world,
-        cfg, ctx)
+    finalize_bodies_with_joints(
+        mut bodies,
+        pool,
+        list.new(),
+        columns.new(),
+        0u32,
+        static_world,
+        cfg,
+        ctx,
+    )
 }
 
 // Join the islands of slots `a` and `b` when both hold dynamic bodies.
 fn union_islands(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
-    if a == contact.BODY_INDEX_STATIC || b == contact.BODY_INDEX_STATIC || !body.is_dynamic(bodies,
-        a) || !body.is_dynamic(bodies, b) {
+    if a == contact.BODY_INDEX_STATIC
+        || b == contact.BODY_INDEX_STATIC
+        || !body.is_dynamic(bodies, a)
+        || !body.is_dynamic(bodies, b) {
         return
     }
     let ra = body.island_of(bodies, a)
@@ -803,7 +850,9 @@ pkg fn finalize_bodies_with_joints(
         bodies.states.delta_position[i] = math.VEC3_ZERO
         bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
         bodies.sims.center[i] = new_center
-        bodies.sims.transform[i] = math.Transform(
+        bodies.sims.transform[
+            i
+        ] = math.Transform(
             p: math.v3_sub(new_center, math.q_rotate(new_q, bodies.sims.local_center[i])),
             q: new_q,
         )
@@ -816,8 +865,14 @@ pkg fn finalize_bodies_with_joints(
         if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
             body.set_sleep_time(mut bodies, i, 0.0)
             let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
-            let is_fast = cfg.enable_continuous && ((flags & body.BODY_FLAG_IS_BULLET) != 0u32 ||
-                float.gt(max_motion, bodies.metas.safety_factor[i] * bodies.sims.min_extent[i]))
+            let is_fast = cfg.enable_continuous
+                && (
+                    (flags & body.BODY_FLAG_IS_BULLET) != 0u32
+                        || float.gt(
+                            max_motion,
+                            bodies.metas.safety_factor[i] * bodies.sims.min_extent[i],
+                        )
+                )
             if is_fast {
                 next_flags = next_flags | body.BODY_FLAG_IS_FAST
                 let c0 = bodies.sims.center0[i]
@@ -836,8 +891,10 @@ pkg fn finalize_bodies_with_joints(
                 )
                 let mut sj: u32 = 0u32
                 while sj < n {
-                    if sj != i && !body.is_dynamic(bodies, sj) && body.is_enabled(bodies, sj) &&
-                        joint.spherical_pair_collides(spherical, i, sj) {
+                    if sj != i
+                        && !body.is_dynamic(bodies, sj)
+                        && body.is_enabled(bodies, sj)
+                        && joint.spherical_pair_collides(spherical, i, sj) {
                         if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
                             let toi = narrowphase.shape_cast_toi(
                                 sh.kind,
@@ -865,13 +922,20 @@ pkg fn finalize_bodies_with_joints(
                     let lead_pt = shape.shape_support(sh.kind, xf0, dir)
                     let lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
                     let ray = math3d.Ray(origin: c0, dir)
-                    let hit = static_world.raycast(ray, disp_len + lead_dist +
-                        math.VOXEL_REST_OFFSET)
+                    let hit = static_world.raycast(
+                        ray,
+                        disp_len + lead_dist + math.VOXEL_REST_OFFSET,
+                    )
                     if hit.hit {
-                        let hit_dist = hit.fraction * (disp_len + lead_dist +
-                            math.VOXEL_REST_OFFSET)
-                        let safe_dist = math.max_f32(0.0, hit_dist - lead_dist -
-                            math.VOXEL_REST_OFFSET - math.TOI_RIGID_SEPARATION)
+                        let hit_dist = hit.fraction
+                            * (disp_len + lead_dist + math.VOXEL_REST_OFFSET)
+                        let safe_dist = math.max_f32(
+                            0.0,
+                            hit_dist -
+                                lead_dist -
+                                math.VOXEL_REST_OFFSET -
+                                math.TOI_RIGID_SEPARATION,
+                        )
                         let frac = math.clamp_f32(safe_dist / disp_len, 0.0, 1.0)
                         if float.lt(frac, best_frac) {
                             best_frac = frac
@@ -890,8 +954,11 @@ pkg fn finalize_bodies_with_joints(
                     next_flags = next_flags | body.BODY_FLAG_HAD_TOI
                     // Compensate lost gravity (Box3D solver.c:582-584)
                     let time_loss = (1.0 - best_frac) * ctx.dt
-                    let mut v_toi = math.v3_mul_add(v, -time_loss * bodies.sims.gravity_scale[i],
-                        cfg.gravity)
+                    let mut v_toi = math.v3_mul_add(
+                        v,
+                        -time_loss * bodies.sims.gravity_scale[i],
+                        cfg.gravity,
+                    )
                     // Clamp normal velocity against hit_normal with restitution so fast objects cannot penetrate next step
                     let vn = math.v3_dot(v_toi, hit_normal)
                     if float.lt(vn, 0.0) {
@@ -914,9 +981,12 @@ pkg fn finalize_bodies_with_joints(
         }
         bodies.sims.flags[i] = next_flags
         let final_xf = bodies.sims.transform[i]
-        bodies.sims.inv_inertia_world[i] = math.sym3_rotate(final_xf.q,
-            bodies.sims.inv_inertia_local[i])
-        bodies.metas.aabb[i] = math.aabb_inflate(
+        bodies.sims.inv_inertia_world[
+            i
+        ] = math.sym3_rotate(final_xf.q, bodies.sims.inv_inertia_local[i])
+        bodies.metas.aabb[
+            i
+        ] = math.aabb_inflate(
             shape.shape_aabb(bodies.metas.shape[i].kind, final_xf),
             math.SPECULATIVE_DISTANCE,
         )
@@ -925,10 +995,27 @@ pkg fn finalize_bodies_with_joints(
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, spherical
     // joints and grounded vehicle tires.
     if cfg.enable_sleep && n > 0u32 {
-        // Initialize each body as its own island root.
+        // Preserve islands of sleeping bodies (broadphase skips sleeping-sleeping pairs): re-root
+        // any sleeping group whose prior root is no longer sleeping, then reset non-sleeping
+        // bodies to their own roots before unioning this tick's active edges.
         let mut bi: u32 = 0u32
         while bi < n {
-            body.set_island_link(mut bodies, bi, bi)
+            if body.is_sleeping(bodies, bi) {
+                let r = body.island_of(bodies, bi)
+                if body.is_sleeping(bodies, r) {
+                    body.set_island_link(mut bodies, bi, r)
+                } else {
+                    body.set_island_link(mut bodies, bi, bi)
+                    body.set_island_link(mut bodies, r, bi)
+                }
+            }
+            bi += 1u32
+        }
+        bi = 0u32
+        while bi < n {
+            if !body.is_sleeping(bodies, bi) {
+                body.set_island_link(mut bodies, bi, bi)
+            }
             bi += 1u32
         }
         let cc = pool.count
@@ -980,8 +1067,8 @@ pkg fn finalize_bodies_with_joints(
         // Put islands every body of which has rested for its own time to sleep.
         bi = 0u32
         while bi < n {
-            if body.is_dynamic(bodies, bi) && (bodies.sims.flags[bi] &
-                body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
+            if body.is_dynamic(bodies, bi)
+                && (bodies.sims.flags[bi] & body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
                 let r = body.island_link(bodies, bi)
                 let min_slack: f32 = if r < 512u32 {
                     island_min_slack[r]

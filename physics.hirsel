@@ -99,12 +99,24 @@ pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
 // Body lifecycle. Each takes a current id (`body.is_current`) and keeps the broad phase, the contact
 // cache and the islands consistent; nothing else writes a body's lifecycle.
 // Take an enabled body out of the broad phase, the solver and every query, keeping its pose and
-// velocity. Its contacts are dropped and the rest of its island wakes.
+// velocity. Its contacts and tire-support edges are dropped, and every body in its island or
+// touching it wakes.
 pub fn disable_body(mut w: World, id: body.BodyId) noalloc {
     assert(body.is_current(w.bodies, id))
-    if body.is_enabled(w.bodies, id.index) {
-        body.disable_index(mut w.bodies, id.index)
-        contact.forget_body(mut w.contacts, id.index)
+    let idx = id.index
+    if body.is_enabled(w.bodies, idx) {
+        body.disable_index(mut w.bodies, idx)
+        contact.forget_body_and_wake(mut w.contacts, mut w.bodies, idx)
+        vehicle.forget_support_body(mut w.vehicles, w.veh_count, mut w.bodies, idx)
+        for slot in w.spherical_joints {
+            if let Some(j) = slot.joint {
+                if j.body_a == idx {
+                    body.wake_index(mut w.bodies, j.body_b)
+                } else if j.body_b == idx {
+                    body.wake_index(mut w.bodies, j.body_a)
+                }
+            }
+        }
     }
 }
 
@@ -132,17 +144,30 @@ pub fn wake_body(mut w: World, id: body.BodyId) noalloc {
 /// vehicles any of whose wheel rays (and so wheel contacts) meet it. Coordinates are in voxels and
 /// the upper bounds are exclusive, as in `voxel.carve_box`. Call after the edit and before the next
 /// step. Body contacts and tire supports wake touching bodies during the solve.
-pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32,
-    z1: i32) noalloc {
+pub fn notify_voxel_edit(
+    mut w: World,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) noalloc {
     if x0 >= x1 || y0 >= y1 || z0 >= z1 {
         return
     }
     let size = w.config.voxel_size_m
     let edit = math3d.Aabb(
-        min: math3d.Vec3(x: float.from_int(x0) * size, y: float.from_int(y0) * size,
-            z: float.from_int(z0) * size),
-        max: math3d.Vec3(x: float.from_int(x1) * size, y: float.from_int(y1) * size,
-            z: float.from_int(z1) * size),
+        min: math3d.Vec3(
+            x: float.from_int(x0) * size,
+            y: float.from_int(y0) * size,
+            z: float.from_int(z0) * size,
+        ),
+        max: math3d.Vec3(
+            x: float.from_int(x1) * size,
+            y: float.from_int(y1) * size,
+            z: float.from_int(z1) * size,
+        ),
     )
     // Body bounds already include speculative distance. Voxel contacts add their rest offset.
     let expanded = math.aabb_inflate(edit, math.VOXEL_REST_OFFSET)
@@ -157,8 +182,9 @@ pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i
     let mut vi: u32 = 0u32
     while vi < w.veh_count {
         let veh = vehicle.get_vehicle(w.vehicles, vi)
-        if veh.active && veh.body_id != contact.BODY_INDEX_STATIC && body.is_sleeping(w.bodies,
-            veh.body_id) {
+        if veh.active
+            && veh.body_id != contact.BODY_INDEX_STATIC
+            && body.is_sleeping(w.bodies, veh.body_id) {
             if let Some(rays) = vehicle.wheel_ray_bounds(veh, w.bodies) {
                 if math.aabb_overlaps(rays, expanded) {
                     body.wake_index(mut w.bodies, veh.body_id)
@@ -170,7 +196,8 @@ pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i
 }
 
 // Free a body's slot for the next `create_body`, which returns an id of a new generation. Refuses a
-// body a vehicle or joint still uses; characters standing on it stop riding it.
+// body a vehicle or joint still uses; characters standing on it stop riding it, and every body
+// touching it, standing on it by tire, or in its island wakes.
 pub fn recycle_body(mut w: World, id: body.BodyId) noalloc {
     assert(body.is_current(w.bodies, id))
     let idx = id.index
@@ -187,7 +214,8 @@ pub fn recycle_body(mut w: World, id: body.BodyId) noalloc {
         }
         ci += 1u32
     }
-    contact.forget_body(mut w.contacts, idx)
+    contact.forget_body_and_wake(mut w.contacts, mut w.bodies, idx)
+    vehicle.forget_support_body(mut w.vehicles, w.veh_count, mut w.bodies, idx)
     body.free_index(mut w.bodies, idx)
 }
 
@@ -232,8 +260,12 @@ fn joints_name_body(w: World, idx: u32) -> bool noalloc {
 
 /// Attaches two live rigid bodies at their local frame origins. Local +Z
 /// defines the cone and twist axes. Absent limits leave that rotation free.
-pub fn add_spherical_joint(mut w: World, a: body.BodyId, b: body.BodyId,
-    def: joint.SphericalJointDef) -> joint.SphericalJointId {
+pub fn add_spherical_joint(
+    mut w: World,
+    a: body.BodyId,
+    b: body.BodyId,
+    def: joint.SphericalJointDef,
+) -> joint.SphericalJointId {
     assert(a.index != b.index && body.is_current(w.bodies, a) && body.is_current(w.bodies, b))
     let j = joint.spherical_joint(a.index, b.index, def)
     for i in 0u64 .. list.len(w.spherical_joints) {
@@ -272,13 +304,15 @@ fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
         for slot in w.spherical_joints {
             if let Some(j) = slot.joint {
                 if joint.spherical_enabled(j, w.bodies) {
-                    if body.is_awake_dynamic(w.bodies, j.body_a) && body.is_sleeping(w.bodies,
-                        j.body_b) && body.is_dynamic(w.bodies, j.body_b) {
+                    if body.is_awake_dynamic(w.bodies, j.body_a)
+                        && body.is_sleeping(w.bodies, j.body_b)
+                        && body.is_dynamic(w.bodies, j.body_b) {
                         body.wake_index(mut w.bodies, j.body_b)
                         changed = true
                     }
-                    if body.is_awake_dynamic(w.bodies, j.body_b) && body.is_sleeping(w.bodies,
-                        j.body_a) && body.is_dynamic(w.bodies, j.body_a) {
+                    if body.is_awake_dynamic(w.bodies, j.body_b)
+                        && body.is_sleeping(w.bodies, j.body_a)
+                        && body.is_dynamic(w.bodies, j.body_a) {
                         body.wake_index(mut w.bodies, j.body_a)
                         changed = true
                     }
@@ -391,8 +425,8 @@ fn generate_contacts(
                 let sleep_j = body.is_sleeping(w.bodies, j)
                 // Skip static-static and sleeping-sleeping/static pairs
                 if (dyn_i && !sleep_i) || (dyn_j && !sleep_j) {
-                    if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) &&
-                        joint.spherical_pair_collides(w.spherical_joints, i, j) {
+                    if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j])
+                        && joint.spherical_pair_collides(w.spherical_joints, i, j) {
                         let sh_i = w.bodies.metas.shape[i]
                         let sh_j = w.bodies.metas.shape[j]
                         let wm = narrowphase.collide_shapes(
@@ -413,8 +447,10 @@ fn generate_contacts(
                             }
                             let is_stat = !dyn_i || !dyn_j
                             let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
-                            let rest = mix_restitution(sh_i.material.restitution,
-                                sh_j.material.restitution)
+                            let rest = mix_restitution(
+                                sh_i.material.restitution,
+                                sh_j.material.restitution,
+                            )
                             let roll = mix_rolling(
                                 sh_i.material.rolling_resistance,
                                 sh_j.material.rolling_resistance,
@@ -510,8 +546,15 @@ fn step_character_at(
         character.CHARACTER_INPUT_ZERO
     }
     let mut ch = character.get_character(w.characters, ci)
-    character.step_character(mut ch, inp, static_world, w.bodies, w.config.solver.gravity,
-        w.config.character_config, dt)
+    character.step_character(
+        mut ch,
+        inp,
+        static_world,
+        w.bodies,
+        w.config.solver.gravity,
+        w.config.character_config,
+        dt,
+    )
 }
 
 // The character stage of a tick for characters `first .. end`, as one shard. It reads the world
@@ -530,14 +573,17 @@ pub fn step_character_shard(
 ) noalloc {
     assert(first <= end && end <= w.char_count)
     assert(list.len(out) >= int.widen(end - first))
-    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
-        static_world: shape.StaticWorld) noalloc {
-        let mut ci = first
-        while ci < end {
-            out[int.widen(ci - first)] = step_character_at(w, static_world, char_inputs, ci, dt)
-            ci += 1u32
-        }
-    })
+    voxel_collide.with_static_world(
+        grid,
+        w.config.voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            let mut ci = first
+            while ci < end {
+                out[int.widen(ci - first)] = step_character_at(w, static_world, char_inputs, ci, dt)
+                ci += 1u32
+            }
+        },
+    )
 }
 
 // Store a shard's stepped characters `first .. end` in the world.
@@ -580,11 +626,21 @@ pub fn step_world_after_characters(
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
-        static_world: shape.StaticWorld) noalloc {
-        step_after_characters(mut w, static_world, grid, veh_inputs, dt, prepare_spherical_joints,
-            solve_spherical_joints)
-    })
+    voxel_collide.with_static_world(
+        grid,
+        w.config.voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            step_after_characters(
+                mut w,
+                static_world,
+                grid,
+                veh_inputs,
+                dt,
+                prepare_spherical_joints,
+                solve_spherical_joints,
+            )
+        },
+    )
 }
 
 /// Advance the world after the character stage when it has no spherical joints.
@@ -600,12 +656,21 @@ pub fn step_world_after_characters_without_spherical_joints(
             fail("world contains a spherical joint")
         }
     }
-    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
-        static_world: shape.StaticWorld) noalloc {
-        step_after_characters(mut w, static_world, grid, veh_inputs, dt, fn(mut _world: World,
-            _softness: math.Softness) noalloc {}, fn(mut _world: World, _inv_h: f32,
-            _use_bias: bool) noalloc {})
-    })
+    voxel_collide.with_static_world(
+        grid,
+        w.config.voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            step_after_characters(
+                mut w,
+                static_world,
+                grid,
+                veh_inputs,
+                dt,
+                fn(mut _world: World, _softness: math.Softness) noalloc {},
+                fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
+            )
+        },
+    )
 }
 
 fn step_after_characters(
@@ -651,15 +716,18 @@ fn step_after_characters(
     let mut tji: u64 = 0u64
     while tji < ntj {
         let mut tj = w.tire_joints[tji]
-        w.tire_joints[tji] = joint.prepare_tire_joint(mut tj, w.bodies, ctx.h,
-            cfg.enable_warm_starting)
+        w.tire_joints[
+            tji
+        ] = joint.prepare_tire_joint(mut tj, w.bodies, ctx.h, cfg.enable_warm_starting)
         tji += 1u64
     }
     let ndj: u64 = list.len(w.distance_joints)
     let mut dji: u64 = 0u64
     while dji < ndj {
         let mut dj = w.distance_joints[dji]
-        w.distance_joints[dji] = joint.prepare_distance_joint(
+        w.distance_joints[
+            dji
+        ] = joint.prepare_distance_joint(
             mut dj,
             w.bodies,
             ctx.h,
@@ -672,7 +740,9 @@ fn step_after_characters(
     let mut wji: u64 = 0u64
     while wji < nwj {
         let mut wj = w.weld_joints[wji]
-        w.weld_joints[wji] = joint.prepare_weld_joint(
+        w.weld_joints[
+            wji
+        ] = joint.prepare_weld_joint(
             mut wj,
             w.bodies,
             ctx.h,
@@ -685,7 +755,9 @@ fn step_after_characters(
     let mut rji: u64 = 0u64
     while rji < nrj {
         let mut rj = w.revolute_joints[rji]
-        w.revolute_joints[rji] = joint.prepare_revolute_joint(
+        w.revolute_joints[
+            rji
+        ] = joint.prepare_revolute_joint(
             mut rj,
             w.bodies,
             ctx.contact_softness,
@@ -742,7 +814,9 @@ fn step_after_characters(
             tji = 0u64
             while tji < ntj {
                 let mut tj = w.tire_joints[tji]
-                w.tire_joints[tji] = joint.solve_tire_joint(
+                w.tire_joints[
+                    tji
+                ] = joint.solve_tire_joint(
                     mut tj,
                     mut w.bodies,
                     ctx.h,
@@ -757,8 +831,9 @@ fn step_after_characters(
             dji = 0u64
             while dji < ndj {
                 let mut dj = w.distance_joints[dji]
-                w.distance_joints[dji] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h,
-                    use_bias)
+                w.distance_joints[
+                    dji
+                ] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h, use_bias)
                 dji += 1u64
             }
             wji = 0u64
@@ -770,13 +845,9 @@ fn step_after_characters(
             rji = 0u64
             while rji < nrj {
                 let mut rj = w.revolute_joints[rji]
-                w.revolute_joints[rji] = joint.solve_revolute_joint(
-                    mut rj,
-                    mut w.bodies,
-                    ctx.h,
-                    ctx.inv_h,
-                    use_bias,
-                )
+                w.revolute_joints[
+                    rji
+                ] = joint.solve_revolute_joint(mut rj, mut w.bodies, ctx.h, ctx.inv_h, use_bias)
                 rji += 1u64
             }
             solve_spherical(mut w, ctx.inv_h, use_bias)
@@ -792,15 +863,20 @@ fn step_after_characters(
     if ctx.any_restitution {
         let mut ri: u32 = 0u32
         while ri < cfg.restitution_iterations {
-            solver.apply_restitution(mut w.contacts, mut w.bodies, ctx.inv_h,
-                cfg.restitution_threshold)
+            solver.apply_restitution(
+                mut w.contacts,
+                mut w.bodies,
+                ctx.inv_h,
+                cfg.restitution_threshold,
+            )
             ri += 1u32
         }
     }
     // Store warm-start impulses
     solver.store_impulses(mut w.contacts)
     // Stage 5: Ballistics
-    w.projectile_hit_count = ballistics.step_projectiles(
+    w
+        .projectile_hit_count = ballistics.step_projectiles(
         mut w.projectiles,
         static_world,
         w.bodies,
@@ -809,8 +885,16 @@ fn step_after_characters(
         mut w.projectile_hits,
     )
     // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
-    solver.finalize_bodies_with_joints(mut w.bodies, w.contacts, w.spherical_joints, w.vehicles,
-        w.veh_count, static_world, cfg, ctx)
+    solver.finalize_bodies_with_joints(
+        mut w.bodies,
+        w.contacts,
+        w.spherical_joints,
+        w.vehicles,
+        w.veh_count,
+        static_world,
+        cfg,
+        ctx,
+    )
     w.tick = w.tick + 1u32
 }
 
@@ -822,18 +906,28 @@ pub fn step_world_with_voxels(
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
-    voxel_collide.with_static_world(grid, w.config.voxel_size_m, fn(
-        static_world: shape.StaticWorld) noalloc {
-        // Stage 1: Kinematic Character Controllers
-        let mut ci: u32 = 0u32
-        while ci < w.char_count {
-            let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
-            character.set_character(mut w.characters, ci, next_ch)
-            ci += 1u32
-        }
-        step_after_characters(mut w, static_world, grid, veh_inputs, dt, prepare_spherical_joints,
-            solve_spherical_joints)
-    })
+    voxel_collide.with_static_world(
+        grid,
+        w.config.voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            // Stage 1: Kinematic Character Controllers
+            let mut ci: u32 = 0u32
+            while ci < w.char_count {
+                let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
+                character.set_character(mut w.characters, ci, next_ch)
+                ci += 1u32
+            }
+            step_after_characters(
+                mut w,
+                static_world,
+                grid,
+                veh_inputs,
+                dt,
+                prepare_spherical_joints,
+                solve_spherical_joints,
+            )
+        },
+    )
 }
 
 // Execute one complete deterministic fixed-step physics tick without voxel terrain — 100% noalloc!
@@ -868,7 +962,8 @@ pub fn capture_world_snapshot(w: World) -> snapshot.PhysicsSnapshot {
 }
 
 pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) noalloc {
-    w.tick = snapshot.restore_snapshot(
+    w
+        .tick = snapshot.restore_snapshot(
         snap,
         mut w.bodies,
         mut w.contacts,
@@ -879,6 +974,12 @@ pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) noal
 }
 
 pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
-    snapshot.hash_state_sha256(w.bodies, w.characters, w.char_count, w.vehicles, w.veh_count,
-        w.projectiles)
+    snapshot.hash_state_sha256(
+        w.bodies,
+        w.characters,
+        w.char_count,
+        w.vehicles,
+        w.veh_count,
+        w.projectiles,
+    )
 }

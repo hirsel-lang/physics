@@ -39,17 +39,24 @@ fn build_flat_voxel_floor(x0: i32, x1: i32, z0: i32, z1: i32, mat: u8) -> voxel_
 
 @test
 fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
-    let output = result.unwrap(bound bytes 0 {
-        let mut bundle = contact.CONTACT_WIDE4_ZERO
-        bundle.lane_count = 4
-        bundle.normal_mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
-        bundle.normal_impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
-        bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
-        bundle.mass_scale = simd.splat(0.5f32)
-        bundle.impulse_scale = simd.splat(0.25f32)
-        contact.eval_wide4_push_impulse(bundle, [1.0f32, -1.0, 0.0, 2.0], [-3.0f32, -4.0, 1.0,
-            -1.0], 2.0f32, 3.0f32)
-    })
+    let output = result.unwrap(
+        bound bytes 0 {
+            let mut bundle = contact.CONTACT_WIDE4_ZERO
+            bundle.lane_count = 4
+            bundle.normal_mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
+            bundle.normal_impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
+            bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
+            bundle.mass_scale = simd.splat(0.5f32)
+            bundle.impulse_scale = simd.splat(0.25f32)
+            contact.eval_wide4_push_impulse(
+                bundle,
+                [1.0f32, -1.0, 0.0, 2.0],
+                [-3.0f32, -4.0, 1.0, -1.0],
+                2.0f32,
+                3.0f32,
+            )
+        },
+    )
     // Speculative bias, soft overlap, zero separation, and clamped impulse.
     let expected: Inline[f32, 4] = [3.0, 10.5, 0.25, 0.0]
     for lane in 0u64 .. 4u64 {
@@ -80,7 +87,10 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         i += 1u32
     }
     // 2. b3Perp & b3ArbitraryPerp (0 ULP)
-    let raw_n: Inline[math.Vec3, 6] = [
+    let raw_n: Inline[
+        math.Vec3,
+        6,
+    ] = [
         math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
         math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
         math3d.Vec3(x: 0.0, y: 0.0, z: 1.0),
@@ -165,7 +175,10 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(bits_eq(sol3.y, ORACLE_MAT_BITS[14]))
     assert(bits_eq(sol3.z, ORACLE_MAT_BITS[15]))
     // 6. b3SolvePlanes + b3ClipVector (0 ULP)
-    let mut planes: Inline[character.CollisionPlane, 16] = [
+    let mut planes: Inline[
+        character.CollisionPlane,
+        16,
+    ] = [
         character.COLLISION_PLANE_ZERO,
         character.COLLISION_PLANE_ZERO,
         character.COLLISION_PLANE_ZERO,
@@ -183,31 +196,48 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         character.COLLISION_PLANE_ZERO,
         character.COLLISION_PLANE_ZERO,
     ]
-    planes[0] = character.CollisionPlane(
-        plane: math.Plane(normal: math.v3_normalize(math3d.Vec3(x: 1.0, y: 0.0, z: 0.0)),
-            offset: 0.05),
+    planes[
+        0
+    ] = character.CollisionPlane(
+        plane: math.Plane(
+            normal: math.v3_normalize(math3d.Vec3(x: 1.0, y: 0.0, z: 0.0)),
+            offset: 0.05,
+        ),
         push_limit: math.FLT_MAX,
         push: 0.0,
         clip_velocity: true,
     )
-    planes[1] = character.CollisionPlane(
-        plane: math.Plane(normal: math.v3_normalize(math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)),
-            offset: 0.03),
+    planes[
+        1
+    ] = character.CollisionPlane(
+        plane: math.Plane(
+            normal: math.v3_normalize(math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)),
+            offset: 0.03,
+        ),
         push_limit: math.FLT_MAX,
         push: 0.0,
         clip_velocity: true,
     )
-    planes[2] = character.CollisionPlane(
-        plane: math.Plane(normal: math.v3_normalize(math3d.Vec3(x: 0.6, y: 0.8, z: 0.0)),
-            offset: 0.04),
+    planes[
+        2
+    ] = character.CollisionPlane(
+        plane: math.Plane(
+            normal: math.v3_normalize(math3d.Vec3(x: 0.6, y: 0.8, z: 0.0)),
+            offset: 0.04,
+        ),
         push_limit: math.FLT_MAX,
         push: 0.0,
         clip_velocity: true,
     )
-    let (pres, solved_planes) = character.b3_solve_planes(math3d.Vec3(x: -0.1, y: -0.08, z: 0.02),
-        mut planes, 3u32)
-    let clipped = character.b3_clip_vector(math3d.Vec3(x: -3.5, y: -2.0, z: 1.25), solved_planes,
-        3u32)
+    let (
+        pres,
+        solved_planes,
+    ) = character.b3_solve_planes(math3d.Vec3(x: -0.1, y: -0.08, z: 0.02), mut planes, 3u32)
+    let clipped = character.b3_clip_vector(
+        math3d.Vec3(x: -3.5, y: -2.0, z: 1.25),
+        solved_planes,
+        3u32,
+    )
     assert(pres.iteration_count == ORACLE_PLANES_ITER)
     assert(bits_eq(pres.delta.x, ORACLE_PLANES_BITS[0]))
     assert(bits_eq(pres.delta.y, ORACLE_PLANES_BITS[1]))
@@ -217,17 +247,25 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(bits_eq(clipped.z, ORACLE_PLANES_BITS[5]))
     // 7. 300-tick Scene A: 10-box vertical tower vs Box3D C oracle
     let mut w_tower = new_world(default_world_config(0.25))
-    let gmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
-    let mut gdef = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 20.0, y: 0.5, z: 20.0), gmat))
+    let gmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut gdef = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 20.0, y: 0.5, z: 20.0), gmat),
+    )
     gdef.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     let _ = create_body(mut w_tower, gdef)
     let mut box_ids: List[body.BodyId] = list.with_capacity(10u64)
     i = 0u32
     while i < 10u32 {
-        let mut bdef = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), gmat))
+        let mut bdef = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), gmat),
+        )
         let fi: f32 = float.from_int(i)
         bdef.position = math3d.Vec3(x: 0.0, y: 0.5 + fi * 1.0, z: 0.0)
         list.push(mut box_ids, create_body(mut w_tower, bdef))
@@ -269,10 +307,16 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     }
     // 8. 300-tick Scene B: Rolling sphere with rolling resistance vs Box3D C oracle
     let mut w_roll = new_world(default_world_config(0.25))
-    let rmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.05,
-        density: 1.0)
-    let mut rgdef = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), rmat))
+    let rmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.05,
+        density: 1.0,
+    )
+    let mut rgdef = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), rmat),
+    )
     rgdef.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     let _ = create_body(mut w_roll, rgdef)
     let mut sdef = body.default_body_def(Dynamic, shape.make_sphere(0.5, rmat))
@@ -294,14 +338,22 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(near_f32(bp.y, ORACLE_ROLL_FINAL_Y, 1.0e-5))
     // 9. 300-tick Scene D: Single box drop and settle to sleep vs Box3D C oracle
     let mut w_drop = new_world(default_world_config(0.25))
-    let dmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
-    let mut dgdef = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), dmat))
+    let dmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut dgdef = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), dmat),
+    )
     dgdef.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     let _ = create_body(mut w_drop, dgdef)
-    let mut dbdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), dmat))
+    let mut dbdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), dmat),
+    )
     dbdef.position = math3d.Vec3(x: 0.0, y: 1.5, z: 0.0)
     let dbox = create_body(mut w_drop, dbdef)
     let mut drop_sleep: u32 = 0u32
@@ -324,15 +376,23 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     // 10. 300-tick Scene E: 20-degree inclined ramp friction slide to rest vs Box3D C oracle
     let mut w_ramp = new_world(default_world_config(0.25))
     let ramp_q = math.q_from_axis_angle(math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), -0.34906585)
-    let rmp_mat = shape.ShapeMaterial(friction: 0.5, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
-    let mut rmp_g = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), rmp_mat))
+    let rmp_mat = shape.ShapeMaterial(
+        friction: 0.5,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut rmp_g = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 10.0, y: 0.5, z: 10.0), rmp_mat),
+    )
     rmp_g.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     rmp_g.rotation = ramp_q
     let _ = create_body(mut w_ramp, rmp_g)
-    let mut rmp_b = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), rmp_mat))
+    let mut rmp_b = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), rmp_mat),
+    )
     rmp_b.position = math3d.Vec3(x: 0.0, y: 0.6, z: 0.0)
     rmp_b.rotation = ramp_q
     rmp_b.linear_velocity = math3d.Vec3(x: 2.0, y: -0.7, z: 0.0)
@@ -352,13 +412,22 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(near_f32(rp.y, ORACLE_RAMP_Y, 1.0e-3))
     // 11. 300-tick Scene C: 4-wheel TireJoint drop test vs Box3D C oracle
     let mut w_tire = new_world(default_world_config(0.25))
-    let cmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 250.0)
-    let mut cdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), cmat))
+    let cmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 250.0,
+    )
+    let mut cdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), cmat),
+    )
     cdef.position = math3d.Vec3(x: 0.0, y: 1.15, z: 0.0)
     let chassis = create_body(mut w_tire, cdef)
-    let mounts: Inline[math.Vec3, 4] = [
+    let mounts: Inline[
+        math.Vec3,
+        4,
+    ] = [
         math3d.Vec3(x: -0.9, y: -0.1, z: 1.4),
         math3d.Vec3(x: 0.9, y: -0.1, z: 1.4),
         math3d.Vec3(x: -0.9, y: -0.1, z: -1.4),
@@ -406,12 +475,19 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
 fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool noalloc {
     let xa = body.get_transform(wa.bodies, a)
     let xb = body.get_transform(wb.bodies, b)
-    v3_same_bits(xa.p, xb.p) && float.to_bits32(xa.q.x) == float.to_bits32(xb.q.x) &&
-        float.to_bits32(xa.q.y) == float.to_bits32(xb.q.y) && float.to_bits32(xa.q.z) ==
-        float.to_bits32(xb.q.z) && float.to_bits32(xa.q.w) == float.to_bits32(xb.q.w) &&
-        v3_same_bits(body.get_linear_velocity(wa.bodies, a), body.get_linear_velocity(wb.bodies,
-        b)) && v3_same_bits(body.get_angular_velocity(wa.bodies, a),
-        body.get_angular_velocity(wb.bodies, b))
+    v3_same_bits(xa.p, xb.p)
+        && float.to_bits32(xa.q.x) == float.to_bits32(xb.q.x)
+        && float.to_bits32(xa.q.y) == float.to_bits32(xb.q.y)
+        && float.to_bits32(xa.q.z) == float.to_bits32(xb.q.z)
+        && float.to_bits32(xa.q.w) == float.to_bits32(xb.q.w)
+        && v3_same_bits(
+            body.get_linear_velocity(wa.bodies, a),
+            body.get_linear_velocity(wb.bodies, b),
+        )
+        && v3_same_bits(
+            body.get_angular_velocity(wa.bodies, a),
+            body.get_angular_velocity(wb.bodies, b),
+        )
 }
 
 // A body disabled and then recycled leaves nothing behind. The old cube rests on the ground long
@@ -421,13 +497,21 @@ fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool 
 // inheriting the old body's contact impulses or island.
 fn recycled_slot_matches_fresh_world() {
     let dt: f32 = 1.0 / 60.0
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
-    let mut ground = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 5.0, y: 0.5, z: 5.0), mat))
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut ground = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 5.0, y: 0.5, z: 5.0), mat),
+    )
     ground.position = math.VEC3_ZERO
-    let mut cube = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat))
+    let mut cube = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+    )
     cube.position = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
     let mut wa = new_world(default_world_config(0.25))
     let _ = create_body(mut wa, ground)
@@ -481,14 +565,20 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(-8i32, 32i32, -8i32, 32i32, 2u8)
     let mut w = new_world(default_world_config(0.25))
     let dt: f32 = 1.0 / 60.0
-    let mat = shape.ShapeMaterial(friction: 0.7, restitution: 0.0, rolling_resistance: 0.05,
-        density: 2.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.7,
+        restitution: 0.0,
+        rolling_resistance: 0.05,
+        density: 2.0,
+    )
     // 10-high vertical stack of 0.5 m cubes (half = 0.25 m)
     let mut stack_ids: List[body.BodyId] = list.with_capacity(10u64)
     let mut i: u32 = 0u32
     while i < 10u32 {
-        let mut def = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat),
+        )
         let fi: f32 = float.from_int(i)
         def.position = math3d.Vec3(x: 1.0, y: 0.25 + fi * 0.5, z: 1.0)
         list.push(mut stack_ids, create_body(mut w, def))
@@ -502,13 +592,11 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
         let fgx: f32 = float.from_int(gx)
         let fgz: f32 = float.from_int(gz)
         let fsum: f32 = float.from_int(gx + gz)
-        let mut def = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
-        def.position = math3d.Vec3(
-            x: 3.5 + fgx * 0.55,
-            y: 0.30 + fsum * 0.04,
-            z: 1.0 + fgz * 0.55,
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat),
         )
+        def.position = math3d.Vec3(x: 3.5 + fgx * 0.55, y: 0.30 + fsum * 0.04, z: 1.0 + fgz * 0.55)
         let _ = create_body(mut w, def)
         r_idx += 1u32
     }
@@ -591,8 +679,12 @@ fn p2_zero_tunneling_120ms_thin_wall() -> Result[(), ()] {
         while ai < 3u32 {
             let mut w = new_world(default_world_config(0.25))
             w.config.solver.gravity = math.VEC3_ZERO
-            let mat = shape.ShapeMaterial(friction: 0.3, restitution: 0.5, rolling_resistance: 0.0,
-                density: 1.0)
+            let mat = shape.ShapeMaterial(
+                friction: 0.3,
+                restitution: 0.5,
+                rolling_resistance: 0.0,
+                density: 1.0,
+            )
             let sh = if si % 2u32 == 0u32 {
                 shape.make_box(math3d.Vec3(x: 0.125, y: 0.125, z: 0.125), mat)
             } else {
@@ -651,10 +743,16 @@ fn wheel_on_riser_is_no_ground() {
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
     let mut w = new_world(default_world_config(0.25))
-    let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut cdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), vmat))
+    let vmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut cdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), vmat),
+    )
     cdef.position = math3d.Vec3(x: 0.0, y: 0.3, z: 0.0)
     cdef.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, -30.0 * math.DEG_TO_RAD)
     cdef.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 1.0)
@@ -687,21 +785,29 @@ fn wheel_on_riser_is_no_ground() {
 @test
 fn wheel_ground_query_returns_the_hit_face_normal() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(0i32, 0i32, 0i32, 0i32, 2u8)
-    voxel_collide.with_static_world(grid, 0.25, fn(world: shape.StaticWorld) -> () noalloc {
-        let above = math3d.Vec3(x: 0.125, y: 0.5, z: 0.125)
-        let down = math3d.Ray(origin: above, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
-        let floor = world.raycast(down, 1.0)
-        let normal = option.unwrap(vehicle.wheel_ground_normal(floor, world))
-        assert(float.eq(normal.x, 0.0) && float.eq(normal.y, 1.0) && float.eq(normal.z, 0.0))
-        let side = world.raycast(
-            math3d.Ray(origin: math3d.Vec3(x: -0.5, y: -0.125, z: 0.125), dir: math.VEC3_AXIS_X),
-            1.0)
-        assert(side.hit)
-        let side_n = option.unwrap(vehicle.wheel_ground_normal(side, world))
-        assert(float.eq(side_n.x, -1.0) && float.eq(side_n.y, 0.0) && float.eq(side_n.z, 0.0))
-        let miss = world.raycast(down, 0.25)
-        assert(option.is_none(vehicle.wheel_ground_normal(miss, world)))
-    })
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(world: shape.StaticWorld) -> () noalloc {
+            let above = math3d.Vec3(x: 0.125, y: 0.5, z: 0.125)
+            let down = math3d.Ray(origin: above, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0))
+            let floor = world.raycast(down, 1.0)
+            let normal = option.unwrap(vehicle.wheel_ground_normal(floor, world))
+            assert(float.eq(normal.x, 0.0) && float.eq(normal.y, 1.0) && float.eq(normal.z, 0.0))
+            let side = world.raycast(
+                math3d.Ray(
+                    origin: math3d.Vec3(x: -0.5, y: -0.125, z: 0.125),
+                    dir: math.VEC3_AXIS_X,
+                ),
+                1.0,
+            )
+            assert(side.hit)
+            let side_n = option.unwrap(vehicle.wheel_ground_normal(side, world))
+            assert(float.eq(side_n.x, -1.0) && float.eq(side_n.y, 0.0) && float.eq(side_n.z, 0.0))
+            let miss = world.raycast(down, 0.25)
+            assert(option.is_none(vehicle.wheel_ground_normal(miss, world)))
+        },
+    )
     Ok(())
 }
 
@@ -717,19 +823,27 @@ fn wheel_ground_query_returns_the_hit_face_normal() -> Result[(), ()] {
 @test
 fn law_wheel_stands_on_a_steep_face_and_droops_to_its_limit() -> Result[(), ()] {
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
     let n = v3(0.0, 0.5, 0.8660254)
     let face = v3(-0.85, 0.4, 1.35)
-    let mut gdef = body.default_body_def(Static,
-        shape.Shape(kind: Box(half_extents: v3(0.3, 0.2, 0.3)), material: mat))
+    let mut gdef = body.default_body_def(
+        Static,
+        shape.Shape(kind: Box(half_extents: v3(0.3, 0.2, 0.3)), material: mat),
+    )
     gdef.position = math.v3_mul_sub(face, 0.2, n)
     // (sin 30, 0, 0, cos 30): 60 degrees about +x, written out because the engine's own cos/sin
     // approximation is good to only about 1e-3.
     gdef.rotation = math3d.Quat(x: 0.5, y: 0.0, z: 0.0, w: 0.8660254)
     let gid = create_body(mut w, gdef)
-    let mut cdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat))
+    let mut cdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat),
+    )
     cdef.position = v3(0.0, 1.0, 0.0)
     cdef.enable_sleep = false
     let ch = create_body(mut w, cdef)
@@ -752,11 +866,17 @@ fn law_wheel_stands_on_a_steep_face_and_droops_to_its_limit() -> Result[(), ()] 
     assert(fl.grounded && fl.body_a == gid.index)
     let xf_g = body.get_transform(w.bodies, gid)
     let got_n = math.q_rotate(xf_g.q, fl.local_normal)
-    assert(near_f32(got_n.x, n.x, 1.0e-5) && near_f32(got_n.y, n.y, 1.0e-5) && near_f32(got_n.z,
-        n.z, 1.0e-5))
+    assert(
+        near_f32(got_n.x, n.x, 1.0e-5)
+            && near_f32(got_n.y, n.y, 1.0e-5)
+            && near_f32(got_n.z, n.z, 1.0e-5),
+    )
     let got_p = math.tf_point(xf_g, fl.local_point_a)
-    assert(near_f32(got_p.x, mount.x, 1.0e-5) && near_f32(got_p.y, mount.y - t, 1.0e-5) && near_f32(
-        got_p.z, mount.z, 1.0e-5))
+    assert(
+        near_f32(got_p.x, mount.x, 1.0e-5)
+            && near_f32(got_p.y, mount.y - t, 1.0e-5)
+            && near_f32(got_p.z, mount.z, 1.0e-5),
+    )
     Ok(())
 }
 
@@ -775,8 +895,10 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
         // A 0.1 m ball whose lowest point is 2 mm above the floor, 0.12 m behind the seam voxel's
         // centre.
         let ball: shape.ShapeKind = Sphere(center: math.VEC3_ZERO, radius: 0.1)
-        let ball_xf = math.Transform(p: math3d.Vec3(x: vc.x - 0.12, y: 0.102, z: vc.z),
-            q: math.QUAT_IDENTITY)
+        let ball_xf = math.Transform(
+            p: math3d.Vec3(x: vc.x - 0.12, y: 0.102, z: vc.z),
+            q: math.QUAT_IDENTITY,
+        )
         let clamped_opt = voxel_collide.clamp_voxel_contact_normal(
             0.5 * 0.25,
             voxel_collide.solid_neighbor_mask(grid, seam_x, -1i32, 0i32),
@@ -819,10 +941,16 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     assert(float.gt(w_char.characters.position[cid].x, 18.0))
     // (c) Frictionless flat debris box sliding at 15 m/s across 100 floor seams
     let mut w_box = new_world(default_world_config(0.25))
-    let ice_mat = shape.ShapeMaterial(friction: 0.0, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
-    let mut bdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.3, y: 0.25, z: 0.3), ice_mat))
+    let ice_mat = shape.ShapeMaterial(
+        friction: 0.0,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut bdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.3, y: 0.25, z: 0.3), ice_mat),
+    )
     bdef.position = math3d.Vec3(x: 0.5, y: 0.25, z: 0.5)
     bdef.linear_velocity = math3d.Vec3(x: 15.0, y: 0.0, z: 0.0)
     bdef.enable_sleep = false
@@ -840,10 +968,16 @@ fn p3_zero_internal_edge_seam_snags() -> Result[(), ()] {
     }
     // (d) 4-wheel jeep driving at speed across floor seams with zero abnormal pitch kick
     let mut w_veh = new_world(default_world_config(0.25))
-    let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut vdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat))
+    let vmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut vdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat),
+    )
     vdef.position = math3d.Vec3(x: 2.0, y: 0.85, z: 0.5)
     vdef.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Y, math.PI_OVER_TWO)
     vdef.enable_sleep = false
@@ -891,8 +1025,10 @@ type EqVoxel {
 }
 
 fn eq_rand(seed: u32, k: u32) -> u32 noalloc {
-    let mut h = int.wrapping_mul(int.wrapping_add(seed, int.wrapping_mul(k, 0x9e37_79b1u32)),
-        0x85eb_ca6bu32)
+    let mut h = int.wrapping_mul(
+        int.wrapping_add(seed, int.wrapping_mul(k, 0x9e37_79b1u32)),
+        0x85eb_ca6bu32,
+    )
     h = int.wrapping_add(h, h >> 15u32)
     h = int.wrapping_mul(h, 0xc2b2_ae35u32)
     int.wrapping_add(h, h >> 13u32) >> 4u32
@@ -904,8 +1040,12 @@ fn eq_unit(r: u32, n: u32) -> f32 noalloc {
 }
 
 fn eq_in_region(x: i32, y: i32, z: i32) -> bool noalloc {
-    x >= EQ_X0 && x < EQ_X0 + EQ_NX && y >= EQ_Y0 && y < EQ_Y0 + EQ_NY && z >= EQ_Z0 && z < EQ_Z0 +
-        EQ_NZ
+    x >= EQ_X0
+        && x < EQ_X0 + EQ_NX
+        && y >= EQ_Y0
+        && y < EQ_Y0 + EQ_NY
+        && z >= EQ_Z0
+        && z < EQ_Z0 + EQ_NZ
 }
 
 fn eq_cell(x: i32, y: i32, z: i32) -> u32 noalloc {
@@ -937,8 +1077,9 @@ fn eq_scene(seed: u32) -> List[u8] {
             while x < EQ_X0 + EQ_NX {
                 let r = eq_rand(seed, eq_cell(x, EQ_Y0, z))
                 let rc = eq_rand(int.wrapping_add(seed, 0x5bd1_e995u32), eq_cell(x, y, z))
-                let solid = (y < 0i32 && r % 13u32 != 0u32) || (y >= 0i32 && y < column[(r >>
-                    8u32) % 8u32]) || (y >= 5i32 && rc % 29u32 == 0u32)
+                let solid = (y < 0i32 && r % 13u32 != 0u32)
+                    || (y >= 0i32 && y < column[(r >> 8u32) % 8u32])
+                    || (y >= 5i32 && rc % 29u32 == 0u32)
                 let mat: u8 = if solid {
                     int.truncate(1u32 + (rc >> 8u32) % 3u32)
                 } else {
@@ -1013,8 +1154,10 @@ fn eq_voxels(cells: List[u8]) -> List[EqVoxel] {
                 if eq_solid(cells, x, y, z - 1i32) {
                     neighbors = neighbors | 32u32
                 }
-                list.push(mut out,
-                    EqVoxel(vx: x, vy: y, vz: z, neighbors, mat: eq_material(cells, x, y, z)))
+                list.push(
+                    mut out,
+                    EqVoxel(vx: x, vy: y, vz: z, neighbors, mat: eq_material(cells, x, y, z)),
+                )
             }
             i += 1u32
         }
@@ -1039,8 +1182,17 @@ fn eq_oracle_contacts(
 ) noalloc {
     match kind {
         Box(half_extents: h) => {
-            eq_oracle_canonical(grid, cells, vox, size, shape.make_box_hull(h), kind, xf, center,
-                mut out)
+            eq_oracle_canonical(
+                grid,
+                cells,
+                vox,
+                size,
+                shape.make_box_hull(h),
+                kind,
+                xf,
+                center,
+                mut out,
+            )
             return
         },
         Hull(h) => {
@@ -1060,8 +1212,10 @@ fn eq_oracle_contacts(
         let fy: f32 = float.from_int(v.vy)
         let fz: f32 = float.from_int(v.vz)
         let lo = math3d.Vec3(x: fx * size, y: fy * size, z: fz * size)
-        let cell = math3d.Aabb(min: lo, max: math3d.Vec3(x: lo.x + size, y: lo.y + size, z: lo.z +
-            size))
+        let cell = math3d.Aabb(
+            min: lo,
+            max: math3d.Vec3(x: lo.x + size, y: lo.y + size, z: lo.z + size),
+        )
         if math.aabb_overlaps(reach, cell) {
             voxel_collide.add_voxel_contacts(
                 mut groups,
@@ -1080,7 +1234,9 @@ fn eq_oracle_contacts(
         i += 1u64
     }
     voxel_collide.push_manifold_contacts(
-        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center), mut out)
+        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center),
+        mut out,
+    )
 }
 
 const EQ_KEY_CAP: u64 = 1024
@@ -1109,8 +1265,8 @@ fn eq_oracle_canonical(
     let mut i: u64 = 0
     while i < nv {
         let v = vox[i]
-        if voxel_collide.voxel_in_range(r, v.vx, v.vy, v.vz) && v.neighbors !=
-            voxel_collide.NEIGHBORS_ALL_SOLID {
+        if voxel_collide.voxel_in_range(r, v.vx, v.vy, v.vz)
+            && v.neighbors != voxel_collide.NEIGHBORS_ALL_SOLID {
             let k = voxel_collide.voxel_key(r, v.vx, v.vy, v.vz, v.neighbors)
             let mut j: u64 = 0
             while j < n && voxel_collide.voxel_key_cmp(keys[j], k) != 0i32 {
@@ -1149,19 +1305,31 @@ fn eq_oracle_canonical(
     let mut groups = voxel_collide.VOXEL_CONTACT_GROUPS_EMPTY
     let mut q: u64 = 0
     while q < n {
-        voxel_collide.add_canonical_contacts(mut groups, r, size, keys[q], mats[q], shape_hull,
-            kind, xf, fn(x: i32, y: i32, z: i32) -> bool noalloc {
-            eq_solid(cells, x, y, z)
-        })
+        voxel_collide.add_canonical_contacts(
+            mut groups,
+            r,
+            size,
+            keys[q],
+            mats[q],
+            shape_hull,
+            kind,
+            xf,
+            fn(x: i32, y: i32, z: i32) -> bool noalloc {
+                eq_solid(cells, x, y, z)
+            },
+        )
         q += 1
     }
     voxel_collide.push_manifold_contacts(
-        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center), mut out)
+        voxel_collide.finish_or_deep_exit(groups, grid, size, kind, xf, center),
+        mut out,
+    )
 }
 
 fn v3_same_bits(a: math.Vec3, b: math.Vec3) -> bool noalloc {
-    float.to_bits32(a.x) == float.to_bits32(b.x) && float.to_bits32(a.y) == float.to_bits32(b.y) &&
-        float.to_bits32(a.z) == float.to_bits32(b.z)
+    float.to_bits32(a.x) == float.to_bits32(b.x)
+        && float.to_bits32(a.y) == float.to_bits32(b.y)
+        && float.to_bits32(a.z) == float.to_bits32(b.z)
 }
 
 fn batches_same(a: shape.StaticContactBatch, b: shape.StaticContactBatch) -> bool noalloc {
@@ -1172,9 +1340,11 @@ fn batches_same(a: shape.StaticContactBatch, b: shape.StaticContactBatch) -> boo
     while i < a.count {
         let p = a.contacts[i]
         let q = b.contacts[i]
-        if !v3_same_bits(p.point, q.point) || !v3_same_bits(p.normal, q.normal) || float.to_bits32(
-            p.separation) != float.to_bits32(q.separation) || p.feature_id != q.feature_id ||
-            p.material_id != q.material_id {
+        if !v3_same_bits(p.point, q.point)
+            || !v3_same_bits(p.normal, q.normal)
+            || float.to_bits32(p.separation) != float.to_bits32(q.separation)
+            || p.feature_id != q.feature_id
+            || p.material_id != q.material_id {
             return false
         }
         i += 1u32
@@ -1201,15 +1371,18 @@ fn ground_ordinal(g: character.GroundState) -> u32 noalloc {
 }
 
 fn characters_same(a: character.Character, b: character.Character) -> bool noalloc {
-    v3_same_bits(a.position, b.position) && v3_same_bits(a.velocity, b.velocity) && v3_same_bits(
-        a.ground_normal, b.ground_normal) && v3_same_bits(a.vault_end, b.vault_end) &&
-        float.to_bits32(a.vault_t) == float.to_bits32(b.vault_t) && float.to_bits32(
-        a.step_height_offset) == float.to_bits32(b.step_height_offset) && float.to_bits32(
-        a.time_since_grounded) == float.to_bits32(b.time_since_grounded) && float.to_bits32(
-        a.buffered_jump_time) == float.to_bits32(b.buffered_jump_time) && a.jumped_since_grounded ==
-        b.jumped_since_grounded && stance_ordinal(a.stance) == stance_ordinal(b.stance) &&
-        ground_ordinal(a.ground_state) == ground_ordinal(b.ground_state) && a.ground_body_id ==
-        b.ground_body_id
+    v3_same_bits(a.position, b.position)
+        && v3_same_bits(a.velocity, b.velocity)
+        && v3_same_bits(a.ground_normal, b.ground_normal)
+        && v3_same_bits(a.vault_end, b.vault_end)
+        && float.to_bits32(a.vault_t) == float.to_bits32(b.vault_t)
+        && float.to_bits32(a.step_height_offset) == float.to_bits32(b.step_height_offset)
+        && float.to_bits32(a.time_since_grounded) == float.to_bits32(b.time_since_grounded)
+        && float.to_bits32(a.buffered_jump_time) == float.to_bits32(b.buffered_jump_time)
+        && a.jumped_since_grounded == b.jumped_since_grounded
+        && stance_ordinal(a.stance) == stance_ordinal(b.stance)
+        && ground_ordinal(a.ground_state) == ground_ordinal(b.ground_state)
+        && a.ground_body_id == b.ground_body_id
 }
 
 fn eq_walk(
@@ -1223,8 +1396,15 @@ fn eq_walk(
     let mut t: u32 = 0u32
     while t < 6u32 {
         let mut cur = ch
-        ch = character.step_character(mut cur, input, sw, bodies, gravity,
-            character.CHARACTER_CONFIG_DEFAULT, 1.0 / 60.0)
+        ch = character.step_character(
+            mut cur,
+            input,
+            sw,
+            bodies,
+            gravity,
+            character.CHARACTER_CONFIG_DEFAULT,
+            1.0 / 60.0,
+        )
         t += 1u32
     }
     ch
@@ -1266,15 +1446,19 @@ fn character_query_matches_brute_force() {
             Prone
         }
         let tilt = math.q_from_axis_angle(
-            math.v3_normalize(math3d.Vec3(
+            math
+                .v3_normalize(math3d.Vec3(
                 x: eq_unit(r_pose >> 4u32, 7u32) - 3.0,
                 y: eq_unit(r_pose >> 8u32, 5u32) + 0.5,
                 z: eq_unit(r_pose >> 12u32, 7u32) - 3.0,
             )),
             eq_unit(r_pose >> 16u32, 314u32) * 0.01,
         )
-        let capsule: shape.ShapeKind = Capsule(
-            character.character_capsule(math.VEC3_ZERO, character.CHAR_RADIUS, stance))
+        let capsule: shape.ShapeKind = Capsule(character.character_capsule(
+            math.VEC3_ZERO,
+            character.CHAR_RADIUS,
+            stance,
+        ))
         let slab: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: 0.3, y: 0.2, z: 0.45))
         // Over the rough terrain the crate's box holds more than the 64 canonical shapes one scan
         // of the query keeps, so the query rescans for the rest.
@@ -1298,7 +1482,8 @@ fn character_query_matches_brute_force() {
         start.active = true
         start.position = pos
         start.stance = stance
-        start.velocity = math3d.Vec3(
+        start
+            .velocity = math3d.Vec3(
             x: eq_unit(r_move, 9u32) - 4.0,
             y: -eq_unit(r_move >> 4u32, 5u32),
             z: eq_unit(r_move >> 8u32, 9u32) - 4.0,
@@ -1317,11 +1502,13 @@ fn character_query_matches_brute_force() {
                 Stand
             },
         )
-        let got_ch = voxel_collide.with_static_world(grid, size, fn(
-            sw: shape.StaticWorld,
-        ) -> character.Character noalloc {
-            eq_walk(start, input, sw, free.bodies, gravity)
-        })
+        let got_ch = voxel_collide.with_static_world(
+            grid,
+            size,
+            fn(sw: shape.StaticWorld) -> character.Character noalloc {
+                eq_walk(start, input, sw, free.bodies, gravity)
+            },
+        )
         // The oracle world answers every box query "maybe" and takes contacts from the brute-force
         // query. Vault probes are rays, which the equivalence does not cover.
         let oracle = shape.StaticWorld(
@@ -1431,16 +1618,24 @@ fn voxel_scene_scales_with_size(size: f32) {
         radius: character.CHAR_RADIUS,
     ))
     let mut batch = shape.STATIC_CONTACT_BATCH_EMPTY
-    voxel_collide.collide_shape_into_batch(grid, size, kind,
-        math.Transform(p: foot, q: math.QUAT_IDENTITY), foot, mut batch)
+    voxel_collide.collide_shape_into_batch(
+        grid,
+        size,
+        kind,
+        math.Transform(p: foot, q: math.QUAT_IDENTITY),
+        foot,
+        mut batch,
+    )
     let mut deepest_found = false
     let mut i: u32 = 0u32
     while i < batch.count {
         let c = batch.contacts[i]
         assert(float.ge(c.normal.y, 0.999))
         assert(float.ge(c.point.y, top - 0.011) && float.le(c.point.y, top + 0.021))
-        if near_f32(c.separation, -0.01, 0.001) && near_f32(c.point.x, foot.x, 0.002) && near_f32(
-            c.point.z, foot.z, 0.002) && float.le(c.point.y, top + 0.001) {
+        if near_f32(c.separation, -0.01, 0.001)
+            && near_f32(c.point.x, foot.x, 0.002)
+            && near_f32(c.point.z, foot.z, 0.002)
+            && float.le(c.point.y, top + 0.001) {
             deepest_found = true
         }
         i += 1u32
@@ -1450,8 +1645,10 @@ fn voxel_scene_scales_with_size(size: f32) {
     let hit = voxel_collide.raycast_voxels(
         grid,
         size,
-        math3d.Ray(origin: math3d.Vec3(x: foot.x, y: top + 1.0, z: foot.z),
-            dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)),
+        math3d.Ray(
+            origin: math3d.Vec3(x: foot.x, y: top + 1.0, z: foot.z),
+            dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0),
+        ),
         5.0,
     )
     assert(hit.hit && near_f32(hit.point.y, top, 0.00001))
@@ -1510,35 +1707,46 @@ fn coyote_takeoffs(coyote: f32, k: u32, hold: bool) -> u32 {
     let mut cfg = character.CHARACTER_CONFIG_DEFAULT
     cfg.coyote_time = coyote
     let dt: f32 = 1.0 / 60.0
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
-        let mut ch = jump_ledge_character()
-        let mut takeoffs: u32 = 0u32
-        let mut off_step: u32 = 0u32
-        let mut t: u32 = 0u32
-        while t < 200u32 {
-            let start_off = ground_ordinal(ch.ground_state) != 0u32
-            if start_off {
-                off_step += 1u32
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> u32 noalloc {
+            let mut ch = jump_ledge_character()
+            let mut takeoffs: u32 = 0u32
+            let mut off_step: u32 = 0u32
+            let mut t: u32 = 0u32
+            while t < 200u32 {
+                let start_off = ground_ordinal(ch.ground_state) != 0u32
+                if start_off {
+                    off_step += 1u32
+                }
+                let press = if hold {
+                    off_step >= 1u32
+                } else {
+                    start_off && off_step == k
+                }
+                let before = ch.velocity.y
+                let mut cur = ch
+                ch = character.step_character(
+                    mut cur,
+                    jump_walk_input(press),
+                    sw,
+                    free.bodies,
+                    free.config.solver.gravity,
+                    cfg,
+                    dt,
+                )
+                if is_takeoff(before, ch.velocity.y) {
+                    takeoffs += 1u32
+                }
+                if off_step >= k + 3u32 {
+                    break
+                }
+                t += 1u32
             }
-            let press = if hold {
-                off_step >= 1u32
-            } else {
-                start_off && off_step == k
-            }
-            let before = ch.velocity.y
-            let mut cur = ch
-            ch = character.step_character(mut cur, jump_walk_input(press), sw, free.bodies,
-                free.config.solver.gravity, cfg, dt)
-            if is_takeoff(before, ch.velocity.y) {
-                takeoffs += 1u32
-            }
-            if off_step >= k + 3u32 {
-                break
-            }
-            t += 1u32
-        }
-        takeoffs
-    })
+            takeoffs
+        },
+    )
 }
 
 // Steps an idle character dropped from 1 m onto a flat floor until it first begins a step on the
@@ -1550,29 +1758,42 @@ fn buffer_landing_step(limit: u32) -> u32 {
     let mut cfg = character.CHARACTER_CONFIG_DEFAULT
     cfg.jump_buffer_time = 0.1
     let dt: f32 = 1.0 / 60.0
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
-        let mut ch = character.CHARACTER_DEFAULT
-        ch.active = true
-        ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
-        let idle = jump_idle_input(false)
-        let mut landed: u32 = limit
-        let mut t: u32 = 0u32
-        while t < limit {
-            let mut cur = ch
-            ch = character.step_character(mut cur, idle, sw, free.bodies,
-                free.config.solver.gravity, cfg, dt)
-            if (match ch.ground_state {
-                OnGround => true,
-                _ => false
-            }) {
-                // The next step is the first that starts on the ground.
-                landed = t + 1u32
-                break
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> u32 noalloc {
+            let mut ch = character.CHARACTER_DEFAULT
+            ch.active = true
+            ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
+            let idle = jump_idle_input(false)
+            let mut landed: u32 = limit
+            let mut t: u32 = 0u32
+            while t < limit {
+                let mut cur = ch
+                ch = character.step_character(
+                    mut cur,
+                    idle,
+                    sw,
+                    free.bodies,
+                    free.config.solver.gravity,
+                    cfg,
+                    dt,
+                )
+                if (
+                    match ch.ground_state {
+                        OnGround => true,
+                        _ => false
+                    }
+                ) {
+                    // The next step is the first that starts on the ground.
+                    landed = t + 1u32
+                    break
+                }
+                t += 1u32
             }
-            t += 1u32
-        }
-        landed
-    })
+            landed
+        },
+    )
 }
 
 // Presses jump `press_ahead` steps before the landing step `landing`, releases it, and counts
@@ -1583,29 +1804,40 @@ fn buffer_takeoffs(landing: u32, press_ahead: u32) -> u32 {
     let mut cfg = character.CHARACTER_CONFIG_DEFAULT
     cfg.jump_buffer_time = 0.1
     let dt: f32 = 1.0 / 60.0
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
-        let mut ch = character.CHARACTER_DEFAULT
-        ch.active = true
-        ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
-        let press_step = if landing >= press_ahead {
-            landing - press_ahead
-        } else {
-            0u32
-        }
-        let mut takeoffs: u32 = 0u32
-        let mut t: u32 = 0u32
-        while t <= landing + 3u32 {
-            let before = ch.velocity.y
-            let mut cur = ch
-            ch = character.step_character(mut cur, jump_idle_input(t == press_step), sw,
-                free.bodies, free.config.solver.gravity, cfg, dt)
-            if is_takeoff(before, ch.velocity.y) {
-                takeoffs += 1u32
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> u32 noalloc {
+            let mut ch = character.CHARACTER_DEFAULT
+            ch.active = true
+            ch.position = math3d.Vec3(x: 0.5, y: 1.0, z: 0.5)
+            let press_step = if landing >= press_ahead {
+                landing - press_ahead
+            } else {
+                0u32
             }
-            t += 1u32
-        }
-        takeoffs
-    })
+            let mut takeoffs: u32 = 0u32
+            let mut t: u32 = 0u32
+            while t <= landing + 3u32 {
+                let before = ch.velocity.y
+                let mut cur = ch
+                ch = character.step_character(
+                    mut cur,
+                    jump_idle_input(t == press_step),
+                    sw,
+                    free.bodies,
+                    free.config.solver.gravity,
+                    cfg,
+                    dt,
+                )
+                if is_takeoff(before, ch.velocity.y) {
+                    takeoffs += 1u32
+                }
+                t += 1u32
+            }
+            takeoffs
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1642,25 +1874,36 @@ fn vault_drop_step(buffer: f32, press: u32, limit: u32, landed_out: bool) -> u32
     let mut cfg = character.CHARACTER_CONFIG_DEFAULT
     cfg.jump_buffer_time = buffer
     let dt: f32 = 1.0 / 60.0
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> u32 noalloc {
-        let mut ch = character.CHARACTER_DEFAULT
-        ch.active = true
-        ch.position = math3d.Vec3(x: 0.5, y: 0.5, z: 0.35)
-        let mut t: u32 = 0u32
-        while t < limit {
-            if landed_out && ground_ordinal(ch.ground_state) == 0u32 {
-                return t
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> u32 noalloc {
+            let mut ch = character.CHARACTER_DEFAULT
+            ch.active = true
+            ch.position = math3d.Vec3(x: 0.5, y: 0.5, z: 0.35)
+            let mut t: u32 = 0u32
+            while t < limit {
+                if landed_out && ground_ordinal(ch.ground_state) == 0u32 {
+                    return t
+                }
+                let mut cur = ch
+                ch = character.step_character(
+                    mut cur,
+                    jump_walk_input(t == press),
+                    sw,
+                    free.bodies,
+                    free.config.solver.gravity,
+                    cfg,
+                    dt,
+                )
+                if !landed_out && ground_ordinal(ch.ground_state) == 4u32 {
+                    return t
+                }
+                t += 1u32
             }
-            let mut cur = ch
-            ch = character.step_character(mut cur, jump_walk_input(t == press), sw, free.bodies,
-                free.config.solver.gravity, cfg, dt)
-            if !landed_out && ground_ordinal(ch.ground_state) == 4u32 {
-                return t
-            }
-            t += 1u32
-        }
-        limit
-    })
+            limit
+        },
+    )
 }
 
 // A character resting on the steep 55-degree face of a ramp body, one step after it left walkable
@@ -1670,8 +1913,10 @@ fn vault_drop_step(buffer: f32, press: u32, limit: u32, landed_out: bool) -> u32
 fn steep_coyote_takeoffs(k: u32) -> u32 {
     let mut w = new_world(default_world_config(0.25))
     w.config.character_config.coyote_time = 0.1
-    let mut ramp_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    let mut ramp_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()),
+    )
     ramp_def.position = math3d.Vec3(x: 2.0, y: 1.5, z: 0.0)
     ramp_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 55.0 * math.DEG_TO_RAD)
     let _ = create_body(mut w, ramp_def)
@@ -1769,8 +2014,10 @@ fn groove_settle_and_jump() -> (u32, f32, f32) {
 // OnSteepGround of `steps`, foot y drop).
 fn single_steep_slide(steps: u32, press: bool) -> (u32, f32) {
     let mut w = new_world(default_world_config(0.25))
-    let mut ramp_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    let mut ramp_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()),
+    )
     ramp_def.position = math3d.Vec3(x: 2.0, y: 1.5, z: 0.0)
     ramp_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 46.0 * math.DEG_TO_RAD)
     let _ = create_body(mut w, ramp_def)
@@ -1804,11 +2051,12 @@ fn crease_grid(overhang: bool) -> voxel_collide.VoxelGrid {
             let mut y = -5i32
             while y <= 9i32 {
                 let ground = x < 0i32 && y <= -1i32
-                let wall = x >= 2i32 && if overhang {
-                    y >= 1i32
-                } else {
-                    true
-                }
+                let wall = x >= 2i32
+                    && if overhang {
+                        y >= 1i32
+                    } else {
+                        true
+                    }
                 if y == -5i32 || ground || wall {
                     voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
                 }
@@ -1837,14 +2085,17 @@ fn crease_escape(overhang: bool, walk: bool) -> (f32, f32, f32, f32) {
     list.push(mut idle_in, jump_idle_input(false))
     let mut act_in: List[character.CharacterInput] = list.with_capacity(1u64)
     if walk {
-        list.push(mut act_in, character.CharacterInput(
-            move_x: 0i8,
-            move_y: 127i8,
-            yaw: -1.5707964,
-            jump: false,
-            sprint: false,
-            desired_stance: Stand,
-        ))
+        list.push(
+            mut act_in,
+            character.CharacterInput(
+                move_x: 0i8,
+                move_y: 127i8,
+                yaw: -1.5707964,
+                jump: false,
+                sprint: false,
+                desired_stance: Stand,
+            ),
+        )
     } else {
         list.push(mut act_in, jump_idle_input(true))
     }
@@ -1913,13 +2164,17 @@ fn jump_peak(jump_speed: f32) -> f32 {
 // foot y drop).
 fn asymmetric_v_slide(steps: u32) -> (u32, f32) {
     let mut w = new_world(default_world_config(0.25))
-    let mut a_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    let mut a_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()),
+    )
     a_def.position = math3d.Vec3(x: -0.17321, y: 1.9, z: 0.0)
     a_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, -60.0 * math.DEG_TO_RAD)
     let _ = create_body(mut w, a_def)
-    let mut b_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
+    let mut b_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()),
+    )
     b_def.position = math3d.Vec3(x: 0.0, y: 1.91548, z: -0.18126)
     b_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, 65.0 * math.DEG_TO_RAD)
     let _ = create_body(mut w, b_def)
@@ -2034,13 +2289,17 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     // 2. Steep 55-deg ramp rejection
     let mut w_slope = new_world(default_world_config(0.25))
     let rmat = shape.default_material()
-    let mut ramp_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), rmat))
+    let mut ramp_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), rmat),
+    )
     ramp_def.position = math3d.Vec3(x: 2.0, y: 1.5, z: 0.0)
     ramp_def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 55.0 * math.DEG_TO_RAD)
     let _ = create_body(mut w_slope, ramp_def)
-    let mut fl_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 20.0, y: 0.5, z: 20.0), rmat))
+    let mut fl_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 20.0, y: 0.5, z: 20.0), rmat),
+    )
     fl_def.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     let _ = create_body(mut w_slope, fl_def)
     let sc_slope = add_character(mut w_slope, math3d.Vec3(x: 0.0, y: 0.0, z: 0.0))
@@ -2066,8 +2325,10 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     assert(float.lt(w_slope.characters.position[sc_slope].y, 0.8))
     // 3. Standing on a moving kinematic truck deck (15 m/s) tracks with < 2 mm drift over 120 ticks
     let mut w_plat = new_world(default_world_config(0.25))
-    let mut truck_def = body.default_body_def(Kinematic,
-        shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 4.0), rmat))
+    let mut truck_def = body.default_body_def(
+        Kinematic,
+        shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 4.0), rmat),
+    )
     truck_def.position = math3d.Vec3(x: 0.0, y: 0.5, z: 0.0)
     truck_def.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 15.0)
     let truck = create_body(mut w_plat, truck_def)
@@ -2087,8 +2348,12 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
             math3d.Vec3(x: cur_p.x, y: cur_p.y, z: cur_p.z + 15.0 * dt),
             math.QUAT_IDENTITY,
         )
-        body.set_velocity(mut w_plat.bodies, truck, math3d.Vec3(x: 0.0, y: 0.0, z: 15.0),
-            math.VEC3_ZERO)
+        body.set_velocity(
+            mut w_plat.bodies,
+            truck,
+            math3d.Vec3(x: 0.0, y: 0.0, z: 15.0),
+            math.VEC3_ZERO,
+        )
         step_world_with_inputs(mut w_plat, idle_in, empty_v, dt)
         step += 1u32
     }
@@ -2185,8 +2450,10 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     // is not carried by the body it last stood on and is not snapped to a floor 10 cm below it.
     let mut w_car = new_world(default_world_config(0.25))
     w_car.config.character_config.coyote_time = 0.1
-    let mut coyote_truck_def = body.default_body_def(Kinematic,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), shape.default_material()))
+    let mut coyote_truck_def = body.default_body_def(
+        Kinematic,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), shape.default_material()),
+    )
     coyote_truck_def.position = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
     coyote_truck_def.linear_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 15.0)
     let coyote_truck = create_body(mut w_car, coyote_truck_def)
@@ -2218,8 +2485,10 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     let vault_landing = vault_drop_step(0.1, 1000u32, 120u32, true)
     assert(vault_landing > 4u32 && vault_landing < 120u32)
     assert(vault_drop_step(0.1, vault_landing - 4u32, vault_landing + 4u32, false) == vault_landing)
-    assert(vault_drop_step(0.0, vault_landing - 4u32, vault_landing + 4u32, false) ==
-        vault_landing + 4u32)
+    assert(
+        vault_drop_step(0.0, vault_landing - 4u32, vault_landing + 4u32, false)
+            == vault_landing + 4u32,
+    )
     // 12. Coyote 0.1 s at 60 Hz on steep contact: the counter advances on every step begun off
     // walkable ground, so the arithmetic of law 2 holds. A press on steep step 6 jumps; step 7 does
     // not.
@@ -2277,26 +2546,38 @@ fn test_ballistic_materials() -> Inline[ballistics.MaterialBallistics, 16] noall
     ballistics.set_material_ballistics(
         mut mats,
         1u8,
-        ballistics.MaterialBallistics(pen_cost_j_per_m: 3600.0, ricochet_cos: 0.10,
-            destruct_dmg_scale: 1.0),
+        ballistics.MaterialBallistics(
+            pen_cost_j_per_m: 3600.0,
+            ricochet_cos: 0.10,
+            destruct_dmg_scale: 1.0,
+        ),
     )
     ballistics.set_material_ballistics(
         mut mats,
         2u8,
-        ballistics.MaterialBallistics(pen_cost_j_per_m: 8000.0, ricochet_cos: 0.20,
-            destruct_dmg_scale: 0.5),
+        ballistics.MaterialBallistics(
+            pen_cost_j_per_m: 8000.0,
+            ricochet_cos: 0.20,
+            destruct_dmg_scale: 0.5,
+        ),
     )
     ballistics.set_material_ballistics(
         mut mats,
         3u8,
-        ballistics.MaterialBallistics(pen_cost_j_per_m: 25000.0, ricochet_cos: 0.21,
-            destruct_dmg_scale: 0.2),
+        ballistics.MaterialBallistics(
+            pen_cost_j_per_m: 25000.0,
+            ricochet_cos: 0.21,
+            destruct_dmg_scale: 0.2,
+        ),
     )
     ballistics.set_material_ballistics(
         mut mats,
         4u8,
-        ballistics.MaterialBallistics(pen_cost_j_per_m: 5000.0, ricochet_cos: 0.05,
-            destruct_dmg_scale: 1.2),
+        ballistics.MaterialBallistics(
+            pen_cost_j_per_m: 5000.0,
+            ricochet_cos: 0.05,
+            destruct_dmg_scale: 1.2,
+        ),
     )
     mats
 }
@@ -2316,9 +2597,13 @@ fn hit_is_body(h: ballistics.ProjectileHit, body_id: u32) -> bool noalloc {
 }
 
 fn hit_at(h: ballistics.ProjectileHit, shot: u32, x: f32, y: f32, z: f32) -> bool noalloc {
-    h.shot == shot && near_f32(h.point.x, x, 0.0001) && near_f32(h.point.y, y, 0.0001) && near_f32(
-        h.point.z, z, 0.0001) && near_f32(h.normal.x, -1.0, 0.0001) && near_f32(h.normal.y, 0.0,
-        0.0001) && near_f32(h.normal.z, 0.0, 0.0001)
+    h.shot == shot
+        && near_f32(h.point.x, x, 0.0001)
+        && near_f32(h.point.y, y, 0.0001)
+        && near_f32(h.point.z, z, 0.0001)
+        && near_f32(h.normal.x, -1.0, 0.0001)
+        && near_f32(h.normal.y, 0.0, 0.0001)
+        && near_f32(h.normal.z, 0.0, 0.0001)
 }
 
 fn shot_is_active(w: World, shot: u32) -> bool noalloc {
@@ -2352,18 +2637,24 @@ fn projectile_hits_match_hand_placed_shots() {
     w.projectiles.materials = test_ballistic_materials()
     let mat = shape.default_material()
     // Box A spans x 2.5..3.5, y 0.5..1.5, z 4.5..5.5, clear of both walls.
-    let mut a_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat))
+    let mut a_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+    )
     a_def.position = math3d.Vec3(x: 3.0, y: 1.0, z: 5.0)
     let box_a = create_body(mut w, a_def)
     // Box B spans x 2.75..3.25, y 0.75..1.25, z 1.25..1.75, in front of the concrete wall.
-    let mut b_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
+    let mut b_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat),
+    )
     b_def.position = math3d.Vec3(x: 3.0, y: 1.0, z: 1.5)
     let box_b = create_body(mut w, b_def)
     // Box C spans x 5.5..6.5, y 0.5..1.5, z 0..1, behind the concrete wall.
-    let mut c_def = body.default_body_def(Static,
-        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat))
+    let mut c_def = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+    )
     c_def.position = math3d.Vec3(x: 6.0, y: 1.0, z: 0.5)
     let _ = create_body(mut w, c_def)
     let origins: Inline[math.Vec3, 6] = [
@@ -2426,24 +2717,29 @@ fn projectile_hits_match_hand_placed_shots() {
 // to 21064: 1350144 bytes. Catches a hitbox that carries its hull again.
 fn pose_frame_holds_caller_capacity() {
     assert(bytes[ballistics.HitboxPose] == 78u64)
-    let reserved = result.unwrap(bound bytes 1350144 {
-        ballistics.pose_frame_capacity(ballistics.new_pose_ring(270u32).frames[63u64])
-    })
+    let reserved = result.unwrap(
+        bound bytes 1350144 {
+            ballistics.pose_frame_capacity(ballistics.new_pose_ring(270u32).frames[63u64])
+        },
+    )
     assert(reserved == 270u32)
     let n: u32 = 200u32
     let mut frame = ballistics.new_pose_frame(n)
     let mut i: u32 = 0u32
     while i < n {
         let fi: f32 = float.from_int(i)
-        ballistics.push_hitbox(mut frame, ballistics.make_capsule_hitbox(
-            1000u32 + i,
-            int.truncate(i % 4u32),
-            math3d.Capsule(
-                a: math3d.Vec3(x: 6.0, y: 0.4, z: 0.5 * fi),
-                b: math3d.Vec3(x: 6.0, y: 1.6, z: 0.5 * fi),
-                radius: 0.2,
+        ballistics.push_hitbox(
+            mut frame,
+            ballistics.make_capsule_hitbox(
+                1000u32 + i,
+                int.truncate(i % 4u32),
+                math3d.Capsule(
+                    a: math3d.Vec3(x: 6.0, y: 0.4, z: 0.5 * fi),
+                    b: math3d.Vec3(x: 6.0, y: 1.6, z: 0.5 * fi),
+                    radius: 0.2,
+                ),
             ),
-        ))
+        )
         i += 1u32
     }
     let mut ring = ballistics.new_pose_ring(n)
@@ -2463,27 +2759,29 @@ fn pose_frame_holds_caller_capacity() {
     }
     let mats = test_ballistic_materials()
     let grid = voxel_collide.empty_voxel_grid()
-    let shot = voxel_collide.with_static_world(grid, 0.25, fn(
-        sw: shape.StaticWorld,
-    ) -> ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(
-            ring,
-            no_hulls(),
-            sw,
-            mats,
-            7u32,
-            7u32,
-            0u32,
-            math3d.Vec3(x: 0.0, y: 1.0, z: 99.5),
-            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
-            0.0,
-            3300.0,
-            0u8,
-            0u32,
-            math.VEC3_ZERO,
-            1.0 / 60.0,
-        )
-    })
+    let shot = voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                7u32,
+                7u32,
+                0u32,
+                math3d.Vec3(x: 0.0, y: 1.0, z: 99.5),
+                math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+                0.0,
+                3300.0,
+                0u8,
+                0u32,
+                math.VEC3_ZERO,
+                1.0 / 60.0,
+            )
+        },
+    )
     assert(shot.accepted && shot.hit_entity && shot.entity_id == 1199u32)
     assert(shot.hitbox_zone == 3u8)
 }
@@ -2529,14 +2827,34 @@ fn ballistic_drop_matches_closed_form() {
     // The rewind catch-up steps the same round once (rewind_tick = server_tick) with no hitboxes.
     let mats = test_ballistic_materials()
     let ring = ballistics.new_pose_ring(1u32)
-    let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
-        ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(ring, no_hulls(), sw, mats, 5u32, 5u32, 11u32,
-            math.VEC3_ZERO, math3d.Vec3(x: 650.0, y: 0.0, z: 0.0), 0.0, 3300.0, 0u8, 99u32, g, dt)
-    })
+    let r = voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                5u32,
+                5u32,
+                11u32,
+                math.VEC3_ZERO,
+                math3d.Vec3(x: 650.0, y: 0.0, z: 0.0),
+                0.0,
+                3300.0,
+                0u8,
+                99u32,
+                g,
+                dt,
+            )
+        },
+    )
     assert(r.accepted && !r.hit_entity)
-    assert(near_f32(r.final_pos.x, 5.4166667, 0.00001) && near_f32(r.final_pos.y, -0.000340625,
-        0.000001))
+    assert(
+        near_f32(r.final_pos.x, 5.4166667, 0.00001)
+            && near_f32(r.final_pos.y, -0.000340625, 0.000001),
+    )
     assert(near_f32(r.final_vel.y, -0.08175, 0.000001))
 }
 
@@ -2558,18 +2876,21 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         vy += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut wood_grid)
-    let wood_seg = voxel_collide.with_static_world(wood_grid, 0.25, fn(sw: shape.StaticWorld) ->
-        ballistics.SegmentResult noalloc {
-        ballistics.trace_ballistic_segment(
-            math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
-            math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
-            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
-            3300.0,
-            1u8,
-            sw,
-            mats,
-        )
-    })
+    let wood_seg = voxel_collide.with_static_world(
+        wood_grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.SegmentResult noalloc {
+            ballistics.trace_ballistic_segment(
+                math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
+                math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
+                math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+                3300.0,
+                1u8,
+                sw,
+                mats,
+            )
+        },
+    )
     assert(!wood_seg.stopped)
     assert(float.gt(wood_seg.final_energy_j, 0.0))
     assert(float.lt(wood_seg.final_energy_j, 3300.0))
@@ -2588,18 +2909,21 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         vy += 1i32
     }
     voxel_collide.rebuild_all_pyramids(mut conc_grid)
-    let conc_seg = voxel_collide.with_static_world(conc_grid, 0.25, fn(sw: shape.StaticWorld) ->
-        ballistics.SegmentResult noalloc {
-        ballistics.trace_ballistic_segment(
-            math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
-            math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
-            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
-            3300.0,
-            1u8,
-            sw,
-            mats,
-        )
-    })
+    let conc_seg = voxel_collide.with_static_world(
+        conc_grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.SegmentResult noalloc {
+            ballistics.trace_ballistic_segment(
+                math3d.Vec3(x: 1.0, y: 1.0, z: 1.0),
+                math3d.Vec3(x: 10.0, y: 1.0, z: 1.0),
+                math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+                3300.0,
+                1u8,
+                sw,
+                mats,
+            )
+        },
+    )
     assert(conc_seg.stopped)
     assert(float.eq(conc_seg.final_energy_j, 0.0))
     assert(float.lt(conc_seg.final_pos.x, 3.25))
@@ -2617,19 +2941,21 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     voxel_collide.rebuild_all_pyramids(mut steel_grid)
     // Incidence 82 deg from normal (+Y) => angle to floor = 8 deg (sin 8 = 0.13917 < 0.21)
     let graze_dir = math.v3_normalize(math3d.Vec3(x: 0.990268, y: -0.139173, z: 0.0))
-    let steel_seg = voxel_collide.with_static_world(steel_grid, 0.25, fn(
-        sw: shape.StaticWorld,
-    ) -> ballistics.SegmentResult noalloc {
-        ballistics.trace_ballistic_segment(
-            math3d.Vec3(x: 0.5, y: 0.5, z: 1.0),
-            math.v3_mul_add(math3d.Vec3(x: 0.5, y: 0.5, z: 1.0), 12.0, graze_dir),
-            math.v3_scale(800.0, graze_dir),
-            3300.0,
-            1u8,
-            sw,
-            mats,
-        )
-    })
+    let steel_seg = voxel_collide.with_static_world(
+        steel_grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.SegmentResult noalloc {
+            ballistics.trace_ballistic_segment(
+                math3d.Vec3(x: 0.5, y: 0.5, z: 1.0),
+                math.v3_mul_add(math3d.Vec3(x: 0.5, y: 0.5, z: 1.0), 12.0, graze_dir),
+                math.v3_scale(800.0, graze_dir),
+                3300.0,
+                1u8,
+                sw,
+                mats,
+            )
+        },
+    )
     assert(!steel_seg.stopped)
     assert(steel_seg.bounces_left == 0u8)
     assert(float.gt(steel_seg.final_vel.y, 0.0))
@@ -2642,67 +2968,74 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
         // Target moves along +Z at 6.0 m/s: at tick t, z = t * 0.1 m, positioned at x = 6.0 behind wood wall
         let ftick: f32 = float.from_int(tick)
         let tz: f32 = ftick * 0.1
-        ballistics.push_hitbox(mut frame, ballistics.make_capsule_hitbox(
-            42u32,
-            1u8,
-            math3d.Capsule(
-                a: math3d.Vec3(x: 6.0, y: 0.4, z: tz),
-                b: math3d.Vec3(x: 6.0, y: 1.6, z: tz),
-                radius: 0.30,
+        ballistics.push_hitbox(
+            mut frame,
+            ballistics.make_capsule_hitbox(
+                42u32,
+                1u8,
+                math3d.Capsule(
+                    a: math3d.Vec3(x: 6.0, y: 0.4, z: tz),
+                    b: math3d.Vec3(x: 6.0, y: 1.6, z: tz),
+                    radius: 0.30,
+                ),
             ),
-        ))
+        )
         ballistics.record_pose_frame(mut ring, tick, frame)
         tick += 1u32
     }
     // Shoot at tick 21 (9 ticks = 150 ms rewind from server_tick = 30, within max_rewind_ticks = 11):
     // Target was at z = 2.1 at tick 21; bullet punches through wood wall (vx=10 -> x=2.5..2.75) and hits!
-    let hit_150ms = voxel_collide.with_static_world(wood_grid, 0.25, fn(
-        sw: shape.StaticWorld,
-    ) -> ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(
-            ring,
-            no_hulls(),
-            sw,
-            mats,
-            30u32,
-            21u32,
-            11u32,
-            math3d.Vec3(x: 1.0, y: 1.0, z: 2.1),
-            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
-            0.0002,
-            3300.0,
-            0u8,
-            99u32,
-            math3d.Vec3(x: 0.0, y: -9.81, z: 0.0),
-            dt,
-        )
-    })
+    let hit_150ms = voxel_collide.with_static_world(
+        wood_grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                30u32,
+                21u32,
+                11u32,
+                math3d.Vec3(x: 1.0, y: 1.0, z: 2.1),
+                math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+                0.0002,
+                3300.0,
+                0u8,
+                99u32,
+                math3d.Vec3(x: 0.0, y: -9.81, z: 0.0),
+                dt,
+            )
+        },
+    )
     assert(hit_150ms.accepted)
     assert(hit_150ms.hit_entity)
     assert(hit_150ms.entity_id == 42u32)
     // Shoot at tick 15 (15 ticks = 250 ms rewind from server_tick = 30, EXCEEDS max_rewind_ticks = 11):
     // Must be strictly rejected!
-    let rej_250ms = voxel_collide.with_static_world(wood_grid, 0.25, fn(
-        sw: shape.StaticWorld,
-    ) -> ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(
-            ring,
-            no_hulls(),
-            sw,
-            mats,
-            30u32,
-            15u32,
-            11u32,
-            math3d.Vec3(x: 1.0, y: 1.0, z: 1.5),
-            math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
-            0.0002,
-            3300.0,
-            0u8,
-            99u32,
-            math3d.Vec3(x: 0.0, y: -9.81, z: 0.0),
-            dt,
-        )
-    })
+    let rej_250ms = voxel_collide.with_static_world(
+        wood_grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                30u32,
+                15u32,
+                11u32,
+                math3d.Vec3(x: 1.0, y: 1.0, z: 1.5),
+                math3d.Vec3(x: 800.0, y: 0.0, z: 0.0),
+                0.0002,
+                3300.0,
+                0u8,
+                99u32,
+                math3d.Vec3(x: 0.0, y: -9.81, z: 0.0),
+                dt,
+            )
+        },
+    )
     assert(!rej_250ms.accepted)
     // 5. One hit event per shot, against a voxel wall and against bodies
     projectile_hits_match_hand_placed_shots()
@@ -2715,7 +3048,10 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
 // Re-pinned in 1.10.0: a character in this scene now stands in a steep crease that a wall or a
 // body side pins it in, where 1.9.0 left it OnSteepGround (lane 4521).
-const P6_PINNED_SHA256: Inline[u8, 32] = [
+const P6_PINNED_SHA256: Inline[
+    u8,
+    32,
+] = [
     0xd4u8,
     0x67u8,
     0x3fu8,
@@ -2750,44 +3086,60 @@ const P6_PINNED_SHA256: Inline[u8, 32] = [
     0xebu8,
 ]
 
-fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[
-    vehicle.VehicleInput]) {
+fn build_p6_world() -> (
+    World,
+    voxel_collide.VoxelGrid,
+    List[character.CharacterInput],
+    List[vehicle.VehicleInput],
+) {
     let grid = build_flat_voxel_floor(-8i32, 32i32, -8i32, 32i32, 2u8)
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.1, rolling_resistance: 0.04,
-        density: 1.5)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.1,
+        rolling_resistance: 0.04,
+        density: 1.5,
+    )
     // 16 debris cubes
     let mut i: u32 = 0u32
     while i < 16u32 {
-        let mut def = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat),
+        )
         let fx: f32 = float.from_int(i % 4u32)
         let fy: f32 = float.from_int(i / 4u32)
-        def.position = math3d.Vec3(
-            x: 1.0 + fx * 0.6,
-            y: 0.5 + fy * 0.6,
-            z: 1.0,
-        )
+        def.position = math3d.Vec3(x: 1.0 + fx * 0.6, y: 0.5 + fy * 0.6, z: 1.0)
         let _ = create_body(mut w, def)
         i += 1u32
     }
     // 3 vehicles: 1 wheeled, 1 tracked, 1 helicopter
-    let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut wd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat))
+    let vmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut wd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat),
+    )
     wd.position = math3d.Vec3(x: 4.0, y: 0.9, z: 3.0)
     wd.enable_sleep = false
     let wb = create_body(mut w, wd)
     let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(wb.index, 0.85, 1.35, -0.1))
-    let mut td = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), vmat))
+    let mut td = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), vmat),
+    )
     td.position = math3d.Vec3(x: 4.0, y: 1.0, z: -3.0)
     td.enable_sleep = false
     let tb = create_body(mut w, td)
     let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tb.index, 1.2, 1.8, -0.15))
-    let mut hd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), vmat))
+    let mut hd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), vmat),
+    )
     hd.position = math3d.Vec3(x: 2.0, y: 4.0, z: 5.0)
     hd.enable_sleep = false
     let hb = create_body(mut w, hd)
@@ -2866,8 +3218,15 @@ fn p6_sharded_hash(shards: u32) -> Inline[u8, 32] {
         while s > 0u32 {
             s -= 1u32
             let s64: u64 = int.widen(s)
-            step_character_shard(w, grid, c_in, (n * s) / shards, (n * (s + 1u32)) / shards, dt,
-                mut outs[s64])
+            step_character_shard(
+                w,
+                grid,
+                c_in,
+                (n * s) / shards,
+                (n * (s + 1u32)) / shards,
+                dt,
+                mut outs[s64],
+            )
         }
         while s < shards {
             let s64: u64 = int.widen(s)
@@ -2987,13 +3346,19 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         i += 1u32
     }
     // 40 vehicles
-    let vmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
+    let vmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
     let mut v_in: List[vehicle.VehicleInput] = list.with_capacity(40u64)
     i = 0u32
     while i < 40u32 {
-        let mut vd = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat))
+        let mut vd = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.9, y: 0.35, z: 1.8), vmat),
+        )
         let fvx: f32 = float.from_int(i % 8u32)
         let fvz: f32 = float.from_int(i / 8u32)
         vd.position = math3d.Vec3(x: fvx * 1.1, y: 0.9, z: fvz * 1.8)
@@ -3005,20 +3370,22 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
         i += 1u32
     }
     // 256 debris bodies
-    let dmat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.05,
-        density: 1.5)
+    let dmat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.05,
+        density: 1.5,
+    )
     i = 0u32
     while i < 256u32 {
-        let mut dd = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: 0.2, y: 0.2, z: 0.2), dmat))
+        let mut dd = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.2, y: 0.2, z: 0.2), dmat),
+        )
         let fdx: f32 = float.from_int(i % 16u32)
         let fdy: f32 = float.from_int(i / 128u32)
         let fdz: f32 = float.from_int((i / 16u32) % 8u32)
-        dd.position = math3d.Vec3(
-            x: fdx * 0.5,
-            y: 0.3 + fdy * 0.6,
-            z: fdz * 0.6,
-        )
+        dd.position = math3d.Vec3(x: fdx * 0.5, y: 0.3 + fdy * 0.6, z: fdz * 0.6)
         let _ = create_body(mut w, dd)
         i += 1u32
     }
@@ -3068,8 +3435,12 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
 fn p0_upstream_gjk_witnesses() -> Result[(), ()] {
     let origin = math.TRANSFORM_IDENTITY
     let mat = shape.default_material()
-    let segment = shape.make_capsule(math3d.Vec3(x: 2.0, y: -1.0, z: 0.0),
-        math3d.Vec3(x: 2.0, y: 1.0, z: 0.0), 0.0, mat)
+    let segment = shape.make_capsule(
+        math3d.Vec3(x: 2.0, y: -1.0, z: 0.0),
+        math3d.Vec3(x: 2.0, y: 1.0, z: 0.0),
+        0.0,
+        mat,
+    )
     let square = shape.make_box(math3d.Vec3(x: 1.0, y: 1.0, z: 0.0), mat)
     let result = narrowphase.shape_distance(square.kind, origin, segment.kind, origin)
     assert(near_f32(result.distance, 1.0, math.FLT_EPSILON))
@@ -3083,8 +3454,10 @@ fn p0_upstream_gjk_witnesses() -> Result[(), ()] {
     // for a scale-dependent epsilon to distinguish it from overlap.
     let plank = shape.make_box(math3d.Vec3(x: 0.5, y: 0.0016, z: 0.0), mat)
     let point = shape.make_sphere(0.0, mat)
-    let endpoint = math.Transform(p: math3d.Vec3(x: 0.5 + math.LINEAR_SLOP, y: 0.0, z: 0.0),
-        q: math.QUAT_IDENTITY)
+    let endpoint = math.Transform(
+        p: math3d.Vec3(x: 0.5 + math.LINEAR_SLOP, y: 0.0, z: 0.0),
+        q: math.QUAT_IDENTITY,
+    )
     let short = narrowphase.shape_distance(plank.kind, origin, point.kind, endpoint)
     assert(near_f32(short.distance, math.LINEAR_SLOP, 1.0e-6))
     assert(near_f32(short.normal.x, 1.0, 1.0e-6))
@@ -3112,8 +3485,11 @@ fn p0_upstream_sphere_penetration() -> Result[(), ()] {
         assert(near_f32(math.v3_len_sq(contact.normal), 1.0, 1.0e-6))
         let arm = math.v3_scale(-0.5 * p.separation, contact.normal)
         assert(near_f32(math.v3_len_sq(math.v3_sub(math.v3_add(p.point, arm), a)), 4.0, 1.0e-6))
-        assert(near_f32(math.v3_len_sq(math.v3_sub(math.v3_sub(p.point, arm), b)), radius_b *
-            radius_b, 1.0e-6))
+        assert(near_f32(
+            math.v3_len_sq(math.v3_sub(math.v3_sub(p.point, arm), b)),
+            radius_b * radius_b,
+            1.0e-6,
+        ))
     }
     Ok(())
 }
@@ -3124,15 +3500,22 @@ fn p0_upstream_sphere_penetration() -> Result[(), ()] {
 fn p0_nonfinite_body_pose_refused() -> Result[(), ()] {
     for bits in [0x7fc0_0000u32, 0x7f80_0000u32, 0xff80_0000u32] {
         let v = float.from_bits32(bits)
-        for pos in [math3d.Vec3(x: v, y: 0.0, z: 0.0), math3d.Vec3(x: 0.0, y: v, z: 0.0),
-            math3d.Vec3(x: 0.0, y: 0.0, z: v)] {
-            let refused = isolate(scoped fn() -> body.BodyId {
-                let mut world = new_world(default_world_config(1.0))
-                let mut def = body.default_body_def(Dynamic,
-                    shape.make_sphere(1.0, shape.default_material()))
-                def.position = pos
-                create_body(mut world, def)
-            })
+        for pos in [
+            math3d.Vec3(x: v, y: 0.0, z: 0.0),
+            math3d.Vec3(x: 0.0, y: v, z: 0.0),
+            math3d.Vec3(x: 0.0, y: 0.0, z: v),
+        ] {
+            let refused = isolate(
+                scoped fn() -> body.BodyId {
+                    let mut world = new_world(default_world_config(1.0))
+                    let mut def = body.default_body_def(
+                        Dynamic,
+                        shape.make_sphere(1.0, shape.default_material()),
+                    )
+                    def.position = pos
+                    create_body(mut world, def)
+                },
+            )
             match result.unwrap(take refused) {
                 Error(take causes) => {
                     let mut matched = false
@@ -3185,13 +3568,18 @@ fn law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel() -> Result[(), ()] {
     Ok(())
 }
 
-fn history_capsule(id: u32, zone: u8, x: f32, z: f32, radius: f32) ->
-    ballistics.HitboxPose noalloc {
-    ballistics.make_capsule_hitbox(id, zone, math3d.Capsule(
-        a: math3d.Vec3(x, y: 0.5, z),
-        b: math3d.Vec3(x, y: 1.5, z),
-        radius,
-    ))
+fn history_capsule(
+    id: u32,
+    zone: u8,
+    x: f32,
+    z: f32,
+    radius: f32,
+) -> ballistics.HitboxPose noalloc {
+    ballistics.make_capsule_hitbox(
+        id,
+        zone,
+        math3d.Capsule(a: math3d.Vec3(x, y: 0.5, z), b: math3d.Vec3(x, y: 1.5, z), radius),
+    )
 }
 
 @test
@@ -3200,8 +3588,10 @@ fn law_fractional_history_samples_capsules_and_hulls() -> Result[(), ()] {
     let mut frame = ballistics.new_pose_frame(8u32)
     let half = math3d.Vec3(x: 1.0, y: 0.5, z: 0.25)
     let lo = math.Transform(p: math3d.Vec3(x: 4.0, y: 4.0, z: -2.0), q: math.QUAT_IDENTITY)
-    let hi = math.Transform(p: math3d.Vec3(x: 6.0, y: 4.0, z: 2.0),
-        q: math3d.Quat(x: 0.0, y: 1.0, z: 0.0, w: 0.0))
+    let hi = math.Transform(
+        p: math3d.Vec3(x: 6.0, y: 4.0, z: 2.0),
+        q: math3d.Quat(x: 0.0, y: 1.0, z: 0.0, w: 0.0),
+    )
     ballistics.push_hitbox(mut frame, history_capsule(7u32, 3u8, 3.0, -1.0, 0.25))
     ballistics.push_hitbox(mut frame, history_capsule(8u32, 3u8, 3.0, -1.0, 0.25))
     ballistics.push_hitbox(mut frame, history_capsule(9u32, 2u8, 1.0, 0.0, 0.25))
@@ -3225,17 +3615,42 @@ fn law_fractional_history_samples_capsules_and_hulls() -> Result[(), ()] {
     let a = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
     let b = math3d.Vec3(x: 8.0, y: 1.0, z: 0.0)
     for (ignore, id) in [(0u32, 7u32), (7u32, 8u32)] {
-        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 63u32, 0.5,
-            1u32, a, b, ignore) else {
+        let Ok(
+            Some(hit),
+        ) = ballistics.historical_segment_hit(
+            ring,
+            no_hulls(),
+            64u32,
+            63u32,
+            0.5,
+            1u32,
+            a,
+            b,
+            ignore,
+        ) else {
             return Error(())
         }
-        assert(hit.entity_id == id && hit.hitbox_zone == 3u8 && near_f32(hit.fraction, 0.3125,
-            0.00001))
+        assert(
+            hit.entity_id == id
+                && hit.hitbox_zone == 3u8
+                && near_f32(hit.fraction, 0.3125, 0.00001),
+        )
         assert(near_f32(hit.normal.x, -1.0, 0.00001))
     }
     // The hull is halfway between centers and turned 90 degrees. Its -X face is at x = 4.75.
-    let Ok(Some(hull)) = ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 63u32, 0.5,
-        1u32, math3d.Vec3(x: 0.0, y: 4.0, z: 0.0), math3d.Vec3(x: 8.0, y: 4.0, z: 0.0), 0u32) else {
+    let Ok(
+        Some(hull),
+    ) = ballistics.historical_segment_hit(
+        ring,
+        no_hulls(),
+        64u32,
+        63u32,
+        0.5,
+        1u32,
+        math3d.Vec3(x: 0.0, y: 4.0, z: 0.0),
+        math3d.Vec3(x: 8.0, y: 4.0, z: 0.0),
+        0u32,
+    ) else {
         return Error(())
     }
     assert(hull.entity_id == 1007u32 && hull.hitbox_zone == 4u8)
@@ -3263,23 +3678,52 @@ fn law_fractional_history_refuses_unavailable_brackets() -> Result[(), ()] {
         (1u32, 0u32, float.from_bits32(0x7fc0_0000u32), 1u32),
         (1u32, 0u32, float.from_bits32(0x7f80_0000u32), 1u32),
     ] {
-        match ballistics.historical_segment_hit(ring, no_hulls(), now, base, alpha, cap, start, end,
-            0u32) {
+        match ballistics.historical_segment_hit(
+            ring,
+            no_hulls(),
+            now,
+            base,
+            alpha,
+            cap,
+            start,
+            end,
+            0u32,
+        ) {
             Error(_) => (),
             Ok(_) => return Error(()),
         }
     }
     // Exact samples need one frame. Alpha 1 is the upper tick even when the lower is absent.
     for (base, alpha) in [(0u32, 1.0f32), (1u32, 0.0f32)] {
-        let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 1u32, base, alpha,
-            0u32, start, end, 0u32) else {
+        let Ok(
+            Some(hit),
+        ) = ballistics.historical_segment_hit(
+            ring,
+            no_hulls(),
+            1u32,
+            base,
+            alpha,
+            0u32,
+            start,
+            end,
+            0u32,
+        ) else {
             return Error(())
         }
         assert(hit.entity_id == 7u32 && near_f32(hit.fraction, 0.375, 0.00001))
     }
     ballistics.record_pose_frame(mut ring, 65u32, frame)
-    match ballistics.historical_segment_hit(ring, no_hulls(), 64u32, 1u32, 0.0, 63u32, start, end,
-        0u32) {
+    match ballistics.historical_segment_hit(
+        ring,
+        no_hulls(),
+        64u32,
+        1u32,
+        0.0,
+        63u32,
+        start,
+        end,
+        0u32,
+    ) {
         Error(_) => Ok(()), // a reused slot is not the requested tick
         Ok(_) => Error(()),
     }
@@ -3300,7 +3744,11 @@ fn law_historical_sample_ready_matches_segment_refusal() -> Result[(), ()] {
     }
     let start = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
     let end = math3d.Vec3(x: 4.0, y: 1.0, z: 0.0)
-    for (base, alpha, ready) in [
+    for (
+        base,
+        alpha,
+        ready,
+    ) in [
         (64u32, 0.0f32, true),
         (63u32, 0.5f32, true),
         (1u32, 0.0f32, true),
@@ -3311,8 +3759,17 @@ fn law_historical_sample_ready_matches_segment_refusal() -> Result[(), ()] {
         (65u32, 0.0f32, false),
         (64u32, 1.0f32, false),
     ] {
-        let accepted = match ballistics.historical_segment_hit(ring, no_hulls(), 64u32, base, alpha,
-            63u32, start, end, 0u32) {
+        let accepted = match ballistics.historical_segment_hit(
+            ring,
+            no_hulls(),
+            64u32,
+            base,
+            alpha,
+            63u32,
+            start,
+            end,
+            0u32,
+        ) {
             Ok(_) => true,
             Error(_) => false,
         }
@@ -3339,8 +3796,19 @@ fn law_historical_hit_reports_shape_row_and_lerped_pose() -> Result[(), ()] {
     ballistics.push_hitbox(mut frame, history_capsule(5u32, 2u8, 2.0, 2.0, 0.75))
     ballistics.push_hitbox(mut frame, history_capsule(5u32, 1u8, 0.0, 2.0, 0.75))
     ballistics.record_pose_frame(mut ring, 21u32, frame)
-    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, no_hulls(), 21u32, 20u32, 0.5, 4u32,
-        v3(2.0, 1.0, 5.0), v3(2.0, 1.0, -5.0), 0u32) else {
+    let Ok(
+        Some(hit),
+    ) = ballistics.historical_segment_hit(
+        ring,
+        no_hulls(),
+        21u32,
+        20u32,
+        0.5,
+        4u32,
+        v3(2.0, 1.0, 5.0),
+        v3(2.0, 1.0, -5.0),
+        0u32,
+    ) else {
         return Error(())
     }
     assert(hit.entity_id == 5u32 && hit.hitbox_zone == 2u8 && hit.hitbox_index == 1u32)
@@ -3349,8 +3817,11 @@ fn law_historical_hit_reports_shape_row_and_lerped_pose() -> Result[(), ()] {
     let HitCapsule(cap) = hit.pose.shape else {
         return Error(())
     }
-    holds(v3_near(cap.a, v3(2.0, 0.5, 1.0), 0.0) && v3_near(cap.b, v3(2.0, 1.5, 1.0), 0.0) &&
-        near_f32(cap.radius, 0.5, 0.0))
+    holds(
+        v3_near(cap.a, v3(2.0, 0.5, 1.0), 0.0)
+            && v3_near(cap.b, v3(2.0, 1.5, 1.0), 0.0)
+            && near_f32(cap.radius, 0.5, 0.0),
+    )
 }
 
 @test
@@ -3363,31 +3834,81 @@ fn law_fractional_rewind_shortens_only_the_first_step() -> Result[(), ()] {
     let vel = math3d.Vec3(x: 4.0, y: 0.0, z: 0.0)
     let gravity = math3d.Vec3(x: 2.0, y: 0.0, z: 0.0)
     let mats = ballistics.empty_material_table()
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) -> Result[(),
-        ()] noalloc {
-        for (alpha, time) in [(0.0f32, 3.0f32), (0.75f32, 2.25f32), (1.0f32, 2.0f32)] {
-            let r = ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats, 42u32,
-                40u32, alpha, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
-            assert(r.accepted && !r.hit_entity && r.hit_tick == 42u32)
-            assert(float.eq(r.final_pos.x, 4.0 * time + time * time))
-            assert(float.eq(r.final_vel.x, 4.0 + 2.0 * time))
-            if !float.eq(alpha, 0.75) {
-                let tick = if float.eq(alpha, 1.0) {
-                    41u32
-                } else {
-                    40u32
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> Result[(), ()] noalloc {
+            for (alpha, time) in [(0.0f32, 3.0f32), (0.75f32, 2.25f32), (1.0f32, 2.0f32)] {
+                let r = ballistics.rewind_ballistic_query_fractional(
+                    ring,
+                    no_hulls(),
+                    sw,
+                    mats,
+                    42u32,
+                    40u32,
+                    alpha,
+                    2u32,
+                    math.VEC3_ZERO,
+                    vel,
+                    0.0,
+                    100.0,
+                    0u8,
+                    0u32,
+                    gravity,
+                    1.0,
+                )
+                assert(r.accepted && !r.hit_entity && r.hit_tick == 42u32)
+                assert(float.eq(r.final_pos.x, 4.0 * time + time * time))
+                assert(float.eq(r.final_vel.x, 4.0 + 2.0 * time))
+                if !float.eq(alpha, 0.75) {
+                    let tick = if float.eq(alpha, 1.0) {
+                        41u32
+                    } else {
+                        40u32
+                    }
+                    let whole = ballistics.rewind_ballistic_query(
+                        ring,
+                        no_hulls(),
+                        sw,
+                        mats,
+                        42u32,
+                        tick,
+                        2u32,
+                        math.VEC3_ZERO,
+                        vel,
+                        0.0,
+                        100.0,
+                        0u8,
+                        0u32,
+                        gravity,
+                        1.0,
+                    )
+                    assert(bits_eq(r.final_pos.x, float.to_bits32(whole.final_pos.x)))
+                    assert(bits_eq(r.final_vel.x, float.to_bits32(whole.final_vel.x)))
                 }
-                let whole = ballistics.rewind_ballistic_query(ring, no_hulls(), sw, mats, 42u32,
-                    tick, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
-                assert(bits_eq(r.final_pos.x, float.to_bits32(whole.final_pos.x)))
-                assert(bits_eq(r.final_vel.x, float.to_bits32(whole.final_vel.x)))
             }
-        }
-        let rejected = ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats,
-            42u32, 41u32, 0.5, 2u32, math.VEC3_ZERO, vel, 0.0, 100.0, 0u8, 0u32, gravity, 1.0)
-        assert(!rejected.accepted && float.eq(rejected.final_pos.x, 0.0))
-        Ok(())
-    })
+            let rejected = ballistics.rewind_ballistic_query_fractional(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                42u32,
+                41u32,
+                0.5,
+                2u32,
+                math.VEC3_ZERO,
+                vel,
+                0.0,
+                100.0,
+                0u8,
+                0u32,
+                gravity,
+                1.0,
+            )
+            assert(!rejected.accepted && float.eq(rejected.final_pos.x, 0.0))
+            Ok(())
+        },
+    )
 }
 
 @test
@@ -3409,12 +3930,30 @@ fn law_fractional_rewind_world_wins_contact_ties() -> Result[(), ()] {
             voxel_collide.set_voxel(mut grid, 8i32, 4i32, 2i32, 2u8)
             voxel_collide.rebuild_all_pyramids(mut grid)
         }
-        let r = voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
-            ballistics.RewindQueryResult noalloc {
-            ballistics.rewind_ballistic_query_fractional(ring, no_hulls(), sw, mats, 64u32, 63u32,
-                0.25, 1u32, math3d.Vec3(x: 0.5, y: 1.125, z: 0.625),
-                math3d.Vec3(x: 4.0, y: 0.0, z: 0.0), 0.0, 100.0, 0u8, 0u32, math.VEC3_ZERO, 1.0)
-        })
+        let r = voxel_collide.with_static_world(
+            grid,
+            0.25,
+            fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+                ballistics.rewind_ballistic_query_fractional(
+                    ring,
+                    no_hulls(),
+                    sw,
+                    mats,
+                    64u32,
+                    63u32,
+                    0.25,
+                    1u32,
+                    math3d.Vec3(x: 0.5, y: 1.125, z: 0.625),
+                    math3d.Vec3(x: 4.0, y: 0.0, z: 0.0),
+                    0.0,
+                    100.0,
+                    0u8,
+                    0u32,
+                    math.VEC3_ZERO,
+                    1.0,
+                )
+            },
+        )
         assert(r.accepted && r.hit_tick == 63u32 && near_f32(r.hit_point.x, 2.0, 0.00001))
         if wall {
             let Some(hit) = r.world_contact else {
@@ -3428,29 +3967,34 @@ fn law_fractional_rewind_world_wins_contact_ties() -> Result[(), ()] {
     Ok(())
 }
 
-fn rewind_ricochet_case(grid: voxel_collide.VoxelGrid, ring: ballistics.PoseRing) ->
-    ballistics.RewindQueryResult {
+fn rewind_ricochet_case(
+    grid: voxel_collide.VoxelGrid,
+    ring: ballistics.PoseRing,
+) -> ballistics.RewindQueryResult {
     let mats = test_ballistic_materials()
-    voxel_collide.with_static_world(grid, 0.25, fn(sw: shape.StaticWorld) ->
-        ballistics.RewindQueryResult noalloc {
-        ballistics.rewind_ballistic_query(
-            ring,
-            no_hulls(),
-            sw,
-            mats,
-            1u32,
-            1u32,
-            0u32,
-            math3d.Vec3(x: 1.0, y: 0.55, z: 1.0),
-            math3d.Vec3(x: 600.0, y: -60.0, z: 0.0),
-            0.0,
-            3300.0,
-            1u8,
-            99u32,
-            math.VEC3_ZERO,
-            1.0 / 60.0,
-        )
-    })
+    voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> ballistics.RewindQueryResult noalloc {
+            ballistics.rewind_ballistic_query(
+                ring,
+                no_hulls(),
+                sw,
+                mats,
+                1u32,
+                1u32,
+                0u32,
+                math3d.Vec3(x: 1.0, y: 0.55, z: 1.0),
+                math3d.Vec3(x: 600.0, y: -60.0, z: 0.0),
+                0.0,
+                3300.0,
+                1u8,
+                99u32,
+                math.VEC3_ZERO,
+                1.0 / 60.0,
+            )
+        },
+    )
 }
 
 fn ricochet_target(id: u32, x: f32, y: f32) -> ballistics.HitboxPose noalloc {
@@ -3503,13 +4047,18 @@ fn law_rewind_uses_ricochet_legs_and_retains_wall_contact() -> Result[(), ()] {
     Ok(())
 }
 
-fn spherical_fixture(omega: math.Vec3) -> (World, body.BodyId, body.BodyId,
-    joint.SphericalJointId) {
+fn spherical_fixture(
+    omega: math.Vec3,
+) -> (World, body.BodyId, body.BodyId, joint.SphericalJointId) {
     let mut cfg = default_world_config(0.25)
     cfg.solver.gravity = math.VEC3_ZERO
     let mut w = new_world(cfg)
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.1, mat))
     def.angular_damping = 0.0
     def.position = math3d.Vec3(x: -0.5, y: 0.0, z: 0.0)
@@ -3517,15 +4066,24 @@ fn spherical_fixture(omega: math.Vec3) -> (World, body.BodyId, body.BodyId,
     def.position.x = 0.5
     def.angular_velocity = omega
     let b = create_body(mut w, def)
-    let j = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
-        local_frame_a: math.Transform(p: math3d.Vec3(x: 0.5, y: 0.0, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        local_frame_b: math.Transform(p: math3d.Vec3(x: -0.5, y: 0.0, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        swing_limit: Some(0.4f32),
-        twist_limits: Some((-0.15f32, 0.25f32)),
-        collide_connected: false,
-    ))
+    let j = add_spherical_joint(
+        mut w,
+        a,
+        b,
+        joint.SphericalJointDef(
+            local_frame_a: math.Transform(
+                p: math3d.Vec3(x: 0.5, y: 0.0, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            local_frame_b: math.Transform(
+                p: math3d.Vec3(x: -0.5, y: 0.0, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            swing_limit: Some(0.4f32),
+            twist_limits: Some((-0.15f32, 0.25f32)),
+            collide_connected: false,
+        ),
+    )
     (w, a, b, j)
 }
 
@@ -3535,11 +4093,15 @@ fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
         let omega = if case == 0u64 {
             math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
         } else {
-            math3d.Vec3(x: 0.0, y: 0.0, z: if case == 1u64 {
-                3.0
-            } else {
-                -3.0
-            })
+            math3d.Vec3(
+                x: 0.0,
+                y: 0.0,
+                z: if case == 1u64 {
+                    3.0
+                } else {
+                    -3.0
+                },
+            )
         }
         let (rig, a, b, id) = spherical_fixture(omega)
         let mut w = take rig
@@ -3553,8 +4115,11 @@ fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
             let q = math.tf_point(xb, math3d.Vec3(x: -0.5, y: 0.0, z: 0.0))
             assert(float.lt(math.v3_dist(p, q), 0.015))
             let rel = math.q_inv_mul(xa.q, xb.q)
-            let swing = 2.0 * math.b3_atan2(float.sqrt(rel.x * rel.x + rel.y * rel.y),
-                float.sqrt(rel.z * rel.z + rel.w * rel.w))
+            let swing = 2.0
+                * math.b3_atan2(
+                    float.sqrt(rel.x * rel.x + rel.y * rel.y),
+                    float.sqrt(rel.z * rel.z + rel.w * rel.w),
+                )
             let twist = math.q_twist_angle(rel)
             assert(float.le(swing, 0.42) && float.ge(twist, -0.17) && float.le(twist, 0.27))
             if case == 0u64 {
@@ -3584,16 +4149,23 @@ fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
         let Some(j) = w.spherical_joints[int.widen(id.index)].joint else {
             return Error(())
         }
-        assert(float.eq(j.swing_impulse, 0.0f32) && float.eq(j.lower_impulse, 0.0f32) && float.eq(
-            j.upper_impulse, 0.0f32) && float.eq(math.v3_len_sq(j.point_impulse), 0.0f32))
+        assert(
+            float.eq(j.swing_impulse, 0.0f32)
+                && float.eq(j.lower_impulse, 0.0f32)
+                && float.eq(j.upper_impulse, 0.0f32)
+                && float.eq(math.v3_len_sq(j.point_impulse), 0.0f32),
+        )
         disable_body(mut w, b)
         step_world(mut w, dt)
         let Some(disabled) = w.spherical_joints[int.widen(id.index)].joint else {
             return Error(())
         }
-        assert(float.eq(disabled.swing_impulse, 0.0f32) && float.eq(disabled.lower_impulse,
-            0.0f32) && float.eq(disabled.upper_impulse, 0.0f32) && float.eq(
-            math.v3_len_sq(disabled.point_impulse), 0.0f32))
+        assert(
+            float.eq(disabled.swing_impulse, 0.0f32)
+                && float.eq(disabled.lower_impulse, 0.0f32)
+                && float.eq(disabled.upper_impulse, 0.0f32)
+                && float.eq(math.v3_len_sq(disabled.point_impulse), 0.0f32),
+        )
         assert(remove_spherical_joint(mut w, id))
         let next = add_spherical_joint(mut w, a, b, j.def)
         assert(next.index == id.index && next.generation != id.generation)
@@ -3609,22 +4181,35 @@ fn law_spherical_collision_filter_tracks_joint_removal() -> Result[(), ()] {
     let mut cfg = default_world_config(0.25)
     cfg.solver.gravity = math.VEC3_ZERO
     let mut w = new_world(cfg)
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.1, mat))
     def.position = math3d.Vec3(x: -0.05, y: 0.0, z: 0.0)
     let a = create_body(mut w, def)
     def.position.x = 0.05
     let b = create_body(mut w, def)
-    let id = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
-        local_frame_a: math.Transform(p: math3d.Vec3(x: 0.05, y: 0.0, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        local_frame_b: math.Transform(p: math3d.Vec3(x: -0.05, y: 0.0, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        swing_limit: None,
-        twist_limits: None,
-        collide_connected: false,
-    ))
+    let id = add_spherical_joint(
+        mut w,
+        a,
+        b,
+        joint.SphericalJointDef(
+            local_frame_a: math.Transform(
+                p: math3d.Vec3(x: 0.05, y: 0.0, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            local_frame_b: math.Transform(
+                p: math3d.Vec3(x: -0.05, y: 0.0, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            swing_limit: None,
+            twist_limits: None,
+            collide_connected: false,
+        ),
+    )
     step_world(mut w, 1.0 / 120.0)
     assert(w.contacts.count == 0u32)
     assert(remove_spherical_joint(mut w, id))
@@ -3638,8 +4223,12 @@ fn spherical_sweep_partner(collide_connected: bool, use_toi: bool) -> (math.Tran
     cfg.solver.gravity = math.VEC3_ZERO
     cfg.solver.enable_continuous = use_toi
     let mut w = new_world(cfg)
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     let mut fixed = body.default_body_def(Static, shape.make_sphere(0.22, mat))
     fixed.position = math3d.Vec3(x: 0.825, y: 0.435, z: 0.0)
     let a = create_body(mut w, fixed)
@@ -3649,15 +4238,24 @@ fn spherical_sweep_partner(collide_connected: bool, use_toi: bool) -> (math.Tran
     moving.angular_velocity = math3d.Vec3(x: 0.0, y: 0.0, z: -45.0)
     moving.is_bullet = true
     let b = create_body(mut w, moving)
-    let _ = add_spherical_joint(mut w, a, b, joint.SphericalJointDef(
-        local_frame_a: math.Transform(p: math3d.Vec3(x: -0.825, y: 0.565, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        local_frame_b: math.Transform(p: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
-            q: math.QUAT_IDENTITY),
-        swing_limit: None,
-        twist_limits: None,
-        collide_connected,
-    ))
+    let _ = add_spherical_joint(
+        mut w,
+        a,
+        b,
+        joint.SphericalJointDef(
+            local_frame_a: math.Transform(
+                p: math3d.Vec3(x: -0.825, y: 0.565, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            local_frame_b: math.Transform(
+                p: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
+                q: math.QUAT_IDENTITY,
+            ),
+            swing_limit: None,
+            twist_limits: None,
+            collide_connected,
+        ),
+    )
     step_world(mut w, 1.0 / 60.0)
     assert(w.contacts.count == 0u32)
     let hit = (w.bodies.sims.flags[b.index] & body.BODY_FLAG_HAD_TOI) != 0u32
@@ -3685,21 +4283,29 @@ fn law_after_character_step_without_spherical_joints() -> Result[(), ()] {
     assert(remove_spherical_joint(mut full, id))
     let mut compact: World = clone(full)
     let before = hash_world_sha256(full)
-    result.unwrap(bound bytes 0 {
-        for _ in 0u64 .. 8u64 {
-            step_world_after_characters(mut full, grid, inputs, dt)
-            step_world_after_characters_without_spherical_joints(mut compact, grid, inputs, dt)
-        }
-    })
+    result.unwrap(
+        bound bytes 0 {
+            for _ in 0u64 .. 8u64 {
+                step_world_after_characters(mut full, grid, inputs, dt)
+                step_world_after_characters_without_spherical_joints(mut compact, grid, inputs, dt)
+            }
+        },
+    )
     let after = hash_world_sha256(full)
     assert(full.tick == 8u32 && compact.tick == full.tick)
     assert(after != before && hash_world_sha256(compact) == after)
-    let Ok(Error(take causes)) = isolate(fn() {
-        let (live, _, _, _) = spherical_fixture(math.VEC3_ZERO)
-        let mut world = take live
-        step_world_after_characters_without_spherical_joints(mut world,
-            voxel_collide.empty_voxel_grid(), list.new(), dt)
-    }) else {
+    let Ok(Error(take causes)) = isolate(
+        fn() {
+            let (live, _, _, _) = spherical_fixture(math.VEC3_ZERO)
+            let mut world = take live
+            step_world_after_characters_without_spherical_joints(
+                mut world,
+                voxel_collide.empty_voxel_grid(),
+                list.new(),
+                dt,
+            )
+        },
+    ) else {
         return Error(())
     }
     for cause in causes {
@@ -3720,10 +4326,16 @@ fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
         let mut grid = build_flat_voxel_floor(0, 15, 0, 15, 2u8)
         let mut w = new_world(default_world_config(size))
         let half = size * 0.4
-        let mat = shape.ShapeMaterial(friction: 0.7, restitution: 0.0, rolling_resistance: 0.0,
-            density: 2.0)
-        let mut def = body.default_body_def(Dynamic,
-            shape.make_box(math3d.Vec3(x: half, y: half, z: half), mat))
+        let mat = shape.ShapeMaterial(
+            friction: 0.7,
+            restitution: 0.0,
+            rolling_resistance: 0.0,
+            density: 2.0,
+        )
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: half, y: half, z: half), mat),
+        )
         def.position = math3d.Vec3(x: size * 2.5, y: half, z: size * 2.5)
         let base = create_body(mut w, def)
         def.position.y = 3.0 * half
@@ -3740,11 +4352,13 @@ fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
         let before = body.get_transform(w.bodies, base).p.y
         let removed = voxel.carve_box(mut grid, 1, -1, 1, 4, 0, 4)
         assert(removed == 9u32)
-        result.unwrap(bound bytes 0 {
-            notify_voxel_edit(mut w, 1, -1, 1, 1, 0, 4)
-            assert(body.is_sleeping(w.bodies, base.index))
-            notify_voxel_edit(mut w, 1, -1, 1, 4, 0, 4)
-        })
+        result.unwrap(
+            bound bytes 0 {
+                notify_voxel_edit(mut w, 1, -1, 1, 1, 0, 4)
+                assert(body.is_sleeping(w.bodies, base.index))
+                notify_voxel_edit(mut w, 1, -1, 1, 4, 0, 4)
+            },
+        )
         assert(!body.is_sleeping(w.bodies, base.index))
         assert(body.is_sleeping(w.bodies, top.index))
         for _ in 0u64 .. 8u64 {
@@ -3760,21 +4374,37 @@ fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
 
 // The tank and crate of the wheel-support laws: a tracked chassis 2.6 x 0.9 x 4.4 m at density
 // 200 (2059.2 kg) above a 4 x 1 x 6 m crate at density 100 (2400 kg), on no voxel ground.
-fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32, tank_sleeps: bool) -> (World,
-    body.BodyId, body.BodyId) {
+fn tank_over_crate(
+    gravity: math.Vec3,
+    crate_y: f32,
+    tank_y: f32,
+    tank_sleeps: bool,
+) -> (World, body.BodyId, body.BodyId) {
     let mut cfg = default_world_config(0.25)
     cfg.solver.gravity = gravity
     let mut w = new_world(cfg)
-    let crate_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 100.0)
-    let mut cd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 3.0), crate_mat))
+    let crate_mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 100.0,
+    )
+    let mut cd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 3.0), crate_mat),
+    )
     cd.position = math3d.Vec3(x: 0.0, y: crate_y, z: 0.0)
     let crate_id = create_body(mut w, cd)
-    let tank_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut td = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat))
+    let tank_mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut td = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat),
+    )
     td.position = math3d.Vec3(x: 0.0, y: tank_y, z: 0.0)
     td.enable_sleep = tank_sleeps
     let tank_id = create_body(mut w, td)
@@ -3791,8 +4421,11 @@ fn law_tank_stands_on_a_crate() -> Result[(), ()] {
     // chassis bottom stays at least 0.15 m (the bottomed-out suspension) above the crate top:
     // centre y >= 1.0 + 0.15 + 0.45 = 1.6 m. A chassis lying on the crate has its centre at 1.45 m.
     let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
-    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95,
-        false)
+    let (
+        w0,
+        tank_id,
+        crate_id,
+    ) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95, false)
     let mut w = w0
     let no_chars: List[character.CharacterInput] = list.new()
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
@@ -3803,8 +4436,11 @@ fn law_tank_stands_on_a_crate() -> Result[(), ()] {
     let tank_p = body.get_transform(w.bodies, tank_id).p
     let tank_v = body.get_linear_velocity(w.bodies, tank_id)
     let crate_p = body.get_transform(w.bodies, crate_id).p
-    holds(float.ge(tank_p.y, 1.6 - math.LINEAR_SLOP) && float.lt(math.abs_f32(tank_v.y), 0.05) &&
-        near_f32(crate_p.y, 0.5, 0.02))
+    holds(
+        float.ge(tank_p.y, 1.6 - math.LINEAR_SLOP)
+            && float.lt(math.abs_f32(tank_v.y), 0.05)
+            && near_f32(crate_p.y, 0.5, 0.02),
+    )
 }
 
 /// A wheel pushing on a body pushes the body back: with no gravity and no ground, a tank whose
@@ -3832,8 +4468,12 @@ fn law_wheel_reaction_reaches_the_crate() -> Result[(), ()] {
     // The chassis never reaches the crate in 6 ticks, so the wheels are the only link between them.
     let tank_bottom = body.get_transform(w.bodies, tank_id).p.y - 0.45
     let crate_top = body.get_transform(w.bodies, crate_id).p.y + 0.5
-    holds(float.gt(tank_bottom - crate_top, 0.1) && float.gt(vt.y, 0.05) && float.lt(vc.y, -0.05) &&
-        float.le(math.v3_len(p_net), 1.0e-3 * p_tank.y))
+    holds(
+        float.gt(tank_bottom - crate_top, 0.1)
+            && float.gt(vt.y, 0.05)
+            && float.lt(vc.y, -0.05)
+            && float.le(math.v3_len(p_net), 1.0e-3 * p_tank.y),
+    )
 }
 
 // A two-cell-deep voxel slab, top at y = 0.5 m (0.25 m cells at vy = 0 and 1), x and z in
@@ -3850,10 +4490,16 @@ fn sleeping_jeep_on_slab() -> (World, voxel_collide.VoxelGrid, body.BodyId) {
     }
     voxel_collide.rebuild_all_pyramids(mut grid)
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1000.0)
-    let mut cdef = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat))
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1000.0,
+    )
+    let mut cdef = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat),
+    )
     cdef.position = v3(0.0, 1.6, 0.0)
     cdef.angular_damping = 0.5
     let ch = create_body(mut w, cdef)
@@ -3924,9 +4570,12 @@ fn law_a_sleeping_vehicle_does_not_step() -> Result[(), ()] {
         wi += 1u32
     }
     let xf2 = body.get_transform(w.bodies, ch)
-    holds(body.is_sleeping(w.bodies, ch.index) && v3_same_bits(xf.p, xf2.p) && v3_same_bits(
-        body.get_linear_velocity(w.bodies, ch), math.VEC3_ZERO) && v3_same_bits(
-        body.get_angular_velocity(w.bodies, ch), math.VEC3_ZERO))
+    holds(
+        body.is_sleeping(w.bodies, ch.index)
+            && v3_same_bits(xf.p, xf2.p)
+            && v3_same_bits(body.get_linear_velocity(w.bodies, ch), math.VEC3_ZERO)
+            && v3_same_bits(body.get_angular_velocity(w.bodies, ch), math.VEC3_ZERO),
+    )
 }
 
 /// A support that moves wakes the vehicle on it: a tank parked on its tracks on a crate sleeps with
@@ -3936,15 +4585,20 @@ fn law_a_sleeping_vehicle_does_not_step() -> Result[(), ()] {
 @test
 fn law_a_moving_support_wakes_its_vehicle() -> Result[(), ()] {
     let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
-    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95,
-        true)
+    let (
+        w0,
+        tank_id,
+        crate_id,
+    ) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95, true)
     let mut w = w0
     let no_chars: List[character.CharacterInput] = list.new()
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
     list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
     let mut steps: u32 = 0u32
-    while steps < 600u32 && !(body.is_sleeping(w.bodies, tank_id.index) && body.is_sleeping(
-        w.bodies, crate_id.index)) {
+    while steps < 600u32
+        && !(
+            body.is_sleeping(w.bodies, tank_id.index) && body.is_sleeping(w.bodies, crate_id.index)
+        ) {
         step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
         steps += 1u32
     }
@@ -3962,10 +4616,16 @@ fn law_a_moving_support_wakes_its_vehicle() -> Result[(), ()] {
 fn box_sleep_tick(time_to_sleep: f32) -> u32 {
     let grid = build_flat_voxel_floor(-8i32, 7i32, -8i32, 7i32, 2u8)
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 100.0)
-    let mut def = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 100.0,
+    )
+    let mut def = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat),
+    )
     def.position = v3(0.0, 0.25, 0.0)
     def.time_to_sleep = time_to_sleep
     let id = create_body(mut w, def)
@@ -3985,9 +4645,162 @@ fn box_sleep_tick(time_to_sleep: f32) -> u32 {
 @test
 fn law_each_body_sleeps_after_its_own_time() -> Result[(), ()] {
     let short = box_sleep_tick(0.1)
-    let default_tick = box_sleep_tick(body.default_body_def(Dynamic,
-        shape.make_sphere(0.5, shape.default_material())).time_to_sleep)
+    let default_tick = box_sleep_tick(
+        body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
+            .time_to_sleep,
+    )
     holds(short < default_tick && default_tick - short >= 23u32 && default_tick - short <= 25u32)
+}
+
+/// Removing a body wakes sleeping bodies resting on it: box B sleeps on box A (dynamic or static),
+/// and after A is disabled or recycled, B wakes immediately and falls within 30 ticks while an
+/// unrelated distant box stays asleep.
+@test
+fn law_removing_a_support_body_wakes_sleeping_stack() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(-16i32, 32i32, -16i32, 16i32, 2u8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    let mat = shape.ShapeMaterial(
+        friction: 0.7,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 2.0,
+    )
+    // Cover dynamic and static supports, each with disable_body and recycle_body.
+    for mode in 0u32 .. 4u32 {
+        let support_static = (mode & 1u32) != 0u32
+        let use_recycle = (mode & 2u32) != 0u32
+        let mut w = new_world(default_world_config(0.25))
+        let support_kind: body.BodyKind = if support_static {
+            Static
+        } else {
+            Dynamic
+        }
+        let mut adef = body.default_body_def(
+            support_kind,
+            shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+        )
+        adef.position = v3(0.0, 0.5, 0.0)
+        let a = create_body(mut w, adef)
+        let mut bdef = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+        )
+        bdef.position = v3(0.0, 1.5, 0.0)
+        let b = create_body(mut w, bdef)
+        let mut ddef = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 0.5, y: 0.5, z: 0.5), mat),
+        )
+        ddef.position = v3(5.0, 0.5, 0.0)
+        let distant = create_body(mut w, ddef)
+        let mut steps: u32 = 0u32
+        while steps < 600u32
+            && !(
+                body.is_sleeping(w.bodies, b.index)
+                    && body.is_sleeping(w.bodies, distant.index)
+                    && (support_static || body.is_sleeping(w.bodies, a.index))
+            ) {
+            step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
+            steps += 1u32
+        }
+        assert(body.is_sleeping(w.bodies, b.index) && body.is_sleeping(w.bodies, distant.index))
+        assert(support_static || body.is_sleeping(w.bodies, a.index))
+        // Step a few ticks while asleep so sleeping islands must persist across idle steps.
+        for _ in 0u32 .. 4u32 {
+            step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
+        }
+        let before_y = body.get_transform(w.bodies, b).p.y
+        if use_recycle {
+            recycle_body(mut w, a)
+        } else {
+            disable_body(mut w, a)
+        }
+        assert(!body.is_sleeping(w.bodies, b.index))
+        assert(body.is_sleeping(w.bodies, distant.index))
+        for _ in 0u32 .. 30u32 {
+            step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
+        }
+        assert(float.lt(body.get_transform(w.bodies, b).p.y, before_y - 0.5))
+        assert(body.is_sleeping(w.bodies, distant.index))
+    }
+    Ok(())
+}
+
+/// Removing a support body under a sleeping vehicle wakes it: a tank sleeps on its tracks atop a
+/// dynamic or static support body (only its tires touch it), and disabling or recycling that body
+/// wakes the tank immediately and lets it fall within 30 ticks.
+@test
+fn law_removing_a_support_body_wakes_sleeping_vehicle() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    for mode in 0u32 .. 4u32 {
+        let support_static = (mode & 1u32) != 0u32
+        let use_recycle = (mode & 2u32) != 0u32
+        let mut cfg = default_world_config(0.25)
+        cfg.solver.gravity = math3d.Vec3(x: 0.0, y: -9.81, z: 0.0)
+        let mut w = new_world(cfg)
+        let crate_mat = shape.ShapeMaterial(
+            friction: 0.6,
+            restitution: 0.0,
+            rolling_resistance: 0.0,
+            density: 100.0,
+        )
+        let crate_kind: body.BodyKind = if support_static {
+            Static
+        } else {
+            Dynamic
+        }
+        let mut cd = body.default_body_def(
+            crate_kind,
+            shape.make_box(math3d.Vec3(x: 2.0, y: 0.5, z: 3.0), crate_mat),
+        )
+        cd.position = v3(0.0, 0.5, 0.0)
+        let crate_id = create_body(mut w, cd)
+        let tank_mat = shape.ShapeMaterial(
+            friction: 0.6,
+            restitution: 0.0,
+            rolling_resistance: 0.0,
+            density: 200.0,
+        )
+        let mut td = body.default_body_def(
+            Dynamic,
+            shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat),
+        )
+        td.position = v3(0.0, 1.95, 0.0)
+        td.enable_sleep = true
+        let tank_id = create_body(mut w, td)
+        let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15))
+        let mut steps: u32 = 0u32
+        while steps < 600u32
+            && !(
+                body.is_sleeping(w.bodies, tank_id.index)
+                    && (support_static || body.is_sleeping(w.bodies, crate_id.index))
+            ) {
+            step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+            steps += 1u32
+        }
+        assert(body.is_sleeping(w.bodies, tank_id.index))
+        assert(support_static || body.is_sleeping(w.bodies, crate_id.index))
+        assert(float.ge(body.get_transform(w.bodies, tank_id).p.y, 1.6 - math.LINEAR_SLOP))
+        for _ in 0u32 .. 4u32 {
+            step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+        }
+        let before_y = body.get_transform(w.bodies, tank_id).p.y
+        if use_recycle {
+            recycle_body(mut w, crate_id)
+        } else {
+            disable_body(mut w, crate_id)
+        }
+        assert(!body.is_sleeping(w.bodies, tank_id.index))
+        for _ in 0u32 .. 30u32 {
+            step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+        }
+        assert(float.lt(body.get_transform(w.bodies, tank_id).p.y, before_y - 0.5))
+    }
+    Ok(())
 }
 
 /// A helicopter at minimum collective sinks. In still air at y = 0 (air density 1) with no ground
@@ -3998,10 +4811,16 @@ fn law_each_body_sleeps_after_its_own_time() -> Result[(), ()] {
 fn law_heli_sinks_at_minimum_collective() -> Result[(), ()] {
     let grid = voxel_collide.empty_voxel_grid()
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut hd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat))
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut hd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat),
+    )
     hd.enable_sleep = false
     let hb = create_body(mut w, hd)
     let _ = add_vehicle(mut w, vehicle.make_helicopter(hb.index))
@@ -4020,10 +4839,15 @@ fn v3(x: f32, y: f32, z: f32) -> math.Vec3 noalloc {
 }
 
 fn m3_near(m: math.Mat3, want: math.Mat3, tol: f32) -> bool noalloc {
-    near_f32(m.cx.x, want.cx.x, tol) && near_f32(m.cx.y, want.cx.y, tol) && near_f32(m.cx.z,
-        want.cx.z, tol) && near_f32(m.cy.x, want.cy.x, tol) && near_f32(m.cy.y, want.cy.y, tol) &&
-        near_f32(m.cy.z, want.cy.z, tol) && near_f32(m.cz.x, want.cz.x, tol) && near_f32(m.cz.y,
-        want.cz.y, tol) && near_f32(m.cz.z, want.cz.z, tol)
+    near_f32(m.cx.x, want.cx.x, tol)
+        && near_f32(m.cx.y, want.cx.y, tol)
+        && near_f32(m.cx.z, want.cx.z, tol)
+        && near_f32(m.cy.x, want.cy.x, tol)
+        && near_f32(m.cy.y, want.cy.y, tol)
+        && near_f32(m.cy.z, want.cy.z, tol)
+        && near_f32(m.cz.x, want.cz.x, tol)
+        && near_f32(m.cz.y, want.cz.y, tol)
+        && near_f32(m.cz.z, want.cz.z, tol)
 }
 
 fn v3_near(a: math.Vec3, b: math.Vec3, tol: f32) -> bool noalloc {
@@ -4075,8 +4899,12 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
     list.push(mut tet, o)
     let th = hull_of(tet)
     assert(th.vertex_count == 4u8 && th.face_count == 4u8 && th.edge_count == 12u8)
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 2.5)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 2.5,
+    )
     let tm = shape.shape_mass_properties(shape.Shape(kind: Hull(th), material: mat))
     assert(near_f32(tm.mass, 2.5, 1.0e-5))
     assert(v3_near(tm.center, v3(2.0, -0.5, 2.75), 1.0e-5))
@@ -4163,8 +4991,11 @@ fn manifolds_agree(a: narrowphase.WorldManifold, b: narrowphase.WorldManifold) -
     if (a.point_count == 0u32) != (b.point_count == 0u32) {
         return false
     }
-    a.point_count == 0u32 || (float.ge(math.v3_dot(a.normal, b.normal), 0.99999) && near_f32(
-        min_separation(a), min_separation(b), 1.0e-4))
+    a.point_count == 0u32
+        || (
+            float.ge(math.v3_dot(a.normal, b.normal), 0.99999)
+                && near_f32(min_separation(a), min_separation(b), 1.0e-4)
+        )
 }
 
 /// Convex-hull box ≡ box — a SmallHull built from a box's points touches spheres, capsules and
@@ -4191,29 +5022,46 @@ fn law_convex_hull_box_behaves_like_box() -> Result[(), ()] {
     list.push(mut poses, at_pos(v3(0.1, 0.1, 0.05)))
     // Capsules: along an edge out of reach, flat on the top face, half beside a side face, and
     // along an edge within reach.
-    list.push(mut partners,
-        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.3), b: v3(0.0, 0.0, 0.3), radius: 0.3)))
+    list.push(
+        mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.3), b: v3(0.0, 0.0, 0.3), radius: 0.3)),
+    )
     list.push(mut poses, at_pos(v3(0.75, 0.55, 0.0)))
-    list.push(mut partners,
-        Capsule(math3d.Capsule(a: v3(-0.3, 0.0, 0.0), b: v3(0.3, 0.0, 0.0), radius: 0.3)))
+    list.push(
+        mut partners,
+        Capsule(math3d.Capsule(a: v3(-0.3, 0.0, 0.0), b: v3(0.3, 0.0, 0.0), radius: 0.3)),
+    )
     list.push(mut poses, at_pos(v3(0.0, 0.55, 0.0)))
-    list.push(mut partners,
-        Capsule(math3d.Capsule(a: v3(0.0, -0.2, 0.0), b: v3(0.0, 0.2, 0.0), radius: 0.35)))
+    list.push(
+        mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, -0.2, 0.0), b: v3(0.0, 0.2, 0.0), radius: 0.35)),
+    )
     list.push(mut poses, at_pos(v3(0.8, 0.4, 0.0)))
-    list.push(mut partners,
-        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.2), b: v3(0.0, 0.0, 0.2), radius: 0.25)))
+    list.push(
+        mut partners,
+        Capsule(math3d.Capsule(a: v3(0.0, 0.0, -0.2), b: v3(0.0, 0.0, 0.2), radius: 0.25)),
+    )
     list.push(mut poses, at_pos(v3(0.65, 0.45, 0.0)))
     // Boxes: face on face, tilted onto an edge, and out of reach.
     list.push(mut partners, Box(half_extents: v3(0.2, 0.2, 0.2)))
     list.push(mut poses, at_pos(v3(0.1, 0.49, 0.05)))
     list.push(mut partners, Box(half_extents: v3(0.2, 0.15, 0.25)))
-    list.push(mut poses, math.Transform(p: v3(0.62, 0.5, 0.1), q: math.q_mul(
-        math.q_from_axis_angle(math.VEC3_AXIS_Z, 0.7),
-        math.q_from_axis_angle(math.VEC3_AXIS_X, 0.4))))
+    list.push(
+        mut poses,
+        math.Transform(
+            p: v3(0.62, 0.5, 0.1),
+            q: math.q_mul(
+                math.q_from_axis_angle(math.VEC3_AXIS_Z, 0.7),
+                math.q_from_axis_angle(math.VEC3_AXIS_X, 0.4),
+            ),
+        ),
+    )
     list.push(mut partners, Box(half_extents: v3(0.2, 0.2, 0.2)))
     list.push(mut poses, at_pos(v3(2.0, 0.0, 0.0)))
-    let home = math.Transform(p: v3(0.3, -0.2, 0.1),
-        q: math.q_from_axis_angle(math.v3_normalize(v3(1.0, 2.0, 0.5)), 0.6))
+    let home = math.Transform(
+        p: v3(0.3, -0.2, 0.1),
+        q: math.q_from_axis_angle(math.v3_normalize(v3(1.0, 2.0, 0.5)), 0.6),
+    )
     let mut i: u64 = 0
     while i < list.len(partners) {
         // Poses are relative to the box; move the whole pair by `home`.
@@ -4229,8 +5077,12 @@ fn law_convex_hull_box_behaves_like_box() -> Result[(), ()] {
     // Dropped tilted onto a voxel floor, the hull box settles on a face at its half height.
     let grid = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 2u8)
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     let mut def = body.default_body_def(Dynamic, shape.Shape(kind: as_hull, material: mat))
     def.position = v3(0.1, 0.8, -0.2)
     def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_X, 0.35)
@@ -4279,19 +5131,33 @@ fn law_resting_hull_voxel_tests_do_not_grow_with_the_patch() -> Result[(), ()] {
     Ok(())
 }
 
-fn settle_box(grid: voxel_collide.VoxelGrid, ground: bool, h: math.Vec3, p: math.Vec3, q: math.Quat,
-    ticks: u32) -> math.Transform {
+fn settle_box(
+    grid: voxel_collide.VoxelGrid,
+    ground: bool,
+    h: math.Vec3,
+    p: math.Vec3,
+    q: math.Quat,
+    ticks: u32,
+) -> math.Transform {
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     if ground {
-        let mut gdef = body.default_body_def(Static,
-            shape.Shape(kind: Box(half_extents: v3(2.0, 0.5, 2.0)), material: mat))
+        let mut gdef = body.default_body_def(
+            Static,
+            shape.Shape(kind: Box(half_extents: v3(2.0, 0.5, 2.0)), material: mat),
+        )
         gdef.position = v3(0.0, -0.5, 0.0)
         let _ = create_body(mut w, gdef)
     }
-    let mut def = body.default_body_def(Dynamic,
-        shape.Shape(kind: Box(half_extents: h), material: mat))
+    let mut def = body.default_body_def(
+        Dynamic,
+        shape.Shape(kind: Box(half_extents: h), material: mat),
+    )
     def.position = p
     def.rotation = q
     let id = create_body(mut w, def)
@@ -4325,8 +5191,13 @@ fn law_box_rests_on_voxel_patch_as_on_plane() -> Result[(), ()] {
         assert(near_f32(poses[i].p.y, h.y, math.LINEAR_SLOP))
         i += 1
     }
-    let set = voxel_collide.collide_shape_with_voxels(slab, 0.25, Box(half_extents: h), on_slab,
-        on_slab.p)
+    let set = voxel_collide.collide_shape_with_voxels(
+        slab,
+        0.25,
+        Box(half_extents: h),
+        on_slab,
+        on_slab.p,
+    )
     assert(set.count == 1u32)
     let m = set.manifolds[0].manifold
     assert(m.point_count == 4u32)
@@ -4370,8 +5241,12 @@ fn law_box_on_voxel_ledge_tips_only_past_the_edge() -> Result[(), ()] {
 // in [-3, 3) m and y in [-5, 0) m with its top at y = 0.
 fn deep_voxel_floor() -> voxel_collide.VoxelGrid {
     let mut grid = voxel_collide.empty_voxel_grid()
-    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -24i32, y: -40i32, z: -24i32),
-        voxel.VoxelCoord(x: 24i32, y: 0i32, z: 24i32), 2u8)
+    let _ = voxel.world_fill_box(
+        mut grid,
+        voxel.VoxelCoord(x: -24i32, y: -40i32, z: -24i32),
+        voxel.VoxelCoord(x: 24i32, y: 0i32, z: 24i32),
+        2u8,
+    )
     voxel_collide.rebuild_all_pyramids(mut grid)
     grid
 }
@@ -4380,10 +5255,18 @@ fn deep_voxel_floor() -> voxel_collide.VoxelGrid {
 // y in [0, 0.5) m), and a rail two cells high along z = 2 (z in [1, 1.5) m, y in [0.5, 1.5) m).
 fn thin_deck_with_rail() -> voxel_collide.VoxelGrid {
     let mut grid = voxel_collide.empty_voxel_grid()
-    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -4i32, y: 0i32, z: -4i32),
-        voxel.VoxelCoord(x: 4i32, y: 1i32, z: 4i32), 2u8)
-    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: -4i32, y: 1i32, z: 2i32),
-        voxel.VoxelCoord(x: 4i32, y: 3i32, z: 3i32), 2u8)
+    let _ = voxel.world_fill_box(
+        mut grid,
+        voxel.VoxelCoord(x: -4i32, y: 0i32, z: -4i32),
+        voxel.VoxelCoord(x: 4i32, y: 1i32, z: 4i32),
+        2u8,
+    )
+    let _ = voxel.world_fill_box(
+        mut grid,
+        voxel.VoxelCoord(x: -4i32, y: 1i32, z: 2i32),
+        voxel.VoxelCoord(x: 4i32, y: 3i32, z: 3i32),
+        2u8,
+    )
     voxel_collide.rebuild_all_pyramids(mut grid)
     grid
 }
@@ -4403,27 +5286,47 @@ fn thin_deck_with_rail() -> voxel_collide.VoxelGrid {
 @test
 fn law_plank_rolled_across_a_step_edge_touches_the_edge() -> Result[(), ()] {
     let mut grid = voxel_collide.empty_voxel_grid()
-    let _ = voxel.world_fill_box(mut grid, voxel.VoxelCoord(x: 0i32, y: -8i32, z: -16i32),
-        voxel.VoxelCoord(x: 8i32, y: 0i32, z: 16i32), 2u8)
+    let _ = voxel.world_fill_box(
+        mut grid,
+        voxel.VoxelCoord(x: 0i32, y: -8i32, z: -16i32),
+        voxel.VoxelCoord(x: 8i32, y: 0i32, z: 16i32),
+        2u8,
+    )
     voxel_collide.rebuild_all_pyramids(mut grid)
     let eighth: f64 = 0.125 * float.widen(math.PI)
-    let turn = math3d.Quat(x: 0.0, y: 0.0, z: float.narrow(float.sin(eighth)),
-        w: float.narrow(float.cos(eighth)))
+    let turn = math3d.Quat(
+        x: 0.0,
+        y: 0.0,
+        z: float.narrow(float.sin(eighth)),
+        w: float.narrow(float.cos(eighth)),
+    )
     let r: f32 = float.sqrt(0.5)
     let plank: shape.ShapeKind = Box(half_extents: v3(0.5, 0.05, 1.0))
     let rolls: Inline[f64, 2] = [0.05, -0.05]
     for roll in rolls {
-        let lean = math3d.Quat(x: float.narrow(float.sin(0.5 * roll)), y: 0.0, z: 0.0,
-            w: float.narrow(float.cos(0.5 * roll)))
+        let lean = math3d.Quat(
+            x: float.narrow(float.sin(0.5 * roll)),
+            y: 0.0,
+            z: 0.0,
+            w: float.narrow(float.cos(0.5 * roll)),
+        )
         let k: f32 = float.narrow(0.05 * float.cos(roll) + float.sin(float.abs(roll)))
         let d = k - 0.03
         let center = v3(0.0 - d * r, d * r, 0.0)
-        let set = voxel_collide.collide_shape_with_voxels(grid, 0.5, plank,
-            math.Transform(p: center, q: math.q_mul(turn, lean)), center)
+        let set = voxel_collide.collide_shape_with_voxels(
+            grid,
+            0.5,
+            plank,
+            math.Transform(p: center, q: math.q_mul(turn, lean)),
+            center,
+        )
         assert(set.count == 1u32)
         let m = set.manifolds[0u32].manifold
-        assert(near_f32(m.normal.x, 0.0 - r, 1.0e-4) && near_f32(m.normal.y, r, 1.0e-4) && near_f32(
-            m.normal.z, 0.0, 1.0e-6))
+        assert(
+            near_f32(m.normal.x, 0.0 - r, 1.0e-4)
+                && near_f32(m.normal.y, r, 1.0e-4)
+                && near_f32(m.normal.z, 0.0, 1.0e-6),
+        )
         let s = min_separation(m)
         assert(float.ge(s, -0.03 - 1.0e-4) && float.le(s, 0.0 - math.LINEAR_SLOP))
     }
@@ -4461,8 +5364,12 @@ fn law_box_on_thin_deck_by_a_rail_rests_on_the_deck() -> Result[(), ()] {
         mi += 1u32
     }
     assert(up)
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
     let empty_c: List[character.CharacterInput] = list.new()
     let empty_v: List[vehicle.VehicleInput] = list.new()
     let mut stack: u32 = 1u32
@@ -4498,8 +5405,13 @@ fn law_box_on_thin_deck_by_a_rail_rests_on_the_deck() -> Result[(), ()] {
 
 // One deep-sink case: `kind` at `p`, unrotated. It must give one manifold with normal `n` and
 // deepest separation `-depth`, and one step as a dynamic body must move it along `n`.
-fn sunk_body_is_pushed_out(grid: voxel_collide.VoxelGrid, kind: shape.ShapeKind, p: math.Vec3,
-    n: math.Vec3, depth: f32) -> bool {
+fn sunk_body_is_pushed_out(
+    grid: voxel_collide.VoxelGrid,
+    kind: shape.ShapeKind,
+    p: math.Vec3,
+    n: math.Vec3,
+    depth: f32,
+) -> bool {
     let size: f32 = 0.125
     let xf = math.Transform(p, q: math.QUAT_IDENTITY)
     let set = voxel_collide.collide_shape_with_voxels(grid, size, kind, xf, xf.p)
@@ -4511,8 +5423,12 @@ fn sunk_body_is_pushed_out(grid: voxel_collide.VoxelGrid, kind: shape.ShapeKind,
         return false
     }
     let mut w = new_world(default_world_config(size))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 1.0)
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
     let mut def = body.default_body_def(Dynamic, shape.Shape(kind: kind, material: mat))
     def.position = p
     def.enable_sleep = false
@@ -4550,13 +5466,21 @@ fn law_body_sunk_in_voxels_is_pushed_out() -> Result[(), ()] {
         let mut si: u64 = 0
         while si < 3 {
             let s = sinks[si]
-            if !sunk_body_is_pushed_out(grid, kinds[ki], v3(0.1, 0.5 - s, 0.05), math.VEC3_AXIS_Y,
-                s) {
-                string.push(mut failed, if ki == 0 {
-                    " box@"
-                } else {
-                    " tet@"
-                })
+            if !sunk_body_is_pushed_out(
+                grid,
+                kinds[ki],
+                v3(0.1, 0.5 - s, 0.05),
+                math.VEC3_AXIS_Y,
+                s,
+            ) {
+                string.push(
+                    mut failed,
+                    if ki == 0 {
+                        " box@"
+                    } else {
+                        " tet@"
+                    },
+                )
                 float.push_f64(mut failed, float.widen(s))
                 any_failed = true
             }
@@ -4599,12 +5523,23 @@ fn law_voxel_overlap_query_matches_contacts_and_stops_early() -> Result[(), ()] 
     let cube: shape.ShapeKind = Hull(hull_of(box_cloud(v3(0.5, 0.5, 0.5))))
     let small: shape.ShapeKind = Hull(hull_of(box_cloud(v3(0.2, 0.2, 0.2))))
     let kinds: Inline[shape.ShapeKind, 5] = [cube, cube, cube, small, small]
-    let at: Inline[math.Vec3, 5] = [v3(-4.9, 0.51, 0.05), v3(-4.9, 0.5, 0.05), v3(-4.9, -0.5, 0.05),
-        v3(0.25, -0.2, 0.25), v3(0.5, -0.2, 0.25)]
+    let at: Inline[
+        math.Vec3,
+        5,
+    ] = [
+        v3(-4.9, 0.51, 0.05),
+        v3(-4.9, 0.5, 0.05),
+        v3(-4.9, -0.5, 0.05),
+        v3(0.25, -0.2, 0.25),
+        v3(0.5, -0.2, 0.25),
+    ]
     let overlaps: Inline[bool, 5] = [false, false, true, false, true]
     // Deepest contact separation, or FLT_MAX for no contact.
     let deepest: Inline[f32, 5] = [0.01, 0.0, -1.0, math.FLT_MAX, -0.2]
-    let first_cell: Inline[voxel.VoxelCoord, 5] = [
+    let first_cell: Inline[
+        voxel.VoxelCoord,
+        5,
+    ] = [
         voxel.VoxelCoord(x: 0i32, y: 0i32, z: 0i32),
         voxel.VoxelCoord(x: 0i32, y: 0i32, z: 0i32),
         voxel.VoxelCoord(x: -11i32, y: -2i32, z: -1i32),
@@ -4625,12 +5560,17 @@ fn law_voxel_overlap_query_matches_contacts_and_stops_early() -> Result[(), ()] 
         }
         let yes = voxel_collide.shape_overlaps_voxels(grid, size, kinds[i], xf)
         let probe = voxel_collide.first_overlapping_voxel(grid, size, kinds[i], xf)
-        let mut ok = yes == overlaps[i] && yes == float.lt(sep, 0.0 - math.LINEAR_SLOP) &&
-            option.is_some(probe.voxel) == yes && near_f32(sep, deepest[i], 1.0e-4)
+        let mut ok = yes == overlaps[i]
+            && yes == float.lt(sep, 0.0 - math.LINEAR_SLOP)
+            && option.is_some(probe.voxel) == yes
+            && near_f32(sep, deepest[i], 1.0e-4)
         if let Some(c) = probe.voxel {
             let want = first_cell[i]
-            ok = ok && c.x == want.x && c.y == want.y && c.z == want.z && probe.narrowphase_tests ==
-                1u32
+            ok = ok
+                && c.x == want.x
+                && c.y == want.y
+                && c.z == want.z
+                && probe.narrowphase_tests == 1u32
         }
         if !ok {
             string.push(mut failed, " case")
@@ -4677,10 +5617,16 @@ fn law_heli_hover_collective_balances_weight() -> Result[(), ()] {
     }
     let grid = voxel_collide.empty_voxel_grid()
     let mut w = new_world(default_world_config(0.25))
-    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut hd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat))
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut hd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.2, y: 0.6, z: 2.5), mat),
+    )
     hd.enable_sleep = false
     let hb = create_body(mut w, hd)
     let mut heli_veh = vehicle.make_helicopter(hb.index)
@@ -4716,16 +5662,28 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
     let mut cfg = default_world_config(0.25)
     cfg.solver.gravity = math.VEC3_ZERO
     let mut w = new_world(cfg)
-    let crate_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 100.0)
-    let mut cd = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.0, y: 0.5, z: 3.0), crate_mat))
+    let crate_mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 100.0,
+    )
+    let mut cd = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.0, y: 0.5, z: 3.0), crate_mat),
+    )
     cd.position = math3d.Vec3(x: 1.5, y: -0.5, z: 0.0)
     let crate_id = create_body(mut w, cd)
-    let tank_mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
-        density: 200.0)
-    let mut td = body.default_body_def(Dynamic,
-        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat))
+    let tank_mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 200.0,
+    )
+    let mut td = body.default_body_def(
+        Dynamic,
+        shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat),
+    )
     td.position = math3d.Vec3(x: 0.0, y: 1.2, z: 0.0)
     td.enable_sleep = false
     let tank_id = create_body(mut w, td)
@@ -4734,21 +5692,35 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
     let crate_xf = body.get_transform(w.bodies, crate_id)
     let mut supports: List[vehicle.WheelSupport] = list.with_capacity(8u64)
     for wi in 0u32 .. 8u32 {
-        list.push(mut supports, voxel_collide.with_static_world(grid, 0.25, fn(
-            sw: shape.StaticWorld) -> vehicle.WheelSupport noalloc {
-            vehicle.wheel_support(veh, wi, w.bodies, Some(tank_id.index), sw)
-        }))
+        list.push(
+            mut supports,
+            voxel_collide.with_static_world(
+                grid,
+                0.25,
+                fn(sw: shape.StaticWorld) -> vehicle.WheelSupport noalloc {
+                    vehicle.wheel_support(veh, wi, w.bodies, Some(tank_id.index), sw)
+                },
+            ),
+        )
     }
     let up = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
     let s0 = supports[0u64]
     let s2 = supports[2u64]
     let s4 = supports[4u64]
     assert(!s0.grounded && near_f32(s0.distance, 1.1, 1.0e-6))
-    assert(s2.grounded && s2.body_index == contact.BODY_INDEX_STATIC && v3_near(s2.point,
-        v3(-1.2, 0.0, -0.59994), 1.0e-5) && v3_near(s2.normal, up, 0.0) && near_f32(s2.distance,
-        1.05, 1.0e-5))
-    assert(s4.grounded && s4.body_index == crate_id.index && v3_near(s4.point, v3(1.2, 0.0, 1.8),
-        1.0e-5) && v3_near(s4.normal, up, 1.0e-6))
+    assert(
+        s2.grounded
+            && s2.body_index == contact.BODY_INDEX_STATIC
+            && v3_near(s2.point, v3(-1.2, 0.0, -0.59994), 1.0e-5)
+            && v3_near(s2.normal, up, 0.0)
+            && near_f32(s2.distance, 1.05, 1.0e-5),
+    )
+    assert(
+        s4.grounded
+            && s4.body_index == crate_id.index
+            && v3_near(s4.point, v3(1.2, 0.0, 1.8), 1.0e-5)
+            && v3_near(s4.normal, up, 1.0e-6),
+    )
     let no_chars: List[character.CharacterInput] = list.new()
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
     list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
@@ -4781,25 +5753,43 @@ fn law_client_wheel_support_matches_the_server_step() -> Result[(), ()] {
 fn wheel_support_ignores_one_body() -> Result[(), ()] {
     let mut bodies = body.new_body_store(2u32)
     let mat = shape.default_material()
-    let ground = body.add_body(mut bodies,
-        body.default_body_def(Static, shape.make_box(v3(5.0, 0.25, 5.0), mat)))
+    let ground = body.add_body(
+        mut bodies,
+        body.default_body_def(Static, shape.make_box(v3(5.0, 0.25, 5.0), mat)),
+    )
     let mut cd = body.default_body_def(Kinematic, shape.make_box(v3(1.0, 0.05, 1.5), mat))
     cd.position = v3(0.0, 1.0, 0.0)
     let chassis = body.add_body(mut bodies, cd)
     let veh = vehicle.make_tracked_vehicle(chassis.index, 0.5, 1.0, 0.25)
     let grid = voxel_collide.empty_voxel_grid()
-    let (on_ground, on_chassis) = voxel_collide.with_static_world(grid, 0.25, fn(
-        sw: shape.StaticWorld) -> (vehicle.WheelSupport, vehicle.WheelSupport) noalloc {
-        (vehicle.wheel_support(veh, 0u32, bodies, Some(chassis.index), sw), vehicle.wheel_support(
-            veh, 0u32, bodies, None, sw))
-    })
+    let (
+        on_ground,
+        on_chassis,
+    ) = voxel_collide.with_static_world(
+        grid,
+        0.25,
+        fn(sw: shape.StaticWorld) -> (vehicle.WheelSupport, vehicle.WheelSupport) noalloc {
+            (
+                vehicle.wheel_support(veh, 0u32, bodies, Some(chassis.index), sw),
+                vehicle.wheel_support(veh, 0u32, bodies, None, sw),
+            )
+        },
+    )
     let up = v3(0.0, 1.0, 0.0)
-    assert(on_ground.grounded && on_ground.body_index == ground.index && v3_near(on_ground.point,
-        v3(-0.5, 0.25, 1.0), 1.0e-5) && v3_near(on_ground.normal, up, 1.0e-6) && near_f32(
-        on_ground.distance, 1.0, 1.0e-5))
-    holds(on_chassis.grounded && on_chassis.body_index == chassis.index && v3_near(on_chassis.point,
-        v3(-0.5, 1.05, 1.0), 1.0e-5) && v3_near(on_chassis.normal, up, 1.0e-6) && near_f32(
-        on_chassis.distance, 0.2, 1.0e-5))
+    assert(
+        on_ground.grounded
+            && on_ground.body_index == ground.index
+            && v3_near(on_ground.point, v3(-0.5, 0.25, 1.0), 1.0e-5)
+            && v3_near(on_ground.normal, up, 1.0e-6)
+            && near_f32(on_ground.distance, 1.0, 1.0e-5),
+    )
+    holds(
+        on_chassis.grounded
+            && on_chassis.body_index == chassis.index
+            && v3_near(on_chassis.point, v3(-0.5, 1.05, 1.0), 1.0e-5)
+            && v3_near(on_chassis.normal, up, 1.0e-6)
+            && near_f32(on_chassis.distance, 0.2, 1.0e-5),
+    )
 }
 
 // Whether `hit` was tested against table hull 1 placed at (5, 0, z).
@@ -4833,42 +5823,99 @@ fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
     list.push(mut table, hull_of(pts))
     let hulls = ballistics.new_hull_table(take table)
     let q = math3d.Quat(x: 0.0, y: 0.0, z: 0.70710678, w: 0.70710678)
-    let far = ballistics.make_capsule_hitbox(4u32, 1u8,
-        math3d.Capsule(a: v3(-20.0, 0.0, 0.0), b: v3(-20.0, 2.0, 0.0), radius: 0.5))
+    let far = ballistics.make_capsule_hitbox(
+        4u32,
+        1u8,
+        math3d.Capsule(a: v3(-20.0, 0.0, 0.0), b: v3(-20.0, 2.0, 0.0), radius: 0.5),
+    )
     let mut ring = ballistics.new_pose_ring(2u32)
     let mut frame = ballistics.new_pose_frame(2u32)
     ballistics.push_hitbox(mut frame, far)
-    ballistics.push_hitbox(mut frame, ballistics.make_hull_hitbox(9u32, 2u8,
-        math.Transform(p: v3(5.0, 0.0, 0.0), q), hulls, 1u32))
+    ballistics.push_hitbox(
+        mut frame,
+        ballistics.make_hull_hitbox(
+            9u32,
+            2u8,
+            math.Transform(p: v3(5.0, 0.0, 0.0), q),
+            hulls,
+            1u32,
+        ),
+    )
     ballistics.record_pose_frame(mut ring, 10u32, frame)
     ballistics.clear_pose_frame(mut frame)
     ballistics.push_hitbox(mut frame, far)
-    ballistics.push_hitbox(mut frame, ballistics.make_hull_hitbox(9u32, 2u8,
-        math.Transform(p: v3(5.0, 0.0, 2.0), q), hulls, 1u32))
+    ballistics.push_hitbox(
+        mut frame,
+        ballistics.make_hull_hitbox(
+            9u32,
+            2u8,
+            math.Transform(p: v3(5.0, 0.0, 2.0), q),
+            hulls,
+            1u32,
+        ),
+    )
     ballistics.record_pose_frame(mut ring, 11u32, frame)
     let start = v3(4.8, 0.2, 5.0)
     let end = v3(4.8, 0.2, -5.0)
     let n = v3(-0.57735027, 0.57735027, 0.57735027)
-    let Ok(Some(hit)) = ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.0, 4u32,
-        start, end, 0u32) else {
+    let Ok(
+        Some(hit),
+    ) = ballistics.historical_segment_hit(
+        ring,
+        hulls,
+        11u32,
+        10u32,
+        0.0,
+        4u32,
+        start,
+        end,
+        0u32,
+    ) else {
         return Error(())
     }
     let point = math.v3_lerp(start, end, hit.fraction)
-    assert(hit.entity_id == 9u32 && hit.hitbox_zone == 2u8 && hit.hitbox_index == 1u32 && near_f32(
-        hit.fraction, 0.44, 1.0e-5))
+    assert(
+        hit.entity_id == 9u32
+            && hit.hitbox_zone == 2u8
+            && hit.hitbox_index == 1u32
+            && near_f32(hit.fraction, 0.44, 1.0e-5),
+    )
     assert(v3_near(point, v3(4.8, 0.2, 0.6), 1.0e-4) && v3_near(hit.normal, n, 1.0e-5))
     assert(tested_tet_at(hit, 0.0))
-    match ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.0, 4u32, v3(4.4, 0.6, 5.0),
-        v3(4.4, 0.6, -5.0), 0u32) {
+    match ballistics.historical_segment_hit(
+        ring,
+        hulls,
+        11u32,
+        10u32,
+        0.0,
+        4u32,
+        v3(4.4, 0.6, 5.0),
+        v3(4.4, 0.6, -5.0),
+        0u32,
+    ) {
         Ok(None) => (),
         _ => return Error(()),
     }
-    let Ok(Some(mid)) = ballistics.historical_segment_hit(ring, hulls, 11u32, 10u32, 0.5, 4u32,
-        start, end, 0u32) else {
+    let Ok(
+        Some(mid),
+    ) = ballistics.historical_segment_hit(
+        ring,
+        hulls,
+        11u32,
+        10u32,
+        0.5,
+        4u32,
+        start,
+        end,
+        0u32,
+    ) else {
         return Error(())
     }
     let mid_point = math.v3_lerp(start, end, mid.fraction)
-    assert(mid.hitbox_index == 1u32 && tested_tet_at(mid, 1.0) && v3_near(mid_point,
-        v3(4.8, 0.2, 1.6), 1.0e-4))
+    assert(
+        mid.hitbox_index == 1u32
+            && tested_tet_at(mid, 1.0)
+            && v3_near(mid_point, v3(4.8, 0.2, 1.6), 1.0e-4),
+    )
     holds(near_f32(mid.fraction, 0.34, 1.0e-5) && v3_near(mid.normal, n, 1.0e-5))
 }
