@@ -1765,8 +1765,9 @@ fn groove_settle_and_jump() -> (u32, f32, f32) {
 // contact. Box (4, 0.2, 4) at (2, 1.5, 0) rotated 46 degrees about z: its top face passes through
 // (1.85613, 1.63893, 0) with normal n = (-0.71934, 0.69466, 0) and downhill tangent
 // (-0.69466, -0.71934, 0). The foot sphere centre starts 0.5 m down the face and 1 cm off it, at
-// (1.24984, 1.52934, 0). Returns (steps that ended OnSteepGround of `steps`, foot y drop).
-fn single_steep_slide(steps: u32) -> (u32, f32) {
+// (1.24984, 1.52934, 0). With `press` it holds jump on every step. Returns (steps that ended
+// OnSteepGround of `steps`, foot y drop).
+fn single_steep_slide(steps: u32, press: bool) -> (u32, f32) {
     let mut w = new_world(default_world_config(0.25))
     let mut ramp_def = body.default_body_def(Static,
         shape.make_box(math3d.Vec3(x: 4.0, y: 0.2, z: 4.0), shape.default_material()))
@@ -1777,7 +1778,7 @@ fn single_steep_slide(steps: u32) -> (u32, f32) {
     w.characters.ground_state[c] = OnSteepGround
     let start_y = w.characters.position[c].y
     let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
-    list.push(mut idle_in, jump_idle_input(false))
+    list.push(mut idle_in, jump_idle_input(press))
     let empty_v: List[vehicle.VehicleInput] = list.new()
     let mut steep: u32 = 0u32
     let mut s: u32 = 0u32
@@ -1789,6 +1790,117 @@ fn single_steep_slide(steps: u32) -> (u32, f32) {
         s += 1u32
     }
     (steep, start_y - w.characters.position[c].y)
+}
+
+// A steep crease on 0.3 m voxels (Ramshoot report, lane 4521). Ground tops out at y = 0 for x < 0;
+// a pit 0.6 m wide (x in [0, 0.6)) drops to y = -1.2; at x >= 0.6 a wall rises to y = 3. With
+// `overhang` the wall is a block from y = 0.3 up and the pit runs on under it. Rows run along z.
+fn crease_grid(overhang: bool) -> voxel_collide.VoxelGrid {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    let mut z = -4i32
+    while z <= 12i32 {
+        let mut x = -16i32
+        while x <= 8i32 {
+            let mut y = -5i32
+            while y <= 9i32 {
+                let ground = x < 0i32 && y <= -1i32
+                let wall = x >= 2i32 && if overhang {
+                    y >= 1i32
+                } else {
+                    true
+                }
+                if y == -5i32 || ground || wall {
+                    voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
+                }
+                y += 1i32
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+// The standing capsule (radius 0.35) dropped into `crease_grid`. Its foot sphere cannot reach the
+// pit: it rests on the lip edge (0, 0) and against the wall face x = 0.6, so its centre sits at
+// x = 0.6 - 0.35 = 0.25 and sqrt(0.35^2 - 0.25^2) = 0.24495 m above the lip, the foot at y =
+// -0.10505. The lip normal (0.71414, 0.69985, 0) is steeper than 45 degrees, and the wall stops
+// the slide down it: the crease of the two planes runs level along z. After 60 idle steps it either
+// walks 40 steps toward -x (yaw -90 degrees: forward is (-1, 0, 0)) or presses jump once and idles
+// 89 steps. Returns (rest foot y, final foot x, final foot y, highest rise above rest).
+fn crease_escape(overhang: bool, walk: bool) -> (f32, f32, f32, f32) {
+    let grid = crease_grid(overhang)
+    let mut w = new_world(default_world_config(0.3))
+    let c = add_character(mut w, math3d.Vec3(x: 0.25, y: -0.09, z: 1.0))
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let mut act_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    if walk {
+        list.push(mut act_in, character.CharacterInput(
+            move_x: 0i8,
+            move_y: 127i8,
+            yaw: -1.5707964,
+            jump: false,
+            sprint: false,
+            desired_stance: Stand,
+        ))
+    } else {
+        list.push(mut act_in, jump_idle_input(true))
+    }
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut s: u32 = 0u32
+    while s < 60u32 {
+        step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        s += 1u32
+    }
+    let rest_y = w.characters.position[c].y
+    let mut max_y = rest_y
+    s = 0u32
+    let act_steps: u32 = if walk {
+        40u32
+    } else {
+        90u32
+    }
+    while s < act_steps {
+        if walk || s == 0u32 {
+            step_world_with_voxels(mut w, grid, act_in, empty_v, 1.0 / 60.0)
+        } else {
+            step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        }
+        max_y = math.max_f32(max_y, w.characters.position[c].y)
+        s += 1u32
+    }
+    (rest_y, w.characters.position[c].x, w.characters.position[c].y, max_y - rest_y)
+}
+
+// The capsule settled on flat voxel ground at 60 Hz with `jump_speed`, pressing jump once. Returns
+// the highest foot rise above the floor.
+fn jump_peak(jump_speed: f32) -> f32 {
+    let grid = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 2u8)
+    let mut w = new_world(default_world_config(0.25))
+    w.config.character_config.jump_speed = jump_speed
+    let c = add_character(mut w, math3d.Vec3(x: 0.5, y: 0.01, z: 0.5))
+    let mut idle_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut idle_in, jump_idle_input(false))
+    let mut press_in: List[character.CharacterInput] = list.with_capacity(1u64)
+    list.push(mut press_in, jump_idle_input(true))
+    let empty_v: List[vehicle.VehicleInput] = list.new()
+    let mut s: u32 = 0u32
+    while s < 30u32 {
+        step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        s += 1u32
+    }
+    let rest_y = w.characters.position[c].y
+    step_world_with_voxels(mut w, grid, press_in, empty_v, 1.0 / 60.0)
+    let mut max_y = w.characters.position[c].y
+    s = 0u32
+    while s < 90u32 {
+        step_world_with_voxels(mut w, grid, idle_in, empty_v, 1.0 / 60.0)
+        max_y = math.max_f32(max_y, w.characters.position[c].y)
+        s += 1u32
+    }
+    max_y - rest_y
 }
 
 // An asymmetric V of two steep faces that meet at O = (0, 2, 0) but do not oppose: face A tilted
@@ -2122,14 +2234,41 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     assert(float.gt(groove_rise, 1.0))
     // 14. One 46-degree face with nothing opposing stays OnSteepGround on every step and slides:
     // 20 steps of g sin 46 = 7.06 m/s^2 along the face move the foot ~0.39 m, a drop of ~0.28 m.
-    let (single_steep, single_drop) = single_steep_slide(20u32)
+    let (single_steep, single_drop) = single_steep_slide(20u32, false)
     assert(single_steep == 20u32)
     assert(float.gt(single_drop, 0.1))
+    // Holding jump there changes nothing: steep contact is not ground, so it never takes off.
+    let (held_steep, held_drop) = single_steep_slide(20u32, true)
+    assert(held_steep == 20u32)
+    assert(float.gt(held_drop, 0.1))
     // 15. An asymmetric V whose combined normal is steeper than the slope limit stays OnSteepGround
     // and slides down its crease.
     let (v_steep, v_drop) = asymmetric_v_slide(20u32)
     assert(v_steep == 20u32)
     assert(float.gt(v_drop, 0.1))
+    // 16. A capsule pinned in a steep crease (a steep lip against a wall, or against an overhang
+    // with the pit open under it) can leave it. It rests on the lip at foot y = -0.10505. Walking
+    // 40 steps (2/3 s, at most 3 m at 4.5 m/s) toward -x steps it up onto the 0 m ground (0.105 m,
+    // under the 0.5 m step) and carries it past x = -1, short of the edge at -4.8; one jump (5.2 m/s: apex 1.378 m) rises it over 1 m.
+    let mut oh: u32 = 0u32
+    while oh < 2u32 {
+        let (rest_y, walk_x, walk_y, _) = crease_escape(oh == 1u32, true)
+        assert(near_f32(rest_y, -0.10505, 0.03))
+        assert(float.lt(walk_x, -1.0))
+        assert(near_f32(walk_y, 0.0, 0.03))
+        let (_, _, _, rise) = crease_escape(oh == 1u32, false)
+        assert(float.gt(rise, 1.0))
+        oh += 1u32
+    }
+    // 17. The jump speed is the config's. Stepped at 60 Hz with no gravity on the take-off step,
+    // the peak is the sum of (v - k g dt) dt over its positive terms: at least v^2 / 2g and at most
+    // v^2 / 2g + v dt / 2 + g dt^2. For v = 7 under g = 9.81: 2.49745 .. 2.55852 m.
+    let jv: f32 = 7.0
+    let jg: f32 = 9.81
+    let jdt: f32 = 1.0 / 60.0
+    let peak = jump_peak(jv)
+    assert(float.ge(peak, jv * jv / (2.0 * jg)))
+    assert(float.le(peak, jv * jv / (2.0 * jg) + 0.5 * jv * jdt + jg * jdt * jdt))
     holds(true)
 }
 
@@ -2574,39 +2713,41 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
 
 // Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
 // Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
+// Re-pinned in 1.10.0: a character in this scene now stands in a steep crease that a wall or a
+// body side pins it in, where 1.9.0 left it OnSteepGround (lane 4521).
 const P6_PINNED_SHA256: Inline[u8, 32] = [
-    0x19u8,
-    0x93u8,
-    0x53u8,
-    0x99u8,
-    0xe5u8,
-    0x1au8,
-    0x06u8,
-    0xbeu8,
-    0x31u8,
-    0x89u8,
-    0xd1u8,
-    0x33u8,
-    0x08u8,
+    0xd4u8,
+    0x67u8,
+    0x3fu8,
+    0xdau8,
+    0xd8u8,
+    0xa8u8,
+    0x11u8,
+    0xa3u8,
+    0x01u8,
+    0x27u8,
+    0x07u8,
+    0x8fu8,
+    0x00u8,
+    0xcau8,
     0xe6u8,
-    0x62u8,
-    0x90u8,
-    0x5cu8,
-    0x73u8,
-    0x3bu8,
-    0x6au8,
-    0xa2u8,
-    0xa5u8,
-    0x97u8,
-    0x16u8,
-    0xd1u8,
-    0x1du8,
-    0x03u8,
-    0x04u8,
-    0x79u8,
-    0xaeu8,
-    0x93u8,
-    0x90u8,
+    0x45u8,
+    0xf0u8,
+    0x43u8,
+    0x7fu8,
+    0xd9u8,
+    0x5eu8,
+    0x76u8,
+    0xffu8,
+    0x29u8,
+    0x42u8,
+    0x19u8,
+    0xabu8,
+    0xb7u8,
+    0xa6u8,
+    0x95u8,
+    0xa8u8,
+    0xebu8,
 ]
 
 fn build_p6_world() -> (World, voxel_collide.VoxelGrid, List[character.CharacterInput], List[

@@ -33,7 +33,7 @@ pub fn default_world_config(voxel_size_m: f32) -> WorldConfig noalloc {
         projectile_capacity: DEFAULT_PROJECTILE_CAP,
         voxel_size_m,
         solver: solver.default_solver_config(),
-        character_config: character.default_character_config(),
+        character_config: character.CHARACTER_CONFIG_DEFAULT,
     )
 }
 

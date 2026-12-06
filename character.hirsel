@@ -2,28 +2,42 @@
 // Kinematic swept-capsule character controller combining Box3D b3SolvePlanes, Jolt CharacterVirtual
 // stair/slope/stance/moving-platform mechanics, and directional ground movement.
 // Caller-configurable character kinematics and capsule geometry parameters.
+/// Every movement tunable `step_character` reads. Capsule geometry (radius, stance heights,
+/// contact padding) is not here: it is the `CHAR_*` constants below, shared with the hitboxes
+/// built by `character_capsule`, and the radius is per character (`Character.radius`).
 pub type CharacterConfig {
-    radius: f32,
-    stand_height: f32,
-    crouch_height: f32,
-    prone_height: f32,
-    padding: f32,
+    /// Highest ledge the step-up climbs while walking, in metres.
     step_up: f32,
+    /// Least forward move tried on top of a step, so a short tick still climbs it.
     min_step_forward: f32,
+    /// How far past a steep step top the step-up probes for a walkable tread.
     step_forward_test: f32,
+    /// Farthest a grounded character snaps down to the floor in one step (down stairs).
     stick_to_floor: f32,
+    /// Cosine of the steepest walkable slope.
     max_slope_cos: f32,
+    /// Penetration a stance change or vault landing may leave.
     max_stance_pen: f32,
     walk_speed: f32,
     sprint_speed: f32,
     crouch_speed: f32,
     prone_speed: f32,
+    /// Ground acceleration adds up to `ground_accel * dt * wish_speed` to speed per step.
     ground_accel: f32,
+    /// Ground friction removes `ground_friction * dt * max(speed, stop_speed)` per step.
     ground_friction: f32,
     stop_speed: f32,
+    /// Air (and steep-contact) acceleration, as `ground_accel`.
     air_accel: f32,
+    /// Most speed air control adds along the wish direction.
     air_max_wish: f32,
+    /// Upward take-off speed of a jump.
     jump_speed: f32,
+    /// A requested jump vaults an obstacle whose top is higher than this above the feet...
+    vault_min_height: f32,
+    /// ...and no higher than this.
+    vault_max_height: f32,
+    /// Seconds a vault takes.
     vault_duration: f32,
     /// Seconds after leaving the ground during which a jump is still allowed.
     coyote_time: f32,
@@ -32,11 +46,6 @@ pub type CharacterConfig {
 }
 
 pub const CHARACTER_CONFIG_DEFAULT: CharacterConfig = CharacterConfig(
-    radius: 0.35,
-    stand_height: 1.80,
-    crouch_height: 1.20,
-    prone_height: 0.55,
-    padding: 0.02,
     step_up: 0.50,
     min_step_forward: 0.02,
     step_forward_test: 0.15,
@@ -53,14 +62,12 @@ pub const CHARACTER_CONFIG_DEFAULT: CharacterConfig = CharacterConfig(
     air_accel: 1.5,
     air_max_wish: 1.2,
     jump_speed: 5.2,
+    vault_min_height: 0.50,
+    vault_max_height: 1.25,
     vault_duration: 0.35,
     coyote_time: 0.0,
     jump_buffer_time: 0.0,
 )
-
-pub fn default_character_config() -> CharacterConfig noalloc {
-    CHARACTER_CONFIG_DEFAULT
-}
 
 pub const CHAR_RADIUS: f32 = 0.35
 
@@ -71,36 +78,6 @@ pub const CHAR_CROUCH_HEIGHT: f32 = 1.20
 pub const CHAR_PRONE_HEIGHT: f32 = 0.55
 
 pub const CHAR_PADDING: f32 = 0.02
-
-pub const CHAR_STEP_UP: f32 = 0.50
-
-pub const CHAR_MIN_STEP_FORWARD: f32 = 0.02
-
-pub const CHAR_STEP_FORWARD_TEST: f32 = 0.15
-
-pub const CHAR_STICK_TO_FLOOR: f32 = 0.50
-
-pub const CHAR_MAX_SLOPE_COS: f32 = 0.70710677
-
-pub const CHAR_MAX_STANCE_PEN: f32 = 0.01
-
-pub const CHAR_GROUND_ACCEL: f32 = 10.0
-
-pub const CHAR_GROUND_FRICTION: f32 = 6.0
-
-pub const CHAR_STOP_SPEED: f32 = 2.0
-
-pub const CHAR_AIR_ACCEL: f32 = 1.5
-
-pub const CHAR_AIR_MAX_WISH: f32 = 1.2
-
-pub const CHAR_JUMP_SPEED: f32 = 5.2
-
-pub const CHAR_VAULT_DURATION: f32 = 0.35
-
-pub const CHAR_COYOTE_TIME: f32 = 0.0
-
-pub const CHAR_JUMP_BUFFER_TIME: f32 = 0.0
 
 // Exact Box3D b3CollisionPlane / b3PlaneSolverResult (mover.c:9-70).
 pub type CollisionPlane {
@@ -295,15 +272,15 @@ pub fn stance_height(st: Stance) -> f32 noalloc {
     }
 }
 
-pub fn stance_speed(st: Stance, sprint: bool) -> f32 noalloc {
+pub fn stance_speed(config: CharacterConfig, st: Stance, sprint: bool) -> f32 noalloc {
     match st {
         Stand => if sprint {
-            6.8
+            config.sprint_speed
         } else {
-            4.5
+            config.walk_speed
         },
-        Crouch => 2.4,
-        Prone => 1.1,
+        Crouch => config.crouch_speed,
+        Prone => config.prone_speed,
     }
 }
 
@@ -591,6 +568,7 @@ fn slide_move(
     dt: f32,
     radius: f32,
     st: Stance,
+    max_slope_cos: f32,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
 ) -> (math.Vec3, math.Vec3, bool, math.Vec3) noalloc {
@@ -620,7 +598,7 @@ fn slide_move(
         }
         pos = math.v3_mul_add(pos, hit.fraction, disp)
         time_left = time_left * (1.0 - hit.fraction)
-        if float.lt(hit.normal.y, CHAR_MAX_SLOPE_COS) {
+        if float.lt(hit.normal.y, max_slope_cos) {
             blocked_wall = true
             wall_normal = hit.normal
         }
@@ -681,17 +659,17 @@ fn slide_move(
     (pos, vel, blocked_wall, wall_normal)
 }
 
-// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1). `config` supplies the
-// per-character tunables, including the coyote and jump-buffer windows.
 // Steep contacts that hold the character up count as ground. Port of Jolt CharacterVirtual
 // UpdateSupportingContact (CharacterVirtual.cpp:1213-1242, jrouwe/JoltPhysics 33df8bc): when every
 // contact is steep and the character is not moving up, it solves a unit move along -up against all
 // contact planes, and if the move is blocked (displacement under 0.6 * dt) the character stands on
-// ground. A V-groove blocks the move; a single steep face, or steep faces whose crease still runs
-// downhill, let it slide. Touching contacts block at once, so the move is the projection of -up onto
-// the cone the contact normals allow: slide along the most-opposing plane, then along the crease
-// of the next plane it violates, then stop at a third. Returns whether the contacts support the
-// character and the support normal (the mean of the distinct contact normals that oppose -up).
+// ground. Like Jolt, every contact plane blocks the move, walls and overhangs included: a steep lip
+// pinned against a wall or an overhang is a crease the character stands in, not one it is frozen
+// in. A V-groove blocks the move; a single steep face, or steep faces and walls whose crease still
+// runs downhill, let it slide. Touching contacts block at once, so the move is the projection of
+// -up onto the cone the contact normals allow: slide along the most-opposing plane, then along the
+// crease of the next plane it violates, then stop at a third. Returns whether the contacts support
+// the character and the support normal (the mean of the distinct contact normals that oppose -up).
 fn steep_valley_support(
     pos: math.Vec3,
     radius: f32,
@@ -702,37 +680,41 @@ fn steep_valley_support(
 ) -> (bool, math.Vec3) noalloc {
     let (planes, _, cnt, _) = gather_capsule_contacts(pos, radius, st, static_world, bodies,
         contact.BODY_INDEX_STATIC)
-    // Distinct normals that oppose a downward move. A manifold gives one plane per point with the
-    // same normal, and a voxel seam gives near-equal ones; a duplicate must not read as a crease.
+    // Distinct contact normals. A manifold gives one plane per point with the same normal, and a
+    // voxel seam gives near-equal ones; a duplicate must not read as a crease.
     let mut normals: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
     let mut n: u32 = 0u32
     let mut i: u32 = 0u32
     while i < cnt {
         let nn = planes[i].plane.normal
-        if float.gt(nn.y, VALLEY_EPS) {
-            let mut dup = false
-            let mut j: u32 = 0u32
-            while j < n {
-                if float.gt(math.v3_dot(normals[j], nn), VALLEY_SAME_COS) {
-                    dup = true
-                }
-                j += 1u32
+        let mut dup = false
+        let mut j: u32 = 0u32
+        while j < n {
+            if float.gt(math.v3_dot(normals[j], nn), VALLEY_SAME_COS) {
+                dup = true
             }
-            if !dup {
-                normals[n] = nn
-                n += 1u32
-            }
+            j += 1u32
+        }
+        if !dup {
+            normals[n] = nn
+            n += 1u32
         }
         i += 1u32
     }
-    if n < 2u32 {
-        return (false, math.VEC3_AXIS_Y)
-    }
+    // The support normal is the mean of the normals that oppose a downward move; with none, nothing
+    // holds the character up.
     let mut sum = math.VEC3_ZERO
+    let mut up_count: u32 = 0u32
     i = 0u32
     while i < n {
-        sum = math.v3_add(sum, normals[i])
+        if float.gt(normals[i].y, VALLEY_EPS) {
+            sum = math.v3_add(sum, normals[i])
+            up_count += 1u32
+        }
         i += 1u32
+    }
+    if up_count == 0u32 || n < 2u32 {
+        return (false, math.VEC3_AXIS_Y)
     }
     let support_normal = math.v3_normalize(sum)
     let down = math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)
@@ -785,6 +767,9 @@ const VALLEY_SAME_COS: f32 = 0.999
 
 const VALLEY_EPS: f32 = 1.0e-4
 
+/// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1). `config` supplies
+/// every movement tunable: speeds, acceleration, friction, air control, jump speed, step-up,
+/// floor snap, slope limit, vault window and the coyote and jump-buffer windows.
 pub fn step_character(
     mut ch: Character,
     input: CharacterInput,
@@ -811,7 +796,7 @@ pub fn step_character(
     // 1b. Active vault Hermite arc
     match ch.ground_state {
         Vaulting => {
-            ch.vault_t = ch.vault_t + dt / CHAR_VAULT_DURATION
+            ch.vault_t = ch.vault_t + dt / config.vault_duration
             if float.ge(ch.vault_t, 1.0) {
                 ch.position = ch.vault_end
                 ch.velocity = math.VEC3_ZERO
@@ -833,7 +818,7 @@ pub fn step_character(
                 bodies,
                 contact.BODY_INDEX_STATIC,
             )
-            if cnt > 0u32 && float.lt(min_sep, -CHAR_MAX_STANCE_PEN) {
+            if cnt > 0u32 && float.lt(min_sep, -config.max_stance_pen) {
                 ch.ground_state = InAir
                 ch.vault_t = 0.0
             } else {
@@ -875,7 +860,7 @@ pub fn step_character(
             bodies,
             contact.BODY_INDEX_STATIC,
         )
-        if cnt == 0u32 || float.ge(min_sep, -CHAR_MAX_STANCE_PEN) {
+        if cnt == 0u32 || float.ge(min_sep, -config.max_stance_pen) {
             ch.stance = input.desired_stance
         }
     } else {
@@ -899,7 +884,7 @@ pub fn step_character(
     let right = math3d.Vec3(x: cs.cosine, y: 0.0, z: -cs.sine)
     let wish_vec = math.v3_add(math.v3_scale(nx_in, right), math.v3_scale(ny_in, forward))
     let (wish_mag, wish_dir) = math.v3_get_length_and_normalize(wish_vec)
-    let max_speed = stance_speed(ch.stance, input.sprint)
+    let max_speed = stance_speed(config, ch.stance, input.sprint)
     let wish_speed = math.min_f32(wish_mag, 1.0) * max_speed
     // A press latches the jump buffer. A jump is requested by a fresh press or a still-latched one,
     // and a requested jump behaves the same either way: the vault below and the jump decision both
@@ -908,25 +893,29 @@ pub fn step_character(
         ch.buffered_jump_time = config.jump_buffer_time
     }
     let wants_jump = input.jump || float.gt(ch.buffered_jump_time, 0.0)
-    // Vault / mantle probe when a jump is requested toward a 0.50..1.25 m obstacle
+    // Vault / mantle probe when a jump is requested toward an obstacle `vault_min_height` ..
+    // `vault_max_height` high
     if wants_jump && was_on_ground && float.gt(wish_mag, 0.25) {
         let chest_ray = math3d.Ray(
             origin: math3d.Vec3(x: ch.position.x, y: ch.position.y + 0.65, z: ch.position.z),
             dir: wish_dir,
         )
         let obs_hit = static_world.raycast(chest_ray, 0.65 + ch.radius)
-        if obs_hit.hit && float.lt(obs_hit.normal.y, CHAR_MAX_SLOPE_COS) {
+        if obs_hit.hit && float.lt(obs_hit.normal.y, config.max_slope_cos) {
+            // The top probe starts 5 cm above the highest vaultable top and ends at the lowest.
+            let probe_top = config.vault_max_height + 0.05
             let probe_origin = math.v3_add(
-                math3d.Vec3(x: ch.position.x, y: ch.position.y + 1.30, z: ch.position.z),
+                math3d.Vec3(x: ch.position.x, y: ch.position.y + probe_top, z: ch.position.z),
                 math.v3_scale(0.70, wish_dir),
             )
             let top_hit = static_world.raycast(
                 math3d.Ray(origin: probe_origin, dir: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)),
-                0.80,
+                probe_top - config.vault_min_height,
             )
             if top_hit.hit && float.ge(top_hit.normal.y, 0.819152) {
                 let obs_h = top_hit.point.y - ch.position.y
-                if float.gt(obs_h, 0.50) && float.le(obs_h, 1.25) {
+                if float.gt(obs_h, config.vault_min_height) && float.le(obs_h,
+                    config.vault_max_height) {
                     let land_pos = math3d.Vec3(x: top_hit.point.x, y: top_hit.point.y + 0.01,
                         z: top_hit.point.z)
                     let (_, _, cnt, min_sep) = gather_capsule_contacts(
@@ -937,7 +926,7 @@ pub fn step_character(
                         bodies,
                         contact.BODY_INDEX_STATIC,
                     )
-                    if cnt == 0u32 || float.ge(min_sep, -CHAR_MAX_STANCE_PEN) {
+                    if cnt == 0u32 || float.ge(min_sep, -config.max_stance_pen) {
                         ch.vault_start = ch.position
                         ch.vault_end = land_pos
                         ch.vault_t = 0.0
@@ -957,7 +946,7 @@ pub fn step_character(
     let within_coyote = float.lt(ch.time_since_grounded, config.coyote_time)
     let jumpable = was_on_ground || (within_coyote && !ch.jumped_since_grounded)
     if jumpable && wants_jump {
-        vel.y = CHAR_JUMP_SPEED
+        vel.y = config.jump_speed
         ch.ground_state = InAir
         ch.ground_body_id = contact.BODY_INDEX_STATIC
         jumped = true
@@ -969,8 +958,8 @@ pub fn step_character(
         let horiz = math3d.Vec3(x: vel.x, y: 0.0, z: vel.z)
         let speed = math.v3_len(horiz)
         if float.gt(speed, 1.0e-5) {
-            let control = math.max_f32(speed, CHAR_STOP_SPEED)
-            let speed_drop = control * CHAR_GROUND_FRICTION * dt
+            let control = math.max_f32(speed, config.stop_speed)
+            let speed_drop = control * config.ground_friction * dt
             let new_speed = math.max_f32(0.0, speed - speed_drop)
             let ratio = new_speed / speed
             vel.x = vel.x * ratio
@@ -983,18 +972,18 @@ pub fn step_character(
         let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
         let add_speed = wish_speed - cur_speed
         if float.gt(add_speed, 0.0) {
-            let accel_speed = math.min_f32(CHAR_GROUND_ACCEL * dt * wish_speed, add_speed)
+            let accel_speed = math.min_f32(config.ground_accel * dt * wish_speed, add_speed)
             vel.x = vel.x + accel_speed * wish_dir.x
             vel.z = vel.z + accel_speed * wish_dir.z
         }
         vel.y = 0.0
     } else {
         // Air / steep slope control
-        let wish_air = math.min_f32(wish_speed, CHAR_AIR_MAX_WISH)
+        let wish_air = math.min_f32(wish_speed, config.air_max_wish)
         let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
         let add_speed = wish_air - cur_speed
         if float.gt(add_speed, 0.0) {
-            let accel_speed = math.min_f32(CHAR_AIR_ACCEL * dt * wish_air, add_speed)
+            let accel_speed = math.min_f32(config.air_accel * dt * wish_air, add_speed)
             vel.x = vel.x + accel_speed * wish_dir.x
             vel.z = vel.z + accel_speed * wish_dir.z
         }
@@ -1026,12 +1015,13 @@ pub fn step_character(
         dt,
         ch.radius,
         ch.stance,
+        config.max_slope_cos,
         static_world,
         bodies,
     )
     let mut pos = pos0
     let mut next_vel = next_vel0
-    // 5. Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, 0.50 m = 2 voxels)
+    // 5. Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, `step_up`: 0.50 m = 2 voxels)
     let mut stepped_up = false
     if was_on_ground && !jumped && blocked_wall && float.gt(desired_horiz_len, 1.0e-5) {
         let achieved_horiz = math.v3_len(math3d.Vec3(x: pos.x - old_pos.x, y: 0.0, z: pos.z -
@@ -1039,17 +1029,17 @@ pub fn step_character(
         if float.lt(achieved_horiz + 1.0e-4, desired_horiz_len) {
             let walk_dir = math.v3_scale(1.0 / desired_horiz_len, desired_horiz_disp)
             // Step 5a: cast up by STEP_UP
-            let up_disp = math3d.Vec3(x: 0.0, y: CHAR_STEP_UP, z: 0.0)
+            let up_disp = math3d.Vec3(x: 0.0, y: config.step_up, z: 0.0)
             let up_hit = sweep_capsule(pos, up_disp, ch.radius, ch.stance, static_world, bodies)
             let up_traveled = if up_hit.hit {
-                CHAR_STEP_UP * up_hit.fraction
+                config.step_up * up_hit.fraction
             } else {
-                CHAR_STEP_UP
+                config.step_up
             }
             if float.gt(up_traveled, 0.02) {
                 let elev_pos = math3d.Vec3(x: pos.x, y: pos.y + up_traveled, z: pos.z)
                 // Step 5b: min step forward 0.02 m prevents 120 Hz micro-dt step-up failure!
-                let rem_fwd = math.max_f32(CHAR_MIN_STEP_FORWARD, desired_horiz_len -
+                let rem_fwd = math.max_f32(config.min_step_forward, desired_horiz_len -
                     achieved_horiz)
                 let fwd_vel = math.v3_scale(rem_fwd / dt, walk_dir)
                 let (fwd_pos, _, _, _) = slide_move(
@@ -1058,6 +1048,7 @@ pub fn step_character(
                     dt,
                     ch.radius,
                     ch.stance,
+                    config.max_slope_cos,
                     static_world,
                     bodies,
                 )
@@ -1072,10 +1063,10 @@ pub fn step_character(
                     let down_hit = sweep_capsule(fwd_pos, down_disp, ch.radius, ch.stance,
                         static_world, bodies)
                     if down_hit.hit {
-                        let mut walkable = float.ge(down_hit.normal.y, CHAR_MAX_SLOPE_COS)
+                        let mut walkable = float.ge(down_hit.normal.y, config.max_slope_cos)
                         if !walkable {
                             // StepForwardTest = 0.15 m flat tread probe (CharacterVirtual.cpp:1715-1758)
-                            let probe_pos = math.v3_mul_add(fwd_pos, CHAR_STEP_FORWARD_TEST,
+                            let probe_pos = math.v3_mul_add(fwd_pos, config.step_forward_test,
                                 walk_dir)
                             let probe_hit = sweep_capsule(
                                 probe_pos,
@@ -1085,7 +1076,7 @@ pub fn step_character(
                                 static_world,
                                 bodies,
                             )
-                            if probe_hit.hit && float.ge(probe_hit.normal.y, CHAR_MAX_SLOPE_COS) {
+                            if probe_hit.hit && float.ge(probe_hit.normal.y, config.max_slope_cos) {
                                 walkable = true
                             }
                         }
@@ -1119,7 +1110,7 @@ pub fn step_character(
         pos = math.v3_add(pos, sol.delta)
         next_vel = b3_clip_vector(next_vel, solved_planes, ov_cnt)
     }
-    // 7. Ground probe & Stick-To-Floor (0.50 m down-stairs snap, Jolt CharacterVirtual.cpp:1773-1830)
+    // 7. Ground probe & Stick-To-Floor (`stick_to_floor` down-stairs snap, Jolt CharacterVirtual.cpp:1773-1830)
     if stepped_up {
         ch.ground_state = OnGround
         ch.ground_normal = math.VEC3_AXIS_Y
@@ -1132,7 +1123,7 @@ pub fn step_character(
     }
     let vy_step: f32 = (pos.y - old_pos.y) / dt
     let probe_dist: f32 = if was_on_ground && !jumped && float.le(vy_step, 1.0e-6f32) {
-        CHAR_STICK_TO_FLOOR
+        config.stick_to_floor
     } else {
         0.05
     }
@@ -1146,7 +1137,7 @@ pub fn step_character(
     )
     if ground_hit.hit && !jumped && float.le(next_vel.y, 0.1f32) {
         let drop_dist: f32 = ground_hit.fraction * probe_dist
-        let walkable = float.ge(ground_hit.normal.y, CHAR_MAX_SLOPE_COS)
+        let walkable = float.ge(ground_hit.normal.y, config.max_slope_cos)
         let (valley, valley_normal) = if walkable {
             (false, ground_hit.normal)
         } else {
