@@ -48,8 +48,6 @@ pub const RESTITUTION_ITERATIONS: u32 = 2
 
 pub const SUBSTEP_COUNT: u32 = 4
 
-pub const TIME_TO_SLEEP: f32 = 0.5
-
 pub const SLEEP_THRESHOLD: f32 = 0.05
 
 pub const MIN_FRICTION_WEIGHT: f32 = 1.0e-10

@@ -748,13 +748,31 @@ pub fn finalize_bodies(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
-    finalize_bodies_with_joints(mut bodies, pool, list.new(), static_world, cfg, ctx)
+    finalize_bodies_with_joints(mut bodies, pool, list.new(), columns.new(), 0u32, static_world,
+        cfg, ctx)
+}
+
+// Join the islands of slots `a` and `b` when both hold dynamic bodies.
+fn union_islands(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
+    if a == contact.BODY_INDEX_STATIC || b == contact.BODY_INDEX_STATIC || !body.is_dynamic(bodies,
+        a) || !body.is_dynamic(bodies, b) {
+        return
+    }
+    let ra = body.island_of(bodies, a)
+    let rb = body.island_of(bodies, b)
+    if ra < rb {
+        body.set_island_link(mut bodies, rb, ra)
+    } else if rb < ra {
+        body.set_island_link(mut bodies, ra, rb)
+    }
 }
 
 pkg fn finalize_bodies_with_joints(
     mut bodies: body.BodyStore,
     pool: contact.ContactPool,
     spherical: List[joint.SphericalSlot],
+    vehicles: Columns[vehicle.Vehicle],
+    veh_count: u32,
     static_world: shape.StaticWorld,
     cfg: SolverConfig,
     ctx: StepContext,
@@ -904,7 +922,8 @@ pkg fn finalize_bodies_with_joints(
         )
         i += 1u32
     }
-    // Island sleeping pass (connected components over active dynamic-dynamic contacts).
+    // Island sleeping pass: connected components over active dynamic-dynamic contacts, spherical
+    // joints and grounded vehicle tires.
     if cfg.enable_sleep && n > 0u32 {
         // Initialize each body as its own island root.
         let mut bi: u32 = 0u32
@@ -912,66 +931,64 @@ pkg fn finalize_bodies_with_joints(
             body.set_island_link(mut bodies, bi, bi)
             bi += 1u32
         }
-        // Union dynamic bodies sharing an active contact.
         let cc = pool.count
         let mut ci: u32 = 0u32
         while ci < cc {
-            let ba = pool.contacts.body_a[ci]
-            let bb = pool.contacts.body_b[ci]
-            if ba != contact.BODY_INDEX_STATIC && bb != contact.BODY_INDEX_STATIC &&
-                body.is_dynamic(bodies, ba) && body.is_dynamic(bodies, bb) {
-                let ra = body.island_of(bodies, ba)
-                let rb = body.island_of(bodies, bb)
-                if ra < rb {
-                    body.set_island_link(mut bodies, rb, ra)
-                } else if rb < ra {
-                    body.set_island_link(mut bodies, ra, rb)
-                }
-            }
+            union_islands(mut bodies, pool.contacts.body_a[ci], pool.contacts.body_b[ci])
             ci += 1u32
         }
         for slot in spherical {
             if let Some(j) = slot.joint {
-                if joint.spherical_enabled(j, bodies) && body.is_dynamic(bodies, j.body_a) &&
-                    body.is_dynamic(bodies, j.body_b) {
-                    let ra = body.island_of(bodies, j.body_a)
-                    let rb = body.island_of(bodies, j.body_b)
-                    if ra < rb {
-                        body.set_island_link(mut bodies, rb, ra)
-                    } else if rb < ra {
-                        body.set_island_link(mut bodies, ra, rb)
-                    }
+                if joint.spherical_enabled(j, bodies) {
+                    union_islands(mut bodies, j.body_a, j.body_b)
                 }
             }
         }
-        // Compute minimum sleep_time per island root without mutating per-body sleep_time.
-        let mut island_min_sleep: Inline[f32, 512] = [math.FLT_MAX; 512]
+        let mut vi: u32 = 0u32
+        while vi < veh_count {
+            if vehicles.active[vi] {
+                let tires = vehicles.tires[vi]
+                let wheel_count = vehicles.wheel_count[vi]
+                let mut wi: u32 = 0u32
+                while wi < wheel_count {
+                    // A grounded vehicle tire joins its chassis to the body it stands on.
+                    if tires[wi].grounded {
+                        union_islands(mut bodies, tires[wi].body_a, tires[wi].body_b)
+                    }
+                    wi += 1u32
+                }
+            }
+            vi += 1u32
+        }
+        // Each island's least rest margin: the minimum over its bodies of sleep time minus the
+        // body's own time to sleep, without mutating per-body sleep_time.
+        let mut island_min_slack: Inline[f32, 512] = [math.FLT_MAX; 512]
         bi = 0u32
         while bi < n {
             if body.is_dynamic(bodies, bi) {
                 let r = body.island_of(bodies, bi)
                 body.set_island_link(mut bodies, bi, r)
                 if r < 512u32 {
-                    let st_b = body.sleep_time(bodies, bi)
-                    if float.lt(st_b, island_min_sleep[r]) {
-                        island_min_sleep[r] = st_b
+                    let slack = body.sleep_time(bodies, bi) - bodies.metas.time_to_sleep[bi]
+                    if float.lt(slack, island_min_slack[r]) {
+                        island_min_slack[r] = slack
                     }
                 }
             }
             bi += 1u32
         }
-        // Put islands whose min sleep_time >= TIME_TO_SLEEP to sleep.
+        // Put islands every body of which has rested for its own time to sleep.
         bi = 0u32
         while bi < n {
             if body.is_dynamic(bodies, bi) && (bodies.sims.flags[bi] &
                 body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
                 let r = body.island_link(bodies, bi)
-                let min_st: f32 = if r < 512u32 {
-                    island_min_sleep[r]
+                let min_slack: f32 = if r < 512u32 {
+                    island_min_slack[r]
                 } else {
-                    body.sleep_time(bodies, bi)
+                    body.sleep_time(bodies, bi) - bodies.metas.time_to_sleep[bi]
                 }
-                if float.ge(min_st, math.TIME_TO_SLEEP) {
+                if float.ge(min_slack, 0.0) {
                     body.put_to_sleep(mut bodies, bi)
                 }
             }

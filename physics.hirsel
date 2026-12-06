@@ -128,9 +128,10 @@ pub fn wake_body(mut w: World, id: body.BodyId) noalloc {
     body.wake_index(mut w.bodies, id.index)
 }
 
-/// Wake sleeping bodies whose voxel contact bounds overlap an edited box. Coordinates are
-/// in voxels and the upper bounds are exclusive, as in `voxel.carve_box`. Call after the edit
-/// and before the next step. Body contacts wake touching bodies during the solve.
+/// Wake sleeping bodies whose voxel contact bounds overlap an edited box, and sleeping ground
+/// vehicles any of whose wheel rays (and so wheel contacts) meet it. Coordinates are in voxels and
+/// the upper bounds are exclusive, as in `voxel.carve_box`. Call after the edit and before the next
+/// step. Body contacts and tire supports wake touching bodies during the solve.
 pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32,
     z1: i32) noalloc {
     if x0 >= x1 || y0 >= y1 || z0 >= z1 {
@@ -151,6 +152,20 @@ pub fn notify_voxel_edit(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i
             body.wake_index(mut w.bodies, i)
         }
         i += 1u32
+    }
+    // A ground vehicle stands on its wheels, whose contacts and ray hits lie below its body bounds.
+    let mut vi: u32 = 0u32
+    while vi < w.veh_count {
+        let veh = vehicle.get_vehicle(w.vehicles, vi)
+        if veh.active && veh.body_id != contact.BODY_INDEX_STATIC && body.is_sleeping(w.bodies,
+            veh.body_id) {
+            if let Some(rays) = vehicle.wheel_ray_bounds(veh, w.bodies) {
+                if math.aabb_overlaps(rays, expanded) {
+                    body.wake_index(mut w.bodies, veh.body_id)
+                }
+            }
+        }
+        vi += 1u32
     }
 }
 
@@ -540,6 +555,23 @@ pub fn merge_character_shard(
     }
 }
 
+// Wake across every vehicle's grounded tires until nothing more wakes (see
+// `vehicle.wake_across_tires`); `wake_chassis` false wakes only supports.
+fn wake_across_vehicle_tires(mut w: World, wake_chassis: bool) noalloc {
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut vi: u32 = 0u32
+        while vi < w.veh_count {
+            let veh = vehicle.get_vehicle(w.vehicles, vi)
+            if vehicle.wake_across_tires(veh, mut w.bodies, wake_chassis) {
+                changed = true
+            }
+            vi += 1u32
+        }
+    }
+}
+
 // Everything in a tick after the character stage: vehicles, joints, contacts, the solver substeps,
 // projectiles and body finalization — 100% noalloc (runs inside `bound bytes 0`)!
 pub fn step_world_after_characters(
@@ -587,7 +619,10 @@ fn step_after_characters(
 ) noalloc {
     let cfg = w.config.solver
     let mut ctx = solver.make_step_context(cfg, dt)
-    // Stage 2: Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces)
+    // Stage 2: Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces).
+    // Wake across last tick's tire edges first, so a vehicle whose support moved steps this tick;
+    // sleeping vehicles are then skipped, and the wheels' new supports wake.
+    wake_across_vehicle_tires(mut w, true)
     let n_veh_in: u32 = int.truncate(list.len(veh_inputs))
     let mut vi: u32 = 0u32
     while vi < w.veh_count {
@@ -610,6 +645,7 @@ fn step_after_characters(
         vehicle.set_vehicle(mut w.vehicles, vi, next_v)
         vi += 1u32
     }
+    wake_across_vehicle_tires(mut w, false)
     // Prepare standalone joints
     let ntj: u64 = list.len(w.tire_joints)
     let mut tji: u64 = 0u64
@@ -773,8 +809,8 @@ fn step_after_characters(
         mut w.projectile_hits,
     )
     // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
-    solver.finalize_bodies_with_joints(mut w.bodies, w.contacts, w.spherical_joints, static_world,
-        cfg, ctx)
+    solver.finalize_bodies_with_joints(mut w.bodies, w.contacts, w.spherical_joints, w.vehicles,
+        w.veh_count, static_world, cfg, ctx)
     w.tick = w.tick + 1u32
 }
 

@@ -42,6 +42,8 @@ pub type BodyDef {
     angular_damping: f32,
     gravity_scale: f32,
     sleep_threshold: f32,
+    // Seconds the body's whole island must rest below its sleep thresholds before it sleeps.
+    time_to_sleep: f32,
     safety_factor: f32,
     enable_sleep: bool,
     is_bullet: bool,
@@ -84,6 +86,7 @@ pub type BodyMeta {
     aabb: math.Aabb,
     sleep_velocity: f32,
     sleep_threshold: f32,
+    time_to_sleep: f32,
     safety_factor: f32,
 }
 
@@ -122,6 +125,7 @@ pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
         angular_damping: 0.0,
         gravity_scale: 1.0,
         sleep_threshold: math.SLEEP_THRESHOLD,
+        time_to_sleep: 0.5,
         safety_factor: 0.5,
         enable_sleep: true,
         is_bullet: false,
@@ -166,6 +170,7 @@ fn empty_meta() -> BodyMeta noalloc {
         aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
         sleep_velocity: 0.0,
         sleep_threshold: math.SLEEP_THRESHOLD,
+        time_to_sleep: 0.5,
         safety_factor: 0.5,
     )
 }
@@ -197,6 +202,9 @@ pub fn new_body_store(cap: u32) -> BodyStore {
 pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     if !math.is_valid_vec3(def.position) {
         fail("nonfinite body position")
+    }
+    if !float.ge(def.time_to_sleep, 0.0) {
+        fail("body time_to_sleep is negative or NaN")
     }
     let idx: u32 = if store.life.free_count > 0u32 {
         store.life.free_count -= 1u32
@@ -293,6 +301,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         aabb,
         sleep_velocity: 0.0,
         sleep_threshold: def.sleep_threshold,
+        time_to_sleep: def.time_to_sleep,
         safety_factor: def.safety_factor,
     )
     set_body_sim(mut store.sims, idx, sim)
@@ -342,6 +351,7 @@ pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noa
     metas.aabb[idx] = meta.aabb
     metas.sleep_velocity[idx] = meta.sleep_velocity
     metas.sleep_threshold[idx] = meta.sleep_threshold
+    metas.time_to_sleep[idx] = meta.time_to_sleep
     metas.safety_factor[idx] = meta.safety_factor
 }
 

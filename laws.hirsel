@@ -3760,8 +3760,8 @@ fn p1_voxel_edit_wakes_supported_bodies() -> Result[(), ()] {
 
 // The tank and crate of the wheel-support laws: a tracked chassis 2.6 x 0.9 x 4.4 m at density
 // 200 (2059.2 kg) above a 4 x 1 x 6 m crate at density 100 (2400 kg), on no voxel ground.
-fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32) -> (World, body.BodyId,
-    body.BodyId) {
+fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32, tank_sleeps: bool) -> (World,
+    body.BodyId, body.BodyId) {
     let mut cfg = default_world_config(0.25)
     cfg.solver.gravity = gravity
     let mut w = new_world(cfg)
@@ -3776,7 +3776,7 @@ fn tank_over_crate(gravity: math.Vec3, crate_y: f32, tank_y: f32) -> (World, bod
     let mut td = body.default_body_def(Dynamic,
         shape.make_box(math3d.Vec3(x: 1.3, y: 0.45, z: 2.2), tank_mat))
     td.position = math3d.Vec3(x: 0.0, y: tank_y, z: 0.0)
-    td.enable_sleep = false
+    td.enable_sleep = tank_sleeps
     let tank_id = create_body(mut w, td)
     let _ = add_vehicle(mut w, vehicle.make_tracked_vehicle(tank_id.index, 1.2, 1.8, -0.15))
     (w, tank_id, crate_id)
@@ -3791,7 +3791,8 @@ fn law_tank_stands_on_a_crate() -> Result[(), ()] {
     // chassis bottom stays at least 0.15 m (the bottomed-out suspension) above the crate top:
     // centre y >= 1.0 + 0.15 + 0.45 = 1.6 m. A chassis lying on the crate has its centre at 1.45 m.
     let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
-    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95)
+    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95,
+        false)
     let mut w = w0
     let no_chars: List[character.CharacterInput] = list.new()
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
@@ -3814,7 +3815,7 @@ fn law_wheel_reaction_reaches_the_crate() -> Result[(), ()] {
     // Crate top at y = 0.5 m; mounts at 1.5 - 0.15 = 1.35 m, so each 1.1 m wheel ray meets the crate
     // 0.85 m down: suspension length 0.85 - 0.45 = 0.40 m, under the 0.50 m rest length.
     let grid = voxel_collide.empty_voxel_grid()
-    let (w0, tank_id, crate_id) = tank_over_crate(math.VEC3_ZERO, 0.0, 1.5)
+    let (w0, tank_id, crate_id) = tank_over_crate(math.VEC3_ZERO, 0.0, 1.5, false)
     let mut w = w0
     let no_chars: List[character.CharacterInput] = list.new()
     let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
@@ -3833,6 +3834,160 @@ fn law_wheel_reaction_reaches_the_crate() -> Result[(), ()] {
     let crate_top = body.get_transform(w.bodies, crate_id).p.y + 0.5
     holds(float.gt(tank_bottom - crate_top, 0.1) && float.gt(vt.y, 0.05) && float.lt(vc.y, -0.05) &&
         float.le(math.v3_len(p_net), 1.0e-3 * p_tank.y))
+}
+
+// A two-cell-deep voxel slab, top at y = 0.5 m (0.25 m cells at vy = 0 and 1), x and z in
+// [-2, 2) m, with a jeep (a 1.8 x 0.4 x 2.0 m, 1440 kg chassis on four 0.4 m wheels) dropped onto
+// it and stepped at 60 Hz until it sleeps.
+fn sleeping_jeep_on_slab() -> (World, voxel_collide.VoxelGrid, body.BodyId) {
+    let mut grid = voxel_collide.empty_voxel_grid()
+    for vy in 0i32 .. 2i32 {
+        for vz in -8i32 .. 8i32 {
+            for vx in -8i32 .. 8i32 {
+                voxel_collide.set_voxel(mut grid, vx, vy, vz, 2u8)
+            }
+        }
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 1000.0)
+    let mut cdef = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.9, y: 0.2, z: 1.0), mat))
+    cdef.position = v3(0.0, 1.6, 0.0)
+    cdef.angular_damping = 0.5
+    let ch = create_body(mut w, cdef)
+    let _ = add_vehicle(mut w, vehicle.make_wheeled_vehicle(ch.index, 0.85, 1.35, -0.1))
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    let mut steps: u32 = 0u32
+    while steps < 600u32 && !body.is_sleeping(w.bodies, ch.index) {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+        steps += 1u32
+    }
+    assert(body.is_sleeping(w.bodies, ch.index))
+    (w, grid, ch)
+}
+
+/// The repro: a sleeping jeep whose slab loses its top cell layer under the wheels wakes and falls.
+/// Its chassis sits about a metre above the slab on its wheels, so its own bounds miss the carve;
+/// only its wheel rays meet it. The jeep must drop toward the lower layer, 0.25 m down, within
+/// 30 ticks (0.5 s, in which free fall alone covers 1.2 m). Catches a voxel-edit wake that tests
+/// only body bounds, which leaves the jeep asleep in mid-air.
+@test
+fn law_carving_under_a_sleeping_jeep_drops_it() -> Result[(), ()] {
+    let (w0, grid0, ch) = sleeping_jeep_on_slab()
+    let mut w = w0
+    let mut grid = grid0
+    let before = body.get_transform(w.bodies, ch).p.y
+    let removed = voxel.carve_box(mut grid, -8, 1, -8, 8, 2, 8)
+    assert(removed == 256u32)
+    notify_voxel_edit(mut w, -8, 1, -8, 8, 2, 8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    for _ in 0u32 .. 30u32 {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    }
+    holds(float.lt(body.get_transform(w.bodies, ch).p.y, before - 0.15))
+}
+
+/// A sleeping vehicle applies no force and casts no rays: with the slab carved away under it and
+/// no wake, one step leaves its chassis pose, velocity and sleep, and every tire, bit for bit as they
+/// were. Catches a vehicle step that runs on a sleeping chassis: its rays would find no ground and
+/// unground the tires, and its tire impulses would give the chassis a velocity.
+@test
+fn law_a_sleeping_vehicle_does_not_step() -> Result[(), ()] {
+    let (w0, grid0, ch) = sleeping_jeep_on_slab()
+    let mut w = w0
+    let mut grid = grid0
+    let _ = voxel.carve_box(mut grid, -8, 0, -8, 8, 2, 8)
+    let xf = body.get_transform(w.bodies, ch)
+    let tires = w.vehicles.tires[0u32]
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    let mut drive = vehicle.VEHICLE_INPUT_ZERO
+    drive.throttle = 1.0
+    list.push(mut vin, drive)
+    step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    let after = w.vehicles.tires[0u32]
+    let mut wi: u32 = 0u32
+    while wi < 4u32 {
+        let a = tires[wi]
+        let b = after[wi]
+        assert(a.grounded && b.grounded && a.body_a == b.body_a)
+        assert(float.to_bits32(a.last_length) == float.to_bits32(b.last_length))
+        assert(float.to_bits32(a.suspension_impulse) == float.to_bits32(b.suspension_impulse))
+        assert(float.to_bits32(a.drive_force) == float.to_bits32(b.drive_force))
+        assert(v3_same_bits(a.normal, b.normal))
+        wi += 1u32
+    }
+    let xf2 = body.get_transform(w.bodies, ch)
+    holds(body.is_sleeping(w.bodies, ch.index) && v3_same_bits(xf.p, xf2.p) && v3_same_bits(
+        body.get_linear_velocity(w.bodies, ch), math.VEC3_ZERO) && v3_same_bits(
+        body.get_angular_velocity(w.bodies, ch), math.VEC3_ZERO))
+}
+
+/// A support that moves wakes the vehicle on it: a tank parked on its tracks on a crate sleeps with
+/// the crate; once the crate is woken and slid at 2 m/s, the tank wakes within two ticks. The tank's
+/// chassis rides 0.15 m above the crate, so only its tires touch it. Catches tire support that is
+/// not an island edge, which leaves the tank asleep in the air as the crate slides away.
+@test
+fn law_a_moving_support_wakes_its_vehicle() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(-16i32, 15i32, -16i32, 15i32, 2u8)
+    let (w0, tank_id, crate_id) = tank_over_crate(math3d.Vec3(x: 0.0, y: -9.81, z: 0.0), 0.5, 1.95,
+        true)
+    let mut w = w0
+    let no_chars: List[character.CharacterInput] = list.new()
+    let mut vin: List[vehicle.VehicleInput] = list.with_capacity(1u64)
+    list.push(mut vin, vehicle.VEHICLE_INPUT_ZERO)
+    let mut steps: u32 = 0u32
+    while steps < 600u32 && !(body.is_sleeping(w.bodies, tank_id.index) && body.is_sleeping(
+        w.bodies, crate_id.index)) {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+        steps += 1u32
+    }
+    assert(body.is_sleeping(w.bodies, tank_id.index) && body.is_sleeping(w.bodies, crate_id.index))
+    assert(float.ge(body.get_transform(w.bodies, tank_id).p.y, 1.6 - math.LINEAR_SLOP))
+    wake_body(mut w, crate_id)
+    body.set_velocity(mut w.bodies, crate_id, v3(2.0, 0.0, 0.0), math.VEC3_ZERO)
+    for _ in 0u32 .. 2u32 {
+        step_world_with_voxels(mut w, grid, no_chars, vin, 1.0 / 60.0)
+    }
+    holds(!body.is_sleeping(w.bodies, tank_id.index))
+}
+
+// The tick at which a 0.5 m box set at rest on a voxel floor first sleeps, at 60 Hz.
+fn box_sleep_tick(time_to_sleep: f32) -> u32 {
+    let grid = build_flat_voxel_floor(-8i32, 7i32, -8i32, 7i32, 2u8)
+    let mut w = new_world(default_world_config(0.25))
+    let mat = shape.ShapeMaterial(friction: 0.6, restitution: 0.0, rolling_resistance: 0.0,
+        density: 100.0)
+    let mut def = body.default_body_def(Dynamic,
+        shape.make_box(math3d.Vec3(x: 0.25, y: 0.25, z: 0.25), mat))
+    def.position = v3(0.0, 0.25, 0.0)
+    def.time_to_sleep = time_to_sleep
+    let id = create_body(mut w, def)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut tick: u32 = 0u32
+    while tick < 600u32 && !body.is_sleeping(w.bodies, id.index) {
+        step_world_with_voxels(mut w, grid, no_chars, no_vehicles, 1.0 / 60.0)
+        tick += 1u32
+    }
+    tick
+}
+
+/// Each body sleeps after its own time to sleep: a box set at rest with 0.1 s sleeps before the same
+/// box with the 0.5 s default, 0.4 s (24 ticks at 60 Hz, give or take one for the rounding of the
+/// summed step) earlier. Catches one global sleep time.
+@test
+fn law_each_body_sleeps_after_its_own_time() -> Result[(), ()] {
+    let short = box_sleep_tick(0.1)
+    let default_tick = box_sleep_tick(body.default_body_def(Dynamic,
+        shape.make_sphere(0.5, shape.default_material())).time_to_sleep)
+    holds(short < default_tick && default_tick - short >= 23u32 && default_tick - short <= 25u32)
 }
 
 /// A helicopter at minimum collective sinks. In still air at y = 0 (air density 1) with no ground
