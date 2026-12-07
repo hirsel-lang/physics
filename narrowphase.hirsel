@@ -257,8 +257,11 @@ pub fn collide_spheres(
     }
     let point = math.v3_scale(
         0.5,
-        math.v3_mul_sub(math.v3_add(math.v3_mul_add(center_a, radius_a, normal), c2), radius_b,
-            normal),
+        math.v3_mul_sub(
+            math.v3_add(math.v3_mul_add(center_a, radius_a, normal), c2),
+            radius_b,
+            normal,
+        ),
     )
     out.normal = normal
     out.point_count = 1u32
@@ -291,8 +294,11 @@ pub fn collide_capsule_sphere(
     }
     let point = math.v3_scale(
         0.5,
-        math.v3_mul_add(math.v3_add(math.v3_mul_sub(center, radius_b, normal), closest),
-            cap_a.radius, normal),
+        math.v3_mul_add(
+            math.v3_add(math.v3_mul_sub(center, radius_b, normal), closest),
+            cap_a.radius,
+            normal,
+        ),
     )
     out.normal = normal
     out.point_count = 1u32
@@ -327,7 +333,9 @@ pub fn collide_capsules(
     let p_b = math.v3_mul_sub(seg.point2, cap_b.radius, normal)
     out.normal = normal
     out.point_count = 1u32
-    out.points[0] = LocalManifoldPoint(
+    out.points[
+        0
+    ] = LocalManifoldPoint(
         point: math.v3_scale(0.5, math.v3_add(p_a, p_b)),
         separation: dist - total_r,
         feature_id: 1u32,
@@ -358,7 +366,9 @@ pub fn collide_box_sphere(
         let p_b = math.v3_mul_sub(c, radius_b, normal)
         out.normal = normal
         out.point_count = 1u32
-        out.points[0] = LocalManifoldPoint(
+        out.points[
+            0
+        ] = LocalManifoldPoint(
             point: math.v3_scale(0.5, math.v3_add(clamped, p_b)),
             separation: dist - radius_b,
             feature_id: 2u32,
@@ -407,7 +417,9 @@ pub fn collide_box_sphere(
     }
     out.normal = normal
     out.point_count = 1u32
-    out.points[0] = LocalManifoldPoint(
+    out.points[
+        0
+    ] = LocalManifoldPoint(
         point: math.v3_mul_add(c, 0.5 * (pen - radius_b), normal),
         separation: -(pen + radius_b),
         feature_id: 3u32,
@@ -501,7 +513,9 @@ pub fn collide_hull_sphere(
             let p_b = math.v3_mul_sub(c, radius_b, normal)
             out.normal = normal
             out.point_count = 1u32
-            out.points[0] = LocalManifoldPoint(
+            out.points[
+                0
+            ] = LocalManifoldPoint(
                 point: math.v3_scale(0.5, math.v3_add(closest, p_b)),
                 separation: dist - radius_b,
                 feature_id: 2u32,
@@ -515,7 +529,9 @@ pub fn collide_hull_sphere(
     let p_b = math.v3_mul_sub(c, radius_b, normal)
     out.normal = normal
     out.point_count = 1u32
-    out.points[0] = LocalManifoldPoint(
+    out.points[
+        0
+    ] = LocalManifoldPoint(
         point: math.v3_scale(0.5, math.v3_add(p_a, p_b)),
         separation: max_sep - radius_b,
         feature_id: 3u32,
@@ -524,8 +540,11 @@ pub fn collide_hull_sphere(
 }
 
 // Find incident face on hull (exact Box3D b3FindIncidentFace, manifold.c:18-67).
-fn find_incident_face(hull: shape.SmallHull, ref_normal: math.Vec3, vertex_idx: u32) ->
-    u32 noalloc {
+fn find_incident_face(
+    hull: shape.SmallHull,
+    ref_normal: math.Vec3,
+    vertex_idx: u32,
+) -> u32 noalloc {
     let start_edge: u8 = hull.vertex_edges[vertex_idx]
     let mut edge_idx: u8 = start_edge
     let mut min_edge_idx: u8 = start_edge
@@ -552,8 +571,10 @@ fn find_incident_face(hull: shape.SmallHull, ref_normal: math.Vec3, vertex_idx: 
     let min_t = hull.edges[min_e.twin]
     let f1: u32 = int.widen(min_e.face)
     let f2: u32 = int.widen(min_t.face)
-    if float.lt(math.v3_dot(hull.planes[f1].normal, ref_normal),
-        math.v3_dot(hull.planes[f2].normal, ref_normal)) {
+    if float.lt(
+        math.v3_dot(hull.planes[f1].normal, ref_normal),
+        math.v3_dot(hull.planes[f2].normal, ref_normal),
+    ) {
         f1
     } else {
         f2
@@ -588,7 +609,9 @@ fn clip_polygon(
             let frac = d1 / (d1 - d2)
             let pos = math.v3_mul_add(v1.position, frac, math.v3_sub(v2.position, v1.position))
             if out_count < 32u32 {
-                out[out_count] = ClipVertex(
+                out[
+                    out_count
+                ] = ClipVertex(
                     position: pos,
                     separation: math.plane_separation(ref_plane, pos),
                     owner1: v2.owner1,
@@ -602,7 +625,9 @@ fn clip_polygon(
             let frac = d1 / (d1 - d2)
             let pos = math.v3_mul_add(v1.position, frac, math.v3_sub(v2.position, v1.position))
             if out_count < 32u32 {
-                out[out_count] = ClipVertex(
+                out[
+                    out_count
+                ] = ClipVertex(
                     position: pos,
                     separation: math.plane_separation(ref_plane, pos),
                     owner1: 0u8,
@@ -650,7 +675,9 @@ fn face_clip_points(
         let next_e = hull_b.edges[next_idx]
         let pos = math.v3_add(math.m3_mul_v(mat_b, hull_b.points[next_e.origin]), xf_b_to_a.p)
         if poly_count < 32u32 {
-            poly[poly_count] = ClipVertex(
+            poly[
+                poly_count
+            ] = ClipVertex(
                 position: pos,
                 separation: math.plane_separation(ref_plane, pos),
                 owner1: 1u8,
@@ -696,7 +723,9 @@ fn face_clip_points(
     while i < poly_count {
         let cp = poly[i]
         let pt = math.v3_mul_sub(cp.position, 0.5 * cp.separation, ref_plane.normal)
-        pts[i] = LocalManifoldPoint(
+        pts[
+            i
+        ] = LocalManifoldPoint(
             point: pt,
             separation: cp.separation,
             feature_id: pack_feature(cp.owner1, cp.index1, cp.owner2, cp.index2),
@@ -714,8 +743,11 @@ fn build_face_a_contact(
     ref_face: u32,
     support_b: u32,
 ) -> (LocalManifold, f32, bool) noalloc {
-    let (pts0, poly_count, min_sep) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face,
-        support_b)
+    let (
+        pts0,
+        poly_count,
+        min_sep,
+    ) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b)
     if poly_count == 0u32 {
         return (LOCAL_MANIFOLD_EMPTY, math.FLT_MAX, false)
     }
@@ -743,8 +775,11 @@ type HullSat {
     edge_normal: math.Vec3,
 }
 
-fn hull_sat(hull_a: shape.SmallHull, hull_b: shape.SmallHull, xf_b_to_a: math.Transform) -> Option[
-    HullSat] noalloc {
+fn hull_sat(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+) -> Option[HullSat] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
     // 1. Face A query
     let mut best_face_a_sep: f32 = -math.FLT_MAX
@@ -871,8 +906,10 @@ fn hull_edge_contact(
         return None
     }
     let face_sep = math.max_f32(sat.face_a_sep, sat.face_b_sep)
-    if !((face_point_count == 0u32 && float.gt(sat.edge_sep, face_sep)) || float.gt(sat.edge_sep,
-        clip_sep + math.LINEAR_SLOP)) {
+    if !(
+        (face_point_count == 0u32 && float.gt(sat.edge_sep, face_sep))
+            || float.gt(sat.edge_sep, clip_sep + math.LINEAR_SLOP)
+    ) {
         return None
     }
     let e1 = hull_a.edges[sat.edge_a]
@@ -884,8 +921,10 @@ fn hull_edge_contact(
     let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
     let vec_b = math.v3_sub(math.tf_point(xf_b_to_a, hull_b.points[t2.origin]), p_b)
     let res = math.line_distance(p_a, vec_a, p_b, vec_b)
-    if float.ge(res.fraction1, 0.0) && float.le(res.fraction1, 1.0) && float.ge(res.fraction2,
-        0.0) && float.le(res.fraction2, 1.0) {
+    if float.ge(res.fraction1, 0.0)
+        && float.le(res.fraction1, 1.0)
+        && float.ge(res.fraction2, 0.0)
+        && float.le(res.fraction2, 1.0) {
         Some(LocalManifoldPoint(
             point: math.v3_scale(0.5, math.v3_add(res.point1, res.point2)),
             separation: math.v3_dot(sat.edge_normal, math.v3_sub(res.point2, res.point1)),
@@ -912,8 +951,17 @@ pub fn collide_hulls(
         manifold = m
         clip_sep = ms
     } else {
-        let (m_in_b, ms, ok) = build_face_a_contact(hull_b, hull_a, math.tf_invert(xf_b_to_a),
-            sat.face_b, sat.support_a)
+        let (
+            m_in_b,
+            ms,
+            ok,
+        ) = build_face_a_contact(
+            hull_b,
+            hull_a,
+            math.tf_invert(xf_b_to_a),
+            sat.face_b,
+            sat.support_a,
+        )
         clip_sep = ms
         if ok {
             let mat = math.m3_from_quat(xf_b_to_a.q)
@@ -922,7 +970,9 @@ pub fn collide_hulls(
             let mut k: u32 = 0u32
             while k < m_in_b.point_count {
                 let pt = m_in_b.points[k]
-                manifold.points[k] = LocalManifoldPoint(
+                manifold.points[
+                    k
+                ] = LocalManifoldPoint(
                     point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
                     separation: pt.separation,
                     feature_id: flip_feature(pt.feature_id),
@@ -931,8 +981,9 @@ pub fn collide_hulls(
             }
         }
     }
-    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, manifold.point_count,
-        clip_sep) {
+    if let Some(
+        ep,
+    ) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, manifold.point_count, clip_sep) {
         manifold = LOCAL_MANIFOLD_EMPTY
         manifold.normal = sat.edge_normal
         manifold.point_count = 1u32
@@ -975,8 +1026,11 @@ pub fn collide_hulls_unreduced(
             out.points = pts
         }
     } else {
-        let (pts, n, ms) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), sat.face_b,
-            sat.support_a)
+        let (
+            pts,
+            n,
+            ms,
+        ) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), sat.face_b, sat.support_a)
         clip_sep = ms
         if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
             let mat = math.m3_from_quat(xf_b_to_a.q)
@@ -985,7 +1039,9 @@ pub fn collide_hulls_unreduced(
             let mut k: u32 = 0u32
             while k < n {
                 let pt = pts[k]
-                out.points[k] = LocalManifoldPoint(
+                out.points[
+                    k
+                ] = LocalManifoldPoint(
                     point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
                     separation: pt.separation,
                     feature_id: flip_feature(pt.feature_id),
@@ -1147,15 +1203,25 @@ pub fn collide_hull_capsule(
         let mut cnt: u32 = 0u32
         if float.le(sep0, math.SPECULATIVE_DISTANCE) {
             let pt0 = math.v3_mul_sub(seg0, 0.5 * (sep0 + r + r), ref_plane.normal)
-            out.points[cnt] = LocalManifoldPoint(point: pt0, separation: sep0,
-                feature_id: (best_face << 4u32) | 0u32)
+            out.points[
+                cnt
+            ] = LocalManifoldPoint(
+                point: pt0,
+                separation: sep0,
+                feature_id: (best_face << 4u32) | 0u32,
+            )
             cnt += 1u32
         }
-        if float.le(sep1, math.SPECULATIVE_DISTANCE) && float.gt(math.v3_dist_sq(seg0, seg1),
-            1.0e-6) {
+        if float.le(sep1, math.SPECULATIVE_DISTANCE)
+            && float.gt(math.v3_dist_sq(seg0, seg1), 1.0e-6) {
             let pt1 = math.v3_mul_sub(seg1, 0.5 * (sep1 + r + r), ref_plane.normal)
-            out.points[cnt] = LocalManifoldPoint(point: pt1, separation: sep1,
-                feature_id: (best_face << 4u32) | 1u32)
+            out.points[
+                cnt
+            ] = LocalManifoldPoint(
+                point: pt1,
+                separation: sep1,
+                feature_id: (best_face << 4u32) | 1u32,
+            )
             cnt += 1u32
         }
         out.point_count = cnt
@@ -1172,8 +1238,12 @@ pub fn collide_hull_capsule(
         while ei < ec {
             let e = hull_a.edges[ei]
             let t = hull_a.edges[e.twin]
-            let sres = math.segment_distance(hull_a.points[e.origin], hull_a.points[t.origin], p1,
-                p2)
+            let sres = math.segment_distance(
+                hull_a.points[e.origin],
+                hull_a.points[t.origin],
+                p1,
+                p2,
+            )
             let diff = math.v3_sub(sres.point2, sres.point1)
             let dsq = math.v3_len_sq(diff)
             if float.lt(dsq, best_dist_sq) {
@@ -1186,16 +1256,19 @@ pub fn collide_hull_capsule(
                 } else {
                     ref_plane.normal
                 }
-                best_p = math.v3_scale(0.5,
-                    math.v3_add(sres.point1, math.v3_mul_sub(sres.point2, r, best_n)))
+                best_p = math.v3_scale(
+                    0.5,
+                    math.v3_add(sres.point1, math.v3_mul_sub(sres.point2, r, best_n)),
+                )
             }
             ei += 2u32
         }
         if found {
             out.normal = best_n
             out.point_count = 1u32
-            out.points[0] = LocalManifoldPoint(point: best_p, separation: best_d - r,
-                feature_id: 0x8000u32)
+            out.points[
+                0
+            ] = LocalManifoldPoint(point: best_p, separation: best_d - r, feature_id: 0x8000u32)
         }
     }
     out
@@ -1211,7 +1284,9 @@ fn flip_local_manifold(m: LocalManifold, xf_b_to_a: math.Transform) -> LocalMani
     let mut i: u32 = 0u32
     while i < m.point_count {
         let pt = m.points[i]
-        out.points[i] = LocalManifoldPoint(
+        out.points[
+            i
+        ] = LocalManifoldPoint(
             point: math.tf_point(xf_b_to_a, pt.point),
             separation: pt.separation,
             feature_id: flip_feature(pt.feature_id),
@@ -1238,7 +1313,9 @@ pub fn to_world_manifold(
     while i < local.point_count {
         let lp = local.points[i]
         let wp = math.tf_point(xf_a, lp.point)
-        out.points[i] = WorldManifoldPoint(
+        out.points[
+            i
+        ] = WorldManifoldPoint(
             point: wp,
             anchor_a: math.v3_sub(wp, center_a),
             anchor_b: math.v3_sub(wp, center_b),
@@ -1263,15 +1340,21 @@ pub fn collide_shapes(
     let local: LocalManifold = match kind_a {
         Sphere(center: ca, radius: ra) => match kind_b {
             Sphere(center: cb, radius: rb) => collide_spheres(ca, ra, cb, rb, xf_b_to_a),
-            Capsule(cap_b) => flip_local_manifold(
+            Capsule(
+                cap_b,
+            ) => flip_local_manifold(
                 collide_capsule_sphere(cap_b, ca, ra, math.tf_invert(xf_b_to_a)),
                 xf_b_to_a,
             ),
-            Box(half_extents: hb) => flip_local_manifold(
+            Box(
+                half_extents: hb,
+            ) => flip_local_manifold(
                 collide_box_sphere(hb, ca, ra, math.tf_invert(xf_b_to_a)),
                 xf_b_to_a,
             ),
-            Hull(hull_b) => flip_local_manifold(
+            Hull(
+                hull_b,
+            ) => flip_local_manifold(
                 collide_hull_sphere(hull_b, ca, ra, math.tf_invert(xf_b_to_a)),
                 xf_b_to_a,
             ),
@@ -1279,11 +1362,15 @@ pub fn collide_shapes(
         Capsule(cap_a) => match kind_b {
             Sphere(center: cb, radius: rb) => collide_capsule_sphere(cap_a, cb, rb, xf_b_to_a),
             Capsule(cap_b) => collide_capsules(cap_a, cap_b, xf_b_to_a),
-            Box(half_extents: hb) => flip_local_manifold(
+            Box(
+                half_extents: hb,
+            ) => flip_local_manifold(
                 collide_box_capsule(hb, cap_a, math.tf_invert(xf_b_to_a)),
                 xf_b_to_a,
             ),
-            Hull(hull_b) => flip_local_manifold(
+            Hull(
+                hull_b,
+            ) => flip_local_manifold(
                 collide_hull_capsule(hull_b, cap_a, math.tf_invert(xf_b_to_a)),
                 xf_b_to_a,
             ),
@@ -1291,8 +1378,9 @@ pub fn collide_shapes(
         Box(half_extents: ha) => match kind_b {
             Sphere(center: cb, radius: rb) => collide_box_sphere(ha, cb, rb, xf_b_to_a),
             Capsule(cap_b) => collide_box_capsule(ha, cap_b, xf_b_to_a),
-            Box(half_extents: hb) => collide_hulls(shape.make_box_hull(ha), shape.make_box_hull(hb),
-                xf_b_to_a),
+            Box(
+                half_extents: hb,
+            ) => collide_hulls(shape.make_box_hull(ha), shape.make_box_hull(hb), xf_b_to_a),
             Hull(hull_b) => collide_hulls(shape.make_box_hull(ha), hull_b, xf_b_to_a),
         },
         Hull(hull_a) => match kind_b {
@@ -1320,8 +1408,11 @@ type GjkVertex {
     w: math.Vec3,
 }
 
-const GJK_VERTEX_ZERO: GjkVertex = GjkVertex(a: math.VEC3_ZERO, b: math.VEC3_ZERO,
-    w: math.VEC3_ZERO)
+const GJK_VERTEX_ZERO: GjkVertex = GjkVertex(
+    a: math.VEC3_ZERO,
+    b: math.VEC3_ZERO,
+    w: math.VEC3_ZERO,
+)
 
 fn gjk_support(
     kind_a: shape.ShapeKind,
@@ -1384,8 +1475,10 @@ pub fn shape_distance(
     kind_b: shape.ShapeKind,
     xf_b: math.Transform,
 ) -> DistanceOutput noalloc {
-    let mut simplex: Inline[GjkVertex, 4] = [GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO,
-        GJK_VERTEX_ZERO]
+    let mut simplex: Inline[
+        GjkVertex,
+        4,
+    ] = [GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO]
     let mut dir = math.v3_sub(xf_a.p, xf_b.p)
     if float.le(math.v3_len_sq(dir), 1.0e-8) {
         dir = math.VEC3_AXIS_X
@@ -1464,8 +1557,10 @@ pub fn shape_distance(
             let w1 = simplex[1].w
             let w2 = simplex[2].w
             let w3 = simplex[3].w
-            let vol = math.v3_dot(math.v3_sub(w1, w0),
-                math.v3_cross(math.v3_sub(w2, w0), math.v3_sub(w3, w0)))
+            let vol = math.v3_dot(
+                math.v3_sub(w1, w0),
+                math.v3_cross(math.v3_sub(w2, w0), math.v3_sub(w3, w0)),
+            )
             let sgn: f32 = if float.ge(vol, 0.0) {
                 1.0
             } else {
@@ -1616,24 +1711,38 @@ pub fn shape_cast_toi(
     let mut t: f32 = 0.0
     let mut iter: u32 = 0u32
     while iter < 32u32 {
-        let cur_xf = math.Transform(p: math.v3_lerp(xf0.p, xf1.p, t),
-            q: math.q_nlerp(xf0.q, xf1.q, t))
+        let cur_xf = math.Transform(
+            p: math.v3_lerp(xf0.p, xf1.p, t),
+            q: math.q_nlerp(xf0.q, xf1.q, t),
+        )
         let dist = shape_distance(moving_kind, cur_xf, static_kind, static_xf)
         if float.le(dist.distance, target_sep) {
-            return ToiOutput(hit: true, fraction: t, normal: math.v3_neg(dist.normal),
-                point: dist.point_b)
+            return ToiOutput(
+                hit: true,
+                fraction: t,
+                normal: math.v3_neg(dist.normal),
+                point: dist.point_b,
+            )
         }
         // Closing speed along separating normal (pointing from moving to static)
         let closing = math.v3_dot(linear_disp, dist.normal) + angular_bound
         if float.le(closing, 1.0e-6) {
-            return ToiOutput(hit: false, fraction: max_fraction, normal: math.VEC3_AXIS_Y,
-                point: math.VEC3_ZERO)
+            return ToiOutput(
+                hit: false,
+                fraction: max_fraction,
+                normal: math.VEC3_AXIS_Y,
+                point: math.VEC3_ZERO,
+            )
         }
         let dt = (dist.distance - target_sep) / closing
         t = t + dt
         if float.ge(t, max_fraction) {
-            return ToiOutput(hit: false, fraction: max_fraction, normal: math.VEC3_AXIS_Y,
-                point: math.VEC3_ZERO)
+            return ToiOutput(
+                hit: false,
+                fraction: max_fraction,
+                normal: math.VEC3_AXIS_Y,
+                point: math.VEC3_ZERO,
+            )
         }
         iter += 1u32
     }

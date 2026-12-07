@@ -137,15 +137,21 @@ pub fn b3_solve_planes(
 }
 
 // Exact port of Box3D b3ClipVector (mover.c:54-70) — 0 ULP match target for P0.
-pub fn b3_clip_vector(vector: math.Vec3, planes: Inline[CollisionPlane, 16], count: u32) ->
-    math.Vec3 noalloc {
+pub fn b3_clip_vector(
+    vector: math.Vec3,
+    planes: Inline[CollisionPlane, 16],
+    count: u32,
+) -> math.Vec3 noalloc {
     let mut v = vector
     let mut pi: u32 = 0u32
     while pi < count {
         let pl = planes[pi]
         if !float.eq(pl.push, 0.0) && pl.clip_velocity {
-            v = math.v3_mul_sub(v, math.min_f32(0.0, math.v3_dot(v, pl.plane.normal)),
-                pl.plane.normal)
+            v = math.v3_mul_sub(
+                v,
+                math.min_f32(0.0, math.v3_dot(v, pl.plane.normal)),
+                pl.plane.normal,
+            )
         }
         pi += 1u32
     }
@@ -317,7 +323,10 @@ fn gather_capsule_contacts(
     bodies: body.BodyStore,
     ignore_body: u32,
 ) -> (Inline[CollisionPlane, 16], Inline[u32, 16], u32, f32) noalloc {
-    let mut planes: Inline[CollisionPlane, 16] = [
+    let mut planes: Inline[
+        CollisionPlane,
+        16,
+    ] = [
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
@@ -335,7 +344,10 @@ fn gather_capsule_contacts(
         COLLISION_PLANE_ZERO,
         COLLISION_PLANE_ZERO,
     ]
-    let mut hit_bodies: Inline[u32, 16] = [
+    let mut hit_bodies: Inline[
+        u32,
+        16,
+    ] = [
         contact.BODY_INDEX_STATIC,
         contact.BODY_INDEX_STATIC,
         contact.BODY_INDEX_STATIC,
@@ -368,7 +380,9 @@ fn gather_capsule_contacts(
         }
         if float.le(sc.separation, CHAR_PADDING) && count < 16u32 {
             // Separation of delta=0 is sc.separation, so plane offset = -sc.separation
-            planes[count] = CollisionPlane(
+            planes[
+                count
+            ] = CollisionPlane(
                 plane: math.Plane(normal: sc.normal, offset: -sc.separation),
                 push_limit: math.FLT_MAX,
                 push: 0.0,
@@ -380,13 +394,16 @@ fn gather_capsule_contacts(
         i += 1u32
     }
     // 2. Rigid bodies in BodyStore
-    let cap_aabb = math.aabb_inflate(shape.shape_aabb(kind, xf), CHAR_PADDING +
-        math.SPECULATIVE_DISTANCE)
+    let cap_aabb = math.aabb_inflate(
+        shape.shape_aabb(kind, xf),
+        CHAR_PADDING + math.SPECULATIVE_DISTANCE,
+    )
     let nb = bodies.count
     let mut bi: u32 = 0u32
     while bi < nb {
-        if bi != ignore_body && body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb,
-            bodies.metas.aabb[bi]) {
+        if bi != ignore_body
+            && body.is_enabled(bodies, bi)
+            && math.aabb_overlaps(cap_aabb, bodies.metas.aabb[bi]) {
             let wm = narrowphase.collide_shapes(
                 bodies.metas.shape[bi].kind,
                 bodies.sims.transform[bi],
@@ -402,7 +419,9 @@ fn gather_capsule_contacts(
                     min_sep = pt.separation
                 }
                 if float.le(pt.separation, CHAR_PADDING) && count < 16u32 {
-                    planes[count] = CollisionPlane(
+                    planes[
+                        count
+                    ] = CollisionPlane(
                         plane: math.Plane(normal: wm.normal, offset: -pt.separation),
                         push_limit: math.FLT_MAX,
                         push: 0.0,
@@ -441,8 +460,12 @@ fn sweep_capsule(
 ) -> SweepHit noalloc {
     let dist = math.v3_len(disp)
     if float.le(dist, 1.0e-6) {
-        return SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
-            body_id: contact.BODY_INDEX_STATIC)
+        return SweepHit(
+            hit: false,
+            fraction: 1.0,
+            normal: math.VEC3_AXIS_Y,
+            body_id: contact.BODY_INDEX_STATIC,
+        )
     }
     // Broad phase over the swept box: with no solid voxel and no body inside it, no sub-step below
     // can find a contact.
@@ -451,8 +474,10 @@ fn sweep_capsule(
     let swept = math.aabb_inflate(
         math.aabb_union(
             shape.shape_aabb(kind, math.Transform(p: pos, q: math.QUAT_IDENTITY)),
-            shape.shape_aabb(kind, math.Transform(p: math.v3_add(pos, disp),
-                q: math.QUAT_IDENTITY)),
+            shape.shape_aabb(
+                kind,
+                math.Transform(p: math.v3_add(pos, disp), q: math.QUAT_IDENTITY),
+            ),
         ),
         CHAR_PADDING + math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET + SWEPT_BOX_MARGIN,
     )
@@ -467,8 +492,12 @@ fn sweep_capsule(
             sbi += 1u32
         }
         if !body_near {
-            return SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
-                body_id: contact.BODY_INDEX_STATIC)
+            return SweepHit(
+                hit: false,
+                fraction: 1.0,
+                normal: math.VEC3_AXIS_Y,
+                body_id: contact.BODY_INDEX_STATIC,
+            )
         }
     }
     // Sub-step along displacement in increments <= 0.5 * radius, then bisect to 1e-4 precision.
@@ -489,7 +518,12 @@ fn sweep_capsule(
         let si_f: f32 = float.from_int(si)
         let cur_t: f32 = si_f * inv_steps
         let test_pos = math.v3_mul_add(pos, cur_t, disp)
-        let (planes, hit_bodies, cnt, min_sep) = gather_capsule_contacts(
+        let (
+            planes,
+            hit_bodies,
+            cnt,
+            min_sep,
+        ) = gather_capsule_contacts(
             test_pos,
             radius,
             st,
@@ -507,8 +541,8 @@ fn sweep_capsule(
             let mut pi: u32 = 0u32
             while pi < cnt {
                 let s = -planes[pi].plane.offset
-                if float.lt(math.v3_dot(planes[pi].plane.normal, disp), 0.0) && float.lt(s,
-                    best_sep) {
+                if float.lt(math.v3_dot(planes[pi].plane.normal, disp), 0.0)
+                    && float.lt(s, best_sep) {
                     best_sep = s
                     best_n = planes[pi].plane.normal
                     best_body = hit_bodies[pi]
@@ -526,7 +560,12 @@ fn sweep_capsule(
             while bi < 6u32 {
                 let mid = 0.5 * (lo + hi)
                 let mid_pos = math.v3_mul_add(pos, mid, disp)
-                let (mp, mb, mcnt, msep) = gather_capsule_contacts(
+                let (
+                    mp,
+                    mb,
+                    mcnt,
+                    msep,
+                ) = gather_capsule_contacts(
                     mid_pos,
                     radius,
                     st,
@@ -537,8 +576,8 @@ fn sweep_capsule(
                 let mut blocking = false
                 let mut k: u32 = 0u32
                 while k < mcnt {
-                    if float.lt(-mp[k].plane.offset, -0.0005) && float.lt(
-                        math.v3_dot(mp[k].plane.normal, disp), 0.0) {
+                    if float.lt(-mp[k].plane.offset, -0.0005)
+                        && float.lt(math.v3_dot(mp[k].plane.normal, disp), 0.0) {
                         blocking = true
                         best_n = mp[k].plane.normal
                         best_body = mb[k]
@@ -557,8 +596,12 @@ fn sweep_capsule(
         prev_t = cur_t
         si += 1u32
     }
-    SweepHit(hit: false, fraction: 1.0, normal: math.VEC3_AXIS_Y,
-        body_id: contact.BODY_INDEX_STATIC)
+    SweepHit(
+        hit: false,
+        fraction: 1.0,
+        normal: math.VEC3_AXIS_Y,
+        body_id: contact.BODY_INDEX_STATIC,
+    )
 }
 
 // Multi-plane collide-and-slide (4 bumps, 5 clip planes, 2-plane crease, 3-plane corner lock).
@@ -575,13 +618,10 @@ fn slide_move(
     let mut pos = start_pos
     let mut vel = start_vel
     let mut time_left = dt
-    let mut clip_planes: Inline[math.Vec3, 5] = [
-        math.VEC3_AXIS_Y,
-        math.VEC3_AXIS_Y,
-        math.VEC3_AXIS_Y,
-        math.VEC3_AXIS_Y,
-        math.VEC3_AXIS_Y,
-    ]
+    let mut clip_planes: Inline[
+        math.Vec3,
+        5,
+    ] = [math.VEC3_AXIS_Y, math.VEC3_AXIS_Y, math.VEC3_AXIS_Y, math.VEC3_AXIS_Y, math.VEC3_AXIS_Y]
     let mut num_planes: u32 = 0u32
     let mut blocked_wall = false
     let mut wall_normal = math.VEC3_AXIS_Y
@@ -633,15 +673,16 @@ fn slide_move(
                 while j < num_planes {
                     if j != i && float.lt(math.v3_dot(clipped, clip_planes[j]), 0.0) {
                         // 2-plane crease projection
-                        let crease = math.v3_normalize(
-                            math.v3_cross(clip_planes[i], clip_planes[j]))
+                        let crease = math
+                            .v3_normalize(math.v3_cross(clip_planes[i], clip_planes[j]))
                         let d = math.v3_dot(crease, vel)
                         clipped = math.v3_scale(d, crease)
                         // Check third plane -> corner lock
                         let mut k: u32 = 0u32
                         while k < num_planes {
-                            if k != i && k != j && float.lt(math.v3_dot(clipped, clip_planes[k]),
-                                0.0) {
+                            if k != i
+                                && k != j
+                                && float.lt(math.v3_dot(clipped, clip_planes[k]), 0.0) {
                                 clipped = math.VEC3_ZERO
                                 break
                             }
@@ -678,8 +719,12 @@ fn steep_valley_support(
     bodies: body.BodyStore,
     dt: f32,
 ) -> (bool, math.Vec3) noalloc {
-    let (planes, _, cnt, _) = gather_capsule_contacts(pos, radius, st, static_world, bodies,
-        contact.BODY_INDEX_STATIC)
+    let (
+        planes,
+        _,
+        cnt,
+        _,
+    ) = gather_capsule_contacts(pos, radius, st, static_world, bodies, contact.BODY_INDEX_STATIC)
     // Distinct contact normals. A manifold gives one plane per point with the same normal, and a
     // voxel seam gives near-equal ones; a duplicate must not read as a crease.
     let mut normals: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
@@ -810,7 +855,12 @@ pub fn step_character(
             let s = t * t * (3.0 - 2.0 * t)
             let mut next_p = math.v3_lerp(ch.vault_start, ch.vault_end, s)
             next_p.y = next_p.y + 0.25 * (4.0 * t * (1.0 - t))
-            let (_, _, cnt, min_sep) = gather_capsule_contacts(
+            let (
+                _,
+                _,
+                cnt,
+                min_sep,
+            ) = gather_capsule_contacts(
                 next_p,
                 ch.radius,
                 ch.stance,
@@ -852,7 +902,12 @@ pub fn step_character(
     let cur_h = stance_height(ch.stance)
     let want_h = stance_height(input.desired_stance)
     if float.gt(want_h, cur_h) {
-        let (_, _, cnt, min_sep) = gather_capsule_contacts(
+        let (
+            _,
+            _,
+            cnt,
+            min_sep,
+        ) = gather_capsule_contacts(
             ch.position,
             ch.radius,
             input.desired_stance,
@@ -914,11 +969,19 @@ pub fn step_character(
             )
             if top_hit.hit && float.ge(top_hit.normal.y, 0.819152) {
                 let obs_h = top_hit.point.y - ch.position.y
-                if float.gt(obs_h, config.vault_min_height) && float.le(obs_h,
-                    config.vault_max_height) {
-                    let land_pos = math3d.Vec3(x: top_hit.point.x, y: top_hit.point.y + 0.01,
-                        z: top_hit.point.z)
-                    let (_, _, cnt, min_sep) = gather_capsule_contacts(
+                if float.gt(obs_h, config.vault_min_height)
+                    && float.le(obs_h, config.vault_max_height) {
+                    let land_pos = math3d.Vec3(
+                        x: top_hit.point.x,
+                        y: top_hit.point.y + 0.01,
+                        z: top_hit.point.z,
+                    )
+                    let (
+                        _,
+                        _,
+                        cnt,
+                        min_sep,
+                    ) = gather_capsule_contacts(
                         land_pos,
                         ch.radius,
                         Crouch,
@@ -990,8 +1053,8 @@ pub fn step_character(
         // Steep-slope velocity cancellation (Jolt CharacterVirtual.cpp:1357-1388)
         match ch.ground_state {
             OnSteepGround => {
-                let steep_horiz = math.v3_normalize(
-                    math3d.Vec3(x: ch.ground_normal.x, y: 0.0, z: ch.ground_normal.z))
+                let steep_horiz = math
+                    .v3_normalize(math3d.Vec3(x: ch.ground_normal.x, y: 0.0, z: ch.ground_normal.z))
                 let into = vel.x * steep_horiz.x + vel.z * steep_horiz.z
                 if float.lt(into, 0.0) {
                     vel.x = vel.x - into * steep_horiz.x
@@ -1009,7 +1072,12 @@ pub fn step_character(
     let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0, z: vel.z * dt)
     let desired_horiz_len = math.v3_len(desired_horiz_disp)
     // 4. Swept-capsule collide-and-slide
-    let (pos0, next_vel0, blocked_wall, wall_normal) = slide_move(
+    let (
+        pos0,
+        next_vel0,
+        blocked_wall,
+        wall_normal,
+    ) = slide_move(
         old_pos,
         vel,
         dt,
@@ -1024,8 +1092,8 @@ pub fn step_character(
     // 5. Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, `step_up`: 0.50 m = 2 voxels)
     let mut stepped_up = false
     if was_on_ground && !jumped && blocked_wall && float.gt(desired_horiz_len, 1.0e-5) {
-        let achieved_horiz = math.v3_len(math3d.Vec3(x: pos.x - old_pos.x, y: 0.0, z: pos.z -
-            old_pos.z))
+        let achieved_horiz = math
+            .v3_len(math3d.Vec3(x: pos.x - old_pos.x, y: 0.0, z: pos.z - old_pos.z))
         if float.lt(achieved_horiz + 1.0e-4, desired_horiz_len) {
             let walk_dir = math.v3_scale(1.0 / desired_horiz_len, desired_horiz_disp)
             // Step 5a: cast up by STEP_UP
@@ -1039,10 +1107,17 @@ pub fn step_character(
             if float.gt(up_traveled, 0.02) {
                 let elev_pos = math3d.Vec3(x: pos.x, y: pos.y + up_traveled, z: pos.z)
                 // Step 5b: min step forward 0.02 m prevents 120 Hz micro-dt step-up failure!
-                let rem_fwd = math.max_f32(config.min_step_forward, desired_horiz_len -
-                    achieved_horiz)
+                let rem_fwd = math.max_f32(
+                    config.min_step_forward,
+                    desired_horiz_len - achieved_horiz,
+                )
                 let fwd_vel = math.v3_scale(rem_fwd / dt, walk_dir)
-                let (fwd_pos, _, _, _) = slide_move(
+                let (
+                    fwd_pos,
+                    _,
+                    _,
+                    _,
+                ) = slide_move(
                     elev_pos,
                     fwd_vel,
                     dt,
@@ -1052,22 +1127,34 @@ pub fn step_character(
                     static_world,
                     bodies,
                 )
-                let fwd_delta = math3d.Vec3(x: fwd_pos.x - elev_pos.x, y: 0.0, z: fwd_pos.z -
-                    elev_pos.z)
+                let fwd_delta = math3d.Vec3(
+                    x: fwd_pos.x - elev_pos.x,
+                    y: 0.0,
+                    z: fwd_pos.z - elev_pos.z,
+                )
                 let progress = math.v3_dot(fwd_delta, walk_dir)
                 let anti_dot = math.v3_dot(math.v3_neg(wall_normal), walk_dir)
                 // Step 5c: Jolt progress gate (CharacterVirtual.cpp:1666-1685)
                 if float.gt(anti_dot, 0.5) && float.ge(progress, 0.05 * rem_fwd) {
                     // Step 5d: cast down by -up_traveled
                     let down_disp = math3d.Vec3(x: 0.0, y: -up_traveled, z: 0.0)
-                    let down_hit = sweep_capsule(fwd_pos, down_disp, ch.radius, ch.stance,
-                        static_world, bodies)
+                    let down_hit = sweep_capsule(
+                        fwd_pos,
+                        down_disp,
+                        ch.radius,
+                        ch.stance,
+                        static_world,
+                        bodies,
+                    )
                     if down_hit.hit {
                         let mut walkable = float.ge(down_hit.normal.y, config.max_slope_cos)
                         if !walkable {
                             // StepForwardTest = 0.15 m flat tread probe (CharacterVirtual.cpp:1715-1758)
-                            let probe_pos = math.v3_mul_add(fwd_pos, config.step_forward_test,
-                                walk_dir)
+                            let probe_pos = math.v3_mul_add(
+                                fwd_pos,
+                                config.step_forward_test,
+                                walk_dir,
+                            )
                             let probe_hit = sweep_capsule(
                                 probe_pos,
                                 math3d.Vec3(x: 0.0, y: -(up_traveled + 0.05), z: 0.0),
@@ -1096,7 +1183,12 @@ pub fn step_character(
         }
     }
     // 6. Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
-    let (ov_planes, _, ov_cnt, _) = gather_capsule_contacts(
+    let (
+        ov_planes,
+        _,
+        ov_cnt,
+        _,
+    ) = gather_capsule_contacts(
         pos,
         ch.radius,
         ch.stance,
@@ -1175,10 +1267,12 @@ pub fn step_character(
     // the window closes on a steep face too. The step that leaves the ground began on it and leaves
     // the counter at zero: the first step begun off walkable ground is step 1. Landing resets it and
     // re-arms the one-jump-per-leave guard.
-    if (match ch.ground_state {
-        OnGround => true,
-        _ => false,
-    }) {
+    if (
+        match ch.ground_state {
+            OnGround => true,
+            _ => false,
+        }
+    ) {
         ch.time_since_grounded = 0.0
         ch.jumped_since_grounded = false
     } else if !was_on_ground {

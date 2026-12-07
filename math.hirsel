@@ -368,8 +368,11 @@ pub fn v3_max(a: Vec3, b: Vec3) -> Vec3 noalloc {
 }
 
 pub fn v3_clamp(a: Vec3, lo: Vec3, hi: Vec3) -> Vec3 noalloc {
-    math3d.Vec3(x: clamp_f32(a.x, lo.x, hi.x), y: clamp_f32(a.y, lo.y, hi.y),
-        z: clamp_f32(a.z, lo.z, hi.z))
+    math3d.Vec3(
+        x: clamp_f32(a.x, lo.x, hi.x),
+        y: clamp_f32(a.y, lo.y, hi.y),
+        z: clamp_f32(a.z, lo.z, hi.z),
+    )
 }
 
 pub fn v3_min_elem(v: Vec3) -> f32 noalloc {
@@ -995,8 +998,8 @@ pub fn capsule_inertia(mass: f32, a: Vec3, b: Vec3, radius: f32) -> Mat3 noalloc
     let m_cyl = mass * (cyl_vol / total_vol)
     let m_sph = mass * (sph_vol / total_vol)
     let i_axis = 0.5 * m_cyl * r2 + 0.4 * m_sph * r2
-    let i_perp = m_cyl * (r2 / 4.0 + h * h / 12.0) + m_sph * (0.4 * r2 + 0.25 * h * h + 0.375 * h *
-        radius)
+    let i_perp = m_cyl * (r2 / 4.0 + h * h / 12.0)
+        + m_sph * (0.4 * r2 + 0.25 * h * h + 0.375 * h * radius)
     if float.le(h, 1000.0 * FLT_MIN) {
         return Mat3(
             cx: math3d.Vec3(x: i_perp, y: 0.0, z: 0.0),

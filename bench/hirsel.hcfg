@@ -7,18 +7,21 @@ pkg_v1.Package(
     sources: [("physics_bench.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("math3d", Published(
-            package: "hirsel.ai/math3d",
-            major: 1,
-            root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
-            locator: Git(
-                url: "https://github.com/hirsel-lang/math3d",
-                rev: "fe05e99c670dd415c0cdc6bb3e4c33cab69a64de",
-                reference: Some("refs/heads/main"),
-                dir: None,
+        (
+            "math3d",
+            Published(
+                package: "hirsel.ai/math3d",
+                major: 1,
+                root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/math3d",
+                    rev: "fe05e99c670dd415c0cdc6bb3e4c33cab69a64de",
+                    reference: Some("refs/heads/main"),
+                    dir: None,
+                ),
+                authority: [],
             ),
-            authority: [],
-        )),
+        ),
         ("physics", Path(package: "hirsel.ai/physics", major: 1, path: "..", authority: [])),
     ],
 )

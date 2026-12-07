@@ -172,8 +172,12 @@ pub fn make_sphere(radius: f32, material: ShapeMaterial) -> Shape noalloc {
     Shape(kind: Sphere(center: math.VEC3_ZERO, radius), material)
 }
 
-pub fn make_capsule(a: math.Vec3, b: math.Vec3, radius: f32, material: ShapeMaterial) ->
-    Shape noalloc {
+pub fn make_capsule(
+    a: math.Vec3,
+    b: math.Vec3,
+    radius: f32,
+    material: ShapeMaterial,
+) -> Shape noalloc {
     Shape(kind: Capsule(math3d.Capsule(a, b, radius)), material)
 }
 
@@ -191,24 +195,10 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     let zp = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
     let zf = HullFace(edge: 0u8, count: 0u8)
     let ze = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
-    let mut points: Inline[math.Vec3, 16] = [
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-        z3,
-    ]
+    let mut points: Inline[
+        math.Vec3,
+        16,
+    ] = [z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3]
     // Exact Box3D s_boxHull vertex, plane, face, and half-edge topology (hull.c:2928-3030)
     points[0] = math3d.Vec3(x: hx, y: hy, z: hz)
     points[1] = math3d.Vec3(x: -hx, y: hy, z: hz)
@@ -258,24 +248,10 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     faces[3] = HullFace(edge: 20u8, count: 4u8)
     faces[4] = HullFace(edge: 19u8, count: 4u8)
     faces[5] = HullFace(edge: 21u8, count: 4u8)
-    let mut vertex_edges: Inline[u8, 16] = [
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-        0u8,
-    ]
+    let mut vertex_edges: Inline[
+        u8,
+        16,
+    ] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     vertex_edges[0] = 8u8
     vertex_edges[1] = 1u8
     vertex_edges[2] = 0u8
@@ -363,12 +339,21 @@ fn hull_with_bulk(h0: SmallHull) -> SmallHull noalloc {
     )
     let c = local_center
     let steiner = math.Mat3(
-        cx: math3d.Vec3(x: volume * (c.y * c.y + c.z * c.z), y: -volume * c.x * c.y, z: -volume *
-            c.x * c.z),
-        cy: math3d.Vec3(x: -volume * c.x * c.y, y: volume * (c.x * c.x + c.z * c.z), z: -volume *
-            c.y * c.z),
-        cz: math3d.Vec3(x: -volume * c.x * c.z, y: -volume * c.y * c.z, z: volume * (c.x * c.x +
-            c.y * c.y)),
+        cx: math3d.Vec3(
+            x: volume * (c.y * c.y + c.z * c.z),
+            y: -volume * c.x * c.y,
+            z: -volume * c.x * c.z,
+        ),
+        cy: math3d.Vec3(
+            x: -volume * c.x * c.y,
+            y: volume * (c.x * c.x + c.z * c.z),
+            z: -volume * c.y * c.z,
+        ),
+        cz: math3d.Vec3(
+            x: -volume * c.x * c.z,
+            y: -volume * c.y * c.z,
+            z: volume * (c.x * c.x + c.y * c.y),
+        ),
     )
     let mut radius: f32 = math.FLT_MAX
     fi = 0
@@ -418,8 +403,13 @@ fn lex_greater(a: math.Vec3, b: math.Vec3) -> bool noalloc {
 
 // Score of point `p` for one extreme-point search: 0 = distance from `a`, 1 = distance from the
 // line through `a` along unit `dir`, 2 = |separation| from `plane`, 3 = signed separation.
-fn hull_score(mode: u32, p: math.Vec3, a: math.Vec3, dir: math.Vec3, plane: math.Plane) ->
-    f32 noalloc {
+fn hull_score(
+    mode: u32,
+    p: math.Vec3,
+    a: math.Vec3,
+    dir: math.Vec3,
+    plane: math.Plane,
+) -> f32 noalloc {
     if mode == 0u32 {
         return math.v3_len(math.v3_sub(p, a))
     }
@@ -528,7 +518,9 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
     }
     let p2 = points[i2]
     let base = math.plane_from_normal_point(
-        math.v3_normalize(math.v3_cross(math.v3_sub(p1, p0), math.v3_sub(p2, p0))), p0)
+        math.v3_normalize(math.v3_cross(math.v3_sub(p1, p0), math.v3_sub(p2, p0))),
+        p0,
+    )
     let (i3, d3) = hull_extreme(points, 2u32, p0, axis, base, tol)
     if float.le(d3, min_outside) {
         return Error(Degenerate)
@@ -682,10 +674,10 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         let mut k: u64 = 0
         while k < ccount {
             let cp = cplane[k]
-            if float.gt(math.v3_dot(cp.normal, tp.normal), 0.0) && float.le(
-                math.abs_f32(math.plane_separation(cp, pts[t.a])), min_outside) && float.le(
-                math.abs_f32(math.plane_separation(cp, pts[t.b])), min_outside) && float.le(
-                math.abs_f32(math.plane_separation(cp, pts[t.c])), min_outside) {
+            if float.gt(math.v3_dot(cp.normal, tp.normal), 0.0)
+                && float.le(math.abs_f32(math.plane_separation(cp, pts[t.a])), min_outside)
+                && float.le(math.abs_f32(math.plane_separation(cp, pts[t.b])), min_outside)
+                && float.le(math.abs_f32(math.plane_separation(cp, pts[t.c])), min_outside) {
                 break
             }
             k += 1
@@ -830,18 +822,22 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         while k < loop_n {
             let p = hull.points[loop_v[k]]
             let q = hull.points[loop_v[(k + 1) % loop_n]]
-            nn = math.v3_add(nn, math3d.Vec3(
-                x: (p.y - q.y) * (p.z + q.z),
-                y: (p.z - q.z) * (p.x + q.x),
-                z: (p.x - q.x) * (p.y + q.y),
-            ))
+            nn = math.v3_add(
+                nn,
+                math3d.Vec3(
+                    x: (p.y - q.y) * (p.z + q.z),
+                    y: (p.z - q.z) * (p.x + q.x),
+                    z: (p.x - q.x) * (p.y + q.y),
+                ),
+            )
             cen = math.v3_add(cen, p)
             k += 1
         }
         let fl: f32 = float.from_int(loop_n)
         let normal = math.v3_normalize(nn)
-        hull.planes[f] = math.Plane(normal,
-            offset: math.v3_dot(normal, math.v3_scale(1.0 / fl, cen)))
+        hull.planes[
+            f
+        ] = math.Plane(normal, offset: math.v3_dot(normal, math.v3_scale(1.0 / fl, cen)))
         // Half-edges: a new edge claims the pair (2k, 2k + 1); its twin waits for its own face.
         let mut face_edges: Inline[u8, 16] = [0u8; 16]
         k = 0
@@ -859,10 +855,12 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
                 if ecount + 2 > MAX_SMALL_HULL_HALF_EDGES {
                     return Error(Degenerate)
                 }
-                hull.edges[ecount] = HullHalfEdge(origin: from, twin: int.truncate(ecount + 1),
-                    face: 0u8, next: 0u8)
-                hull.edges[ecount + 1] = HullHalfEdge(origin: to, twin: int.truncate(ecount),
-                    face: 0u8, next: 0u8)
+                hull.edges[
+                    ecount
+                ] = HullHalfEdge(origin: from, twin: int.truncate(ecount + 1), face: 0u8, next: 0u8)
+                hull.edges[
+                    ecount + 1
+                ] = HullHalfEdge(origin: to, twin: int.truncate(ecount), face: 0u8, next: 0u8)
                 ecount += 2
             }
             if has_face[e] {
@@ -910,8 +908,10 @@ pub fn shape_aabb(kind: ShapeKind, xf: math.Transform) -> math.Aabb noalloc {
             let p1 = math.tf_point(xf, cap.a)
             let p2 = math.tf_point(xf, cap.b)
             let r = math3d.Vec3(x: cap.radius, y: cap.radius, z: cap.radius)
-            math3d.Aabb(min: math.v3_sub(math.v3_min(p1, p2), r),
-                max: math.v3_add(math.v3_max(p1, p2), r))
+            math3d.Aabb(
+                min: math.v3_sub(math.v3_min(p1, p2), r),
+                max: math.v3_add(math.v3_max(p1, p2), r),
+            )
         },
         Box(half_extents: h) => {
             let m = math.m3_from_quat(xf.q)
@@ -953,8 +953,10 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             let mass = density * vol
             let center = math.v3_scale(0.5, math.v3_add(cap.a, cap.b))
             let inertia = math.capsule_inertia(mass, cap.a, cap.b, r)
-            let half = math.v3_add(math.v3_abs(math.v3_scale(0.5, seg)),
-                math3d.Vec3(x: r, y: r, z: r))
+            let half = math.v3_add(
+                math.v3_abs(math.v3_scale(0.5, seg)),
+                math3d.Vec3(x: r, y: r, z: r),
+            )
             MassProperties(mass, center, inertia, min_extent: r, max_extent: half)
         },
         Box(half_extents: h) => {
@@ -962,10 +964,17 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             let mass = density * vol
             let inertia = math.box_inertia(mass, h)
             let min_ext = math.v3_min_elem(h)
-            MassProperties(mass, center: math.VEC3_ZERO, inertia, min_extent: min_ext,
-                max_extent: h)
+            MassProperties(
+                mass,
+                center: math.VEC3_ZERO,
+                inertia,
+                min_extent: min_ext,
+                max_extent: h,
+            )
         },
-        Hull(hull) => MassProperties(
+        Hull(
+            hull,
+        ) => MassProperties(
             mass: density * hull.volume,
             center: hull.center,
             inertia: math.m3_scale(density, hull.central_inertia),
@@ -985,8 +994,10 @@ pub fn shape_support(kind: ShapeKind, xf: math.Transform, dir: math.Vec3) -> mat
         },
         Capsule(cap) => {
             let u = math.v3_normalize(local_dir)
-            let base: math.Vec3 = if float.ge(math.v3_dot(cap.a, local_dir),
-                math.v3_dot(cap.b, local_dir)) {
+            let base: math.Vec3 = if float.ge(
+                math.v3_dot(cap.a, local_dir),
+                math.v3_dot(cap.b, local_dir),
+            ) {
                 cap.a
             } else {
                 cap.b

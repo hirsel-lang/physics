@@ -198,8 +198,11 @@ pub fn integrate_ballistic_step(
 }
 
 // Ray vs Capsule exact intersection (returns hit fraction in [0, 1] along segment p0 -> p1).
-pub fn ray_vs_capsule(p0: math.Vec3, p1: math.Vec3, cap: math.Capsule) -> Option[(f32,
-    math.Vec3)] noalloc {
+pub fn ray_vs_capsule(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    cap: math.Capsule,
+) -> Option[(f32, math.Vec3)] noalloc {
     let d = math.v3_sub(p1, p0)
     let seg_len = math.v3_len(d)
     if float.le(seg_len, 1.0e-7) {
@@ -413,8 +416,12 @@ pub type SegmentResult {
 }
 
 // Ray vs convex hull (plane clipping in hull local space).
-pub fn ray_vs_hull(p0: math.Vec3, p1: math.Vec3, xf: math.Transform, hull: shape.SmallHull) ->
-    Option[(f32, math.Vec3)] noalloc {
+pub fn ray_vs_hull(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    xf: math.Transform,
+    hull: shape.SmallHull,
+) -> Option[(f32, math.Vec3)] noalloc {
     let lp0 = math.tf_inv_point(xf, p0)
     let ld = math.v3_sub(math.tf_inv_point(xf, p1), lp0)
     let mut tmin: f32 = 0.0
@@ -458,30 +465,47 @@ pkg type BodyRayHit {
 
 // Nearest enabled rigid body other than `skip` that the segment p0 -> p1 enters; ties go to the
 // lower body index. Pass `contact.BODY_INDEX_STATIC` to skip none.
-pkg fn raycast_bodies(bodies: body.BodyStore, p0: math.Vec3, p1: math.Vec3, skip: u32) ->
-    BodyRayHit noalloc {
+pkg fn raycast_bodies(
+    bodies: body.BodyStore,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    skip: u32,
+) -> BodyRayHit noalloc {
     let mut best = BodyRayHit(hit: false, fraction: 2.0, normal: math.VEC3_AXIS_Y, body_id: 0u32)
     let seg_box = math3d.Aabb(
-        min: math3d.Vec3(x: math.min_f32(p0.x, p1.x), y: math.min_f32(p0.y, p1.y),
-            z: math.min_f32(p0.z, p1.z)),
-        max: math3d.Vec3(x: math.max_f32(p0.x, p1.x), y: math.max_f32(p0.y, p1.y),
-            z: math.max_f32(p0.z, p1.z)),
+        min: math3d.Vec3(
+            x: math.min_f32(p0.x, p1.x),
+            y: math.min_f32(p0.y, p1.y),
+            z: math.min_f32(p0.z, p1.z),
+        ),
+        max: math3d.Vec3(
+            x: math.max_f32(p0.x, p1.x),
+            y: math.max_f32(p0.y, p1.y),
+            z: math.max_f32(p0.z, p1.z),
+        ),
     )
     let mut bi: u32 = 0u32
     while bi < bodies.count {
-        if bi != skip && body.is_enabled(bodies, bi) && math.aabb_overlaps(seg_box,
-            bodies.metas.aabb[bi]) {
+        if bi != skip
+            && body.is_enabled(bodies, bi)
+            && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
             let xf = bodies.sims.transform[bi]
             let found = match bodies.metas.shape[bi].kind {
                 Sphere(center: c, radius: r) => {
                     let wc = math.tf_point(xf, c)
                     ray_vs_capsule(p0, p1, math3d.Capsule(a: wc, b: wc, radius: r))
                 },
-                Capsule(cap) => ray_vs_capsule(p0, p1, math3d.Capsule(
-                    a: math.tf_point(xf, cap.a),
-                    b: math.tf_point(xf, cap.b),
-                    radius: cap.radius,
-                )),
+                Capsule(
+                    cap,
+                ) => ray_vs_capsule(
+                    p0,
+                    p1,
+                    math3d.Capsule(
+                        a: math.tf_point(xf, cap.a),
+                        b: math.tf_point(xf, cap.b),
+                        radius: cap.radius,
+                    ),
+                ),
                 Box(half_extents: half) => ray_vs_obb(p0, p1, xf, half),
                 Hull(hull) => ray_vs_hull(p0, p1, xf, hull),
             }
@@ -516,12 +540,10 @@ pub fn trace_ballistic_segment(
     let mut energy = start_energy_j
     let mut bounces = start_bounces
     let mut rem_dist = math.v3_dist(start_pos, end_pos)
-    let mut events: Inline[BallisticEvent, 4] = [
-        BALLISTIC_EVENT_NONE,
-        BALLISTIC_EVENT_NONE,
-        BALLISTIC_EVENT_NONE,
-        BALLISTIC_EVENT_NONE,
-    ]
+    let mut events: Inline[
+        BallisticEvent,
+        4,
+    ] = [BALLISTIC_EVENT_NONE, BALLISTIC_EVENT_NONE, BALLISTIC_EVENT_NONE, BALLISTIC_EVENT_NONE]
     let mut event_count: u32 = 0u32
     let mut legs: Inline[BallisticLeg, 4] = [BALLISTIC_LEG_NONE; 4]
     let mut leg_count: u32 = 0u32
@@ -551,8 +573,15 @@ pub fn trace_ballistic_segment(
         } else {
             math.v3_mul_add(cur_pos, rem_dist, dir)
         }
-        legs[leg_count] = BallisticLeg(start: cur_pos, end: leg_end, velocity: cur_vel,
-            energy_j: energy, touches_world: hit.hit)
+        legs[
+            leg_count
+        ] = BallisticLeg(
+            start: cur_pos,
+            end: leg_end,
+            velocity: cur_vel,
+            energy_j: energy,
+            touches_world: hit.hit,
+        )
         leg_count += 1u32
         if !hit.hit {
             cur_pos = leg_end
@@ -590,14 +619,18 @@ pub fn trace_ballistic_segment(
         let cos_inc = math.abs_f32(math.v3_dot(dir, hit.normal))
         if bounces > 0u8 && float.lt(cos_inc, mat.ricochet_cos) {
             dir = math.v3_mul_sub(dir, 2.0 * math.v3_dot(dir, hit.normal), hit.normal)
-            cur_vel = math.v3_scale(0.55,
-                math.v3_mul_sub(cur_vel, 2.0 * math.v3_dot(cur_vel, hit.normal), hit.normal))
+            cur_vel = math.v3_scale(
+                0.55,
+                math.v3_mul_sub(cur_vel, 2.0 * math.v3_dot(cur_vel, hit.normal), hit.normal),
+            )
             energy = energy * 0.3025
             bounces = bounces - 1u8
             cur_pos = math.v3_mul_add(entry_pos, 0.002, hit.normal)
             rem_dist = rem_dist * 0.55
             if event_count < 4u32 {
-                events[event_count] = BallisticEvent(
+                events[
+                    event_count
+                ] = BallisticEvent(
                     kind: Ricochet,
                     entity_id: 0u32,
                     hitbox_zone: 0u8,
@@ -644,7 +677,9 @@ pub fn trace_ballistic_segment(
         if !exited || float.le(energy, 0.0) {
             strike = voxel_strike
             if event_count < 4u32 {
-                events[event_count] = BallisticEvent(
+                events[
+                    event_count
+                ] = BallisticEvent(
                     kind: ImpactVoxel,
                     entity_id: 0u32,
                     hitbox_zone: 0u8,
@@ -678,7 +713,9 @@ pub fn trace_ballistic_segment(
         cur_pos = inside_pos
         rem_dist = math.max_f32(0.0, rem_dist - pen_len)
         if event_count < 4u32 {
-            events[event_count] = BallisticEvent(
+            events[
+                event_count
+            ] = BallisticEvent(
                 kind: PenetrateExit,
                 entity_id: 0u32,
                 hitbox_zone: 0u8,
@@ -757,7 +794,8 @@ pub fn step_projectiles(
                 seg.final_vel = math.VEC3_ZERO
                 seg.final_energy_j = 0.0
                 seg.struck = true
-                seg.strike = ProjectileHit(
+                seg
+                    .strike = ProjectileHit(
                     shot: i,
                     point: trace_end,
                     normal: body_hit.normal,
@@ -897,28 +935,43 @@ pub fn record_pose_frame(mut ring: PoseRing, tick: u32, frame: PoseFrame) noallo
 
 pub fn make_capsule_hitbox(entity_id: u32, zone: u8, cap: math.Capsule) -> HitboxPose noalloc {
     let r = math3d.Vec3(x: cap.radius, y: cap.radius, z: cap.radius)
-    let aabb = math3d.Aabb(min: math.v3_sub(math.v3_min(cap.a, cap.b), r),
-        max: math.v3_add(math.v3_max(cap.a, cap.b), r))
+    let aabb = math3d.Aabb(
+        min: math.v3_sub(math.v3_min(cap.a, cap.b), r),
+        max: math.v3_add(math.v3_max(cap.a, cap.b), r),
+    )
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitCapsule(cap))
 }
 
-pub fn make_obb_hitbox(entity_id: u32, zone: u8, xf: math.Transform, half_extents: math.Vec3) ->
-    HitboxPose noalloc {
+pub fn make_obb_hitbox(
+    entity_id: u32,
+    zone: u8,
+    xf: math.Transform,
+    half_extents: math.Vec3,
+) -> HitboxPose noalloc {
     let aabb = shape.shape_aabb(Box(half_extents), xf)
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitObb(xf, half_extents))
 }
 
 // A hitbox of hull `hull` of `hulls` placed at `xf`; refuses an id past the table.
-pub fn make_hull_hitbox(entity_id: u32, zone: u8, xf: math.Transform, hulls: HullTable,
-    hull: u32) -> HitboxPose noalloc {
+pub fn make_hull_hitbox(
+    entity_id: u32,
+    zone: u8,
+    xf: math.Transform,
+    hulls: HullTable,
+    hull: u32,
+) -> HitboxPose noalloc {
     let aabb = shape.shape_aabb(Hull(table_hull(hulls, hull)), xf)
     HitboxPose(active: true, entity_id, zone, aabb, shape: HitHull(xf, hull))
 }
 
 /// The entry fraction and world normal of the segment p0 -> p1 into the hitbox `shape`, whose hull,
 /// if any, is in `hulls`; None when it misses.
-pub fn ray_vs_hitbox(p0: math.Vec3, p1: math.Vec3, shape: HitboxShape, hulls: HullTable) -> Option[(
-    f32, math.Vec3)] noalloc {
+pub fn ray_vs_hitbox(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    shape: HitboxShape,
+    hulls: HullTable,
+) -> Option[(f32, math.Vec3)] noalloc {
     match shape {
         HitCapsule(cap) => ray_vs_capsule(p0, p1, cap),
         HitObb(xf, half_extents: half) => ray_vs_obb(p0, p1, xf, half),
@@ -931,8 +984,9 @@ fn pose_slot(tick: u32) -> u64 noalloc {
 }
 
 fn rewind_tick_in_window(server_tick: u32, tick: u32, max_rewind_ticks: u32) -> bool noalloc {
-    tick <= server_tick && server_tick - tick <= max_rewind_ticks && server_tick - tick <
-        POSE_RING_TICKS
+    tick <= server_tick
+        && server_tick - tick <= max_rewind_ticks
+        && server_tick - tick < POSE_RING_TICKS
 }
 
 fn historical_sample(
@@ -942,8 +996,11 @@ fn historical_sample(
     alpha: f32,
     max_rewind_ticks: u32,
 ) -> Option[(u32, f32)] noalloc {
-    if !math.is_finite_f32(alpha) || float.lt(alpha, 0.0) || float.gt(alpha, 1.0) || base_tick >
-        server_tick || (base_tick == server_tick && float.gt(alpha, 0.0)) {
+    if !math.is_finite_f32(alpha)
+        || float.lt(alpha, 0.0)
+        || float.gt(alpha, 1.0)
+        || base_tick > server_tick
+        || (base_tick == server_tick && float.gt(alpha, 0.0)) {
         return None
     }
     // f64 policy values can narrow to exactly 1.0 in f32. Validate that endpoint as a whole tick.
@@ -952,8 +1009,8 @@ fn historical_sample(
     } else {
         (base_tick, alpha)
     }
-    if !rewind_tick_in_window(server_tick, tick, max_rewind_ticks) || ring.frames[pose_slot(
-        tick)].tick != tick {
+    if !rewind_tick_in_window(server_tick, tick, max_rewind_ticks)
+        || ring.frames[pose_slot(tick)].tick != tick {
         return None
     }
     // For an interior sample, the lower endpoint's integer age is within the cap exactly when
@@ -1000,8 +1057,10 @@ fn matching_pose(frame: PoseFrame, row: u32, pose: HitboxPose) -> HitboxPose noa
 }
 
 fn valid_capsule(cap: math.Capsule) -> bool noalloc {
-    math.is_valid_vec3(cap.a) && math.is_valid_vec3(cap.b) && math.is_finite_f32(cap.radius) &&
-        float.ge(cap.radius, 0.0)
+    math.is_valid_vec3(cap.a)
+        && math.is_valid_vec3(cap.b)
+        && math.is_finite_f32(cap.radius)
+        && float.ge(cap.radius, 0.0)
 }
 
 fn valid_transform(xf: math.Transform) -> bool noalloc {
@@ -1010,12 +1069,19 @@ fn valid_transform(xf: math.Transform) -> bool noalloc {
 }
 
 fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
-    valid_transform(xf) && math.is_valid_vec3(half) && float.ge(half.x, 0.0) && float.ge(half.y,
-        0.0) && float.ge(half.z, 0.0)
+    valid_transform(xf)
+        && math.is_valid_vec3(half)
+        && float.ge(half.x, 0.0)
+        && float.ge(half.y, 0.0)
+        && float.ge(half.z, 0.0)
 }
 
-fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32, hulls: HullTable) ->
-    HitboxPose noalloc {
+fn interpolate_pose(
+    a: HitboxPose,
+    b: HitboxPose,
+    alpha: f32,
+    hulls: HullTable,
+) -> HitboxPose noalloc {
     if !b.active {
         return HITBOX_POSE_EMPTY
     }
@@ -1024,18 +1090,24 @@ fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32, hulls: HullTable) 
             if !valid_capsule(c0) || !valid_capsule(c1) {
                 return HITBOX_POSE_EMPTY
             }
-            make_capsule_hitbox(a.entity_id, a.zone, math3d.Capsule(
-                a: math.v3_lerp(c0.a, c1.a, alpha),
-                b: math.v3_lerp(c0.b, c1.b, alpha),
-                radius: math.lerp_f32(c0.radius, c1.radius, alpha),
-            ))
+            make_capsule_hitbox(
+                a.entity_id,
+                a.zone,
+                math3d.Capsule(
+                    a: math.v3_lerp(c0.a, c1.a, alpha),
+                    b: math.v3_lerp(c0.b, c1.b, alpha),
+                    radius: math.lerp_f32(c0.radius, c1.radius, alpha),
+                ),
+            )
         },
         (HitObb(xf: x0, half_extents: h0), HitObb(xf: x1, half_extents: h1)) => {
             if !valid_obb(x0, h0) || !valid_obb(x1, h1) {
                 return HITBOX_POSE_EMPTY
             }
-            let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
-                q: math.q_nlerp(x0.q, x1.q, alpha))
+            let xf = math.Transform(
+                p: math.v3_lerp(x0.p, x1.p, alpha),
+                q: math.q_nlerp(x0.q, x1.q, alpha),
+            )
             make_obb_hitbox(a.entity_id, a.zone, xf, math.v3_lerp(h0, h1, alpha))
         },
         // A hull does not morph: the lower frame's hull moves along the interpolated transform.
@@ -1043,8 +1115,10 @@ fn interpolate_pose(a: HitboxPose, b: HitboxPose, alpha: f32, hulls: HullTable) 
             if !valid_transform(x0) || !valid_transform(x1) {
                 return HITBOX_POSE_EMPTY
             }
-            let xf = math.Transform(p: math.v3_lerp(x0.p, x1.p, alpha),
-                q: math.q_nlerp(x0.q, x1.q, alpha))
+            let xf = math.Transform(
+                p: math.v3_lerp(x0.p, x1.p, alpha),
+                q: math.q_nlerp(x0.q, x1.q, alpha),
+            )
             make_hull_hitbox(a.entity_id, a.zone, xf, hulls, hull)
         },
         _ => HITBOX_POSE_EMPTY,
@@ -1088,8 +1162,14 @@ fn pose_segment_hit(
             if let Some((t, n)) = ray_vs_hitbox(start, end, pose.shape, hulls) {
                 if float.lt(t, best_t) {
                     best_t = t
-                    best = Some(HistoricalSegmentHit(entity_id: pose.entity_id,
-                        hitbox_zone: pose.zone, hitbox_index: i, pose, fraction: t, normal: n))
+                    best = Some(HistoricalSegmentHit(
+                        entity_id: pose.entity_id,
+                        hitbox_zone: pose.zone,
+                        hitbox_index: i,
+                        pose,
+                        fraction: t,
+                        normal: n,
+                    ))
                 }
             }
         }
@@ -1117,8 +1197,9 @@ pub fn historical_segment_hit(
     if !math.is_valid_vec3(start) || !math.is_valid_vec3(end) {
         return Error(())
     }
-    if let Some((tick, fraction)) = historical_sample(ring, server_tick, base_tick, alpha,
-        max_rewind_ticks) {
+    if let Some(
+        (tick, fraction),
+    ) = historical_sample(ring, server_tick, base_tick, alpha, max_rewind_ticks) {
         let frame = ring.frames[pose_slot(tick)]
         let next = if float.gt(fraction, 0.0) {
             ring.frames[pose_slot(tick + 1u32)]
@@ -1131,8 +1212,11 @@ pub fn historical_segment_hit(
 }
 
 // Interpolate muzzle pose for subtick_fire in [1..255] (0 means exact tick start).
-pub fn subtick_muzzle_origin(prev_origin: math.Vec3, cur_origin: math.Vec3, subtick_fire: u8) ->
-    math.Vec3 noalloc {
+pub fn subtick_muzzle_origin(
+    prev_origin: math.Vec3,
+    cur_origin: math.Vec3,
+    subtick_fire: u8,
+) -> math.Vec3 noalloc {
     if subtick_fire == 0u8 {
         return cur_origin
     }
@@ -1182,8 +1266,22 @@ pub fn rewind_ballistic_query(
     } else {
         None
     }
-    rewind_ballistic_query_from_sample(ring, hulls, static_world, materials, server_tick, sample,
-        start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
+    rewind_ballistic_query_from_sample(
+        ring,
+        hulls,
+        static_world,
+        materials,
+        server_tick,
+        sample,
+        start_pos,
+        start_vel,
+        drag_k,
+        start_energy_j,
+        start_bounces,
+        ignore_entity_id,
+        gravity,
+        dt,
+    )
 }
 
 /// Rewind using a netcode policy's base tick and alpha. An interior sample needs both recorded
@@ -1208,15 +1306,33 @@ pub fn rewind_ballistic_query_fractional(
     gravity: math.Vec3,
     dt: f32,
 ) -> RewindQueryResult noalloc {
-    let sample = if math.is_valid_vec3(start_pos) && math.is_valid_vec3(start_vel) &&
-        math.is_valid_vec3(gravity) && math.is_finite_f32(drag_k) && math.is_finite_f32(
-        start_energy_j) && math.is_finite_f32(dt) && float.gt(dt, 0.0) {
+    let sample = if math.is_valid_vec3(start_pos)
+        && math.is_valid_vec3(start_vel)
+        && math.is_valid_vec3(gravity)
+        && math.is_finite_f32(drag_k)
+        && math.is_finite_f32(start_energy_j)
+        && math.is_finite_f32(dt)
+        && float.gt(dt, 0.0) {
         historical_sample(ring, server_tick, base_tick, alpha, max_rewind_ticks)
     } else {
         None
     }
-    rewind_ballistic_query_from_sample(ring, hulls, static_world, materials, server_tick, sample,
-        start_pos, start_vel, drag_k, start_energy_j, start_bounces, ignore_entity_id, gravity, dt)
+    rewind_ballistic_query_from_sample(
+        ring,
+        hulls,
+        static_world,
+        materials,
+        server_tick,
+        sample,
+        start_pos,
+        start_vel,
+        drag_k,
+        start_energy_j,
+        start_bounces,
+        ignore_entity_id,
+        gravity,
+        dt,
+    )
 }
 
 fn rewind_ballistic_query_from_sample(
@@ -1264,8 +1380,15 @@ fn rewind_ballistic_query_from_sample(
     }
     while cur_tick <= server_tick {
         let (next_pos, next_vel) = integrate_ballistic_step(pos, vel, gravity, drag_k, step_dt)
-        let seg = trace_ballistic_segment(pos, next_pos, next_vel, energy, bounces, static_world,
-            materials)
+        let seg = trace_ballistic_segment(
+            pos,
+            next_pos,
+            next_vel,
+            energy,
+            bounces,
+            static_world,
+            materials,
+        )
         let frame = ring.frames[pose_slot(cur_tick)]
         if frame.tick == cur_tick {
             let next = if float.gt(step_alpha, 0.0) {
@@ -1275,10 +1398,19 @@ fn rewind_ballistic_query_from_sample(
             }
             for leg_i in 0u32 .. seg.leg_count {
                 let leg = seg.legs[leg_i]
-                if let Some(hit) = pose_segment_hit(hulls, frame, next, step_alpha, leg.start,
-                    leg.end, ignore_entity_id) {
-                    if float.lt(hit.fraction, 1.0) || (!leg.touches_world && float.eq(hit.fraction,
-                        1.0)) {
+                if let Some(
+                    hit,
+                ) = pose_segment_hit(
+                    hulls,
+                    frame,
+                    next,
+                    step_alpha,
+                    leg.start,
+                    leg.end,
+                    ignore_entity_id,
+                ) {
+                    if float.lt(hit.fraction, 1.0)
+                        || (!leg.touches_world && float.eq(hit.fraction, 1.0)) {
                         let hit_pt = math.v3_lerp(leg.start, leg.end, hit.fraction)
                         return RewindQueryResult(
                             accepted: true,

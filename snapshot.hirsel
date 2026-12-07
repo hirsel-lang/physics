@@ -45,8 +45,9 @@ pub fn capture_snapshot(
         list.push(mut body_snaps, BodySnapshot(sim, state, meta))
         bi += 1u32
     }
-    let mut warm_entries: List[contact.WarmStartEntry] = list.with_capacity(
-        int.widen(contact.WARM_START_CAP))
+    let mut warm_entries: List[
+        contact.WarmStartEntry,
+    ] = list.with_capacity(int.widen(contact.WARM_START_CAP))
     let mut wi: u32 = 0u32
     while wi < contact.WARM_START_CAP {
         if let Some(e) = columns.get(pool.warm_start.entries, int.widen(wi)) {

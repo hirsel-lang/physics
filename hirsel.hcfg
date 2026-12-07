@@ -5,7 +5,8 @@ pkg_v1.Workspace(
         version: "1.11.1",
         min_hirsel: "0.4.4",
         description: Some(
-            "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics)."),
+            "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics).",
+        ),
         charge: ChargeV1,
         sources: [
             ("math.hirsel", "math"),
@@ -24,30 +25,36 @@ pkg_v1.Workspace(
         ],
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
-            ("math3d", Published(
-                package: "hirsel.ai/math3d",
-                major: 1,
-                root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/math3d",
-                    rev: "fe05e99c670dd415c0cdc6bb3e4c33cab69a64de",
-                    reference: Some("refs/heads/main"),
-                    dir: None,
+            (
+                "math3d",
+                Published(
+                    package: "hirsel.ai/math3d",
+                    major: 1,
+                    root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/math3d",
+                        rev: "fe05e99c670dd415c0cdc6bb3e4c33cab69a64de",
+                        reference: Some("refs/heads/main"),
+                        dir: None,
+                    ),
+                    authority: [],
                 ),
-                authority: [],
-            )),
-            ("voxel", Published(
-                package: "hirsel.ai/voxel",
-                major: 1,
-                root: "sha256:830868976d9c6eba4cae3abf71304f299a379a1862cdd6778534a2751c6673d1",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/voxel",
-                    rev: "df4ed87a02cbe397a5f3dabe0c458064ccf1ba79",
-                    reference: Some("refs/heads/main"),
-                    dir: None,
+            ),
+            (
+                "voxel",
+                Published(
+                    package: "hirsel.ai/voxel",
+                    major: 1,
+                    root: "sha256:830868976d9c6eba4cae3abf71304f299a379a1862cdd6778534a2751c6673d1",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/voxel",
+                        rev: "df4ed87a02cbe397a5f3dabe0c458064ccf1ba79",
+                        reference: Some("refs/heads/main"),
+                        dir: None,
+                    ),
+                    authority: [],
                 ),
-                authority: [],
-            )),
+            ),
         ],
         tests: Some(Tests(
             sources: [("box3d_corpus.hirsel", "physics"), ("laws.hirsel", "physics")],

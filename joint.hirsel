@@ -116,8 +116,12 @@ pub const TIRE_JOINT_DEFAULT: TireJoint = TireJoint(
 
 /// Returns the solver's effective tire radius along the support normal.
 /// Give the unit support normal and unit wheel axle in the same coordinate space.
-pub fn tire_contact_radius(radius: f32, half_width: f32, normal: math.Vec3, axle: math.Vec3) ->
-    f32 noalloc {
+pub fn tire_contact_radius(
+    radius: f32,
+    half_width: f32,
+    normal: math.Vec3,
+    axle: math.Vec3,
+) -> f32 noalloc {
     let lean = math.v3_dot(normal, axle)
     let upright = float.sqrt(math.max_f32(0.0, 1.0 - lean * lean))
     (radius - half_width) * upright + half_width
@@ -134,8 +138,10 @@ fn compute_axial_mass(
 ) -> f32 noalloc {
     let rn_a = math.v3_cross(r_a, axis)
     let rn_b = math.v3_cross(r_b, axis)
-    let k = m_a + m_b + math.v3_dot(rn_a, math.m3_mul_v(i_a, rn_a)) + math.v3_dot(rn_b,
-        math.m3_mul_v(i_b, rn_b))
+    let k = m_a
+        + m_b
+        + math.v3_dot(rn_a, math.m3_mul_v(i_a, rn_a))
+        + math.v3_dot(rn_b, math.m3_mul_v(i_b, rn_b))
     if float.gt(k, 0.0) {
         1.0 / k
     } else {
@@ -211,10 +217,26 @@ pub fn prepare_tire_joint(
     j.lateral_axis = lateral
     j.rolling_axis = math.v3_cross(normal, lateral)
     j.normal_mass = compute_axial_mass(m_a, m_b, i_a, i_b, j.anchor_a, j.anchor_b, normal)
-    j.lateral_mass = compute_axial_mass(m_a, m_b, i_a, i_b, j.anchor_a, j.friction_anchor_b,
-        lateral)
-    j.rolling_mass = compute_axial_mass(m_a, m_b, i_a, i_b, j.anchor_a, j.friction_anchor_b,
-        j.rolling_axis)
+    j
+        .lateral_mass = compute_axial_mass(
+        m_a,
+        m_b,
+        i_a,
+        i_b,
+        j.anchor_a,
+        j.friction_anchor_b,
+        lateral,
+    )
+    j
+        .rolling_mass = compute_axial_mass(
+        m_a,
+        m_b,
+        i_a,
+        i_b,
+        j.anchor_a,
+        j.friction_anchor_b,
+        j.rolling_axis,
+    )
     j.spring_softness = math.b3_make_soft(j.hertz, j.damping_ratio, h)
     j.bump_softness = math.b3_make_soft(j.hertz, j.bump_damping_ratio, h)
     j.stop_softness = math.b3_make_soft(j.stop_hertz, j.stop_damping_ratio, h)
@@ -240,29 +262,25 @@ pub fn warm_start_tire_joint(j: TireJoint, mut bodies: body.BodyStore) noalloc {
     fric_imp = math.v3_mul_add(fric_imp, j.rolling_impulse, j.rolling_axis)
     let lin_imp = math.v3_add(normal_imp, fric_imp)
     let ang_a = math.v3_cross(j.anchor_a, lin_imp)
-    let ang_b = math.v3_add(math.v3_cross(j.anchor_b, normal_imp),
-        math.v3_cross(j.friction_anchor_b, fric_imp))
+    let ang_b = math.v3_add(
+        math.v3_cross(j.anchor_b, normal_imp),
+        math.v3_cross(j.friction_anchor_b, fric_imp),
+    )
     if j.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, j.body_a) {
-        bodies.states.linear_velocity[j.body_a] = math.v3_mul_sub(
-            bodies.states.linear_velocity[j.body_a],
-            j.inv_mass_a,
-            lin_imp,
-        )
-        bodies.states.angular_velocity[j.body_a] = math.v3_sub(
-            bodies.states.angular_velocity[j.body_a],
-            math.m3_mul_v(j.inv_i_a, ang_a),
-        )
+        bodies.states.linear_velocity[
+            j.body_a
+        ] = math.v3_mul_sub(bodies.states.linear_velocity[j.body_a], j.inv_mass_a, lin_imp)
+        bodies.states.angular_velocity[
+            j.body_a
+        ] = math.v3_sub(bodies.states.angular_velocity[j.body_a], math.m3_mul_v(j.inv_i_a, ang_a))
     }
     if body.is_dynamic(bodies, j.body_b) {
-        bodies.states.linear_velocity[j.body_b] = math.v3_mul_add(
-            bodies.states.linear_velocity[j.body_b],
-            j.inv_mass_b,
-            lin_imp,
-        )
-        bodies.states.angular_velocity[j.body_b] = math.v3_add(
-            bodies.states.angular_velocity[j.body_b],
-            math.m3_mul_v(j.inv_i_b, ang_b),
-        )
+        bodies.states.linear_velocity[
+            j.body_b
+        ] = math.v3_mul_add(bodies.states.linear_velocity[j.body_b], j.inv_mass_b, lin_imp)
+        bodies.states.angular_velocity[
+            j.body_b
+        ] = math.v3_add(bodies.states.angular_velocity[j.body_b], math.m3_mul_v(j.inv_i_b, ang_b))
     }
 }
 
@@ -328,13 +346,16 @@ pub fn solve_tire_joint(
             j.spring_softness
         }
         let imp = -soft.mass_scale * j.normal_mass * (vn + soft.bias_rate * c) -
-            soft.impulse_scale * old_susp + j.arb_impulse_bias
+            soft.impulse_scale * old_susp
+            + j.arb_impulse_bias
         let max_imp = h * j.max_suspension_force
         new_susp = math.clamp_f32(old_susp + imp, 0.0, max_imp)
     } else if float.gt(j.hertz, 0.0) {
         let omega = 2.0 * math.PI * j.hertz
-        let preload = j.normal_mass * omega * omega * ((j.rest_length - j.max_length) * j.cosine +
-            band)
+        let preload = j.normal_mass
+            * omega
+            * omega
+            * ((j.rest_length - j.max_length) * j.cosine + band)
         let max_imp = h * math.min_f32(preload, j.max_suspension_force)
         if float.gt(max_imp, 0.0) {
             let mut bias: f32 = 0.0
@@ -515,11 +536,13 @@ pub fn prepare_distance_joint(
     j.inv_mass_b = m_b
     j.inv_i_a = i_a
     j.inv_i_b = i_b
-    j.anchor_a = math.q_rotate(
+    j
+        .anchor_a = math.q_rotate(
         bodies.sims.transform[j.body_a].q,
         math.v3_sub(j.local_anchor_a, bodies.sims.local_center[j.body_a]),
     )
-    j.anchor_b = math.q_rotate(
+    j
+        .anchor_b = math.q_rotate(
         bodies.sims.transform[j.body_b].q,
         math.v3_sub(j.local_anchor_b, bodies.sims.local_center[j.body_b]),
     )
@@ -563,8 +586,10 @@ pub fn solve_distance_joint(
     let sep = math.v3_add(j.delta_center, ds)
     let len = math.v3_len(sep)
     let axis = math.v3_normalize(sep)
-    let vr = math.v3_add(math.v3_sub(v_b, v_a),
-        math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)))
+    let vr = math.v3_add(
+        math.v3_sub(v_b, v_a),
+        math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)),
+    )
     let cdot = math.v3_dot(axis, vr)
     let c = len - j.length
     let soft: math.Softness = if j.enable_spring && float.gt(j.hertz, 0.0) {
@@ -592,8 +617,10 @@ pub fn solve_distance_joint(
         } else {
             0.0
         }
-        let vr2 = math.v3_add(math.v3_sub(v_b, v_a),
-            math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)))
+        let vr2 = math.v3_add(
+            math.v3_sub(v_b, v_a),
+            math.v3_sub(math.v3_cross(w_b, r_b), math.v3_cross(w_a, r_a)),
+        )
         let imp_lo = -j.axial_mass * (math.v3_dot(axis, vr2) + b_lo)
         let new_lo = math.max_f32(0.0, j.lower_impulse + imp_lo)
         let d_lo = new_lo - j.lower_impulse
@@ -660,11 +687,13 @@ pub fn prepare_weld_joint(
     j.fixed_rotation = float.lt(math.m3_det(inv_sum), 1000.0 * math.FLT_MIN)
     let qa = bodies.sims.transform[j.body_a].q
     let qb = bodies.sims.transform[j.body_b].q
-    j.frame_a = math.Transform(
+    j
+        .frame_a = math.Transform(
         p: math.q_rotate(qa, math.v3_sub(j.local_frame_a.p, bodies.sims.local_center[j.body_a])),
         q: math.q_mul(qa, j.local_frame_a.q),
     )
-    j.frame_b = math.Transform(
+    j
+        .frame_b = math.Transform(
         p: math.q_rotate(qb, math.v3_sub(j.local_frame_b.p, bodies.sims.local_center[j.body_b])),
         q: math.q_mul(qb, j.local_frame_b.q),
     )
@@ -687,8 +716,11 @@ pub fn prepare_weld_joint(
     j
 }
 
-pub fn solve_weld_joint(mut j: WeldJoint, mut bodies: body.BodyStore, use_bias: bool) ->
-    WeldJoint noalloc {
+pub fn solve_weld_joint(
+    mut j: WeldJoint,
+    mut bodies: body.BodyStore,
+    use_bias: bool,
+) -> WeldJoint noalloc {
     if !j.active {
         return j
     }
@@ -731,16 +763,20 @@ pub fn solve_weld_joint(mut j: WeldJoint, mut bodies: body.BodyStore, use_bias: 
     }
     let r_a = math.q_rotate(dq_a, j.frame_a.p)
     let r_b = math.q_rotate(dq_b, j.frame_b.p)
-    let cdot_lin = math.v3_sub(math.v3_add(v_b, math.v3_cross(w_b, r_b)),
-        math.v3_add(v_a, math.v3_cross(w_a, r_a)))
+    let cdot_lin = math.v3_sub(
+        math.v3_add(v_b, math.v3_cross(w_b, r_b)),
+        math.v3_add(v_a, math.v3_cross(w_a, r_a)),
+    )
     let mut lin_bias = math.VEC3_ZERO
     let mut lms: f32 = 1.0
     let mut lis: f32 = 0.0
     if use_bias || float.gt(j.linear_hertz, 0.0) {
         let sep = math.v3_add(
             math.v3_add(
-                math.v3_sub(bodies.states.delta_position[j.body_b],
-                    bodies.states.delta_position[j.body_a]),
+                math.v3_sub(
+                    bodies.states.delta_position[j.body_b],
+                    bodies.states.delta_position[j.body_a],
+                ),
                 math.v3_sub(r_b, r_a),
             ),
             j.delta_center,
@@ -749,8 +785,15 @@ pub fn solve_weld_joint(mut j: WeldJoint, mut bodies: body.BodyStore, use_bias: 
         lms = j.linear_spring.mass_scale
         lis = j.linear_spring.impulse_scale
     }
-    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b,
-        math.v3_add(cdot_lin, lin_bias))
+    let b_sol = math.b3_solve_point_constraint(
+        m_a,
+        m_b,
+        i_a,
+        i_b,
+        r_a,
+        r_b,
+        math.v3_add(cdot_lin, lin_bias),
+    )
     let lin_imp = math.v3_mul_sub(math.v3_scale(-lms, b_sol), lis, j.linear_impulse)
     j.linear_impulse = math.v3_add(j.linear_impulse, lin_imp)
     v_a = math.v3_mul_sub(v_a, m_a, lin_imp)
@@ -817,11 +860,13 @@ pub fn prepare_revolute_joint(
     j.fixed_rotation = float.lt(math.m3_det(inv_sum), 1000.0 * math.FLT_MIN)
     let qa = bodies.sims.transform[j.body_a].q
     let qb = bodies.sims.transform[j.body_b].q
-    j.frame_a = math.Transform(
+    j
+        .frame_a = math.Transform(
         p: math.q_rotate(qa, math.v3_sub(j.local_frame_a.p, bodies.sims.local_center[j.body_a])),
         q: math.q_mul(qa, j.local_frame_a.q),
     )
-    j.frame_b = math.Transform(
+    j
+        .frame_b = math.Transform(
         p: math.q_rotate(qb, math.v3_sub(j.local_frame_b.p, bodies.sims.local_center[j.body_b])),
         q: math.q_mul(qb, j.local_frame_b.q),
     )
@@ -900,8 +945,10 @@ pub fn solve_revolute_joint(
                 ms_lo = j.constraint_softness.mass_scale
                 is_lo = j.constraint_softness.impulse_scale
             }
-            let d_lo = math.max_f32(-ms_lo * j.axial_mass * (axial_cdot + b_lo) - is_lo *
-                j.lower_impulse, -j.lower_impulse)
+            let d_lo = math.max_f32(
+                -ms_lo * j.axial_mass * (axial_cdot + b_lo) - is_lo * j.lower_impulse,
+                -j.lower_impulse,
+            )
             j.lower_impulse = j.lower_impulse + d_lo
             axial_cdot = axial_cdot + k * d_lo
             axial_imp = axial_imp + d_lo
@@ -916,8 +963,10 @@ pub fn solve_revolute_joint(
                 ms_hi = j.constraint_softness.mass_scale
                 is_hi = j.constraint_softness.impulse_scale
             }
-            let d_hi = math.max_f32(-ms_hi * j.axial_mass * (-axial_cdot + b_hi) - is_hi *
-                j.upper_impulse, -j.upper_impulse)
+            let d_hi = math.max_f32(
+                -ms_hi * j.axial_mass * (-axial_cdot + b_hi) - is_hi * j.upper_impulse,
+                -j.upper_impulse,
+            )
             j.upper_impulse = j.upper_impulse + d_hi
             axial_imp = axial_imp - d_hi
         }
@@ -930,21 +979,33 @@ pub fn solve_revolute_joint(
         let mut ms: f32 = 1.0
         let mut is_v: f32 = 0.0
         if use_bias {
-            bias = math.v2_scale(j.constraint_softness.bias_rate,
-                math3d.Vec2(x: rel_q.x, y: rel_q.y))
+            bias = math.v2_scale(
+                j.constraint_softness.bias_rate,
+                math3d.Vec2(x: rel_q.x, y: rel_q.y),
+            )
             ms = j.constraint_softness.mass_scale
             is_v = j.constraint_softness.impulse_scale
         }
         let rv = math.q_vec(rel_q)
         let perp_x = math.v3_scale(
             0.5,
-            math.q_rotate(quat_a, math.v3_add(math.v3_scale(rel_q.w, math.VEC3_AXIS_X),
-                math.v3_cross(rv, math.VEC3_AXIS_X))),
+            math.q_rotate(
+                quat_a,
+                math.v3_add(
+                    math.v3_scale(rel_q.w, math.VEC3_AXIS_X),
+                    math.v3_cross(rv, math.VEC3_AXIS_X),
+                ),
+            ),
         )
         let perp_y = math.v3_scale(
             0.5,
-            math.q_rotate(quat_a, math.v3_add(math.v3_scale(rel_q.w, math.VEC3_AXIS_Y),
-                math.v3_cross(rv, math.VEC3_AXIS_Y))),
+            math.q_rotate(
+                quat_a,
+                math.v3_add(
+                    math.v3_scale(rel_q.w, math.VEC3_AXIS_Y),
+                    math.v3_cross(rv, math.VEC3_AXIS_Y),
+                ),
+            ),
         )
         let inv_sum = math.m3_add(i_a, i_b)
         let kxx = math.v3_dot(perp_x, math.m3_mul_v(inv_sum, perp_x))
@@ -963,16 +1024,20 @@ pub fn solve_revolute_joint(
     // Point-to-point linear constraint
     let r_a = math.q_rotate(dq_a, j.frame_a.p)
     let r_b = math.q_rotate(dq_b, j.frame_b.p)
-    let cdot_lin = math.v3_sub(math.v3_sub(math.v3_add(v_b, math.v3_cross(w_b, r_b)), v_a),
-        math.v3_cross(w_a, r_a))
+    let cdot_lin = math.v3_sub(
+        math.v3_sub(math.v3_add(v_b, math.v3_cross(w_b, r_b)), v_a),
+        math.v3_cross(w_a, r_a),
+    )
     let mut lin_bias = math.VEC3_ZERO
     let mut lms: f32 = 1.0
     let mut lis: f32 = 0.0
     if use_bias {
         let sep = math.v3_add(
             math.v3_add(
-                math.v3_sub(bodies.states.delta_position[j.body_b],
-                    bodies.states.delta_position[j.body_a]),
+                math.v3_sub(
+                    bodies.states.delta_position[j.body_b],
+                    bodies.states.delta_position[j.body_a],
+                ),
                 math.v3_sub(r_b, r_a),
             ),
             j.delta_center,
@@ -981,8 +1046,15 @@ pub fn solve_revolute_joint(
         lms = j.constraint_softness.mass_scale
         lis = j.constraint_softness.impulse_scale
     }
-    let b_sol = math.b3_solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b,
-        math.v3_add(cdot_lin, lin_bias))
+    let b_sol = math.b3_solve_point_constraint(
+        m_a,
+        m_b,
+        i_a,
+        i_b,
+        r_a,
+        r_b,
+        math.v3_add(cdot_lin, lin_bias),
+    )
     let lin_imp = math.v3_sub(math.v3_scale(-lms, b_sol), math.v3_scale(lis, j.linear_impulse))
     j.linear_impulse = math.v3_add(j.linear_impulse, lin_imp)
     v_a = math.v3_mul_sub(v_a, m_a, lin_imp)
@@ -1043,21 +1115,36 @@ pkg fn spherical_joint(a: u32, b: u32, def: SphericalJointDef) -> SphericalJoint
         assert(float.ge(cone, 0.0) && float.le(cone, 0.5 * math.PI))
     }
     if let Some((lower, upper)) = def.twist_limits {
-        assert(float.ge(lower, -0.99 * math.PI) && float.le(upper, 0.99 * math.PI) && float.le(
-            lower, upper))
+        assert(
+            float.ge(lower, -0.99 * math.PI)
+                && float.le(upper, 0.99 * math.PI)
+                && float.le(lower, upper),
+        )
     }
-    SphericalJoint(body_a: a, body_b: b, def, frame_a: def.local_frame_a,
-        frame_b: def.local_frame_b, delta_center: math.VEC3_ZERO, inv_mass_a: 0.0, inv_mass_b: 0.0,
-        inv_i_a: math.MAT3_ZERO, inv_i_b: math.MAT3_ZERO, softness: math.b3_make_soft(0.0, 0.0,
-        0.0), point_impulse: math.VEC3_ZERO, lower_impulse: 0.0, upper_impulse: 0.0,
-        swing_impulse: 0.0)
+    SphericalJoint(
+        body_a: a,
+        body_b: b,
+        def,
+        frame_a: def.local_frame_a,
+        frame_b: def.local_frame_b,
+        delta_center: math.VEC3_ZERO,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: math.MAT3_ZERO,
+        inv_i_b: math.MAT3_ZERO,
+        softness: math.b3_make_soft(0.0, 0.0, 0.0),
+        point_impulse: math.VEC3_ZERO,
+        lower_impulse: 0.0,
+        upper_impulse: 0.0,
+        swing_impulse: 0.0,
+    )
 }
 
 pkg fn spherical_pair_collides(slots: List[SphericalSlot], a: u32, b: u32) -> bool noalloc {
     for slot in slots {
         if let Some(j) = slot.joint {
-            if !j.def.collide_connected && ((j.body_a == a && j.body_b == b) || (j.body_a == b &&
-                j.body_b == a)) {
+            if !j.def.collide_connected
+                && ((j.body_a == a && j.body_b == b) || (j.body_a == b && j.body_b == a)) {
                 return false
             }
         }
@@ -1070,19 +1157,27 @@ pkg fn spherical_enabled(j: SphericalJoint, bodies: body.BodyStore) -> bool noal
 }
 
 fn spherical_awake(j: SphericalJoint, bodies: body.BodyStore) -> bool noalloc {
-    spherical_enabled(j, bodies) && (body.is_awake_dynamic(bodies, j.body_a) ||
-        body.is_awake_dynamic(bodies, j.body_b))
+    spherical_enabled(j, bodies)
+        && (body.is_awake_dynamic(bodies, j.body_a) || body.is_awake_dynamic(bodies, j.body_b))
 }
 
-fn spherical_frame(bodies: body.BodyStore, i: u32, local: math.Transform) ->
-    math.Transform noalloc {
+fn spherical_frame(
+    bodies: body.BodyStore,
+    i: u32,
+    local: math.Transform,
+) -> math.Transform noalloc {
     let q = bodies.sims.transform[i].q
-    math.Transform(p: math.q_rotate(q, math.v3_sub(local.p, bodies.sims.local_center[i])),
-        q: math.q_mul(q, local.q))
+    math.Transform(
+        p: math.q_rotate(q, math.v3_sub(local.p, bodies.sims.local_center[i])),
+        q: math.q_mul(q, local.q),
+    )
 }
 
-pkg fn prepare_spherical_joint(mut j: SphericalJoint, bodies: body.BodyStore,
-    softness: math.Softness) noalloc {
+pkg fn prepare_spherical_joint(
+    mut j: SphericalJoint,
+    bodies: body.BodyStore,
+    softness: math.Softness,
+) noalloc {
     // This joint accumulates one tick's impulses across its substeps.
     j.point_impulse = math.VEC3_ZERO
     j.lower_impulse = 0.0
@@ -1104,8 +1199,15 @@ pkg fn prepare_spherical_joint(mut j: SphericalJoint, bodies: body.BodyStore,
 // An inequality row applies impulse only towards its allowed interval. Predict
 // crossings over the next substep. Inside the stop, correct positional error in
 // the biased pass and remove approaching velocity in the relaxation pass.
-fn spherical_limit_delta(c: f32, cdot: f32, inverse_mass: f32, old: f32, inv_h: f32,
-    softness: math.Softness, use_bias: bool) -> f32 noalloc {
+fn spherical_limit_delta(
+    c: f32,
+    cdot: f32,
+    inverse_mass: f32,
+    old: f32,
+    inv_h: f32,
+    softness: math.Softness,
+    use_bias: bool,
+) -> f32 noalloc {
     if !float.gt(inverse_mass, 0.0) {
         return 0.0
     }
@@ -1119,8 +1221,12 @@ fn spherical_limit_delta(c: f32, cdot: f32, inverse_mass: f32, old: f32, inv_h: 
     math.max_f32(-mass_scale * (cdot + bias) / inverse_mass - impulse_scale * old, -old)
 }
 
-pkg fn solve_spherical_joint(mut j: SphericalJoint, mut bodies: body.BodyStore, inv_h: f32,
-    use_bias: bool) noalloc {
+pkg fn solve_spherical_joint(
+    mut j: SphericalJoint,
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+    use_bias: bool,
+) noalloc {
     if !spherical_awake(j, bodies) {
         return
     }
@@ -1147,19 +1253,36 @@ pkg fn solve_spherical_joint(mut j: SphericalJoint, mut bodies: body.BodyStore, 
     if let Some((lower, upper)) = j.def.twist_limits {
         let q_angle = math.q_twist_angle(rel)
         let axis = if float.gt(swing_half_cos, 1e-6) {
-            math.v3_mul_add(za, swing_half_sin / swing_half_cos,
-                math.v3_cross(math.v3_normalize(raw_swing), za))
+            math.v3_mul_add(
+                za,
+                swing_half_sin / swing_half_cos,
+                math.v3_cross(math.v3_normalize(raw_swing), za),
+            )
         } else {
             za
         }
         let response = math.m3_mul_v(inertia, axis)
         let k = math.v3_dot(axis, response)
-        let dl = spherical_limit_delta(q_angle - lower, math.v3_dot(dw, axis), k, j.lower_impulse,
-            inv_h, j.softness, use_bias)
+        let dl = spherical_limit_delta(
+            q_angle - lower,
+            math.v3_dot(dw, axis),
+            k,
+            j.lower_impulse,
+            inv_h,
+            j.softness,
+            use_bias,
+        )
         j.lower_impulse += dl
         dw = math.v3_mul_add(dw, dl, response)
-        let du = spherical_limit_delta(upper - q_angle, -math.v3_dot(dw, axis), k, j.upper_impulse,
-            inv_h, j.softness, use_bias)
+        let du = spherical_limit_delta(
+            upper - q_angle,
+            -math.v3_dot(dw, axis),
+            k,
+            j.upper_impulse,
+            inv_h,
+            j.softness,
+            use_bias,
+        )
         j.upper_impulse += du
         dw = math.v3_mul_sub(dw, du, response)
         angular = math.v3_scale(dl - du, axis)
@@ -1174,8 +1297,15 @@ pkg fn solve_spherical_joint(mut j: SphericalJoint, mut bodies: body.BodyStore, 
             math.q_rotate(qa, math.VEC3_AXIS_X)
         }
         let k = math.v3_dot(axis, math.m3_mul_v(inertia, axis))
-        let ds = spherical_limit_delta(limit - swing, -math.v3_dot(dw, axis), k, j.swing_impulse,
-            inv_h, j.softness, use_bias)
+        let ds = spherical_limit_delta(
+            limit - swing,
+            -math.v3_dot(dw, axis),
+            k,
+            j.swing_impulse,
+            inv_h,
+            j.softness,
+            use_bias,
+        )
         j.swing_impulse += ds
         angular = math.v3_mul_sub(angular, ds, axis)
     }
@@ -1183,28 +1313,42 @@ pkg fn solve_spherical_joint(mut j: SphericalJoint, mut bodies: body.BodyStore, 
     wb = math.v3_add(wb, math.m3_mul_v(j.inv_i_b, angular))
     let ra = math.q_rotate(da, j.frame_a.p)
     let rb = math.q_rotate(db, j.frame_b.p)
-    let cdot = math.v3_sub(math.v3_add(vb, math.v3_cross(wb, rb)),
-        math.v3_add(va, math.v3_cross(wa, ra)))
+    let cdot = math.v3_sub(
+        math.v3_add(vb, math.v3_cross(wb, rb)),
+        math.v3_add(va, math.v3_cross(wa, ra)),
+    )
     let (bias, mass_scale, impulse_scale) = if use_bias {
         let dp = math.v3_sub(bodies.states.delta_position[b], bodies.states.delta_position[a])
         let error = math.v3_add(math.v3_add(dp, math.v3_sub(rb, ra)), j.delta_center)
-        (math.v3_scale(j.softness.bias_rate, error), j.softness.mass_scale,
-            j.softness.impulse_scale)
+        (
+            math.v3_scale(j.softness.bias_rate, error),
+            j.softness.mass_scale,
+            j.softness.impulse_scale,
+        )
     } else {
         (math.VEC3_ZERO, 1.0f32, 0.0f32)
     }
-    let point = math.b3_solve_point_constraint(j.inv_mass_a, j.inv_mass_b, j.inv_i_a, j.inv_i_b, ra,
-        rb, math.v3_add(cdot, bias))
+    let point = math.b3_solve_point_constraint(
+        j.inv_mass_a,
+        j.inv_mass_b,
+        j.inv_i_a,
+        j.inv_i_b,
+        ra,
+        rb,
+        math.v3_add(cdot, bias),
+    )
     let impulse = math.v3_mul_sub(math.v3_scale(-mass_scale, point), impulse_scale, j.point_impulse)
     j.point_impulse = math.v3_add(j.point_impulse, impulse)
     if body.is_awake_dynamic(bodies, a) {
         bodies.states.linear_velocity[a] = math.v3_mul_sub(va, j.inv_mass_a, impulse)
-        bodies.states.angular_velocity[a] = math.v3_sub(wa,
-            math.m3_mul_v(j.inv_i_a, math.v3_cross(ra, impulse)))
+        bodies.states.angular_velocity[
+            a
+        ] = math.v3_sub(wa, math.m3_mul_v(j.inv_i_a, math.v3_cross(ra, impulse)))
     }
     if body.is_awake_dynamic(bodies, b) {
         bodies.states.linear_velocity[b] = math.v3_mul_add(vb, j.inv_mass_b, impulse)
-        bodies.states.angular_velocity[b] = math.v3_add(wb,
-            math.m3_mul_v(j.inv_i_b, math.v3_cross(rb, impulse)))
+        bodies.states.angular_velocity[
+            b
+        ] = math.v3_add(wb, math.m3_mul_v(j.inv_i_b, math.v3_cross(rb, impulse)))
     }
 }
