@@ -1,3 +1,5 @@
+//! Physics joints including TireJoint suspension, constraints, and angular limits.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Joints: TireJoint (implicit suspension + elliptical friction), RevoluteJoint, WeldJoint, DistanceJoint.
 pub type TireJoint {
@@ -196,7 +198,7 @@ pub fn prepare_tire_joint(
     j.contact_radius = tire_contact_radius(j.radius, j.half_width, normal, axle)
     let separation = math.v3_sub(math.v3_add(j.delta_center, j.mount_b), j.origin_a)
     let clearance = math.v3_dot(separation, normal) - j.contact_radius
-    let length = math.clamp_f32(clearance / j.cosine, 0.0, j.max_length)
+    let length = math.clamp(clearance / j.cosine, 0.0, j.max_length)
     j.last_length = length
     let wheel_contact = math.v3_sub(
         math.v3_mul_sub(j.mount_b, length, j.axis),
@@ -349,7 +351,7 @@ pub fn solve_tire_joint(
             soft.impulse_scale * old_susp
             + j.arb_impulse_bias
         let max_imp = h * j.max_suspension_force
-        new_susp = math.clamp_f32(old_susp + imp, 0.0, max_imp)
+        new_susp = math.clamp(old_susp + imp, 0.0, max_imp)
     } else if float.gt(j.hertz, 0.0) {
         let omega = 2.0 * math.PI * j.hertz
         let preload = j.normal_mass
@@ -381,7 +383,7 @@ pub fn solve_tire_joint(
                 normal,
             )
             let imp = -j.normal_mass * (ms * vn + bias) - is_v * old_susp
-            new_susp = math.clamp_f32(old_susp + imp, 0.0, max_imp)
+            new_susp = math.clamp(old_susp + imp, 0.0, max_imp)
         }
     }
     j.suspension_impulse = new_susp
@@ -448,7 +450,7 @@ pub fn solve_tire_joint(
     } else {
         let raw_roll = j.rolling_impulse - j.rolling_mass * math.v3_dot(dv, rolling)
         let max_brake = h * j.brake_force + j.rolling_resistance * normal_impulse
-        math.clamp_f32(raw_roll, -max_brake, max_brake)
+        math.clamp(raw_roll, -max_brake, max_brake)
     }
     let max_lat = j.lateral_friction * normal_impulse
     let max_roll = j.rolling_friction * normal_impulse
@@ -464,8 +466,8 @@ pub fn solve_tire_joint(
             saturated = true
         }
     } else {
-        lat_imp = math.clamp_f32(lat_imp, -max_lat, max_lat)
-        roll_imp = math.clamp_f32(roll_imp, -max_roll, max_roll)
+        lat_imp = math.clamp(lat_imp, -max_lat, max_lat)
+        roll_imp = math.clamp(roll_imp, -max_roll, max_roll)
     }
     j.saturated = saturated
     let d_lat = lat_imp - j.lateral_impulse
@@ -927,7 +929,7 @@ pub fn solve_revolute_joint(
             let cdot = axial_cdot - j.motor_speed
             let old = j.motor_impulse
             let max_imp = j.max_motor_torque * h
-            let d = math.clamp_f32(-j.axial_mass * cdot, -max_imp - old, max_imp - old)
+            let d = math.clamp(-j.axial_mass * cdot, -max_imp - old, max_imp - old)
             j.motor_impulse = old + d
             axial_cdot = axial_cdot + k * d
             axial_imp = axial_imp + d

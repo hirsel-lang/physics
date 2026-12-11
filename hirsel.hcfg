@@ -2,11 +2,12 @@ pkg_v1.Workspace(
     members: ["bench"],
     root_package: Some(Package(
         name: "hirsel.ai/physics",
-        version: "1.11.2",
-        min_hirsel: "0.5.0",
+        version: "1.11.3",
+        min_hirsel: "0.5.1",
         description: Some(
             "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics).",
         ),
+        topics: Some(["physics", "gamedev", "simulation", "deterministic", "rigid-body"]),
         charge: ChargeV1,
         sources: [
             ("math.hirsel", "math"),
@@ -30,13 +31,8 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/math3d",
                     major: 1,
-                    root: "sha256:a2b9e8ba481970d7ce15dd1cbef8b1b903961b6d8bf6eb34aa659543f91eefdf",
-                    locator: Git(
-                        url: "https://github.com/hirsel-lang/math3d",
-                        rev: "a58c1d3742ba7ebb4d74866c4a3ef69129c3429c",
-                        reference: Some("refs/heads/main"),
-                        dir: None,
-                    ),
+                    root: "sha256:4f46cc05ede5aebb63936cccfc822dfa9d3850c1a51446b89330adfd0226b034",
+                    locator: Registry("https://pkg.hirsel.ai"),
                     authority: [],
                 ),
             ),
@@ -45,13 +41,8 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/voxel",
                     major: 1,
-                    root: "sha256:dc803743b01bde45626c667058d777182ea13f6ceeb91639cd5a2c32c7d1a0cc",
-                    locator: Git(
-                        url: "https://github.com/hirsel-lang/voxel",
-                        rev: "09d9cfed645f099e6164b717fe22ed1a2683ffea",
-                        reference: Some("refs/heads/main"),
-                        dir: None,
-                    ),
+                    root: "sha256:ed119e16e8f1997c5d3c0ccdf22af43ec99945054c4cc603631bfbe05c90109f",
+                    locator: Registry("https://pkg.hirsel.ai"),
                     authority: [],
                 ),
             ),

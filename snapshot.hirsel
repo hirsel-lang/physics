@@ -1,3 +1,5 @@
+//! Rollback-exact flat PhysicsSnapshot serialization and deterministic SHA-256 state hashing.
+
 // Rollback-exact flat PhysicsSnapshot and deterministic cross-arch SHA-256 state hashing.
 pub type BodySnapshot {
     sim: body.BodySim,

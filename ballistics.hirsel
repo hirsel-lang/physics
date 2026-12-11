@@ -1,3 +1,5 @@
+//! Fixed-step projectile ballistics, hierarchical voxel DDA penetration, and PoseRing rewind.
+
 // Fixed-step ballistics, hierarchical voxel DDA penetration/ricochet, and 64-tick PoseRing rewind.
 // Policy note: this package owns the 64-tick PoseRing and rewind query; the caller supplies
 // rewind_tick, max_rewind_ticks and the hitbox capacity of each frame.
@@ -996,7 +998,7 @@ fn historical_sample(
     alpha: f32,
     max_rewind_ticks: u32,
 ) -> Option[(u32, f32)] noalloc {
-    if !math.is_finite_f32(alpha)
+    if !math.is_finite(alpha)
         || float.lt(alpha, 0.0)
         || float.gt(alpha, 1.0)
         || base_tick > server_tick
@@ -1059,13 +1061,13 @@ fn matching_pose(frame: PoseFrame, row: u32, pose: HitboxPose) -> HitboxPose noa
 fn valid_capsule(cap: math.Capsule) -> bool noalloc {
     math.is_valid_vec3(cap.a)
         && math.is_valid_vec3(cap.b)
-        && math.is_finite_f32(cap.radius)
+        && math.is_finite(cap.radius)
         && float.ge(cap.radius, 0.0)
 }
 
 fn valid_transform(xf: math.Transform) -> bool noalloc {
     let norm_sq = math.q_dot(xf.q, xf.q)
-    math.is_valid_vec3(xf.p) && math.is_finite_f32(norm_sq) && float.gt(norm_sq, 0.0)
+    math.is_valid_vec3(xf.p) && math.is_finite(norm_sq) && float.gt(norm_sq, 0.0)
 }
 
 fn valid_obb(xf: math.Transform, half: math.Vec3) -> bool noalloc {
@@ -1309,9 +1311,9 @@ pub fn rewind_ballistic_query_fractional(
     let sample = if math.is_valid_vec3(start_pos)
         && math.is_valid_vec3(start_vel)
         && math.is_valid_vec3(gravity)
-        && math.is_finite_f32(drag_k)
-        && math.is_finite_f32(start_energy_j)
-        && math.is_finite_f32(dt)
+        && math.is_finite(drag_k)
+        && math.is_finite(start_energy_j)
+        && math.is_finite(dt)
         && float.gt(dt, 0.0) {
         historical_sample(ring, server_tick, base_tick, alpha, max_rewind_ticks)
     } else {

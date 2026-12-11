@@ -1,3 +1,5 @@
+//! Pure-Hirsel deterministic 3D physics world, stepping pipeline, and queries.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Root module for hirsel.ai/physics: pre-allocated World orchestration and zero-alloc fixed tick.
 pub const DEFAULT_BODY_CAP: u32 = 128u32

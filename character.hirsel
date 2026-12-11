@@ -1,3 +1,5 @@
+//! Kinematic swept-capsule character controller with step-up, slopes, and slide resolution.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Kinematic swept-capsule character controller combining Box3D b3SolvePlanes, Jolt CharacterVirtual
 // stair/slope/stance/moving-platform mechanics, and directional ground movement.
@@ -121,7 +123,7 @@ pub fn b3_solve_planes(
             let separation = math.plane_separation(pl.plane, delta) + math.LINEAR_SLOP
             let mut push = -separation
             let accumulated = pl.push
-            pl.push = math.clamp_f32(pl.push + push, 0.0, pl.push_limit)
+            pl.push = math.clamp(pl.push + push, 0.0, pl.push_limit)
             push = pl.push - accumulated
             delta = math.v3_mul_add(delta, push, pl.plane.normal)
             total_push = total_push + math.abs_f32(push)

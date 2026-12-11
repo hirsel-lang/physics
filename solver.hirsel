@@ -1,3 +1,5 @@
+//! Soft Step (TGS Soft) rigid-body constraint solver with warm-starting and relaxation.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Soft Step (TGS Soft) rigid-body solver: Prepare -> Substeps (IntegrateVel -> WarmStart -> Push ->
 // IntegratePos -> Relax) -> Restitution -> StoreImpulses -> Finalize + TOI Sweep + Island Sleep.
@@ -178,7 +180,7 @@ pub fn prepare_single_contact(
             lever_arm: 0.0,
             feature_id: mp.feature_id,
         )
-        let weight = math.clamp_f32(2.0 - s * inv_tau, math.MIN_FRICTION_WEIGHT, 1.0)
+        let weight = math.clamp(2.0 - s * inv_tau, math.MIN_FRICTION_WEIGHT, 1.0)
         center_a = math.v3_mul_add(center_a, weight, r_a)
         center_b = math.v3_mul_add(center_b, weight, r_b)
         total_weight = total_weight + weight
@@ -573,7 +575,7 @@ pub fn relax_contacts(
         let max_twist = friction * total_twist_limit
         let raw_twist = -c.twist_mass * twist_speed
         let old_twist = c.twist_impulse
-        c.twist_impulse = math.clamp_f32(old_twist + raw_twist, -max_twist, max_twist)
+        c.twist_impulse = math.clamp(old_twist + raw_twist, -max_twist, max_twist)
         let d_twist = c.twist_impulse - old_twist
         let p_twist = math.v3_scale(d_twist, normal)
         w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, p_twist))
@@ -936,7 +938,7 @@ pkg fn finalize_bodies_with_joints(
                                 math.VOXEL_REST_OFFSET -
                                 math.TOI_RIGID_SEPARATION,
                         )
-                        let frac = math.clamp_f32(safe_dist / disp_len, 0.0, 1.0)
+                        let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
                         if float.lt(frac, best_frac) {
                             best_frac = frac
                             hit_normal = hit.normal
@@ -962,7 +964,7 @@ pkg fn finalize_bodies_with_joints(
                     // Clamp normal velocity against hit_normal with restitution so fast objects cannot penetrate next step
                     let vn = math.v3_dot(v_toi, hit_normal)
                     if float.lt(vn, 0.0) {
-                        let e = math.clamp_f32(sh.material.restitution, 0.0, 1.0)
+                        let e = math.clamp(sh.material.restitution, 0.0, 1.0)
                         v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, hit_normal)
                     }
                     bodies.states.linear_velocity[i] = v_toi

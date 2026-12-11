@@ -1,3 +1,5 @@
+//! Convex-shape collision, box overlap queries, and raycasts against 32^3 voxel chunks.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Convex-shape collision, box queries and raycasts over hirsel.ai/voxel's 32^3 chunk world.
 pub const CHUNK_DIM: i32 = 32i32

@@ -1,3 +1,5 @@
+//! Convex narrowphase collision detection for spheres, capsules, boxes, and hulls.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Narrowphase collision detection: Sphere, Capsule, Box/OBB, SmallHull SAT + Sutherland-Hodgman
 // 4-point reduction, GJK distance, and Conservative Advancement TOI sweep.
@@ -495,7 +497,7 @@ pub fn collide_hull_sphere(
             let p1 = hull_a.points[hull_a.edges[ei].origin]
             let p2 = hull_a.points[hull_a.edges[ei + 1u32].origin]
             let d = math.v3_sub(p2, p1)
-            let t = math.clamp_f32(math.v3_dot(math.v3_sub(c, p1), d) / math.v3_dot(d, d), 0.0, 1.0)
+            let t = math.clamp(math.v3_dot(math.v3_sub(c, p1), d) / math.v3_dot(d, d), 0.0, 1.0)
             let q = math.v3_mul_add(p1, t, d)
             let dsq = math.v3_dist_sq(c, q)
             if float.lt(dsq, best_dsq) {
@@ -1527,7 +1529,7 @@ pub fn shape_distance(
             let ab = math.v3_sub(b.w, a.w)
             let denom = math.v3_dot(ab, ab)
             let t: f32 = if float.gt(denom, 1.0e-12) {
-                math.clamp_f32(-math.v3_dot(a.w, ab) / denom, 0.0, 1.0)
+                math.clamp(-math.v3_dot(a.w, ab) / denom, 0.0, 1.0)
             } else {
                 0.0
             }

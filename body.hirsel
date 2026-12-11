@@ -1,3 +1,5 @@
+//! Structure-of-Arrays (SoA) rigid body storage with deterministic generational handles.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Rigid bodies stored in SoA Columns[T] with deterministic islands and sleeping. A body's lifecycle
 // (free slot, disabled, awake, sleeping), generation, sleep timer and island live in the opaque

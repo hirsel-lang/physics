@@ -1,3 +1,5 @@
+//! Convex collision shapes (Sphere, Capsule, Box/OBB, SmallHull) and inertia tensors.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Convex shapes (Sphere, Capsule, Box/OBB, SmallHull) and the pluggable StaticWorld interface.
 pub const MAX_SMALL_HULL_VERTS: u64 = 16

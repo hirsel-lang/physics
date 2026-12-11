@@ -1,3 +1,5 @@
+//! Deterministic wheeled vehicle dynamics with suspension, anti-roll bars, and tire grip.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Vehicles: Wheeled (Box3D TireJoint + Jolt AntiRollBar + PitchRollGuard),
 // Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model).
@@ -552,7 +554,7 @@ pub fn pre_step_vehicle(
             let right = math.q_rotate(xf.q, math.VEC3_AXIS_X)
             // Altitude ceiling density rho(y) = clamp(1 - (y / y_max)^2, 0.25, 1.0)
             let alt_ratio = math.max_f32(0.0, xf.p.y) / math.max_f32(1.0, veh.heli.max_altitude)
-            let rho = math.clamp_f32(1.0 - alt_ratio * alt_ratio, 0.25, 1.0)
+            let rho = math.clamp(1.0 - alt_ratio * alt_ratio, 0.25, 1.0)
             // Ground-effect cushion from one downward ray against the static world and other bodies.
             // The cushion pushes nothing back: the rotor's downwash on what lies below is not
             // modelled, for a body as for the ground.
@@ -566,7 +568,7 @@ pub fn pre_step_vehicle(
             }
             let ground_eff = 1.0
                 + 0.18 * math.max_f32(0.0, 1.0 - h_agl / math.max_f32(0.1, veh.heli.rotor_radius))
-            let collective = math.clamp_f32(input.collective, 0.0, 1.0)
+            let collective = math.clamp(input.collective, 0.0, 1.0)
             let lift_ratio = veh.heli.min_lift_ratio
                 + (veh.heli.max_lift_ratio - veh.heli.min_lift_ratio) * collective
             let lift_mag = mass * g_mag * lift_ratio * rho * ground_eff
@@ -582,8 +584,8 @@ pub fn pre_step_vehicle(
             // Cyclic pitch/roll with auto-leveling assist
             let cur_pitch = math.b3_atan2(-fwd.y, float.sqrt(fwd.x * fwd.x + fwd.z * fwd.z))
             let cur_roll = math.b3_atan2(right.y, math.max_f32(0.01, up.y))
-            let target_pitch = math.clamp_f32(input.pitch, -1.0, 1.0) * veh.heli.max_tilt_rad
-            let target_roll = math.clamp_f32(input.roll, -1.0, 1.0) * veh.heli.max_tilt_rad
+            let target_pitch = math.clamp(input.pitch, -1.0, 1.0) * veh.heli.max_tilt_rad
+            let target_roll = math.clamp(input.roll, -1.0, 1.0) * veh.heli.max_tilt_rad
             let local_w = math.q_inv_rotate(xf.q, ang_vel)
             let pitch_acc = veh.heli.cyclic_kp * (target_pitch - cur_pitch) -
                 veh.heli.cyclic_kd * local_w.x
@@ -595,10 +597,7 @@ pub fn pre_step_vehicle(
             let vane = math.v3_cross(fwd_horiz, vel_horiz).y
             let il = bodies.sims.inertia_local[bid]
             let yaw_torque_ctrl = il.yy
-                * (
-                    veh.heli.yaw_kp * math.clamp_f32(input.yaw, -1.0, 1.0) -
-                        veh.heli.yaw_kd * local_w.y
-                )
+                * (veh.heli.yaw_kp * math.clamp(input.yaw, -1.0, 1.0) - veh.heli.yaw_kd * local_w.y)
                 + veh.heli.weathervane_gain * il.yy * vane
             let yaw_torque: f32 = if float.le(veh.heli.tail_hp, 0.0) {
                 veh.heli.tail_fail_torque
@@ -630,14 +629,14 @@ pub fn pre_step_vehicle(
         let frac = (abs_v_fwd - 5.0) / 25.0
         math.lerp_f32(35.0, 12.0, frac)
     }
-    let steer_rad = math.clamp_f32(input.steer, -1.0, 1.0) * steer_deg * math.DEG_TO_RAD
+    let steer_rad = math.clamp(input.steer, -1.0, 1.0) * steer_deg * math.DEG_TO_RAD
     // Tracked differential target track velocities (PROSPECT-PHYSICS §5.2)
     let mut v_left_target: f32 = 0.0
     let mut v_right_target: f32 = 0.0
     let mut is_pivot = false
     if is_tracked {
-        let th = math.clamp_f32(input.throttle, -1.0, 1.0)
-        let st = math.clamp_f32(input.steer, -1.0, 1.0)
+        let th = math.clamp(input.throttle, -1.0, 1.0)
+        let st = math.clamp(input.steer, -1.0, 1.0)
         if float.lt(math.abs_f32(th), 0.1) && float.gt(math.abs_f32(st), 0.05) {
             v_left_target = st * veh.pivot_speed
             v_right_target = -st * veh.pivot_speed
@@ -709,19 +708,16 @@ pub fn pre_step_vehicle(
             let v_track = math.v3_dot(v_wheel, chassis_fwd)
             let err = v_target - v_track
             tj
-                .drive_force = math.clamp_f32(
+                .drive_force = math.clamp(
                 err * 2500.0,
                 -veh.max_drive_force * inv_driven,
                 veh.max_drive_force * inv_driven,
             )
-            tj
-                .brake_force = math.clamp_f32(input.brake, 0.0, 1.0)
-                * veh.max_brake_force
-                * inv_driven
+            tj.brake_force = math.clamp(input.brake, 0.0, 1.0) * veh.max_brake_force * inv_driven
         } else {
             let speed_factor = math.max_f32(0.0, 1.0 - abs_v_fwd / math.max_f32(1.0, veh.max_speed))
             tj.drive_force = if wc.driven {
-                math.clamp_f32(input.throttle, -1.0, 1.0)
+                math.clamp(input.throttle, -1.0, 1.0)
                     * veh.max_drive_force
                     * speed_factor
                     * inv_driven
@@ -734,9 +730,7 @@ pub fn pre_step_vehicle(
                 0.0
             }
             tj
-                .brake_force = math.clamp_f32(input.brake, 0.0, 1.0)
-                * veh.max_brake_force
-                * inv_driven
+                .brake_force = math.clamp(input.brake, 0.0, 1.0) * veh.max_brake_force * inv_driven
                 + hb_force
         }
         if support.grounded {

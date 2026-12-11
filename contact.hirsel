@@ -1,3 +1,5 @@
+//! Canonical contact manifold sorting and fixed-capacity warm-starting cache.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Canonical contact sorting, fixed-capacity warm-start cache, and 4-wide SoA contact bundles.
 pub const WARM_START_CAP: u32 = 4096u32

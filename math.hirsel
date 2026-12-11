@@ -1,3 +1,5 @@
+//! Exact-order f32 math primitives for cross-architecture deterministic physics.
+
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Exact-order f32 math primitives for cross-architecture bit-identical physics (SEM-2).
 pub const PI: f32 = std.float.PI_F32
@@ -179,7 +181,7 @@ pub fn max_f32(a: f32, b: f32) -> f32 noalloc {
     }
 }
 
-pub fn clamp_f32(a: f32, lower: f32, upper: f32) -> f32 noalloc {
+pub fn clamp(a: f32, lower: f32, upper: f32) -> f32 noalloc {
     if float.lt(a, lower) {
         lower
     } else if float.lt(upper, a) {
@@ -193,13 +195,13 @@ pub fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 noalloc {
     (1.0 - alpha) * a + alpha * b
 }
 
-pub fn is_finite_f32(a: f32) -> bool noalloc {
+pub fn is_finite(a: f32) -> bool noalloc {
     let bits: u32 = float.to_bits32(a)
     (bits & 0x7f80_0000u32) != 0x7f80_0000u32
 }
 
 pub fn is_valid_vec3(v: Vec3) -> bool noalloc {
-    is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z)
+    is_finite(v.x) && is_finite(v.y) && is_finite(v.z)
 }
 
 // Box3D deterministic atan2 approximation (math_functions.h:193-233).
@@ -368,11 +370,7 @@ pub fn v3_max(a: Vec3, b: Vec3) -> Vec3 noalloc {
 }
 
 pub fn v3_clamp(a: Vec3, lo: Vec3, hi: Vec3) -> Vec3 noalloc {
-    math3d.Vec3(
-        x: clamp_f32(a.x, lo.x, hi.x),
-        y: clamp_f32(a.y, lo.y, hi.y),
-        z: clamp_f32(a.z, lo.z, hi.z),
-    )
+    math3d.Vec3(x: clamp(a.x, lo.x, hi.x), y: clamp(a.y, lo.y, hi.y), z: clamp(a.z, lo.z, hi.z))
 }
 
 pub fn v3_min_elem(v: Vec3) -> f32 noalloc {
@@ -875,7 +873,7 @@ pub fn point_to_segment(a: Vec3, b: Vec3, q: Vec3) -> Vec3 noalloc {
     if float.le(len_sq, 1000.0 * FLT_MIN) {
         return a
     }
-    let t = clamp_f32(v3_dot(v3_sub(q, a), ab) / len_sq, 0.0, 1.0)
+    let t = clamp(v3_dot(v3_sub(q, a), ab) / len_sq, 0.0, 1.0)
     v3_mul_add(a, t, ab)
 }
 
@@ -928,27 +926,27 @@ pub fn segment_distance(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> SegmentDistan
         t = 0.0
     } else if float.le(a, eps) {
         s = 0.0
-        t = clamp_f32(f / e, 0.0, 1.0)
+        t = clamp(f / e, 0.0, 1.0)
     } else {
         let c = v3_dot(d1, r)
         if float.le(e, eps) {
             t = 0.0
-            s = clamp_f32(-c / a, 0.0, 1.0)
+            s = clamp(-c / a, 0.0, 1.0)
         } else {
             let b = v3_dot(d1, d2)
             let denom = a * e - b * b
             if float.gt(denom, eps) {
-                s = clamp_f32((b * f - c * e) / denom, 0.0, 1.0)
+                s = clamp((b * f - c * e) / denom, 0.0, 1.0)
             } else {
                 s = 0.0
             }
             t = (b * s + f) / e
             if float.lt(t, 0.0) {
                 t = 0.0
-                s = clamp_f32(-c / a, 0.0, 1.0)
+                s = clamp(-c / a, 0.0, 1.0)
             } else if float.gt(t, 1.0) {
                 t = 1.0
-                s = clamp_f32((b - c) / a, 0.0, 1.0)
+                s = clamp((b - c) / a, 0.0, 1.0)
             }
         }
     }
