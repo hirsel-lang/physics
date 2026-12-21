@@ -75,12 +75,12 @@ hirsel_bin="${HIRSEL_BIN:-hirsel}"
 if [[ "$mode" == "--write" ]]; then
     "$build_dir/box3d_oracle" "$repo_root/box3d_corpus.hirsel"
     if command -v "$hirsel_bin" >/dev/null 2>&1; then
-        "$hirsel_bin" fmt "$repo_root/box3d_corpus.hirsel" >/dev/null
+        (cd "$repo_root" && "$hirsel_bin" fmt box3d_corpus.hirsel >/dev/null)
     fi
 else
     "$build_dir/box3d_oracle" "$build_dir/box3d_corpus.hirsel"
     if command -v "$hirsel_bin" >/dev/null 2>&1; then
-        "$hirsel_bin" fmt "$build_dir/box3d_corpus.hirsel" >/dev/null
+        (cd "$build_dir" && "$hirsel_bin" fmt box3d_corpus.hirsel >/dev/null)
     fi
     diff -u "$repo_root/box3d_corpus.hirsel" "$build_dir/box3d_corpus.hirsel"
     echo "box3d_corpus.hirsel matches live Box3D@c49bcc6 (-ffp-contract=off)."
