@@ -3044,8 +3044,8 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     holds(true)
 }
 
-// Cross-target SHA-256 pin for P6: the digest every target and backend must reproduce (x86_64
-// Linux, aarch64 Darwin, Cranelift, LLVM), not one host's output.
+// Cross-target SHA-256 pin for P6: the digest every target must reproduce (x86_64
+// Linux, aarch64 Darwin), not one host's output.
 // Re-pinned in 1.10.0: a character in this scene now stands in a steep crease that a wall or a
 // body side pins it in, where 1.9.0 left it OnSteepGround (lane 4521).
 const P6_PINNED_SHA256: Inline[
@@ -3239,7 +3239,7 @@ fn p6_sharded_hash(shards: u32) -> Inline[u8, 32] {
     hash_world_sha256(w)
 }
 
-/// P6 — Cross-arch SHA-256 determinism (x86_64/aarch64, Cranelift/LLVM) and bit-exact rollback replay.
+/// P6 — Cross-arch SHA-256 determinism (x86_64/aarch64) and bit-exact rollback replay.
 /// Catches any hidden non-determinism, target FP drift, stale warm-start cache state across
 /// rollbacks, or a character stage whose result depends on how it is split into shards.
 @test
@@ -3287,7 +3287,7 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
         assert(hash_cont[bi] == hash_rb[bi])
         bi += 1u64
     }
-    // 2. Compare against pinned cross-arch SHA-256 (pins x86_64 <-> aarch64 & Cranelift <-> LLVM agreement)
+    // 2. Compare against pinned cross-arch SHA-256 (pins x86_64 <-> aarch64 agreement)
     bi = 0u64
     while bi < 32u64 {
         assert(hash_cont[bi] == P6_PINNED_SHA256[bi])
