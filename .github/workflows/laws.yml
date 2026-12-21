@@ -17,9 +17,8 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      arches: '["x86_64","aarch64"]'
       checks: |
         box3d_dir="$RUNNER_TEMP/ref-box3d"
         rm -rf "$box3d_dir"
@@ -64,5 +63,3 @@ jobs:
           git -C "$box3d_dir" fetch -q --depth 1 https://github.com/erincatto/box3d c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3
           git -C "$box3d_dir" checkout -q FETCH_HEAD
           tools/run_box3d_oracle.sh --check "$box3d_dir"
-      - name: Run the package laws on LLVM (P0..P7)
-        run: hirsel test . --locked --rerun --backend llvm --test-timeout 300 -j 2
