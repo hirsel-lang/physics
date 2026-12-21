@@ -575,9 +575,10 @@ pub fn step_character_shard(
 ) noalloc {
     assert(first <= end && end <= w.char_count)
     assert(list.len(out) >= int.widen(end - first))
+    let voxel_size_m = w.config.voxel_size_m
     voxel_collide.with_static_world(
         grid,
-        w.config.voxel_size_m,
+        voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
             let mut ci = first
             while ci < end {
@@ -628,9 +629,10 @@ pub fn step_world_after_characters(
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
+    let voxel_size_m = w.config.voxel_size_m
     voxel_collide.with_static_world(
         grid,
-        w.config.voxel_size_m,
+        voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
             step_after_characters(
                 mut w,
@@ -658,9 +660,10 @@ pub fn step_world_after_characters_without_spherical_joints(
             fail("world contains a spherical joint")
         }
     }
+    let voxel_size_m = w.config.voxel_size_m
     voxel_collide.with_static_world(
         grid,
-        w.config.voxel_size_m,
+        voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
             step_after_characters(
                 mut w,
@@ -908,9 +911,10 @@ pub fn step_world_with_voxels(
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
 ) noalloc {
+    let voxel_size_m = w.config.voxel_size_m
     voxel_collide.with_static_world(
         grid,
-        w.config.voxel_size_m,
+        voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
             // Stage 1: Kinematic Character Controllers
             let mut ci: u32 = 0u32
