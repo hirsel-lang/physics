@@ -7,9 +7,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WS=${2:-$(mktemp -d)}
 rm -rf "$WS"
 mkdir -p "$WS/physics" "$WS/bench"
-cp "$HERE"/../*.hirsel "$HERE/../hirsel.hcfg" "$HERE/../hirsel.lock" "$WS/physics/"
-cp "$HERE/physics_bench.hirsel" "$HERE/hirsel.hcfg" "$WS/bench/"
-sed -i.bak 's#path: "\.\."#path: "../physics"#' "$WS/bench/hirsel.hcfg"
-echo 'pkg_v1.Workspace(members: ["physics", "bench"])' > "$WS/hirsel.hcfg"
+cp "$HERE"/../*.hirsel "$HERE/../hirsel.hdata" "$HERE/../hirsel.lock" "$WS/physics/"
+cp "$HERE/physics_bench.hirsel" "$HERE/hirsel.hdata" "$WS/bench/"
+sed -i.bak 's#path: "\.\."#path: "../physics"#' "$WS/bench/hirsel.hdata"
+echo 'pkg_v1.Workspace(members: ["physics", "bench"])' > "$WS/hirsel.hdata"
 (cd "$WS/bench" && "$HIRSEL" lock . >/dev/null && "$HIRSEL" run . --release --grant Clock --grant Stdout)
 rm -rf "$WS"
