@@ -720,20 +720,19 @@ fn step_after_characters(
     let ntj: u64 = list.len(w.tire_joints)
     let mut tji: u64 = 0u64
     while tji < ntj {
-        let mut tj = w.tire_joints[tji]
-        w.tire_joints[
-            tji
-        ] = joint.prepare_tire_joint(mut tj, w.bodies, ctx.h, cfg.enable_warm_starting)
+        joint.prepare_tire_joint_in_place(
+            mut w.tire_joints[tji],
+            w.bodies,
+            ctx.h,
+            cfg.enable_warm_starting,
+        )
         tji += 1u64
     }
     let ndj: u64 = list.len(w.distance_joints)
     let mut dji: u64 = 0u64
     while dji < ndj {
-        let mut dj = w.distance_joints[dji]
-        w.distance_joints[
-            dji
-        ] = joint.prepare_distance_joint(
-            mut dj,
+        joint.prepare_distance_joint_in_place(
+            mut w.distance_joints[dji],
             w.bodies,
             ctx.h,
             ctx.contact_softness,
@@ -744,11 +743,8 @@ fn step_after_characters(
     let nwj: u64 = list.len(w.weld_joints)
     let mut wji: u64 = 0u64
     while wji < nwj {
-        let mut wj = w.weld_joints[wji]
-        w.weld_joints[
-            wji
-        ] = joint.prepare_weld_joint(
-            mut wj,
+        joint.prepare_weld_joint_in_place(
+            mut w.weld_joints[wji],
             w.bodies,
             ctx.h,
             ctx.contact_softness,
@@ -759,11 +755,8 @@ fn step_after_characters(
     let nrj: u64 = list.len(w.revolute_joints)
     let mut rji: u64 = 0u64
     while rji < nrj {
-        let mut rj = w.revolute_joints[rji]
-        w.revolute_joints[
-            rji
-        ] = joint.prepare_revolute_joint(
-            mut rj,
+        joint.prepare_revolute_joint_in_place(
+            mut w.revolute_joints[rji],
             w.bodies,
             ctx.contact_softness,
             cfg.enable_warm_starting,
@@ -782,8 +775,7 @@ fn step_after_characters(
             solver.warm_start_contacts(w.contacts, mut w.bodies)
             vi = 0u32
             while vi < w.veh_count {
-                let veh = vehicle.get_vehicle(w.vehicles, vi)
-                vehicle.warm_start_vehicle(veh, mut w.bodies)
+                vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
                 vi += 1u32
             }
             tji = 0u64
@@ -802,9 +794,9 @@ fn step_after_characters(
             }
             vi = 0u32
             while vi < w.veh_count {
-                let mut veh = vehicle.get_vehicle(w.vehicles, vi)
-                let next_v = vehicle.solve_vehicle_substep(
-                    mut veh,
+                vehicle.solve_tires(
+                    mut w.vehicles,
+                    vi,
                     mut w.bodies,
                     ctx.h,
                     ctx.inv_h,
@@ -813,16 +805,12 @@ fn step_after_characters(
                     cfg.contact_speed,
                     use_bias,
                 )
-                vehicle.set_vehicle(mut w.vehicles, vi, next_v)
                 vi += 1u32
             }
             tji = 0u64
             while tji < ntj {
-                let mut tj = w.tire_joints[tji]
-                w.tire_joints[
-                    tji
-                ] = joint.solve_tire_joint(
-                    mut tj,
+                joint.solve_tire_joint_in_place(
+                    mut w.tire_joints[tji],
                     mut w.bodies,
                     ctx.h,
                     ctx.inv_h,
@@ -835,24 +823,28 @@ fn step_after_characters(
             }
             dji = 0u64
             while dji < ndj {
-                let mut dj = w.distance_joints[dji]
-                w.distance_joints[
-                    dji
-                ] = joint.solve_distance_joint(mut dj, mut w.bodies, ctx.inv_h, use_bias)
+                joint.solve_distance_joint_in_place(
+                    mut w.distance_joints[dji],
+                    mut w.bodies,
+                    ctx.inv_h,
+                    use_bias,
+                )
                 dji += 1u64
             }
             wji = 0u64
             while wji < nwj {
-                let mut wj = w.weld_joints[wji]
-                w.weld_joints[wji] = joint.solve_weld_joint(mut wj, mut w.bodies, use_bias)
+                joint.solve_weld_joint_in_place(mut w.weld_joints[wji], mut w.bodies, use_bias)
                 wji += 1u64
             }
             rji = 0u64
             while rji < nrj {
-                let mut rj = w.revolute_joints[rji]
-                w.revolute_joints[
-                    rji
-                ] = joint.solve_revolute_joint(mut rj, mut w.bodies, ctx.h, ctx.inv_h, use_bias)
+                joint.solve_revolute_joint_in_place(
+                    mut w.revolute_joints[rji],
+                    mut w.bodies,
+                    ctx.h,
+                    ctx.inv_h,
+                    use_bias,
+                )
                 rji += 1u64
             }
             solve_spherical(mut w, ctx.inv_h, use_bias)

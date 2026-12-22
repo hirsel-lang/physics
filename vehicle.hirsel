@@ -760,8 +760,8 @@ pub fn pre_step_vehicle(
             tj.grounded = false
             tj.last_length = wc.max_length
         }
-        let tj2 = joint.prepare_tire_joint(mut tj, bodies, h, enable_warm_start)
-        veh.tires[wi] = tj2
+        joint.prepare_tire_joint_in_place(mut tj, bodies, h, enable_warm_start)
+        veh.tires[wi] = tj
         wi += 1u32
     }
     // Jolt Anti-Roll Bars (VehicleConstraint.cpp:279-300): P_arb = (L_R - L_L) * k_arb * dt
@@ -828,9 +828,8 @@ pkg fn wake_across_tires(
     let mut woke = false
     let mut wi: u32 = 0u32
     while wi < veh.wheel_count {
-        let tj = veh.tires[wi]
-        let a = tj.body_a
-        if tj.grounded && a != contact.BODY_INDEX_STATIC {
+        let a = veh.tires[wi].body_a
+        if veh.tires[wi].grounded && a != contact.BODY_INDEX_STATIC {
             if body.is_awake_dynamic(bodies, bid)
                 && body.is_dynamic(bodies, a)
                 && body.is_sleeping(bodies, a) {
@@ -928,4 +927,49 @@ pub fn solve_vehicle_substep(
         wi += 1u32
     }
     veh
+}
+
+// `warm_start_vehicle` for row `vi`, without copying the vehicle out.
+pkg fn warm_start_tires(vehicles: Columns[Vehicle], vi: u32, mut bodies: body.BodyStore) noalloc {
+    if !solves_tires(vehicles, vi, bodies) {
+        return
+    }
+    for wi in 0u32 .. vehicles.wheel_count[vi] {
+        joint.warm_start_tire_joint(vehicles.tires[vi][wi], mut bodies)
+    }
+}
+
+// `solve_vehicle_substep` on row `vi`, in place.
+pkg fn solve_tires(
+    mut vehicles: Columns[Vehicle],
+    vi: u32,
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_h: f32,
+    static_softness: math.Softness,
+    contact_softness: math.Softness,
+    contact_speed: f32,
+    use_bias: bool,
+) noalloc {
+    if !solves_tires(vehicles, vi, bodies) {
+        return
+    }
+    for wi in 0u32 .. vehicles.wheel_count[vi] {
+        joint.solve_tire_joint_in_place(
+            mut vehicles.tires[vi][wi],
+            mut bodies,
+            h,
+            inv_h,
+            static_softness,
+            contact_softness,
+            contact_speed,
+            use_bias,
+        )
+    }
+}
+
+fn solves_tires(vehicles: Columns[Vehicle], vi: u32, bodies: body.BodyStore) -> bool noalloc {
+    vehicles.active[vi]
+        && vehicles.body_id[vi] != contact.BODY_INDEX_STATIC
+        && !body.is_sleeping(bodies, vehicles.body_id[vi])
 }

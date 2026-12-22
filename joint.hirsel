@@ -158,12 +158,22 @@ pub fn prepare_tire_joint(
     h: f32,
     enable_warm_start: bool,
 ) -> TireJoint noalloc {
+    prepare_tire_joint_in_place(mut j, bodies, h, enable_warm_start)
+    j
+}
+
+pkg fn prepare_tire_joint_in_place(
+    mut j: TireJoint,
+    bodies: body.BodyStore,
+    h: f32,
+    enable_warm_start: bool,
+) noalloc {
     if !j.active || !j.grounded {
         j.suspension_impulse = 0.0
         j.stop_impulse = 0.0
         j.lateral_impulse = 0.0
         j.rolling_impulse = 0.0
-        return j
+        return
     }
     let mut m_a: f32 = 0.0
     let mut i_a = math.MAT3_ZERO
@@ -251,7 +261,6 @@ pub fn prepare_tire_joint(
         // Jolt VehicleConstraint.cpp:557: do not warm-start longitudinal drive/brake.
         j.rolling_impulse = 0.0
     }
-    j
 }
 
 // Exact port of Box3D b3WarmStartTireJoint (tire_joint.c:268-303).
@@ -297,8 +306,31 @@ pub fn solve_tire_joint(
     contact_speed: f32,
     use_bias: bool,
 ) -> TireJoint noalloc {
+    solve_tire_joint_in_place(
+        mut j,
+        mut bodies,
+        h,
+        inv_h,
+        static_softness,
+        contact_softness,
+        contact_speed,
+        use_bias,
+    )
+    j
+}
+
+pkg fn solve_tire_joint_in_place(
+    mut j: TireJoint,
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_h: f32,
+    static_softness: math.Softness,
+    contact_softness: math.Softness,
+    contact_speed: f32,
+    use_bias: bool,
+) noalloc {
     if !j.active || !j.grounded {
-        return j
+        return
     }
     let m_a = j.inv_mass_a
     let m_b = j.inv_mass_b
@@ -487,7 +519,6 @@ pub fn solve_tire_joint(
         bodies.states.linear_velocity[j.body_b] = v_b
         bodies.states.angular_velocity[j.body_b] = w_b
     }
-    j
 }
 
 // DistanceJoint (Box3D distance_joint.c).
@@ -527,8 +558,19 @@ pub fn prepare_distance_joint(
     constraint_softness: math.Softness,
     enable_warm_start: bool,
 ) -> DistanceJoint noalloc {
+    prepare_distance_joint_in_place(mut j, bodies, h, constraint_softness, enable_warm_start)
+    j
+}
+
+pkg fn prepare_distance_joint_in_place(
+    mut j: DistanceJoint,
+    bodies: body.BodyStore,
+    h: f32,
+    constraint_softness: math.Softness,
+    enable_warm_start: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     let m_a = bodies.sims.inv_mass[j.body_a]
     let m_b = bodies.sims.inv_mass[j.body_b]
@@ -559,7 +601,6 @@ pub fn prepare_distance_joint(
         j.lower_impulse = 0.0
         j.upper_impulse = 0.0
     }
-    j
 }
 
 pub fn solve_distance_joint(
@@ -568,8 +609,18 @@ pub fn solve_distance_joint(
     inv_h: f32,
     use_bias: bool,
 ) -> DistanceJoint noalloc {
+    solve_distance_joint_in_place(mut j, mut bodies, inv_h, use_bias)
+    j
+}
+
+pkg fn solve_distance_joint_in_place(
+    mut j: DistanceJoint,
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+    use_bias: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     let m_a = j.inv_mass_a
     let m_b = j.inv_mass_b
@@ -641,7 +692,6 @@ pub fn solve_distance_joint(
         bodies.states.linear_velocity[j.body_b] = v_b
         bodies.states.angular_velocity[j.body_b] = w_b
     }
-    j
 }
 
 // WeldJoint (Box3D weld_joint.c).
@@ -678,8 +728,19 @@ pub fn prepare_weld_joint(
     constraint_softness: math.Softness,
     enable_warm_start: bool,
 ) -> WeldJoint noalloc {
+    prepare_weld_joint_in_place(mut j, bodies, h, constraint_softness, enable_warm_start)
+    j
+}
+
+pkg fn prepare_weld_joint_in_place(
+    mut j: WeldJoint,
+    bodies: body.BodyStore,
+    h: f32,
+    constraint_softness: math.Softness,
+    enable_warm_start: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
     j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
@@ -715,7 +776,6 @@ pub fn prepare_weld_joint(
         j.linear_impulse = math.VEC3_ZERO
         j.angular_impulse = math.VEC3_ZERO
     }
-    j
 }
 
 pub fn solve_weld_joint(
@@ -723,8 +783,17 @@ pub fn solve_weld_joint(
     mut bodies: body.BodyStore,
     use_bias: bool,
 ) -> WeldJoint noalloc {
+    solve_weld_joint_in_place(mut j, mut bodies, use_bias)
+    j
+}
+
+pkg fn solve_weld_joint_in_place(
+    mut j: WeldJoint,
+    mut bodies: body.BodyStore,
+    use_bias: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     let m_a = j.inv_mass_a
     let m_b = j.inv_mass_b
@@ -810,7 +879,6 @@ pub fn solve_weld_joint(
         bodies.states.linear_velocity[j.body_b] = v_b
         bodies.states.angular_velocity[j.body_b] = w_b
     }
-    j
 }
 
 // RevoluteJoint (Box3D revolute_joint.c).
@@ -851,8 +919,18 @@ pub fn prepare_revolute_joint(
     constraint_softness: math.Softness,
     enable_warm_start: bool,
 ) -> RevoluteJoint noalloc {
+    prepare_revolute_joint_in_place(mut j, bodies, constraint_softness, enable_warm_start)
+    j
+}
+
+pkg fn prepare_revolute_joint_in_place(
+    mut j: RevoluteJoint,
+    bodies: body.BodyStore,
+    constraint_softness: math.Softness,
+    enable_warm_start: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
     j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
@@ -889,7 +967,6 @@ pub fn prepare_revolute_joint(
         j.lower_impulse = 0.0
         j.upper_impulse = 0.0
     }
-    j
 }
 
 pub fn solve_revolute_joint(
@@ -899,8 +976,19 @@ pub fn solve_revolute_joint(
     inv_h: f32,
     use_bias: bool,
 ) -> RevoluteJoint noalloc {
+    solve_revolute_joint_in_place(mut j, mut bodies, h, inv_h, use_bias)
+    j
+}
+
+pkg fn solve_revolute_joint_in_place(
+    mut j: RevoluteJoint,
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_h: f32,
+    use_bias: bool,
+) noalloc {
     if !j.active {
-        return j
+        return
     }
     let m_a = j.inv_mass_a
     let m_b = j.inv_mass_b
@@ -1071,7 +1159,6 @@ pub fn solve_revolute_joint(
         bodies.states.linear_velocity[j.body_b] = v_b
         bodies.states.angular_velocity[j.body_b] = w_b
     }
-    j
 }
 
 // Box3D spherical joint (spherical_joint.c), point and limit constraints.
