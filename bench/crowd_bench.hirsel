@@ -1,0 +1,689 @@
+// Crowd bench: characters among 128 bodies (half of them jointed) on a voxel map.
+// `crowd CHARACTERS TICKS` times the whole tick at 60 Hz.
+// `crowd CHARACTERS TICKS SCENE` steps varied scene 0..=5 and prints a digest of the whole world,
+// contacts in solve order included, so two builds can be compared bit for bit.
+const DT: f32 = 1.0 / 60.0
+
+const WARMUP_TICKS: u32 = 30u32
+
+const BODIES: u32 = 128u32
+
+type Scene {
+    // Side of the square arena, in metres.
+    side: f32,
+    voxel_size: f32,
+    walk_speed: f32,
+    jump_speed: f32,
+    drop_height: f32,
+    seed: u32,
+    events: bool,
+}
+
+const BENCH_SCENE: Scene = Scene(
+    side: 60.0,
+    voxel_size: 0.25,
+    walk_speed: 4.5,
+    jump_speed: 5.2,
+    drop_height: 0.6,
+    seed: 1u32,
+    events: false,
+)
+
+fn scene_of(id: u32) -> Scene noalloc {
+    let mut s = BENCH_SCENE
+    s.seed = 77u32 + id * 131u32
+    s.events = true
+    if id == 1u32 {
+        s.voxel_size = 0.5
+        s.walk_speed = 40.0
+        s.jump_speed = 14.0
+        s.side = 40.0
+    } else if id == 2u32 {
+        s.side = 16.0
+        s.drop_height = 3.0
+    } else if id == 3u32 {
+        s.side = 24.0
+        s.walk_speed = 90.0
+        s.jump_speed = 30.0
+        s.drop_height = 6.0
+    } else if id == 4u32 {
+        s.side = 12.0
+        s.voxel_size = 0.5
+        s.drop_height = 1.5
+    } else if id == 5u32 {
+        s.side = 30.0
+        s.voxel_size = 0.2
+        s.walk_speed = 12.0
+    }
+    s
+}
+
+fn next(mut r: u32) -> u32 noalloc {
+    r = int.wrapping_add(int.wrapping_mul(r, 1664525u32), 1013904223u32)
+    r >> 8u32
+}
+
+fn unit(mut r: u32) -> f32 noalloc {
+    let v: f32 = float.from_int(next(mut r) % 65536u32)
+    v / 65536.0
+}
+
+fn v3(x: f32, y: f32, z: f32) -> physics.math.Vec3 noalloc {
+    math3d.Vec3(x, y, z)
+}
+
+fn height(vx: i32, vz: i32) -> i32 noalloc {
+    let base = 6i32 + (vx / 8i32 + vz / 12i32) % 4i32
+    if vx % 40i32 < 2i32 && vz % 24i32 >= 14i32 {
+        base + 14i32
+    } else if vx % 23i32 < 3i32 && vz % 19i32 < 6i32 {
+        base + 4i32
+    } else if (vx * 7i32 + vz * 13i32) % 61i32 == 0i32 {
+        base + 1i32
+    } else {
+        base
+    }
+}
+
+fn build_grid(s: Scene) -> physics.voxel_collide.VoxelGrid {
+    let mut grid = physics.voxel_collide.empty_voxel_grid()
+    let n = physics.math.floor_to_i32(s.side / s.voxel_size)
+    for z in 0i32 .. n {
+        for x in 0i32 .. n {
+            let edge = x < 2i32 || z < 2i32 || x >= n - 2i32 || z >= n - 2i32
+            let h = if edge {
+                30i32
+            } else {
+                height(x, z)
+            }
+            for y in 0i32 .. h {
+                physics.voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
+            }
+            // A low roof over part of the arena, for crouching and head contacts.
+            if !edge && x % 32i32 >= 20i32 && z % 32i32 >= 20i32 {
+                physics.voxel_collide.set_voxel(mut grid, x, 17i32, z, 3u8)
+            }
+        }
+    }
+    physics.voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+fn spawn(s: Scene, mut r: u32, lift: f32) -> physics.math.Vec3 noalloc {
+    let x = 1.5 + unit(mut r) * (s.side - 3.0)
+    let z = 1.5 + unit(mut r) * (s.side - 3.0)
+    let top: f32 = float
+        .from_int(height(
+        physics.math.floor_to_i32(x / s.voxel_size),
+        physics.math.floor_to_i32(z / s.voxel_size),
+    ))
+    v3(x, top * s.voxel_size + lift, z)
+}
+
+fn hull(mut r: u32) -> physics.shape.SmallHull {
+    let mut points: List[physics.math.Vec3] = list.new()
+    for i in 0u32 .. 10u32 {
+        let y: f32 = if i % 2u32 == 0u32 {
+            0.3
+        } else {
+            -0.3
+        }
+        list.push(mut points, v3(unit(mut r) - 0.5, y + 0.2 * unit(mut r), unit(mut r) - 0.5))
+    }
+    match physics.shape.make_convex_hull(points) {
+        Ok(h) => h,
+        Error(_) => physics.shape.make_box_hull(v3(0.3, 0.2, 0.4)),
+    }
+}
+
+fn body_shape(i: u32, mut r: u32) -> physics.shape.Shape {
+    let mat = physics.shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: if i % 7u32 == 0u32 {
+            0.4
+        } else {
+            0.0
+        },
+        rolling_resistance: 0.03,
+        density: 1.5,
+    )
+    match i % 5u32 {
+        0u32 => physics.shape.make_sphere(0.15 + 0.2 * unit(mut r), mat),
+        1u32 => physics.shape.make_capsule(v3(0.0, -0.2, 0.0), v3(0.0, 0.2, 0.0), 0.16, mat),
+        2u32 => physics.shape.Shape(kind: Hull(hull(mut r)), material: mat),
+        _ => physics.shape.make_box(
+            v3(0.15 + 0.3 * unit(mut r), 0.15 + 0.2 * unit(mut r), 0.15 + 0.3 * unit(mut r)),
+            mat,
+        ),
+    }
+}
+
+fn frame(x: f32) -> physics.math.Transform noalloc {
+    physics.math.Transform(p: v3(x, 0.0, 0.0), q: physics.math.QUAT_IDENTITY)
+}
+
+fn weld(a: u32, b: u32) -> physics.joint.WeldJoint noalloc {
+    physics.joint.WeldJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_frame_a: frame(0.45),
+        local_frame_b: frame(-0.45),
+        linear_hertz: 0.0,
+        linear_damping_ratio: 1.0,
+        angular_hertz: 4.0,
+        angular_damping_ratio: 0.7,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: physics.math.MAT3_ZERO,
+        inv_i_b: physics.math.MAT3_ZERO,
+        frame_a: frame(0.0),
+        frame_b: frame(0.0),
+        delta_center: physics.math.VEC3_ZERO,
+        angular_mass: physics.math.MAT3_ZERO,
+        linear_spring: physics.math.SOFTNESS_ZERO,
+        angular_spring: physics.math.SOFTNESS_ZERO,
+        linear_impulse: physics.math.VEC3_ZERO,
+        angular_impulse: physics.math.VEC3_ZERO,
+        fixed_rotation: false,
+    )
+}
+
+fn revolute(a: u32, b: u32) -> physics.joint.RevoluteJoint noalloc {
+    physics.joint.RevoluteJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_frame_a: frame(0.45),
+        local_frame_b: frame(-0.45),
+        enable_motor: true,
+        motor_speed: 2.0,
+        max_motor_torque: 3.0,
+        enable_limit: true,
+        lower_angle: -0.6,
+        upper_angle: 0.8,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: physics.math.MAT3_ZERO,
+        inv_i_b: physics.math.MAT3_ZERO,
+        frame_a: frame(0.0),
+        frame_b: frame(0.0),
+        delta_center: physics.math.VEC3_ZERO,
+        rotation_axis_z: physics.math.VEC3_ZERO,
+        axial_mass: 0.0,
+        constraint_softness: physics.math.SOFTNESS_ZERO,
+        linear_impulse: physics.math.VEC3_ZERO,
+        perp_impulse: physics.math.VEC2_ZERO,
+        motor_impulse: 0.0,
+        lower_impulse: 0.0,
+        upper_impulse: 0.0,
+        fixed_rotation: false,
+    )
+}
+
+fn distance(a: u32, b: u32) -> physics.joint.DistanceJoint noalloc {
+    physics.joint.DistanceJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_anchor_a: physics.math.VEC3_ZERO,
+        local_anchor_b: physics.math.VEC3_ZERO,
+        length: 0.9,
+        min_length: 0.6,
+        max_length: 1.2,
+        enable_spring: true,
+        enable_limit: true,
+        hertz: 3.0,
+        damping_ratio: 0.5,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: physics.math.MAT3_ZERO,
+        inv_i_b: physics.math.MAT3_ZERO,
+        anchor_a: physics.math.VEC3_ZERO,
+        anchor_b: physics.math.VEC3_ZERO,
+        delta_center: physics.math.VEC3_ZERO,
+        axial_mass: 0.0,
+        softness: physics.math.SOFTNESS_ZERO,
+        constraint_softness: physics.math.SOFTNESS_ZERO,
+        impulse: 0.0,
+        lower_impulse: 0.0,
+        upper_impulse: 0.0,
+    )
+}
+
+type Sim {
+    world: physics.World,
+    ids: List[physics.body.BodyId],
+}
+
+// Bodies 0 and 1 are vehicles, 2 and 3 moving platforms, 4..68 joined in fours, the rest loose.
+fn build_sim(s: Scene, characters: u32) -> Sim {
+    let mut cfg = physics.default_world_config(s.voxel_size)
+    cfg.body_capacity = BODIES
+    cfg.contact_capacity = 4096u32
+    cfg.character_capacity = characters
+    cfg.vehicle_capacity = 2u32
+    cfg.projectile_capacity = 64u32
+    cfg.character_config.walk_speed = s.walk_speed
+    cfg.character_config.sprint_speed = s.walk_speed * 1.5
+    cfg.character_config.jump_speed = s.jump_speed
+    let mut w = physics.new_world(cfg)
+    let mut r = s.seed
+    let mut ids: List[physics.body.BodyId] = list.new()
+    let mut chain = physics.math.VEC3_ZERO
+    for i in 0u32 .. BODIES {
+        let mut def = physics.body.default_body_def(Dynamic, body_shape(i, mut r))
+        let lift = s.drop_height + unit(mut r) * s.drop_height
+        def.position = spawn(s, mut r, lift)
+        if i < 2u32 {
+            let mut heavy = physics.shape.default_material()
+            heavy.density = 200.0
+            def.shape = physics.shape.make_box(v3(0.9, 0.35, 1.8), heavy)
+        } else if i < 4u32 {
+            def.kind = Kinematic
+            def.shape = physics.shape.make_box(v3(2.0, 0.2, 2.0), physics.shape.default_material())
+            def.linear_velocity = v3(1.0, 0.0, 0.5)
+            def.angular_velocity = v3(0.0, 0.3, 0.0)
+        } else if i < 68u32 {
+            if i % 4u32 == 0u32 {
+                chain = def.position
+            } else {
+                chain.x = chain.x + 0.9
+                def.position = chain
+            }
+        }
+        def.is_bullet = i % 11u32 == 0u32
+        let id = physics.create_body(mut w, def)
+        list.push(mut ids, id)
+        if i >= 4u32 && i < 68u32 && i % 4u32 != 0u32 {
+            let prev = ids[i - 1u32]
+            match (i / 4u32) % 4u32 {
+                0u32 => {
+                    let _ = physics.add_weld_joint(mut w, weld(prev.index, id.index))
+                },
+                1u32 => {
+                    let _ = physics.add_revolute_joint(mut w, revolute(prev.index, id.index))
+                },
+                2u32 => {
+                    let _ = physics.add_distance_joint(mut w, distance(prev.index, id.index))
+                },
+                _ => {
+                    let _ = physics.add_spherical_joint(
+                        mut w,
+                        prev,
+                        id,
+                        physics.joint.SphericalJointDef(
+                            local_frame_a: frame(0.45),
+                            local_frame_b: frame(-0.45),
+                            swing_limit: Some(0.5f32),
+                            twist_limits: Some((-0.3f32, 0.3f32)),
+                            collide_connected: false,
+                        ),
+                    )
+                },
+            }
+        }
+    }
+    let _ = physics.add_vehicle(
+        mut w,
+        physics.vehicle.make_wheeled_vehicle(ids[0u64].index, 0.85, 1.35, -0.1),
+    )
+    let _ = physics.add_vehicle(
+        mut w,
+        physics.vehicle.make_tracked_vehicle(ids[1u64].index, 0.85, 1.35, -0.1),
+    )
+    for i in 0u32 .. characters {
+        // Every fourth character starts beside a body.
+        let mut p = spawn(s, mut r, 0.1)
+        if i % 4u32 == 0u32 {
+            p = w.bodies.sims.transform[ids[(i / 4u32) % BODIES].index].p
+            p.x = p.x + 0.4
+        }
+        let _ = physics.add_character(mut w, p)
+    }
+    Sim(world: w, ids)
+}
+
+fn fill_inputs(mut inputs: List[physics.character.CharacterInput], seed: u32, tick: u32) noalloc {
+    for i in 0u64 .. list.len(inputs) {
+        let id: u32 = int.truncate(i)
+        let phase = (tick + id * 7u32) / 15u32
+        let mut r = int.wrapping_add(
+            int.wrapping_mul(id + seed, 2654435761u32),
+            int.wrapping_mul(phase, 40503u32),
+        )
+        let mx: i32 = int.truncate(next(mut r) % 255u32)
+        let my: i32 = int.truncate(next(mut r) % 255u32)
+        let yaw = unit(mut r) * 6.283
+        let jump = next(mut r) % 12u32 == 0u32
+        let sprint = next(mut r) % 3u32 == 0u32
+        inputs[
+            i
+        ] = physics.character.CharacterInput(
+            move_x: int.truncate(mx - 127i32),
+            move_y: int.truncate(my - 127i32),
+            yaw,
+            jump,
+            sprint,
+            desired_stance: match next(mut r) % 9u32 {
+                0u32 => Crouch,
+                1u32 => Prone,
+                _ => Stand,
+            },
+        )
+    }
+}
+
+fn vehicle_inputs() -> List[physics.vehicle.VehicleInput] {
+    let mut out: List[physics.vehicle.VehicleInput] = list.new()
+    let mut v = physics.vehicle.VEHICLE_INPUT_ZERO
+    v.throttle = 0.6
+    v.steer = 0.2
+    list.push(mut out, v)
+    v.steer = -0.4
+    list.push(mut out, v)
+    out
+}
+
+// Between ticks: teleports, shoves, disabling, sleeping, shots, seats and voxel edits.
+fn disturb(
+    mut sim: Sim,
+    mut grid: physics.voxel_collide.VoxelGrid,
+    s: Scene,
+    mut r: u32,
+    tick: u32,
+) noalloc {
+    let id = sim.ids[4u32 + next(mut r) % (BODIES - 4u32)]
+    match tick % 8u32 {
+        0u32 => {
+            let to = spawn(s, mut r, 1.0)
+            physics.body.set_transform(
+                mut sim.world.bodies,
+                id,
+                to,
+                physics.math.q_from_axis_angle(physics.math.VEC3_AXIS_X, unit(mut r) * 3.0),
+            )
+        },
+        1u32 => physics.body.set_velocity(
+            mut sim.world.bodies,
+            id,
+            v3(unit(mut r) * 80.0 - 40.0, 3.0, unit(mut r) * 80.0 - 40.0),
+            v3(0.0, unit(mut r) * 9.0, 2.0),
+        ),
+        2u32 => physics.disable_body(mut sim.world, id),
+        3u32 => {
+            for other in sim.ids {
+                physics.enable_body(mut sim.world, other)
+            }
+        },
+        4u32 => {
+            let p = spawn(s, mut r, 0.0)
+            let x = physics.math.floor_to_i32(p.x / s.voxel_size)
+            let y = physics.math.floor_to_i32(p.y / s.voxel_size) - 1i32
+            let z = physics.math.floor_to_i32(p.z / s.voxel_size)
+            physics.voxel_collide.carve_voxel_noalloc(mut grid, x, y, z)
+            physics.notify_voxel_edit(mut sim.world, x, y, z, x + 1i32, y + 1i32, z + 1i32)
+        },
+        5u32 => {
+            let mut p = physics.ballistics.PROJECTILE_INACTIVE
+            p.pos = spawn(s, mut r, 1.2)
+            p.vel = v3(unit(mut r) * 400.0 - 200.0, 2.0, 150.0)
+            p.energy_j = 3000.0
+            p.bounces_left = 2u8
+            let _ = physics.ballistics.spawn_projectile(mut sim.world.projectiles, p)
+        },
+        6u32 => {
+            let ci = next(mut r) % sim.world.char_count
+            sim.world.characters.seated_body_id[ci] = if next(mut r) % 2u32 == 0u32 {
+                sim.ids[next(mut r) % 2u32].index
+            } else {
+                physics.contact.BODY_INDEX_STATIC
+            }
+        },
+        _ => physics.sleep_body(mut sim.world, id),
+    }
+}
+
+fn mix(mut h: u64, v: u32) noalloc {
+    let w: u64 = int.widen(v)
+    h = int.wrapping_mul(int.rotate_left(h, 5u32) ^ w, 0x517c_c1b7_2722_0a95u64)
+}
+
+fn mix_f(mut h: u64, x: f32) noalloc {
+    mix(mut h, float.to_bits32(x))
+}
+
+fn mix_v(mut h: u64, v: physics.math.Vec3) noalloc {
+    mix_f(mut h, v.x)
+    mix_f(mut h, v.y)
+    mix_f(mut h, v.z)
+}
+
+fn mix_t(mut h: u64, t: physics.math.Transform) noalloc {
+    mix_v(mut h, t.p)
+    mix_f(mut h, t.q.x)
+    mix_f(mut h, t.q.y)
+    mix_f(mut h, t.q.z)
+    mix_f(mut h, t.q.w)
+}
+
+fn mix_b(mut h: u64, b: bool) noalloc {
+    mix(
+        mut h,
+        if b {
+            1u32
+        } else {
+            0u32
+        },
+    )
+}
+
+fn mix_world(mut h: u64, w: physics.World) noalloc {
+    for i in 0u32 .. w.bodies.count {
+        mix_t(mut h, w.bodies.sims.transform[i])
+        mix_v(mut h, w.bodies.sims.center[i])
+        mix_v(mut h, w.bodies.states.linear_velocity[i])
+        mix_v(mut h, w.bodies.states.angular_velocity[i])
+        mix_v(mut h, w.bodies.metas.aabb[i].min)
+        mix_v(mut h, w.bodies.metas.aabb[i].max)
+        mix_f(mut h, w.bodies.metas.sleep_velocity[i])
+        mix_b(mut h, physics.body.is_sleeping(w.bodies, i))
+        mix_b(mut h, physics.body.is_enabled(w.bodies, i))
+        mix(mut h, physics.body.island_of(w.bodies, i))
+    }
+    mix(mut h, w.contacts.count)
+    for i in 0u32 .. w.contacts.count {
+        let c = physics.contact.get_contact(w.contacts.contacts, i)
+        mix(mut h, c.body_a)
+        mix(mut h, c.body_b)
+        mix(mut h, int.truncate(c.sort_key))
+        mix(mut h, int.truncate(c.sort_key >> 32))
+        mix_v(mut h, c.normal)
+        mix_f(mut h, c.friction)
+        mix_f(mut h, c.restitution)
+        mix_f(mut h, c.friction_impulse.x)
+        mix_f(mut h, c.friction_impulse.y)
+        mix_f(mut h, c.twist_impulse)
+        mix_v(mut h, c.rolling_impulse)
+        for k in 0u32 .. c.point_count {
+            mix_v(mut h, c.points[k].r_a)
+            mix_v(mut h, c.points[k].r_b)
+            mix_f(mut h, c.points[k].base_separation)
+            mix_f(mut h, c.points[k].total_normal_impulse)
+            mix(mut h, c.points[k].feature_id)
+        }
+    }
+    for i in 0u32 .. w.char_count {
+        let c = physics.character.get_character(w.characters, i)
+        mix_v(mut h, c.position)
+        mix_v(mut h, c.velocity)
+        mix_f(mut h, c.yaw)
+        mix(
+            mut h,
+            match c.stance {
+                Stand => 0u32,
+                Crouch => 1u32,
+                Prone => 2u32,
+            },
+        )
+        mix(
+            mut h,
+            match c.ground_state {
+                OnGround => 0u32,
+                OnSteepGround => 1u32,
+                InAir => 2u32,
+                Seated => 3u32,
+                Vaulting => 4u32,
+            },
+        )
+        mix_f(mut h, c.time_since_grounded)
+        mix_f(mut h, c.buffered_jump_time)
+        mix_b(mut h, c.jumped_since_grounded)
+        mix_v(mut h, c.ground_normal)
+        mix(mut h, c.ground_body_id)
+        mix_v(mut h, c.vault_start)
+        mix_v(mut h, c.vault_end)
+        mix_f(mut h, c.vault_t)
+        mix_f(mut h, c.step_height_offset)
+    }
+    for i in 0u32 .. w.veh_count {
+        let tires = w.vehicles.tires[i]
+        for k in 0u32 .. w.vehicles.wheel_count[i] {
+            mix_b(mut h, tires[k].grounded)
+            mix(mut h, tires[k].body_a)
+            mix_f(mut h, tires[k].suspension_impulse)
+            mix_f(mut h, tires[k].stop_impulse)
+            mix_f(mut h, tires[k].lateral_impulse)
+            mix_f(mut h, tires[k].rolling_impulse)
+            mix_f(mut h, tires[k].last_length)
+        }
+    }
+    for j in w.weld_joints {
+        mix_v(mut h, j.linear_impulse)
+        mix_v(mut h, j.angular_impulse)
+        mix_t(mut h, j.frame_a)
+        mix_v(mut h, j.angular_mass.cx)
+    }
+    for j in w.revolute_joints {
+        mix_v(mut h, j.linear_impulse)
+        mix_f(mut h, j.perp_impulse.x)
+        mix_f(mut h, j.perp_impulse.y)
+        mix_f(mut h, j.motor_impulse)
+        mix_f(mut h, j.lower_impulse)
+        mix_f(mut h, j.upper_impulse)
+        mix_f(mut h, j.axial_mass)
+    }
+    for j in w.distance_joints {
+        mix_f(mut h, j.impulse)
+        mix_f(mut h, j.lower_impulse)
+        mix_f(mut h, j.upper_impulse)
+        mix_v(mut h, j.anchor_a)
+        mix_f(mut h, j.axial_mass)
+    }
+    for slot in w.spherical_joints {
+        if let Some(j) = slot.joint {
+            mix_v(mut h, j.point_impulse)
+            mix_f(mut h, j.swing_impulse)
+            mix_f(mut h, j.lower_impulse)
+            mix_f(mut h, j.upper_impulse)
+        }
+    }
+    for i in 0u32 .. w.projectiles.capacity {
+        mix_v(mut h, w.projectiles.items.pos[i])
+        mix_v(mut h, w.projectiles.items.vel[i])
+        mix_f(mut h, w.projectiles.items.energy_j[i])
+    }
+    mix(mut h, w.projectile_hit_count)
+}
+
+fn mix_warm(mut h: u64, w: physics.World) noalloc {
+    for i in 0u32 .. physics.contact.WARM_START_CAP {
+        let e = physics.contact.get_warm_start_entry(w.contacts.warm_start.entries, i)
+        mix(mut h, int.truncate(e.key))
+        mix(mut h, int.truncate(e.key >> 32))
+        mix(mut h, e.stamp)
+        for k in 0u32 .. e.point_count {
+            mix(mut h, e.feature_ids[k])
+            mix_f(mut h, e.normal_impulses[k])
+        }
+        mix_v(mut h, e.friction_impulse)
+        mix_f(mut h, e.twist_impulse)
+        mix_v(mut h, e.rolling_impulse)
+    }
+}
+
+fn write_line(out: Stdout, s: String) waits {
+    let _ = result.unwrap(stdout.write(out, s))
+}
+
+fn number(argv: Args, i: u64, otherwise: u32) -> u32 {
+    let Some(s) = args.get(argv, i) else {
+        return otherwise
+    }
+    result.unwrap(int.parse(s))
+}
+
+fn run_scene(id: u32, characters: u32, ticks: u32, out: Stdout) waits {
+    let s = scene_of(id)
+    let mut grid = build_grid(s)
+    let mut sim = build_sim(s, characters)
+    let mut inputs: List[physics.character.CharacterInput] = list.new()
+    list.fill(mut inputs, int.widen(characters), physics.character.CHARACTER_INPUT_ZERO)
+    let veh = vehicle_inputs()
+    let mut r = s.seed
+    let mut h: u64 = 0
+    let mut contacts: u32 = 0u32
+    for tick in 0u32 .. ticks {
+        disturb(mut sim, mut grid, s, mut r, tick)
+        fill_inputs(mut inputs, s.seed, tick)
+        physics.step_world_with_voxels(mut sim.world, grid, inputs, veh, DT)
+        mix_world(mut h, sim.world)
+        contacts += sim.world.contacts.count
+        if tick % 20u32 == 19u32 {
+            mix_warm(mut h, sim.world)
+            write_line(out, "scene \(id) tick \(tick + 1u32) contacts \(contacts) digest \(h)\n")
+        }
+    }
+}
+
+fn run_bench(characters: u32, ticks: u32, clock: Clock, out: Stdout) waits {
+    let grid = build_grid(BENCH_SCENE)
+    let mut sim = build_sim(BENCH_SCENE, characters)
+    let mut inputs: List[physics.character.CharacterInput] = list.new()
+    list.fill(mut inputs, int.widen(characters), physics.character.CHARACTER_INPUT_ZERO)
+    let veh = vehicle_inputs()
+    let mut samples: List[u64] = list.new()
+    for tick in 0u32 .. WARMUP_TICKS + ticks {
+        fill_inputs(mut inputs, BENCH_SCENE.seed, tick)
+        let t0 = host.mono_ns(clock)
+        physics.step_world_with_voxels(mut sim.world, grid, inputs, veh, DT)
+        if tick >= WARMUP_TICKS {
+            list.push(mut samples, host.mono_ns(clock) - t0)
+        }
+    }
+    let mut sum: u64 = 0
+    for t in samples {
+        sum += t
+    }
+    let n = list.len(samples)
+    list.sort_ordered(mut samples)
+    let mean = sum / n / 1000
+    let p50 = samples[n / 2] / 1000
+    let p99 = samples[n * 99 / 100] / 1000
+    let mut h: u64 = 0
+    mix_world(mut h, sim.world)
+    write_line(
+        out, "characters=\(characters) bodies=\(BODIES) ticks=\(ticks) mean=\(mean)us p50=\(p50)us p99=\(p99)us digest=\(h)\n",
+    )
+}
+
+pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let characters = number(argv, 0, 64u32)
+    let ticks = number(argv, 1, 120u32)
+    if args.len(argv) > 2 {
+        run_scene(number(argv, 2, 0u32), characters, ticks, out)
+    } else {
+        run_bench(characters, ticks, clock, out)
+    }
+    Ok(())
+}

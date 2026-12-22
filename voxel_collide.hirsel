@@ -399,6 +399,17 @@ fn reduce_group_points(
     pts: Inline[narrowphase.LocalManifoldPoint, 16],
     cnt: u32,
 ) -> narrowphase.LocalManifold noalloc {
+    if cnt <= 4u32 {
+        let mut all = narrowphase.LOCAL_MANIFOLD_EMPTY
+        all.normal = normal
+        all.point_count = cnt
+        let mut ai: u32 = 0u32
+        while ai < cnt {
+            all.points[ai] = pts[ai]
+            ai += 1u32
+        }
+        return all
+    }
     let mut work: Inline[
         narrowphase.LocalManifoldPoint,
         32,
@@ -409,7 +420,7 @@ fn reduce_group_points(
         wi += 1u32
     }
     let mut reduced = narrowphase.reduce_manifold_points(normal, mut work, cnt)
-    if cnt <= 4u32 || reduced.point_count == 0u32 {
+    if reduced.point_count == 0u32 {
         return reduced
     }
     let mut deepest: u32 = 0u32
@@ -505,6 +516,40 @@ fn push_group_point(
     }
 }
 
+// `narrowphase.collide_shapes` of the voxel box centred at `vc` against the shape. A capsule or
+// sphere goes straight to its own test: a `ShapeKind` is as large as a hull, too large to build for
+// every voxel.
+fn collide_voxel_box(
+    vc: math.Vec3,
+    half: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+) -> narrowphase.WorldManifold noalloc {
+    let ext = math3d.Vec3(x: half, y: half, z: half)
+    let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
+    match kind {
+        Capsule(
+            cap,
+        ) => narrowphase.to_world_manifold(
+            narrowphase.collide_box_capsule(ext, cap, math.tf_inv_mul(vxf, xf)),
+            vxf,
+            vc,
+            body_center,
+        ),
+        Sphere(
+            center,
+            radius,
+        ) => narrowphase.to_world_manifold(
+            narrowphase.collide_box_sphere(ext, center, radius, math.tf_inv_mul(vxf, xf)),
+            vxf,
+            vc,
+            body_center,
+        ),
+        _ => narrowphase.collide_shapes(Box(half_extents: ext), vxf, vc, kind, xf, body_center),
+    }
+}
+
 // Exact narrow phase of one solid voxel against the shape: collide the voxel box, clamp the normal
 // off faces that a solid neighbour covers, and file the points under their contact plane.
 pub fn add_voxel_contacts(
@@ -523,12 +568,8 @@ pub fn add_voxel_contacts(
     if solid_neighbors == NEIGHBORS_ALL_SOLID {
         return
     }
-    let vox_kind: shape.ShapeKind = Box(
-        half_extents: math3d.Vec3(x: voxel_half, y: voxel_half, z: voxel_half),
-    )
-    let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
     g.narrowphase_tests += 1u32
-    let wm = narrowphase.collide_shapes(vox_kind, vxf, vc, kind, xf, body_center)
+    let wm = collide_voxel_box(vc, voxel_half, kind, xf, body_center)
     if wm.point_count == 0u32 {
         return
     }
@@ -601,6 +642,70 @@ pub fn add_voxel_contacts(
     }
 }
 
+// Reduce group `gi` to at most 4 contact points and write its merged manifold to `out`. Returns
+// false, leaving `out` alone, when no point is left. Points of `out` past its count are not cleared.
+fn merge_group(
+    g: VoxelContactGroups,
+    gi: u32,
+    inv_voxel_size: f32,
+    body_center: math.Vec3,
+    mut out: MergedVoxelManifold,
+) -> bool noalloc {
+    let cnt = g.pt_count[gi]
+    if cnt == 0u32 {
+        return false
+    }
+    let reduced = reduce_group_points(g.normal[gi], g.pts[gi], cnt)
+    if reduced.point_count == 0u32 {
+        return false
+    }
+    let q_plane: u32 = int.truncate(math.floor_to_i32(g.plane_d[gi] * inv_voxel_size) & 0x0fffi32)
+    let sub_key = (g.axis[gi] << 16u32) | q_plane
+    out.sub_key = sub_key
+    out.material_id = g.mat[gi]
+    out.manifold.normal = reduced.normal
+    out.manifold.point_count = reduced.point_count
+    // Assign stable quadrant-based feature IDs on the merged plane so warm-start
+    // matching never flickers when a resting body straddles multiple voxel seams.
+    let mut cent = math.VEC3_ZERO
+    let mut k: u32 = 0u32
+    while k < reduced.point_count {
+        cent = math.v3_add(cent, reduced.points[k].point)
+        k += 1u32
+    }
+    let pc_f: f32 = float.from_int(reduced.point_count)
+    cent = math.v3_scale(1.0 / pc_f, cent)
+    let t1 = math.b3_perp(reduced.normal)
+    let t2 = math.v3_cross(t1, reduced.normal)
+    k = 0u32
+    while k < reduced.point_count {
+        let lp = reduced.points[k]
+        let rel = math.v3_sub(lp.point, cent)
+        let q1: u32 = if float.ge(math.v3_dot(rel, t1), 0.0) {
+            1u32
+        } else {
+            0u32
+        }
+        let q2: u32 = if float.ge(math.v3_dot(rel, t2), 0.0) {
+            2u32
+        } else {
+            0u32
+        }
+        let stable_fid = (sub_key << 4u32) | ((q1 | q2) << 2u32) | (k & 3u32)
+        out.manifold.points[
+            k
+        ] = narrowphase.WorldManifoldPoint(
+            point: lp.point,
+            anchor_a: lp.point,
+            anchor_b: math.v3_sub(lp.point, body_center),
+            separation: lp.separation,
+            feature_id: stable_fid,
+        )
+        k += 1u32
+    }
+    true
+}
+
 // Reduce each coplanar group to at most 4 contact points and build its merged manifold.
 pub fn finish_voxel_contacts(
     g: VoxelContactGroups,
@@ -611,62 +716,8 @@ pub fn finish_voxel_contacts(
     result.narrowphase_tests = g.narrowphase_tests
     let mut gi: u32 = 0u32
     while gi < g.count {
-        let cnt = g.pt_count[gi]
-        if cnt > 0u32 {
-            let reduced = reduce_group_points(g.normal[gi], g.pts[gi], cnt)
-            if reduced.point_count > 0u32 && result.count < 8u32 {
-                let q_plane: u32 = int.truncate(
-                    math.floor_to_i32(g.plane_d[gi] * inv_voxel_size) & 0x0fffi32,
-                )
-                let sub_key = (g.axis[gi] << 16u32) | q_plane
-                let mut wm = narrowphase.WORLD_MANIFOLD_EMPTY
-                wm.normal = reduced.normal
-                wm.point_count = reduced.point_count
-                // Assign stable quadrant-based feature IDs on the merged plane so warm-start
-                // matching never flickers when a resting body straddles multiple voxel seams.
-                let mut cent = math.VEC3_ZERO
-                let mut k: u32 = 0u32
-                while k < reduced.point_count {
-                    cent = math.v3_add(cent, reduced.points[k].point)
-                    k += 1u32
-                }
-                if reduced.point_count > 0u32 {
-                    let pc_f: f32 = float.from_int(reduced.point_count)
-                    cent = math.v3_scale(1.0 / pc_f, cent)
-                }
-                let t1 = math.b3_perp(reduced.normal)
-                let t2 = math.v3_cross(t1, reduced.normal)
-                k = 0u32
-                while k < reduced.point_count {
-                    let lp = reduced.points[k]
-                    let rel = math.v3_sub(lp.point, cent)
-                    let q1: u32 = if float.ge(math.v3_dot(rel, t1), 0.0) {
-                        1u32
-                    } else {
-                        0u32
-                    }
-                    let q2: u32 = if float.ge(math.v3_dot(rel, t2), 0.0) {
-                        2u32
-                    } else {
-                        0u32
-                    }
-                    let stable_fid = (sub_key << 4u32) | ((q1 | q2) << 2u32) | (k & 3u32)
-                    wm.points[
-                        k
-                    ] = narrowphase.WorldManifoldPoint(
-                        point: lp.point,
-                        anchor_a: lp.point,
-                        anchor_b: math.v3_sub(lp.point, body_center),
-                        separation: lp.separation,
-                        feature_id: stable_fid,
-                    )
-                    k += 1u32
-                }
-                result.manifolds[
-                    result.count
-                ] = MergedVoxelManifold(manifold: wm, sub_key, material_id: g.mat[gi])
-                result.count = result.count + 1u32
-            }
+        if merge_group(g, gi, inv_voxel_size, body_center, mut result.manifolds[result.count]) {
+            result.count = result.count + 1u32
         }
         gi += 1u32
     }
@@ -1222,24 +1273,18 @@ fn clamp_local(v: i32, base: i32) -> u32 noalloc {
     }
 }
 
-// Walks the occupancy pyramid over the query range. With `canonical`, each exposed voxel adds its
-// canonical shape to `table` (only shapes ordered after `after` on a rescan); otherwise each runs
-// the per-voxel narrow phase into `groups`.
+// Walks the occupancy pyramid over the query range and calls `visit` with each exposed solid voxel,
+// its solid-neighbour bits and its material. A capsule skips voxels out of reach of its axis. The
+// shape goes to `visit` as an argument because a closure would copy it on every call.
 fn scan_voxels(
     grid: VoxelGrid,
     voxel_size_m: f32,
     r: VoxelQueryRange,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    body_center: math.Vec3,
-    canonical: bool,
-    after: VoxelKey,
-    have_after: bool,
-    mut groups: VoxelContactGroups,
-    mut table: VoxelKeyTable,
+    visit: scoped fn(shape.ShapeKind, i32, i32, i32, u32, u8) noalloc,
 ) noalloc {
     let size = voxel_size_m
-    let voxel_half = 0.5 * size
     let min_vx = r.min_vx
     let min_vy = r.min_vy
     let min_vz = r.min_vz
@@ -1430,26 +1475,7 @@ fn scan_voxels(
                                             int.widen(ly),
                                             int.widen(lz),
                                         )
-                                        if canonical {
-                                            let k = voxel_key(r, vx, vy, vz, neighbors)
-                                            if !have_after || voxel_key_cmp(k, after) > 0i32 {
-                                                key_table_insert(mut table, k, vx, vy, vz, mat)
-                                            }
-                                        } else {
-                                            add_voxel_contacts(
-                                                mut groups,
-                                                voxel_half,
-                                                vx,
-                                                vy,
-                                                vz,
-                                                voxel_center(size, vx, vy, vz),
-                                                neighbors,
-                                                mat,
-                                                kind,
-                                                xf,
-                                                body_center,
-                                            )
-                                        }
+                                        visit(kind, vx, vy, vz, neighbors, mat)
                                     }
                                     lx += 1u32
                                 }
@@ -1487,47 +1513,79 @@ pub fn collide_shape_with_voxels(
     if voxel.world_chunk_count(grid) == 0u64 {
         return VOXEL_MANIFOLD_SET_EMPTY
     }
-    let inv_voxel_size = 1.0 / voxel_size_m
-    let r = voxel_query_range(kind, xf, voxel_size_m)
     let mut groups = VOXEL_CONTACT_GROUPS_EMPTY
+    match kind {
+        Box(
+            half_extents: h,
+        ) => collide_hull_faces(grid, voxel_size_m, shape.make_box_hull(h), kind, xf, mut groups),
+        Hull(h) => collide_hull_faces(grid, voxel_size_m, h, kind, xf, mut groups),
+        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, body_center, mut groups),
+    }
+    finish_or_deep_exit(groups, grid, voxel_size_m, kind, xf, body_center)
+}
+
+// The per-voxel narrow phase of a sphere or capsule.
+fn collide_round_voxels(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+    mut groups: VoxelContactGroups,
+) noalloc {
+    let half = 0.5 * voxel_size_m
+    scan_voxels(
+        grid,
+        voxel_size_m,
+        voxel_query_range(kind, xf, voxel_size_m),
+        kind,
+        xf,
+        fn(k: shape.ShapeKind, vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+            add_voxel_contacts(
+                mut groups,
+                half,
+                vx,
+                vy,
+                vz,
+                voxel_center(voxel_size_m, vx, vy, vz),
+                neighbors,
+                mat,
+                k,
+                xf,
+                body_center,
+            )
+        },
+    )
+}
+
+// The per-canonical-shape narrow phase of a box or hull, given as the hull `sh`.
+fn collide_hull_faces(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    sh: shape.SmallHull,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    mut groups: VoxelContactGroups,
+) noalloc {
+    let r = voxel_query_range(kind, xf, voxel_size_m)
     let mut table = VOXEL_KEY_TABLE_EMPTY
-    let shape_hull: Option[shape.SmallHull] = match kind {
-        Box(half_extents: h) => Some(shape.make_box_hull(h)),
-        Hull(h) => Some(h),
-        _ => None,
-    }
-    let Some(sh) = shape_hull else {
-        scan_voxels(
-            grid,
-            voxel_size_m,
-            r,
-            kind,
-            xf,
-            body_center,
-            false,
-            VOXEL_KEY_ZERO,
-            false,
-            mut groups,
-            mut table,
-        )
-        return finish_or_deep_exit(groups, grid, voxel_size_m, kind, xf, body_center)
-    }
     let mut after = VOXEL_KEY_ZERO
     let mut have_after = false
     loop {
-        table = VOXEL_KEY_TABLE_EMPTY
+        table.count = 0u32
+        table.overflow = false
         scan_voxels(
             grid,
             voxel_size_m,
             r,
             kind,
             xf,
-            body_center,
-            true,
-            after,
-            have_after,
-            mut groups,
-            mut table,
+            fn(_: shape.ShapeKind, vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+                let k = voxel_key(r, vx, vy, vz, neighbors)
+                if !have_after || voxel_key_cmp(k, after) > 0i32 {
+                    key_table_insert(mut table, k, vx, vy, vz, mat)
+                }
+            },
         )
         let mut ti: u32 = 0u32
         while ti < table.count {
@@ -1552,7 +1610,6 @@ pub fn collide_shape_with_voxels(
         after = table.keys[table.count - 1u32]
         have_after = true
     }
-    finish_or_deep_exit(groups, grid, voxel_size_m, kind, xf, body_center)
 }
 
 // The voxel contacts of a shape from its face groups, or its deep exit when the faces gave no
@@ -1691,15 +1748,7 @@ fn cell_penetrated(
     kind: shape.ShapeKind,
     xf: math.Transform,
 ) -> bool noalloc {
-    let vox_kind: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: half, y: half, z: half))
-    let wm = narrowphase.collide_shapes(
-        vox_kind,
-        math.Transform(p: vc, q: math.QUAT_IDENTITY),
-        vc,
-        kind,
-        xf,
-        xf.p,
-    )
+    let wm = collide_voxel_box(vc, half, kind, xf, xf.p)
     let mut sep: f32 = math.FLT_MAX
     let mut k: u32 = 0u32
     while k < wm.point_count {
@@ -2238,32 +2287,91 @@ pub fn collide_shape_into_batch(
     center: math.Vec3,
     mut out: shape.StaticContactBatch,
 ) noalloc {
-    push_manifold_contacts(collide_shape_with_voxels(grid, voxel_size_m, kind, xf, center), mut out)
+    match kind {
+        Box(half_extents: _)
+            | Hull(
+                _,
+            ) => push_manifold_contacts(
+            collide_shape_with_voxels(grid, voxel_size_m, kind, xf, center),
+            mut out,
+        ),
+        _ => {
+            let mut scratch = ROUND_SCRATCH_EMPTY
+            collide_round_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out)
+        },
+    }
+}
+
+// The working memory of a round-shape query. A query resets the counts and overwrites every entry
+// it opens, so one scratch serves any number of queries.
+type RoundScratch {
+    groups: VoxelContactGroups,
+    merged: MergedVoxelManifold,
+}
+
+const ROUND_SCRATCH_EMPTY: RoundScratch = RoundScratch(
+    groups: VOXEL_CONTACT_GROUPS_EMPTY,
+    merged: MERGED_VOXEL_MANIFOLD_EMPTY,
+)
+
+// `collide_shape_into_batch` for a sphere or capsule, one merged manifold at a time. Parry's guard
+// never drops a round shape's points, so any face contact stands and only none asks for the deep exit.
+fn collide_round_into_batch(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    center: math.Vec3,
+    mut scratch: RoundScratch,
+    mut out: shape.StaticContactBatch,
+) noalloc {
+    if voxel.world_chunk_count(grid) == 0u64 {
+        return
+    }
+    scratch.groups.count = 0u32
+    scratch.groups.narrowphase_tests = 0u32
+    scratch.groups.guard_dropped = 0u32
+    collide_round_voxels(grid, voxel_size_m, kind, xf, center, mut scratch.groups)
+    let mut any = false
+    let mut gi: u32 = 0u32
+    while gi < scratch.groups.count {
+        if merge_group(scratch.groups, gi, 1.0 / voxel_size_m, center, mut scratch.merged) {
+            any = true
+            push_merged_contacts(scratch.merged, mut out)
+        }
+        gi += 1u32
+    }
+    if !any {
+        push_manifold_contacts(deep_exit_contacts(grid, voxel_size_m, kind, xf, center), mut out)
+    }
 }
 
 // Append the points of every merged manifold to `out`, up to its 32 contacts.
 pub fn push_manifold_contacts(set: VoxelManifoldSet, mut out: shape.StaticContactBatch) noalloc {
     let mut mi: u32 = 0u32
     while mi < set.count {
-        let m = set.manifolds[mi]
-        let mut pi: u32 = 0u32
-        while pi < m.manifold.point_count {
-            if out.count < 32u32 {
-                let p = m.manifold.points[pi]
-                out.contacts[
-                    out.count
-                ] = shape.StaticContact(
-                    point: p.point,
-                    normal: m.manifold.normal,
-                    separation: p.separation,
-                    feature_id: p.feature_id,
-                    material_id: m.material_id,
-                )
-                out.count = out.count + 1u32
-            }
-            pi += 1u32
-        }
+        push_merged_contacts(set.manifolds[mi], mut out)
         mi += 1u32
+    }
+}
+
+fn push_merged_contacts(m: MergedVoxelManifold, mut out: shape.StaticContactBatch) noalloc {
+    let mut pi: u32 = 0u32
+    while pi < m.manifold.point_count {
+        if out.count < 32u32 {
+            let p = m.manifold.points[pi]
+            out.contacts[
+                out.count
+            ] = shape.StaticContact(
+                point: p.point,
+                normal: m.manifold.normal,
+                separation: p.separation,
+                feature_id: p.feature_id,
+                material_id: m.material_id,
+            )
+            out.count = out.count + 1u32
+        }
+        pi += 1u32
     }
 }
 
@@ -2275,6 +2383,7 @@ pub fn with_static_world[R](
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
     assert(float.gt(voxel_size_m, 0.0))
+    let mut scratch = ROUND_SCRATCH_EMPTY
     f(shape.StaticWorld(
         voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
@@ -2292,7 +2401,16 @@ pub fn with_static_world[R](
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            collide_shape_into_batch(grid, voxel_size_m, k, xf, c, mut out)
+            match k {
+                Box(half_extents: _)
+                    | Hull(
+                        _,
+                    ) => push_manifold_contacts(
+                    collide_shape_with_voxels(grid, voxel_size_m, k, xf, c),
+                    mut out,
+                ),
+                _ => collide_round_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out),
+            }
         },
         box_has_solid: fn(box: math.Aabb) -> bool noalloc {
             box_has_solid(grid, voxel_size_m, box)
