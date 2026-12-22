@@ -163,12 +163,32 @@ pub fn clamp_voxel_contact_normal(
     kind: shape.ShapeKind,
     xf: math.Transform,
 ) -> Option[(math.Vec3, f32)] noalloc {
+    clamp_ends_contact_normal(
+        voxel_half,
+        solid_neighbors,
+        raw_n,
+        vox_center,
+        kind,
+        round_ends(kind, xf.q),
+        xf,
+    )
+}
+
+fn clamp_ends_contact_normal(
+    voxel_half: f32,
+    solid_neighbors: u32,
+    raw_n: math.Vec3,
+    vox_center: math.Vec3,
+    kind: shape.ShapeKind,
+    ends: RoundEnds,
+    xf: math.Transform,
+) -> Option[(math.Vec3, f32)] noalloc {
     let Some(clamped_n) = clamp_normal_by_mask(solid_neighbors, raw_n) else {
         return None
     }
     let face_ext = voxel_half
         * (math.abs_f32(clamped_n.x) + math.abs_f32(clamped_n.y) + math.abs_f32(clamped_n.z))
-    let supp = shape.shape_support(kind, xf, math.v3_neg(clamped_n))
+    let supp = round_support(kind, ends, xf, math.v3_neg(clamped_n))
     let sep = math.v3_dot(math.v3_sub(supp, vox_center), clamped_n) -
         face_ext -
         math.VOXEL_REST_OFFSET
@@ -216,6 +236,7 @@ fn fallback_exposed_face(
     solid_neighbors: u32,
     vc: math.Vec3,
     kind: shape.ShapeKind,
+    ends: RoundEnds,
     xf: math.Transform,
 ) -> Option[(math.Vec3, f32, math.Vec3)] noalloc {
     let dirs: Inline[
@@ -237,7 +258,7 @@ fn fallback_exposed_face(
     while di < 6u32 {
         if (solid_neighbors & (1u32 << di)) == 0u32 {
             let fn_dir = dirs[di]
-            let supp = shape.shape_support(kind, xf, math.v3_neg(fn_dir))
+            let supp = round_support(kind, ends, xf, math.v3_neg(fn_dir))
             let sep = math.v3_dot(math.v3_sub(supp, vc), fn_dir) -
                 voxel_half -
                 math.VOXEL_REST_OFFSET
@@ -516,38 +537,105 @@ fn push_group_point(
     }
 }
 
-// `narrowphase.collide_shapes` of the voxel box centred at `vc` against the shape. A capsule or
-// sphere goes straight to its own test: a `ShapeKind` is as large as a hull, too large to build for
-// every voxel.
+// The rotated ends of a capsule (both the centre of a sphere) relative to the shape's position. They
+// are the same against every voxel, since voxels do not rotate.
+type RoundEnds {
+    a: math.Vec3,
+    b: math.Vec3,
+    unrotated: bool,
+}
+
+fn round_ends(kind: shape.ShapeKind, q: math.Quat) -> RoundEnds noalloc {
+    let q_in_voxel = math.q_inv_mul(math.QUAT_IDENTITY, q)
+    let unrotated = float.eq(q.x, 0.0)
+        && float.eq(q.y, 0.0)
+        && float.eq(q.z, 0.0)
+        && float.eq(q.w, 1.0)
+    match kind {
+        Capsule(
+            cap,
+        ) => RoundEnds(
+            a: math.q_rotate(q_in_voxel, cap.a),
+            b: math.q_rotate(q_in_voxel, cap.b),
+            unrotated,
+        ),
+        Sphere(center, radius: _) => {
+            let c = math.q_rotate(q_in_voxel, center)
+            RoundEnds(a: c, b: c, unrotated)
+        },
+        _ => RoundEnds(a: math.VEC3_ZERO, b: math.VEC3_ZERO, unrotated),
+    }
+}
+
+// `narrowphase.collide_shapes` of the voxel box centred at `vc` against the shape, with `out` in
+// world space and its points past the count left alone. A capsule or sphere goes straight to its
+// own test: a `ShapeKind` is as large as a hull, too large to build for every voxel. The voxel box
+// is unrotated and its normals and centre hold no negative zero, so moving a contact to world space
+// only adds the centre.
 fn collide_voxel_box(
     vc: math.Vec3,
     half: f32,
     kind: shape.ShapeKind,
+    ends: RoundEnds,
     xf: math.Transform,
-    body_center: math.Vec3,
-) -> narrowphase.WorldManifold noalloc {
+    mut out: narrowphase.LocalManifold,
+) noalloc {
     let ext = math3d.Vec3(x: half, y: half, z: half)
-    let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
     match kind {
-        Capsule(
-            cap,
-        ) => narrowphase.to_world_manifold(
-            narrowphase.collide_box_capsule(ext, cap, math.tf_inv_mul(vxf, xf)),
-            vxf,
-            vc,
-            body_center,
-        ),
-        Sphere(
-            center,
-            radius,
-        ) => narrowphase.to_world_manifold(
-            narrowphase.collide_box_sphere(ext, center, radius, math.tf_inv_mul(vxf, xf)),
-            vxf,
-            vc,
-            body_center,
-        ),
-        _ => narrowphase.collide_shapes(Box(half_extents: ext), vxf, vc, kind, xf, body_center),
+        Capsule(cap) => {
+            let rel = math.v3_sub(xf.p, vc)
+            narrowphase.box_capsule_into(
+                ext,
+                math.v3_add(ends.a, rel),
+                math.v3_add(ends.b, rel),
+                cap.radius,
+                mut out,
+            )
+        },
+        Sphere(center: _, radius) => {
+            let rel = math.v3_sub(xf.p, vc)
+            narrowphase.box_sphere_into(ext, math.v3_add(ends.a, rel), radius, mut out)
+        },
+        _ => {
+            let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
+            let wm = narrowphase.collide_shapes(Box(half_extents: ext), vxf, vc, kind, xf, xf.p)
+            out.normal = wm.normal
+            out.point_count = wm.point_count
+            for k in 0u32 .. wm.point_count {
+                out.points[
+                    k
+                ] = narrowphase.LocalManifoldPoint(
+                    point: wm.points[k].point,
+                    separation: wm.points[k].separation,
+                    feature_id: wm.points[k].feature_id,
+                )
+            }
+            return
+        },
     }
+    for k in 0u32 .. out.point_count {
+        out.points[k].point = math.v3_add(out.points[k].point, vc)
+    }
+}
+
+// `shape.shape_support`, without the two rotations when the shape is an unrotated capsule.
+fn round_support(
+    kind: shape.ShapeKind,
+    ends: RoundEnds,
+    xf: math.Transform,
+    dir: math.Vec3,
+) -> math.Vec3 noalloc {
+    if ends.unrotated {
+        if let Capsule(cap) = kind {
+            let base = if float.ge(math.v3_dot(cap.a, dir), math.v3_dot(cap.b, dir)) {
+                cap.a
+            } else {
+                cap.b
+            }
+            return math.v3_add(math.v3_mul_add(base, cap.radius, math.v3_normalize(dir)), xf.p)
+        }
+    }
+    shape.shape_support(kind, xf, dir)
 }
 
 // Exact narrow phase of one solid voxel against the shape: collide the voxel box, clamp the normal
@@ -563,13 +651,45 @@ pub fn add_voxel_contacts(
     mat_id: u8,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    body_center: math.Vec3,
+    _body_center: math.Vec3,
+) noalloc {
+    let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
+    add_ends_voxel_contacts(
+        mut g,
+        voxel_half,
+        vx,
+        vy,
+        vz,
+        vc,
+        solid_neighbors,
+        mat_id,
+        kind,
+        round_ends(kind, xf.q),
+        xf,
+        mut wm,
+    )
+}
+
+// `add_voxel_contacts` with the shape's ends and working memory kept from one voxel to the next.
+fn add_ends_voxel_contacts(
+    mut g: VoxelContactGroups,
+    voxel_half: f32,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    vc: math.Vec3,
+    solid_neighbors: u32,
+    mat_id: u8,
+    kind: shape.ShapeKind,
+    ends: RoundEnds,
+    xf: math.Transform,
+    mut wm: narrowphase.LocalManifold,
 ) noalloc {
     if solid_neighbors == NEIGHBORS_ALL_SOLID {
         return
     }
     g.narrowphase_tests += 1u32
-    let wm = collide_voxel_box(vc, voxel_half, kind, xf, body_center)
+    collide_voxel_box(vc, voxel_half, kind, ends, xf, mut wm)
     if wm.point_count == 0u32 {
         return
     }
@@ -581,13 +701,13 @@ pub fn add_voxel_contacts(
     let mut fb_pt = vc
     if let Some(
         (cn, _),
-    ) = clamp_voxel_contact_normal(voxel_half, solid_neighbors, raw_n, vc, kind, xf) {
+    ) = clamp_ends_contact_normal(voxel_half, solid_neighbors, raw_n, vc, kind, ends, xf) {
         have_clamped = true
         clamped_n = cn
     } else if float.lt(wm.points[0].separation, 0.0) {
         if let Some(
             (cn, fsep, fpt),
-        ) = fallback_exposed_face(voxel_half, solid_neighbors, vc, kind, xf) {
+        ) = fallback_exposed_face(voxel_half, solid_neighbors, vc, kind, ends, xf) {
             have_clamped = true
             clamped_n = cn
             used_fallback = true
@@ -1519,7 +1639,7 @@ pub fn collide_shape_with_voxels(
             half_extents: h,
         ) => collide_hull_faces(grid, voxel_size_m, shape.make_box_hull(h), kind, xf, mut groups),
         Hull(h) => collide_hull_faces(grid, voxel_size_m, h, kind, xf, mut groups),
-        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, body_center, mut groups),
+        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, mut groups),
     }
     finish_or_deep_exit(groups, grid, voxel_size_m, kind, xf, body_center)
 }
@@ -1530,10 +1650,11 @@ fn collide_round_voxels(
     voxel_size_m: f32,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    body_center: math.Vec3,
     mut groups: VoxelContactGroups,
 ) noalloc {
     let half = 0.5 * voxel_size_m
+    let ends = round_ends(kind, xf.q)
+    let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
     scan_voxels(
         grid,
         voxel_size_m,
@@ -1541,7 +1662,7 @@ fn collide_round_voxels(
         kind,
         xf,
         fn(k: shape.ShapeKind, vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
-            add_voxel_contacts(
+            add_ends_voxel_contacts(
                 mut groups,
                 half,
                 vx,
@@ -1551,8 +1672,9 @@ fn collide_round_voxels(
                 neighbors,
                 mat,
                 k,
+                ends,
                 xf,
-                body_center,
+                mut wm,
             )
         },
     )
@@ -1698,6 +1820,8 @@ pub fn first_overlapping_voxel(
         return out
     }
     let half = 0.5 * size
+    let ends = round_ends(kind, xf.q)
+    let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
     let mut vy = clo[1u64]
     while vy <= chi[1u64] {
         let mut vz = clo[2u64]
@@ -1706,7 +1830,14 @@ pub fn first_overlapping_voxel(
             while vx <= chi[0u64] {
                 if voxel.world_is_solid(grid, vx, vy, vz) {
                     out.narrowphase_tests += 1u32
-                    if cell_penetrated(cell_center(size, vx, vy, vz), half, kind, xf) {
+                    if cell_penetrated(
+                        cell_center(size, vx, vy, vz),
+                        half,
+                        kind,
+                        ends,
+                        xf,
+                        mut wm,
+                    ) {
                         out.voxel = Some(voxel.VoxelCoord(x: vx, y: vy, z: vz))
                         return out
                     }
@@ -1746,9 +1877,11 @@ fn cell_penetrated(
     vc: math.Vec3,
     half: f32,
     kind: shape.ShapeKind,
+    ends: RoundEnds,
     xf: math.Transform,
+    mut wm: narrowphase.LocalManifold,
 ) -> bool noalloc {
-    let wm = collide_voxel_box(vc, half, kind, xf, xf.p)
+    collide_voxel_box(vc, half, kind, ends, xf, mut wm)
     let mut sep: f32 = math.FLT_MAX
     let mut k: u32 = 0u32
     while k < wm.point_count {
@@ -1914,6 +2047,8 @@ fn deep_exit_step(
     let mut s_lo: Inline[f32, 28] = [0.0; 28]
     let mut s_hi: Inline[f32, 28] = [0.0; 28]
     face_extents(kind, moved, normals, normal_count, mut s_lo, mut s_hi)
+    let ends = round_ends(kind, xf.q)
+    let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
     let mut t_next = t
     let mut vy = clo[1u64]
     while vy <= chi[1u64] {
@@ -1923,7 +2058,7 @@ fn deep_exit_step(
             while vx <= chi[0u64] {
                 if voxel.world_is_solid(grid, vx, vy, vz) {
                     let vc = cell_center(size, vx, vy, vz)
-                    if cell_penetrated(vc, half, kind, moved) {
+                    if cell_penetrated(vc, half, kind, ends, moved, mut wm) {
                         let u = cell_exit_distance(
                             [vx, vy, vz],
                             vc,
@@ -1973,6 +2108,8 @@ fn deep_exit_first_steps(
     let mut s_lo: Inline[f32, 28] = [0.0; 28]
     let mut s_hi: Inline[f32, 28] = [0.0; 28]
     face_extents(kind, xf, normals, normal_count, mut s_lo, mut s_hi)
+    let ends = round_ends(kind, xf.q)
+    let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
     let mut vy = clo[1u64]
     while vy <= chi[1u64] {
         let mut vz = clo[2u64]
@@ -1981,7 +2118,7 @@ fn deep_exit_first_steps(
             while vx <= chi[0u64] {
                 if voxel.world_is_solid(grid, vx, vy, vz) {
                     let vc = cell_center(size, vx, vy, vz)
-                    if cell_penetrated(vc, half, kind, xf) {
+                    if cell_penetrated(vc, half, kind, ends, xf, mut wm) {
                         let mut di: u64 = 0
                         while di < 6 {
                             let a = di / 2
@@ -2331,7 +2468,7 @@ fn collide_round_into_batch(
     scratch.groups.count = 0u32
     scratch.groups.narrowphase_tests = 0u32
     scratch.groups.guard_dropped = 0u32
-    collide_round_voxels(grid, voxel_size_m, kind, xf, center, mut scratch.groups)
+    collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups)
     let mut any = false
     let mut gi: u32 = 0u32
     while gi < scratch.groups.count {

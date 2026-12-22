@@ -353,14 +353,26 @@ pub fn collide_box_sphere(
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
     let mut out = LOCAL_MANIFOLD_EMPTY
-    let c = math.tf_point(xf_b_to_a, center_b)
+    box_sphere_into(half_a, math.tf_point(xf_b_to_a, center_b), radius_b, mut out)
+    out
+}
+
+// `collide_box_sphere` for the sphere centred at `c` in the box's frame, written over `out` as
+// `box_capsule_into` does.
+pkg fn box_sphere_into(
+    half_a: math.Vec3,
+    c: math.Vec3,
+    radius_b: f32,
+    mut out: LocalManifold,
+) noalloc {
+    out.point_count = 0u32
     let neg_h = math.v3_neg(half_a)
     let clamped = math.v3_clamp(c, neg_h, half_a)
     let diff = math.v3_sub(c, clamped)
     let dist_sq = math.v3_len_sq(diff)
     let max_dist = radius_b + math.SPECULATIVE_DISTANCE
     if float.gt(dist_sq, max_dist * max_dist) {
-        return out
+        return
     }
     if float.gt(dist_sq, 1000.0 * math.FLT_MIN) {
         let dist = float.sqrt(dist_sq)
@@ -375,7 +387,7 @@ pub fn collide_box_sphere(
             separation: dist - radius_b,
             feature_id: 2u32,
         )
-        return out
+        return
     }
     // Sphere center inside box: push out along minimum penetration face.
     let dx = half_a.x - math.abs_f32(c.x)
@@ -426,7 +438,6 @@ pub fn collide_box_sphere(
         separation: -(pen + radius_b),
         feature_id: 3u32,
     )
-    out
 }
 
 // Hull A vs Sphere B in frame A (Box3D b3CollideHullAndSphere, convex_manifold.c:303). Outside the
@@ -1079,9 +1090,26 @@ pub fn collide_box_capsule(
     cap_b: math.Capsule,
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
-    let p1 = math.tf_point(xf_b_to_a, cap_b.a)
-    let p2 = math.tf_point(xf_b_to_a, cap_b.b)
-    let r = cap_b.radius
+    let mut out = LOCAL_MANIFOLD_EMPTY
+    box_capsule_into(
+        half,
+        math.tf_point(xf_b_to_a, cap_b.a),
+        math.tf_point(xf_b_to_a, cap_b.b),
+        cap_b.radius,
+        mut out,
+    )
+    out
+}
+
+// `collide_box_capsule` for the capsule with ends `p1` and `p2` in the box's frame, written over
+// `out`. Points of `out` past its count, and its normal when it has none, are left alone.
+pkg fn box_capsule_into(
+    half: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    r: f32,
+    mut out: LocalManifold,
+) noalloc {
     let max_sep = r + math.SPECULATIVE_DISTANCE
     let lo_b = math.v3_neg(half)
     let hi_b = half
@@ -1127,20 +1155,20 @@ pub fn collide_box_capsule(
     }
     if float.gt(best_dsq, 1.0e-10) {
         if float.gt(best_dsq, max_sep * max_sep) {
-            return LOCAL_MANIFOLD_EMPTY
+            out.point_count = 0u32
+            return
         }
         let d = float.sqrt(best_dsq)
         let n = math.v3_scale(1.0 / d, math.v3_sub(seg_pt, box_pt))
         let sep = d - r
-        let mut out = LOCAL_MANIFOLD_EMPTY
         out.normal = n
         out.point_count = 1u32
         let mid = math.v3_scale(0.5, math.v3_add(box_pt, math.v3_mul_sub(seg_pt, r, n)))
         out.points[0] = LocalManifoldPoint(point: mid, separation: sep, feature_id: 0x4000u32)
-        return out
+        return
     }
     // Segment passes inside box: use hull-capsule SAT
-    collide_hull_capsule(shape.make_box_hull(half), cap_b, xf_b_to_a)
+    hull_capsule_into(shape.make_box_hull(half), p1, p2, r, mut out)
 }
 
 // Hull A vs Capsule B in frame A.
@@ -1150,9 +1178,24 @@ pub fn collide_hull_capsule(
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
     let mut out = LOCAL_MANIFOLD_EMPTY
-    let p1 = math.tf_point(xf_b_to_a, cap_b.a)
-    let p2 = math.tf_point(xf_b_to_a, cap_b.b)
-    let r = cap_b.radius
+    hull_capsule_into(
+        hull_a,
+        math.tf_point(xf_b_to_a, cap_b.a),
+        math.tf_point(xf_b_to_a, cap_b.b),
+        cap_b.radius,
+        mut out,
+    )
+    out
+}
+
+fn hull_capsule_into(
+    hull_a: shape.SmallHull,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    r: f32,
+    mut out: LocalManifold,
+) noalloc {
+    out.point_count = 0u32
     let max_sep = r + math.SPECULATIVE_DISTANCE
     // Face query
     let mut best_face: u32 = 0u32
@@ -1165,7 +1208,7 @@ pub fn collide_hull_capsule(
         let s2 = math.plane_separation(plane, p2)
         let sep = math.min_f32(s1, s2)
         if float.gt(sep, max_sep) {
-            return out
+            return
         }
         if float.gt(sep, max_face_sep) {
             max_face_sep = sep
@@ -1283,7 +1326,6 @@ pub fn collide_hull_capsule(
             ] = LocalManifoldPoint(point: best_p, separation: best_d - r, feature_id: 0x8000u32)
         }
     }
-    out
 }
 
 fn flip_local_manifold(m: LocalManifold, xf_b_to_a: math.Transform) -> LocalManifold noalloc {
