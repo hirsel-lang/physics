@@ -1,0 +1,410 @@
+// A world with every joint type, contacts, sleepers, vehicles, characters and shots, replayed from a
+// snapshot after a detour that changes all of it. One definition serves the native law and
+// `hirsel compute parity`, which repeats it on Wasm32.
+const TICKS: u32 = 180u32
+
+// The digest of the uninterrupted run after its last tick, on every target and shard count.
+const END: u64 = 3288880945502459211
+
+const DETOUR_TICKS: u32 = 9u32
+
+const DT: f32 = 0.0166666675
+
+type Scene {
+    world: physics.World,
+    ids: List[physics.body.BodyId],
+    ball: physics.joint.SphericalJointId,
+}
+
+fn config() -> physics.WorldConfig noalloc {
+    let mut cfg = physics.default_world_config(0.25)
+    cfg.body_capacity = 48u32
+    cfg.contact_capacity = 256u32
+    cfg.character_capacity = 8u32
+    cfg.vehicle_capacity = 4u32
+    cfg.projectile_capacity = 16u32
+    cfg
+}
+
+fn floor() -> physics.voxel_collide.VoxelGrid {
+    let mut grid = physics.voxel_collide.empty_voxel_grid()
+    for z in 0u32 .. 80u32 {
+        for x in 0u32 .. 120u32 {
+            let vx: i32 = int.truncate(x)
+            let vz: i32 = int.truncate(z)
+            physics.voxel_collide.set_voxel(mut grid, vx - 60i32, -1i32, vz - 40i32, 1u8)
+        }
+    }
+    physics.voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+fn add(
+    mut s: Scene,
+    kind: physics.body.BodyKind,
+    at: physics.math.Vec3,
+    half: physics.math.Vec3,
+) -> physics.body.BodyId {
+    let mut mat = physics.shape.default_material()
+    mat.restitution = 0.1
+    let mut def = physics.body.default_body_def(kind, physics.shape.make_box(half, mat))
+    def.position = at
+    let id = physics.create_body(mut s.world, def)
+    list.push(mut s.ids, id)
+    id
+}
+
+fn ball_def() -> physics.joint.SphericalJointDef noalloc {
+    physics.joint.SphericalJointDef(
+        local_frame_a: crowd.frame(0.45),
+        local_frame_b: crowd.frame(-0.45),
+        swing_limit: Some(0.5f32),
+        twist_limits: Some((-0.3f32, 0.3f32)),
+        collide_connected: false,
+    )
+}
+
+fn tire(body: u32, x: f32, z: f32) -> physics.joint.TireJoint noalloc {
+    let mut t = physics.joint.TIRE_JOINT_DEFAULT
+    t.active = true
+    t.grounded = true
+    t.body_b = body
+    t.local_point_a = crowd.v3(x - 9.0, 0.0, z)
+    t
+        .local_frame_b = physics.math.Transform(
+        p: crowd.v3(x, -0.1, z),
+        q: math3d.Quat(x: 0.5, y: 0.5, z: 0.5, w: 0.5),
+    )
+    t
+}
+
+fn build() -> Scene {
+    let mut s = Scene(
+        world: physics.new_world(config()),
+        ids: list.new(),
+        ball: physics.joint.SphericalJointId(index: 0u32, generation: 0u64),
+    )
+    let cube = crowd.v3(0.25, 0.25, 0.25)
+    // 0..3 rest in a stack and sleep. 4 and 5 are welded and rest beside it.
+    for i in 0u32 .. 4u32 {
+        let _ = add(mut s, Dynamic, crowd.v3(0.0, 0.25 + float.from_int(i) * 0.5, 0.0), cube)
+    }
+    let lying = add(mut s, Dynamic, crowd.v3(3.0, 0.25, 0.0), cube)
+    let mate = add(mut s, Dynamic, crowd.v3(3.9, 0.25, 0.0), cube)
+    let _ = physics.add_weld_joint(mut s.world, crowd.weld(lying.index, mate.index))
+    // Two boxes hang in a row from a post by each joint type: 6..18.
+    for kind in 0u32 .. 4u32 {
+        let z: f32 = -6.0 + float.from_int(kind) * 2.0
+        let mut prev = add(mut s, Static, crowd.v3(-3.0, 4.0, z), crowd.v3(0.1, 0.1, 0.1))
+        for link in 1u32 .. 3u32 {
+            let at = crowd.v3(-3.0 + float.from_int(link) * 0.9, 4.0, z)
+            let next = add(mut s, Dynamic, at, crowd.v3(0.2, 0.15, 0.2))
+            match kind {
+                0u32 => {
+                    let _ = physics.add_weld_joint(mut s.world, crowd.weld(prev.index, next.index))
+                },
+                1u32 => {
+                    let _ = physics.add_revolute_joint(
+                        mut s.world,
+                        crowd.revolute(prev.index, next.index),
+                    )
+                },
+                2u32 => {
+                    let mut j = crowd.distance(prev.index, next.index)
+                    // The first link springs between limits, the second is rigid.
+                    j.enable_spring = link == 1u32
+                    let _ = physics.add_distance_joint(mut s.world, j)
+                },
+                _ => {
+                    s.ball = physics.add_spherical_joint(mut s.world, prev, next, ball_def())
+                },
+            }
+            prev = next
+        }
+    }
+    let mut heavy = physics.shape.default_material()
+    heavy.density = 250.0
+    for i in 0u32 .. 3u32 {
+        // 18 rides on standalone tires, 19 and 20 are vehicles.
+        let x: f32 = -9.0 + float.from_int(i) * 14.0
+        let mut def = physics.body.default_body_def(
+            Dynamic,
+            physics.shape.make_box(crowd.v3(0.9, 0.35, 1.8), heavy),
+        )
+        def.position = crowd.v3(x, 0.9, 0.0)
+        def.linear_velocity = crowd.v3(0.0, 0.0, 1.0)
+        def.enable_sleep = i != 0u32
+        let id = physics.create_body(mut s.world, def)
+        list.push(mut s.ids, id)
+        if i == 0u32 {
+            for k in 0u32 .. 4u32 {
+                let tx: f32 = if k % 2u32 == 0u32 {
+                    -0.9
+                } else {
+                    0.9
+                }
+                let tz: f32 = if k < 2u32 {
+                    1.4
+                } else {
+                    -1.4
+                }
+                let _ = physics.add_tire_joint(mut s.world, tire(id.index, tx, tz))
+            }
+        } else if i == 1u32 {
+            let _ = physics.add_vehicle(
+                mut s.world,
+                physics.vehicle.make_wheeled_vehicle(id.index, 0.85, 1.35, -0.1),
+            )
+        } else {
+            let _ = physics.add_vehicle(
+                mut s.world,
+                physics.vehicle.make_tracked_vehicle(id.index, 0.85, 1.35, -0.1),
+            )
+        }
+    }
+    for i in 0u32 .. 5u32 {
+        let _ = physics.add_character(
+            mut s.world,
+            crowd.v3(-1.5 + float.from_int(i) * 0.8, 0.0, 2.0),
+        )
+    }
+    s
+}
+
+fn shoot(mut w: physics.World, z: f32) noalloc {
+    let mut p = physics.ballistics.PROJECTILE_INACTIVE
+    p.pos = crowd.v3(-2.5, 0.4, z)
+    p.vel = crowd.v3(90.0, 1.0, 0.0)
+    p.energy_j = 3000.0
+    p.bounces_left = 2u8
+    let _ = physics.ballistics.spawn_projectile(mut w.projectiles, p)
+}
+
+fn soften(mut w: physics.World, cost: f32) noalloc {
+    w.projectiles.materials[
+        1u64
+    ] = physics.ballistics.MaterialBallistics(
+        pen_cost_j_per_m: cost,
+        ricochet_cos: 0.2,
+        destruct_dmg_scale: 1.0,
+    )
+}
+
+// What the game does before tick `tick`.
+fn play(mut s: Scene, tick: u32) {
+    if tick == 8u32 || tick == 60u32 || tick == 120u32 {
+        shoot(mut s.world, 0.0)
+        shoot(mut s.world, 0.1)
+    } else if tick == 20u32 {
+        physics.disable_body(mut s.world, s.ids[1u64])
+    } else if tick == 30u32 {
+        physics.enable_body(mut s.world, s.ids[1u64])
+    } else if tick == 40u32 {
+        let _ = physics.remove_spherical_joint(mut s.world, s.ball)
+    } else if tick == 50u32 {
+        s.ball = physics.add_spherical_joint(mut s.world, s.ids[16u64], s.ids[17u64], ball_def())
+    } else if tick == 70u32 {
+        physics.recycle_body(mut s.world, s.ids[3u64])
+    } else if tick == 76u32 {
+        let id = add(mut s, Dynamic, crowd.v3(0.1, 2.4, 0.0), crowd.v3(0.2, 0.2, 0.2))
+        s.ids[3u64] = id
+    } else if tick == 84u32 {
+        s.world.revolute_joints[1u64].active = false
+        physics.wake_body(mut s.world, s.ids[11u64])
+    } else if tick == 90u32 {
+        for id in [4u64, 5u64] {
+            physics.sleep_body(mut s.world, s.ids[id])
+        }
+    } else if tick == 110u32 {
+        physics.wake_body(mut s.world, s.ids[4u64])
+    } else if tick == 130u32 {
+        s.world.config.solver.gravity.x = 0.8
+        soften(mut s.world, 900.0)
+    } else if tick == 140u32 {
+        let _ = physics.add_distance_joint(
+            mut s.world,
+            crowd.distance(s.ids[4u64].index, s.ids[2u64].index),
+        )
+    } else if tick == 160u32 {
+        physics.sleep_body(mut s.world, s.ids[2u64])
+    }
+}
+
+// Change everything a rollback must take back.
+fn stray(mut s: Scene) {
+    let far = crowd.v3(6.0, 1.0, -4.0)
+    let a = add(mut s, Dynamic, far, crowd.v3(0.2, 0.2, 0.2))
+    let b = add(mut s, Dynamic, crowd.v3(6.9, 1.0, -4.0), crowd.v3(0.9, 0.35, 1.8))
+    let _ = physics.add_weld_joint(mut s.world, crowd.weld(a.index, b.index))
+    let _ = physics.add_revolute_joint(mut s.world, crowd.revolute(a.index, b.index))
+    let _ = physics.add_distance_joint(mut s.world, crowd.distance(a.index, b.index))
+    let _ = physics.add_tire_joint(mut s.world, tire(b.index, 0.0, 0.0))
+    let _ = physics.remove_spherical_joint(
+        mut s.world,
+        physics.joint.SphericalJointId(index: 0u32, generation: 1u64),
+    )
+    let _ = physics.add_spherical_joint(mut s.world, a, b, ball_def())
+    let _ = physics.add_spherical_joint(mut s.world, b, a, ball_def())
+    s.world.weld_joints[1u64].active = false
+    s.world.distance_joints[0u64].length = 0.7
+    s.world.tire_joints[0u64].drive_force = 400.0
+    s.world.config.solver.gravity.z = 3.0
+    s.world.config.character_config.walk_speed = 9.0
+    soften(mut s.world, 10.0)
+    let _ = physics.add_character(mut s.world, crowd.v3(4.0, 0.0, 4.0))
+    let _ = physics.add_vehicle(
+        mut s.world,
+        physics.vehicle.make_wheeled_vehicle(b.index, 0.85, 1.35, -0.1),
+    )
+    physics.disable_body(mut s.world, s.ids[0u64])
+    physics.wake_body(mut s.world, s.ids[5u64])
+    shoot(mut s.world, 0.05)
+}
+
+fn step(
+    mut w: physics.World,
+    grid: physics.voxel_collide.VoxelGrid,
+    tick: u32,
+    seed: u32,
+    shards: u32,
+) {
+    let mut chars: List[physics.character.CharacterInput] = list.new()
+    for i in 0u32 .. w.char_count {
+        let mut c = physics.character.CHARACTER_INPUT_ZERO
+        c.move_x = 90i8
+        c.move_y = -40i8
+        c.yaw = float.from_int((tick + seed) / 40u32 + i) * 1.3
+        c.jump = (tick + i * 7u32) % 31u32 == 0u32
+        list.push(mut chars, c)
+    }
+    let mut vehicles: List[physics.vehicle.VehicleInput] = list.new()
+    let mut v = physics.vehicle.VEHICLE_INPUT_ZERO
+    v.throttle = 0.6
+    v.steer = 0.2
+    list.push(mut vehicles, v)
+    v.steer = -0.4
+    list.push(mut vehicles, v)
+    if shards == 0u32 {
+        physics.step_world_with_voxels(mut w, grid, chars, vehicles, DT)
+        return
+    }
+    let n = w.char_count
+    let mut outs: List[List[physics.character.Character]] = list.new()
+    for k in 0u32 .. shards {
+        let first = n * k / shards
+        let end = n * (k + 1u32) / shards
+        let mut out: List[physics.character.Character] = list.new()
+        list.fill(mut out, int.widen(end - first), physics.character.CHARACTER_DEFAULT)
+        physics.step_character_shard(w, grid, chars, first, end, DT, mut out)
+        list.push(mut outs, take out)
+    }
+    for k in 0u32 .. shards {
+        let i: u64 = int.widen(k)
+        physics.merge_character_shard(mut w, n * k / shards, n * (k + 1u32) / shards, outs[i])
+    }
+    physics.step_world_after_characters(mut w, grid, vehicles, DT)
+}
+
+// Every bit a caller can read, with what `crowd.mix_world` leaves out.
+fn digest(w: physics.World) -> u64 noalloc {
+    let mut h: u64 = 0
+    crowd.mix_world(mut h, w)
+    let state = physics.hash_world_sha256(w)
+    for i in 0u64 .. 32u64 {
+        crowd.mix(mut h, int.widen(state[i]))
+    }
+    crowd.mix(mut h, w.tick)
+    crowd.mix(mut h, w.char_count)
+    crowd.mix(mut h, w.veh_count)
+    crowd.mix_v(mut h, w.config.solver.gravity)
+    crowd.mix_f(mut h, w.config.character_config.walk_speed)
+    crowd.mix_f(mut h, w.projectiles.materials[1u64].pen_cost_j_per_m)
+    for i in 0u32 .. w.projectile_hit_count {
+        let hit = w.projectile_hits[int.widen(i)]
+        crowd.mix(mut h, hit.shot)
+        crowd.mix_v(mut h, hit.point)
+        crowd.mix_v(mut h, hit.normal)
+    }
+    for j in w.tire_joints {
+        crowd.mix_b(mut h, j.grounded)
+        crowd.mix_f(mut h, j.drive_force)
+        crowd.mix_f(mut h, j.suspension_impulse)
+        crowd.mix_f(mut h, j.stop_impulse)
+        crowd.mix_f(mut h, j.lateral_impulse)
+        crowd.mix_f(mut h, j.rolling_impulse)
+    }
+    for j in w.weld_joints {
+        crowd.mix_b(mut h, j.active)
+    }
+    for j in w.revolute_joints {
+        crowd.mix_b(mut h, j.active)
+    }
+    for j in w.distance_joints {
+        crowd.mix_b(mut h, j.active)
+        crowd.mix_f(mut h, j.length)
+    }
+    for slot in w.spherical_joints {
+        crowd.mix(mut h, int.truncate(slot.generation))
+    }
+    h
+}
+
+/// Capture before tick `at` (after the game's changes to that tick when `changed`), stray, restore,
+/// and replay to the end. Restores into the same world, or into a new one when `fresh`. Returns 0,
+/// or one more than the first tick whose world differs from the uninterrupted run, and how many
+/// bodies slept when captured.
+pub fn replay(at: u32, changed: bool, fresh: bool, shards: u32) -> (u32, u32) {
+    let grid = floor()
+    let mut asleep: u32 = 0u32
+    let mut one = build()
+    let mut two = build()
+    for tick in 0u32 .. TICKS {
+        if tick != at {
+            play(mut one, tick)
+            play(mut two, tick)
+        } else {
+            play(mut one, tick)
+            if changed {
+                play(mut two, tick)
+            }
+            let known = list.len(two.ids)
+            let snap = physics.capture_world_snapshot(two.world)
+            let before = digest(two.world)
+            assert(two.world.contacts.count > 0u32)
+            for i in 0u32 .. two.world.bodies.count {
+                if physics.body.is_sleeping(two.world.bodies, i) {
+                    asleep += 1u32
+                }
+            }
+            stray(mut two)
+            for k in 0u32 .. DETOUR_TICKS {
+                step(mut two.world, grid, tick + k, 55u32, shards)
+            }
+            if fresh {
+                two.world = physics.new_world(config())
+                physics.restore_world_snapshot(mut two.world, snap)
+            } else {
+                // Rolling a world back to its own snapshot allocates nothing.
+                result.unwrap(
+                    bound bytes 0 {
+                        physics.restore_world_snapshot(mut two.world, snap)
+                    },
+                )
+            }
+            list.truncate(mut two.ids, known)
+            if digest(two.world) != before {
+                return (tick + 1u32, asleep)
+            }
+            if !changed {
+                play(mut two, tick)
+            }
+        }
+        step(mut one.world, grid, tick, 0u32, shards)
+        step(mut two.world, grid, tick, 0u32, shards)
+        if digest(one.world) != digest(two.world) {
+            return (tick + 1u32, asleep)
+        }
+    }
+    assert(digest(one.world) == END)
+    (0u32, asleep)
+}

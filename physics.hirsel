@@ -1003,28 +1003,11 @@ pub fn step_world(mut w: World, dt: f32) noalloc {
 }
 
 pub fn capture_world_snapshot(w: World) -> snapshot.PhysicsSnapshot {
-    snapshot.capture_snapshot(
-        w.tick,
-        w.bodies,
-        w.contacts,
-        w.characters,
-        w.char_count,
-        w.vehicles,
-        w.veh_count,
-        w.projectiles,
-    )
+    snapshot.capture_snapshot(w)
 }
 
-pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) noalloc {
-    w
-        .tick = snapshot.restore_snapshot(
-        snap,
-        mut w.bodies,
-        mut w.contacts,
-        mut w.characters,
-        mut w.vehicles,
-        mut w.projectiles,
-    )
+pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) {
+    snapshot.restore_snapshot(mut w, snap)
 }
 
 pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {

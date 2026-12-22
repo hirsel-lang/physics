@@ -4,9 +4,12 @@
 // contacts in solve order included, so two builds can be compared bit for bit. Scene 6 has 512
 // bodies, all jointed; scene 7 has 512 bodies, nearly all convex hulls.
 // `crowd CHARACTERS TICKS SCENE time` times that scene instead, without its disturbances.
+// Timed runs end by timing snapshot capture and restore.
 const DT: f32 = 1.0 / 60.0
 
 const WARMUP_TICKS: u32 = 30u32
+
+const SNAPSHOTS: u32 = 1000u32
 
 type Scene {
     // Side of the square arena, in metres.
@@ -81,7 +84,7 @@ fn unit(mut r: u32) -> f32 noalloc {
     v / 65536.0
 }
 
-fn v3(x: f32, y: f32, z: f32) -> physics.math.Vec3 noalloc {
+pub fn v3(x: f32, y: f32, z: f32) -> physics.math.Vec3 noalloc {
     math3d.Vec3(x, y, z)
 }
 
@@ -171,11 +174,11 @@ fn body_shape(i: u32, mut r: u32) -> physics.shape.Shape {
     }
 }
 
-fn frame(x: f32) -> physics.math.Transform noalloc {
+pub fn frame(x: f32) -> physics.math.Transform noalloc {
     physics.math.Transform(p: v3(x, 0.0, 0.0), q: physics.math.QUAT_IDENTITY)
 }
 
-fn weld(a: u32, b: u32) -> physics.joint.WeldJoint noalloc {
+pub fn weld(a: u32, b: u32) -> physics.joint.WeldJoint noalloc {
     physics.joint.WeldJoint(
         active: true,
         body_a: a,
@@ -202,7 +205,7 @@ fn weld(a: u32, b: u32) -> physics.joint.WeldJoint noalloc {
     )
 }
 
-fn revolute(a: u32, b: u32) -> physics.joint.RevoluteJoint noalloc {
+pub fn revolute(a: u32, b: u32) -> physics.joint.RevoluteJoint noalloc {
     physics.joint.RevoluteJoint(
         active: true,
         body_a: a,
@@ -234,7 +237,7 @@ fn revolute(a: u32, b: u32) -> physics.joint.RevoluteJoint noalloc {
     )
 }
 
-fn distance(a: u32, b: u32) -> physics.joint.DistanceJoint noalloc {
+pub fn distance(a: u32, b: u32) -> physics.joint.DistanceJoint noalloc {
     physics.joint.DistanceJoint(
         active: true,
         body_a: a,
@@ -462,16 +465,16 @@ fn disturb(
     }
 }
 
-fn mix(mut h: u64, v: u32) noalloc {
+pub fn mix(mut h: u64, v: u32) noalloc {
     let w: u64 = int.widen(v)
     h = int.wrapping_mul(int.rotate_left(h, 5u32) ^ w, 0x517c_c1b7_2722_0a95u64)
 }
 
-fn mix_f(mut h: u64, x: f32) noalloc {
+pub fn mix_f(mut h: u64, x: f32) noalloc {
     mix(mut h, float.to_bits32(x))
 }
 
-fn mix_v(mut h: u64, v: physics.math.Vec3) noalloc {
+pub fn mix_v(mut h: u64, v: physics.math.Vec3) noalloc {
     mix_f(mut h, v.x)
     mix_f(mut h, v.y)
     mix_f(mut h, v.z)
@@ -485,7 +488,7 @@ fn mix_t(mut h: u64, t: physics.math.Transform) noalloc {
     mix_f(mut h, t.q.w)
 }
 
-fn mix_b(mut h: u64, b: bool) noalloc {
+pub fn mix_b(mut h: u64, b: bool) noalloc {
     mix(
         mut h,
         if b {
@@ -496,7 +499,7 @@ fn mix_b(mut h: u64, b: bool) noalloc {
     )
 }
 
-fn mix_world(mut h: u64, w: physics.World) noalloc {
+pub fn mix_world(mut h: u64, w: physics.World) noalloc {
     for i in 0u32 .. w.bodies.count {
         mix_t(mut h, w.bodies.sims.transform[i])
         mix_v(mut h, w.bodies.sims.center[i])
@@ -690,6 +693,20 @@ fn run_bench(s: Scene, characters: u32, ticks: u32, clock: Clock, out: Stdout) w
     let p99 = samples[n * 99 / 100] / 1000
     let mut h: u64 = 0
     mix_world(mut h, sim.world)
+    let mut captures: List[u64] = list.new()
+    let mut restores: List[u64] = list.new()
+    for _ in 0u32 .. SNAPSHOTS {
+        let t0 = host.mono_ns(clock)
+        let snap = physics.capture_world_snapshot(sim.world)
+        let t1 = host.mono_ns(clock)
+        physics.restore_world_snapshot(mut sim.world, snap)
+        list.push(mut restores, host.mono_ns(clock) - t1)
+        list.push(mut captures, t1 - t0)
+    }
+    list.sort_ordered(mut captures)
+    list.sort_ordered(mut restores)
+    let mid = list.len(captures) / 2
+    write_line(out, "capture p50=\(captures[mid])ns restore p50=\(restores[mid])ns\n")
     write_line(
         out, "characters=\(characters) bodies=\(s.bodies) ticks=\(ticks) mean=\(mean)us p50=\(p50)us p99=\(p99)us digest=\(h)\n",
     )

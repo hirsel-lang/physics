@@ -1,0 +1,36 @@
+fn holds(at: u32, changed: bool, fresh: bool) -> u32 {
+    let (serial, asleep) = replay(at, changed, fresh, 0u32)
+    let (sharded, _) = replay(at, changed, fresh, 3u32)
+    if serial != 0u32 || sharded != 0u32 {
+        fail("restored at \(at): serial differs at \(serial), sharded at \(sharded)")
+    }
+    asleep
+}
+
+/// A world restored from a snapshot is the captured world: it reads the same at once and after every
+/// later tick, serial or sharded, in place or in a new world. Moving joints and shots, sleepers,
+/// the tick a sleeper wakes, and a joint, body and gravity changed since are each captured.
+@test
+fn law_restored_moving_world_replays_bit_for_bit() -> Result[(), ()] {
+    let _ = holds(7u32, false, false)
+    let _ = holds(61u32, false, true)
+    Ok(())
+}
+
+@test
+fn law_restored_sleepers_replay_bit_for_bit() -> Result[(), ()] {
+    let still = holds(110u32, false, false)
+    let woken = holds(110u32, true, true)
+    assert(woken > 0u32 && woken < still)
+    let _ = holds(160u32, true, false)
+    Ok(())
+}
+
+/// The next change after a restore wakes the bodies it woke in the captured world.
+@test
+fn law_restored_supports_wake_their_partners() -> Result[(), ()] {
+    let _ = holds(20u32, false, true)
+    let _ = holds(70u32, false, false)
+    let _ = holds(84u32, true, true)
+    Ok(())
+}

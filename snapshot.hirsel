@@ -1,6 +1,7 @@
 //! Rollback-exact flat PhysicsSnapshot serialization and deterministic SHA-256 state hashing.
 
-// Rollback-exact flat PhysicsSnapshot and deterministic cross-arch SHA-256 state hashing.
+// Everything a later step or a caller can read from a World. A field added to World, or state a step
+// carries to the next one, belongs here too.
 pub type BodySnapshot {
     sim: body.BodySim,
     state: body.BodyState,
@@ -9,138 +10,171 @@ pub type BodySnapshot {
 
 pub type PhysicsSnapshot {
     tick: u32,
-    body_count: u32,
+    config: physics.WorldConfig,
     bodies: List[BodySnapshot],
     body_life: body.BodyLife,
+    contacts: List[contact.ActiveContact],
     warm_stamp: u32,
+    // The key and stamp of every cache slot: old ones still steer probes and wake partners.
+    warm_slots: List[(u64, u32)],
+    // The entries stamped `warm_stamp`, in slot order. No other entry's impulses are read again.
     warm_entries: List[contact.WarmStartEntry],
-    char_count: u32,
     characters: List[character.Character],
-    veh_count: u32,
     vehicles: List[vehicle.Vehicle],
     proj_active_count: u32,
     projectiles: List[ballistics.Projectile],
+    materials: Inline[ballistics.MaterialBallistics, 16],
+    projectile_hits: List[ballistics.ProjectileHit],
+    distance_joints: List[joint.DistanceJoint],
+    weld_joints: List[joint.WeldJoint],
+    revolute_joints: List[joint.RevoluteJoint],
+    tire_joints: List[joint.TireJoint],
+    spherical_joints: List[joint.SphericalSlot],
 }
 
-pub fn capture_snapshot(
-    tick: u32,
-    bodies: body.BodyStore,
-    pool: contact.ContactPool,
-    chars: Columns[character.Character],
-    char_count: u32,
-    vehs: Columns[vehicle.Vehicle],
-    veh_count: u32,
-    projs: ballistics.ProjectilePool,
-) -> PhysicsSnapshot {
-    let mut body_snaps: List[BodySnapshot] = list.with_capacity(int.widen(bodies.count))
-    let mut bi: u32 = 0u32
-    while bi < bodies.count {
-        let Some(sim) = columns.get(bodies.sims, int.widen(bi)) else {
-            break
+fn copy_first[T: plain](xs: List[T], n: u64) -> List[T] {
+    let mut out: List[T] = list.with_capacity(n)
+    list.append(mut out, list.slice(xs, 0u64, n))
+    out
+}
+
+fn copy_rows[T: plain](rows: Columns[T], n: u32) -> List[T] {
+    let mut out: List[T] = list.with_capacity(int.widen(n))
+    for i in 0u32 .. n {
+        let Some(row) = columns.get(rows, int.widen(i)) else {
+            fail("snapshot row out of range")
         }
-        let Some(state) = columns.get(bodies.states, int.widen(bi)) else {
-            break
-        }
-        let Some(meta) = columns.get(bodies.metas, int.widen(bi)) else {
-            break
-        }
-        list.push(mut body_snaps, BodySnapshot(sim, state, meta))
-        bi += 1u32
+        list.push(mut out, row)
     }
+    out
+}
+
+pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
+    let mut bodies: List[BodySnapshot] = list.with_capacity(int.widen(w.bodies.count))
+    for i in 0u32 .. w.bodies.count {
+        let at: u64 = int.widen(i)
+        let Some(sim) = columns.get(w.bodies.sims, at) else {
+            break
+        }
+        let Some(state) = columns.get(w.bodies.states, at) else {
+            break
+        }
+        let Some(meta) = columns.get(w.bodies.metas, at) else {
+            break
+        }
+        list.push(mut bodies, BodySnapshot(sim, state, meta))
+    }
+    let mut warm_slots: List[(u64, u32)] = list.with_capacity(int.widen(contact.WARM_START_CAP))
     let mut warm_entries: List[
         contact.WarmStartEntry,
-    ] = list.with_capacity(int.widen(contact.WARM_START_CAP))
-    let mut wi: u32 = 0u32
-    while wi < contact.WARM_START_CAP {
-        if let Some(e) = columns.get(pool.warm_start.entries, int.widen(wi)) {
-            list.push(mut warm_entries, e)
+    ] = list.with_capacity(int.widen(w.contacts.count))
+    for i in 0u32 .. contact.WARM_START_CAP {
+        let stamp = w.contacts.warm_start.entries.stamp[i]
+        list.push(mut warm_slots, (w.contacts.warm_start.entries.key[i], stamp))
+        if stamp == w.contacts.warm_start.stamp {
+            list.push(
+                mut warm_entries,
+                contact.get_warm_start_entry(w.contacts.warm_start.entries, i),
+            )
         }
-        wi += 1u32
-    }
-    let mut char_snaps: List[character.Character] = list.with_capacity(int.widen(char_count))
-    let mut ci: u32 = 0u32
-    while ci < char_count {
-        if let Some(ch) = columns.get(chars, int.widen(ci)) {
-            list.push(mut char_snaps, ch)
-        }
-        ci += 1u32
-    }
-    let mut veh_snaps: List[vehicle.Vehicle] = list.with_capacity(int.widen(veh_count))
-    let mut vi: u32 = 0u32
-    while vi < veh_count {
-        if let Some(v) = columns.get(vehs, int.widen(vi)) {
-            list.push(mut veh_snaps, v)
-        }
-        vi += 1u32
-    }
-    let mut proj_snaps: List[ballistics.Projectile] = list.with_capacity(int.widen(projs.capacity))
-    let mut pi: u32 = 0u32
-    while pi < projs.capacity {
-        if let Some(p) = columns.get(projs.items, int.widen(pi)) {
-            list.push(mut proj_snaps, p)
-        }
-        pi += 1u32
     }
     PhysicsSnapshot(
-        tick,
-        body_count: bodies.count,
-        bodies: body_snaps,
-        body_life: body.capture_life(bodies),
-        warm_stamp: pool.warm_start.stamp,
+        tick: w.tick,
+        config: w.config,
+        bodies,
+        body_life: body.capture_life(w.bodies),
+        contacts: copy_rows(w.contacts.contacts, w.contacts.count),
+        warm_stamp: w.contacts.warm_start.stamp,
+        warm_slots,
         warm_entries,
-        char_count,
-        characters: char_snaps,
-        veh_count,
-        vehicles: veh_snaps,
-        proj_active_count: projs.active_count,
-        projectiles: proj_snaps,
+        characters: copy_rows(w.characters, w.char_count),
+        vehicles: copy_rows(w.vehicles, w.veh_count),
+        proj_active_count: w.projectiles.active_count,
+        projectiles: copy_rows(w.projectiles.items, w.projectiles.capacity),
+        materials: w.projectiles.materials,
+        projectile_hits: copy_first(w.projectile_hits, int.widen(w.projectile_hit_count)),
+        distance_joints: copy_first(w.distance_joints, list.len(w.distance_joints)),
+        weld_joints: copy_first(w.weld_joints, list.len(w.weld_joints)),
+        revolute_joints: copy_first(w.revolute_joints, list.len(w.revolute_joints)),
+        tire_joints: copy_first(w.tire_joints, list.len(w.tire_joints)),
+        spherical_joints: copy_first(w.spherical_joints, list.len(w.spherical_joints)),
     )
 }
 
-pub fn restore_snapshot(
-    snap: PhysicsSnapshot,
-    mut bodies: body.BodyStore,
-    mut pool: contact.ContactPool,
-    mut chars: Columns[character.Character],
-    mut vehs: Columns[vehicle.Vehicle],
-    mut projs: ballistics.ProjectilePool,
-) -> u32 noalloc {
-    bodies.count = snap.body_count
-    let mut bi: u32 = 0u32
-    while bi < snap.body_count {
-        let bs = snap.bodies[bi]
-        body.set_body_sim(mut bodies.sims, bi, bs.sim)
-        body.set_body_state(mut bodies.states, bi, bs.state)
-        body.set_body_meta(mut bodies.metas, bi, bs.meta)
-        bi += 1u32
+// Make `dst` equal `src`, allocating only when `src` is longer than `dst` can hold.
+fn copy_over[T: plain](mut dst: List[T], src: List[T]) {
+    let n = list.len(src)
+    if list.len(dst) > n {
+        list.truncate(mut dst, n)
     }
-    body.restore_life(mut bodies, snap.body_life)
-    pool.warm_start.stamp = snap.warm_stamp
-    pool.count = 0u32
-    let wn: u32 = int.truncate(list.len(snap.warm_entries))
-    let mut wi: u32 = 0u32
-    while wi < wn {
-        contact.set_warm_start_entry(mut pool.warm_start.entries, wi, snap.warm_entries[wi])
-        wi += 1u32
+    let kept = list.len(dst)
+    list.copy_from_slice(mut dst, 0u64, list.slice(src, 0u64, kept))
+    if kept < n {
+        list.append(mut dst, list.slice(src, kept, n))
     }
-    let mut ci: u32 = 0u32
-    while ci < snap.char_count {
-        character.set_character(mut chars, ci, snap.characters[ci])
-        ci += 1u32
+}
+
+/// Make `w` the captured world. `w` must have the capacities the snapshot was taken with. Restoring
+/// into the world the snapshot came from allocates nothing; another world may grow its joint lists.
+pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
+    let cfg = snap.config
+    if cfg.body_capacity != w.bodies.capacity
+        || cfg.contact_capacity != w.contacts.capacity
+        || cfg.character_capacity != w.char_capacity
+        || cfg.vehicle_capacity != w.veh_capacity
+        || cfg.projectile_capacity != w.projectiles.capacity {
+        fail("snapshot is of a world with other capacities")
     }
-    let mut vi: u32 = 0u32
-    while vi < snap.veh_count {
-        vehicle.set_vehicle(mut vehs, vi, snap.vehicles[vi])
-        vi += 1u32
+    w.tick = snap.tick
+    w.config = cfg
+    w.bodies.count = int.narrow(list.len(snap.bodies))
+    for i in 0u32 .. w.bodies.count {
+        let at: u64 = int.widen(i)
+        body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
+        body.set_body_state(mut w.bodies.states, i, snap.bodies[at].state)
+        body.set_body_meta(mut w.bodies.metas, i, snap.bodies[at].meta)
     }
-    projs.active_count = snap.proj_active_count
-    let pn: u32 = int.truncate(list.len(snap.projectiles))
-    let mut pi: u32 = 0u32
-    while pi < pn {
-        ballistics.set_projectile(mut projs.items, pi, snap.projectiles[pi])
-        pi += 1u32
+    body.restore_life(mut w.bodies, snap.body_life)
+    w.contacts.count = int.narrow(list.len(snap.contacts))
+    for i in 0u32 .. w.contacts.count {
+        contact.set_contact(mut w.contacts.contacts, i, snap.contacts[int.widen(i)])
     }
-    snap.tick
+    w.contacts.warm_start.stamp = snap.warm_stamp
+    let mut live: u64 = 0u64
+    for i in 0u32 .. contact.WARM_START_CAP {
+        let (key, stamp) = snap.warm_slots[int.widen(i)]
+        if stamp == snap.warm_stamp {
+            contact.set_warm_start_entry(
+                mut w.contacts.warm_start.entries,
+                i,
+                snap.warm_entries[live],
+            )
+            live += 1u64
+        } else {
+            w.contacts.warm_start.entries.key[i] = key
+            w.contacts.warm_start.entries.stamp[i] = stamp
+        }
+    }
+    w.char_count = int.narrow(list.len(snap.characters))
+    for i in 0u32 .. w.char_count {
+        character.set_character(mut w.characters, i, snap.characters[int.widen(i)])
+    }
+    w.veh_count = int.narrow(list.len(snap.vehicles))
+    for i in 0u32 .. w.veh_count {
+        vehicle.set_vehicle(mut w.vehicles, i, snap.vehicles[int.widen(i)])
+    }
+    w.projectiles.active_count = snap.proj_active_count
+    w.projectiles.materials = snap.materials
+    for i in 0u32 .. w.projectiles.capacity {
+        ballistics.set_projectile(mut w.projectiles.items, i, snap.projectiles[int.widen(i)])
+    }
+    w.projectile_hit_count = int.narrow(list.len(snap.projectile_hits))
+    list.copy_from_slice(mut w.projectile_hits, 0u64, snap.projectile_hits)
+    copy_over(mut w.distance_joints, snap.distance_joints)
+    copy_over(mut w.weld_joints, snap.weld_joints)
+    copy_over(mut w.revolute_joints, snap.revolute_joints)
+    copy_over(mut w.tire_joints, snap.tire_joints)
+    copy_over(mut w.spherical_joints, snap.spherical_joints)
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {

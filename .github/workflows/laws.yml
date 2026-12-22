@@ -19,7 +19,12 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
-      tests: . --grant Clock
+      paths: |
+        .
+        bench
+      tests: |
+        . --grant Clock
+        bench
       required: |
         hirsel.ai/physics@1/physics/bits_character_crowd_in_an_arena
         hirsel.ai/physics@1/physics/bits_continuous_sweeps_and_gyroscopic_spin
@@ -87,6 +92,9 @@ jobs:
         hirsel.ai/physics@1/physics/p6_cross_arch_sha256_and_rollback_determinism
         hirsel.ai/physics@1/physics/p7_zero_alloc_and_tick_budget
         hirsel.ai/physics@1/physics/wheel_ground_query_returns_the_hit_face_normal
+        local/physics_bench@0/rollback/law_restored_moving_world_replays_bit_for_bit
+        local/physics_bench@0/rollback/law_restored_sleepers_replay_bit_for_bit
+        local/physics_bench@0/rollback/law_restored_supports_wake_their_partners
       checks: |
         box3d_dir="$RUNNER_TEMP/ref-box3d"
         rm -rf "$box3d_dir"
@@ -94,3 +102,5 @@ jobs:
         git -C "$box3d_dir" fetch -q --depth 1 https://github.com/erincatto/box3d c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3
         git -C "$box3d_dir" checkout -q FETCH_HEAD
         tools/run_box3d_oracle.sh --check "$box3d_dir"
+        hirsel sdk ts bench --target wasm32-unknown-unknown --entry local/physics_bench@0/rollback/replay -o rollback-wasm
+        node bench/rollback_wasm.mjs rollback-wasm
