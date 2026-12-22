@@ -880,7 +880,19 @@ fn hull_sat(
         points_b[vb] = math.tf_point(xf_b_to_a, hull_b.points[vb])
         vb += 1u32
     }
-    // Each face normal of B along the current edge of A.
+    // The edges of B around each of its faces, one bit per twin pair.
+    let mut face_edges: Inline[u64, 28] = [0u64; 28]
+    let mut ib: u32 = 0u32
+    while ib < ec_b {
+        let bit: u64 = 1u64 << int.widen(ib / 2u32)
+        let face = hull_b.edges[ib].face
+        let twin_face = hull_b.edges[ib + 1u32].face
+        face_edges[face] = face_edges[face] | bit
+        face_edges[twin_face] = face_edges[twin_face] | bit
+        ib += 2u32
+    }
+    // Each face normal of B along the current edge of A. An edge of B can pair with that edge only
+    // if its two faces lie on opposite sides.
     let mut along_a: Inline[f32, 28] = [0.0; 28]
     let mut ia: u32 = 0u32
     while ia < ec_a {
@@ -892,13 +904,23 @@ fn hull_sat(
         let len_sq_a = math.v3_len_sq(vec_a)
         let u_a = hull_a.planes[e1.face].normal
         let v_a = hull_a.planes[t1.face].normal
+        let mut ahead: u64 = 0u64
+        let mut behind: u64 = 0u64
         fb = 0u32
         while fb < fc_b {
-            along_a[fb] = math.v3_dot(normals_b[fb], vec_a)
+            let along = math.v3_dot(normals_b[fb], vec_a)
+            along_a[fb] = along
+            if float.gt(along, 0.0) {
+                ahead = ahead | face_edges[fb]
+            } else if float.lt(along, 0.0) {
+                behind = behind | face_edges[fb]
+            }
             fb += 1u32
         }
-        let mut ib: u32 = 0u32
-        while ib < ec_b {
+        let mut crossing = ahead & behind
+        while crossing != 0u64 {
+            ib = 2u32 * int.trailing_zeros(crossing)
+            crossing = crossing & (crossing - 1u64)
             let e2 = hull_b.edges[ib]
             let t2 = hull_b.edges[ib + 1u32]
             let cba = along_a[e2.face]
@@ -926,7 +948,6 @@ fn hull_sat(
                     }
                 }
             }
-            ib += 2u32
         }
         ia += 2u32
     }
