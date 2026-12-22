@@ -595,16 +595,17 @@ fn find_incident_face(
 }
 
 // Sutherland-Hodgman polygon clipping (exact Box3D b3ClipPolygon, manifold.c:131-196).
+// Writes the clipped polygon to `out` and returns its vertex count.
 fn clip_polygon(
+    mut out: Inline[ClipVertex, 32],
     poly: Inline[ClipVertex, 32],
     count: u32,
     clip_plane: math.Plane,
     edge_id: u8,
     ref_plane: math.Plane,
-) -> (Inline[ClipVertex, 32], u32) noalloc {
-    let mut out: Inline[ClipVertex, 32] = [CLIP_VERTEX_ZERO; 32]
+) -> u32 noalloc {
     if count < 3u32 {
-        return (out, 0u32)
+        return 0u32
     }
     let mut v1 = poly[count - 1u32]
     let mut d1 = math.plane_separation(clip_plane, v1.position)
@@ -659,24 +660,27 @@ fn clip_polygon(
         d1 = d2
         i += 1u32
     }
-    (out, out_count)
+    out_count
 }
 
 // The incident face of B clipped by the side planes of A's reference face, each point halfway
-// between the two faces, in A's frame. No point when the clip leaves fewer than 3 vertices, and
-// then the smallest separation is `FLT_MAX`.
+// between the two faces, in A's frame, written to `pts`. Returns the point count and the smallest
+// separation. The count is 0 when the smallest separation reaches the speculative distance, and
+// when the clip leaves fewer than 3 vertices, where the smallest separation is `FLT_MAX`.
 fn face_clip_points(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     ref_face: u32,
     support_b: u32,
-) -> (Inline[LocalManifoldPoint, 32], u32, f32) noalloc {
-    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
+    mut pts: Inline[LocalManifoldPoint, 32],
+) -> (u32, f32) noalloc {
     let ref_plane = hull_a.planes[ref_face]
     let ref_normal_in_b = math.q_inv_rotate(xf_b_to_a.q, ref_plane.normal)
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, support_b)
     let mut poly: Inline[ClipVertex, 32] = [CLIP_VERTEX_ZERO; 32]
+    let mut other: Inline[ClipVertex, 32] = [CLIP_VERTEX_ZERO; 32]
+    let mut in_other = false
     let mat_b = math.m3_from_quat(xf_b_to_a.q)
     let f_inc = hull_b.faces[inc_face]
     let mut e_idx: u8 = f_inc.edge
@@ -719,11 +723,14 @@ fn face_clip_points(
         let tangent = math.v3_normalize(math.v3_sub(v2, v1))
         let binormal = math.v3_cross(tangent, ref_plane.normal)
         let clip_plane = math.plane_from_normal_point(binormal, v1)
-        let (clipped, next_count) = clip_polygon(poly, poly_count, clip_plane, re_idx, ref_plane)
-        poly = clipped
-        poly_count = next_count
+        poly_count = if in_other {
+            clip_polygon(mut poly, other, poly_count, clip_plane, re_idx, ref_plane)
+        } else {
+            clip_polygon(mut other, poly, poly_count, clip_plane, re_idx, ref_plane)
+        }
+        in_other = !in_other
         if poly_count < 3u32 {
-            return (pts, 0u32, math.FLT_MAX)
+            return (0u32, math.FLT_MAX)
         }
         re_idx = next_re_idx
         guard += 1u32
@@ -731,11 +738,32 @@ fn face_clip_points(
             break
         }
     }
+    if in_other {
+        clip_midpoints(other, poly_count, ref_plane.normal, mut pts)
+    } else {
+        clip_midpoints(poly, poly_count, ref_plane.normal, mut pts)
+    }
+}
+
+fn clip_midpoints(
+    poly: Inline[ClipVertex, 32],
+    count: u32,
+    ref_normal: math.Vec3,
+    mut pts: Inline[LocalManifoldPoint, 32],
+) -> (u32, f32) noalloc {
     let mut min_sep: f32 = math.FLT_MAX
     let mut i: u32 = 0u32
-    while i < poly_count {
+    while i < count {
+        min_sep = math.min_f32(min_sep, poly[i].separation)
+        i += 1u32
+    }
+    if float.ge(min_sep, math.SPECULATIVE_DISTANCE) {
+        return (0u32, min_sep)
+    }
+    i = 0u32
+    while i < count {
         let cp = poly[i]
-        let pt = math.v3_mul_sub(cp.position, 0.5 * cp.separation, ref_plane.normal)
+        let pt = math.v3_mul_sub(cp.position, 0.5 * cp.separation, ref_normal)
         pts[
             i
         ] = LocalManifoldPoint(
@@ -743,10 +771,9 @@ fn face_clip_points(
             separation: cp.separation,
             feature_id: pack_feature(cp.owner1, cp.index1, cp.owner2, cp.index2),
         )
-        min_sep = math.min_f32(min_sep, cp.separation)
         i += 1u32
     }
-    (pts, poly_count, min_sep)
+    (count, min_sep)
 }
 
 fn build_face_a_contact(
@@ -756,18 +783,14 @@ fn build_face_a_contact(
     ref_face: u32,
     support_b: u32,
 ) -> (LocalManifold, f32, bool) noalloc {
+    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
     let (
-        pts0,
         poly_count,
         min_sep,
-    ) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b)
+    ) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b, mut pts)
     if poly_count == 0u32 {
-        return (LOCAL_MANIFOLD_EMPTY, math.FLT_MAX, false)
-    }
-    if float.ge(min_sep, math.SPECULATIVE_DISTANCE) {
         return (LOCAL_MANIFOLD_EMPTY, min_sep, false)
     }
-    let mut pts = pts0
     let m = reduce_manifold_points(hull_a.planes[ref_face].normal, mut pts, poly_count)
     (m, min_sep, m.point_count > 0u32)
 }
@@ -1048,19 +1071,27 @@ pub fn collide_hulls_unreduced(
     let mut out = CLIP_MANIFOLD_EMPTY
     let mut clip_sep: f32 = -math.FLT_MAX
     if float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep) {
-        let (pts, n, ms) = face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
+        let (
+            n,
+            ms,
+        ) = face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b, mut out.points)
         clip_sep = ms
         if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
             out.normal = hull_a.planes[sat.face_a].normal
             out.point_count = n
-            out.points = pts
         }
     } else {
         let (
-            pts,
             n,
             ms,
-        ) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), sat.face_b, sat.support_a)
+        ) = face_clip_points(
+            hull_b,
+            hull_a,
+            math.tf_invert(xf_b_to_a),
+            sat.face_b,
+            sat.support_a,
+            mut out.points,
+        )
         clip_sep = ms
         if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
             let mat = math.m3_from_quat(xf_b_to_a.q)
@@ -1068,7 +1099,7 @@ pub fn collide_hulls_unreduced(
             out.point_count = n
             let mut k: u32 = 0u32
             while k < n {
-                let pt = pts[k]
+                let pt = out.points[k]
                 out.points[
                     k
                 ] = LocalManifoldPoint(
