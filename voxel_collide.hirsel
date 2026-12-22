@@ -833,6 +833,17 @@ pub fn finish_voxel_contacts(
     body_center: math.Vec3,
 ) -> VoxelManifoldSet noalloc {
     let mut result = VOXEL_MANIFOLD_SET_EMPTY
+    merge_groups(g, inv_voxel_size, body_center, mut result)
+    result
+}
+
+fn merge_groups(
+    g: VoxelContactGroups,
+    inv_voxel_size: f32,
+    body_center: math.Vec3,
+    mut result: VoxelManifoldSet,
+) noalloc {
+    result.count = 0u32
     result.narrowphase_tests = g.narrowphase_tests
     let mut gi: u32 = 0u32
     while gi < g.count {
@@ -841,7 +852,6 @@ pub fn finish_voxel_contacts(
         }
         gi += 1u32
     }
-    result
 }
 
 // The voxels a shape query visits: those whose cells overlap the shape's box grown by the
@@ -1630,18 +1640,72 @@ pub fn collide_shape_with_voxels(
     xf: math.Transform,
     body_center: math.Vec3,
 ) -> VoxelManifoldSet noalloc {
+    let mut scratch = VOXEL_SCRATCH_EMPTY
+    collide_shape_in_scratch(grid, voxel_size_m, kind, xf, body_center, mut scratch)
+    scratch.set
+}
+
+// The working memory of a voxel query. A query resets the counts and overwrites every entry it
+// opens, so one scratch serves any number of queries.
+pkg type VoxelScratch {
+    groups: VoxelContactGroups,
+    table: VoxelKeyTable,
+    set: VoxelManifoldSet,
+}
+
+pkg const VOXEL_SCRATCH_EMPTY: VoxelScratch = VoxelScratch(
+    groups: VOXEL_CONTACT_GROUPS_EMPTY,
+    table: VOXEL_KEY_TABLE_EMPTY,
+    set: VOXEL_MANIFOLD_SET_EMPTY,
+)
+
+fn reset_groups(mut g: VoxelContactGroups) noalloc {
+    g.count = 0u32
+    g.narrowphase_tests = 0u32
+    g.guard_dropped = 0u32
+}
+
+// `collide_shape_with_voxels` with its result in `scratch.set`.
+pkg fn collide_shape_in_scratch(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+    mut scratch: VoxelScratch,
+) noalloc {
     if voxel.world_chunk_count(grid) == 0u64 {
-        return VOXEL_MANIFOLD_SET_EMPTY
+        scratch.set.count = 0u32
+        scratch.set.narrowphase_tests = 0u32
+        return
     }
-    let mut groups = VOXEL_CONTACT_GROUPS_EMPTY
+    reset_groups(mut scratch.groups)
     match kind {
         Box(
             half_extents: h,
-        ) => collide_hull_faces(grid, voxel_size_m, shape.make_box_hull(h), kind, xf, mut groups),
-        Hull(h) => collide_hull_faces(grid, voxel_size_m, h, kind, xf, mut groups),
-        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, mut groups),
+        ) => collide_hull_faces(
+            grid,
+            voxel_size_m,
+            shape.make_box_hull(h),
+            kind,
+            xf,
+            mut scratch.table,
+            mut scratch.groups,
+        ),
+        Hull(
+            h,
+        ) => collide_hull_faces(
+            grid,
+            voxel_size_m,
+            h,
+            kind,
+            xf,
+            mut scratch.table,
+            mut scratch.groups,
+        ),
+        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups),
     }
-    finish_or_deep_exit(groups, grid, voxel_size_m, kind, xf, body_center)
+    merge_or_deep_exit(scratch.groups, grid, voxel_size_m, kind, xf, body_center, mut scratch.set)
 }
 
 // The per-voxel narrow phase of a sphere or capsule.
@@ -1687,10 +1751,10 @@ fn collide_hull_faces(
     sh: shape.SmallHull,
     kind: shape.ShapeKind,
     xf: math.Transform,
+    mut table: VoxelKeyTable,
     mut groups: VoxelContactGroups,
 ) noalloc {
     let r = voxel_query_range(kind, xf, voxel_size_m)
-    let mut table = VOXEL_KEY_TABLE_EMPTY
     let mut after = VOXEL_KEY_ZERO
     let mut have_after = false
     loop {
@@ -1748,9 +1812,23 @@ pub fn finish_or_deep_exit(
     xf: math.Transform,
     body_center: math.Vec3,
 ) -> VoxelManifoldSet noalloc {
-    let set = finish_voxel_contacts(g, 1.0 / voxel_size_m, body_center)
+    let mut set = VOXEL_MANIFOLD_SET_EMPTY
+    merge_or_deep_exit(g, grid, voxel_size_m, kind, xf, body_center, mut set)
+    set
+}
+
+fn merge_or_deep_exit(
+    g: VoxelContactGroups,
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+    mut set: VoxelManifoldSet,
+) noalloc {
+    merge_groups(g, 1.0 / voxel_size_m, body_center, mut set)
     if set.count > 0u32 && g.guard_dropped == 0u32 {
-        return set
+        return
     }
     if set.count > 0u32 {
         let mut shift = math.VEC3_ZERO
@@ -1768,14 +1846,13 @@ pub fn finish_or_deep_exit(
         }
         let moved = math.Transform(p: math.v3_add(xf.p, shift), q: xf.q)
         if option.is_none(first_overlapping_voxel(grid, voxel_size_m, kind, moved).voxel) {
-            return set
+            return
         }
     }
     let deep = deep_exit_contacts(grid, voxel_size_m, kind, xf, body_center)
     if deep.count > 0u32 {
-        return deep
+        set = deep
     }
-    set
 }
 
 fn ceil_to_i32(x: f32) -> i32 noalloc {
@@ -2424,32 +2501,27 @@ pub fn collide_shape_into_batch(
     center: math.Vec3,
     mut out: shape.StaticContactBatch,
 ) noalloc {
+    let mut scratch = VOXEL_SCRATCH_EMPTY
+    collide_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out)
+}
+
+fn collide_into_batch(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    center: math.Vec3,
+    mut scratch: VoxelScratch,
+    mut out: shape.StaticContactBatch,
+) noalloc {
     match kind {
-        Box(half_extents: _)
-            | Hull(
-                _,
-            ) => push_manifold_contacts(
-            collide_shape_with_voxels(grid, voxel_size_m, kind, xf, center),
-            mut out,
-        ),
-        _ => {
-            let mut scratch = ROUND_SCRATCH_EMPTY
-            collide_round_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out)
+        Box(half_extents: _) | Hull(_) => {
+            collide_shape_in_scratch(grid, voxel_size_m, kind, xf, center, mut scratch)
+            push_manifold_contacts(scratch.set, mut out)
         },
+        _ => collide_round_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out),
     }
 }
-
-// The working memory of a round-shape query. A query resets the counts and overwrites every entry
-// it opens, so one scratch serves any number of queries.
-type RoundScratch {
-    groups: VoxelContactGroups,
-    merged: MergedVoxelManifold,
-}
-
-const ROUND_SCRATCH_EMPTY: RoundScratch = RoundScratch(
-    groups: VOXEL_CONTACT_GROUPS_EMPTY,
-    merged: MERGED_VOXEL_MANIFOLD_EMPTY,
-)
 
 // `collide_shape_into_batch` for a sphere or capsule, one merged manifold at a time. Parry's guard
 // never drops a round shape's points, so any face contact stands and only none asks for the deep exit.
@@ -2459,22 +2531,26 @@ fn collide_round_into_batch(
     kind: shape.ShapeKind,
     xf: math.Transform,
     center: math.Vec3,
-    mut scratch: RoundScratch,
+    mut scratch: VoxelScratch,
     mut out: shape.StaticContactBatch,
 ) noalloc {
     if voxel.world_chunk_count(grid) == 0u64 {
         return
     }
-    scratch.groups.count = 0u32
-    scratch.groups.narrowphase_tests = 0u32
-    scratch.groups.guard_dropped = 0u32
+    reset_groups(mut scratch.groups)
     collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups)
     let mut any = false
     let mut gi: u32 = 0u32
     while gi < scratch.groups.count {
-        if merge_group(scratch.groups, gi, 1.0 / voxel_size_m, center, mut scratch.merged) {
+        if merge_group(
+            scratch.groups,
+            gi,
+            1.0 / voxel_size_m,
+            center,
+            mut scratch.set.manifolds[0],
+        ) {
             any = true
-            push_merged_contacts(scratch.merged, mut out)
+            push_merged_contacts(scratch.set.manifolds[0], mut out)
         }
         gi += 1u32
     }
@@ -2520,7 +2596,7 @@ pub fn with_static_world[R](
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
     assert(float.gt(voxel_size_m, 0.0))
-    let mut scratch = ROUND_SCRATCH_EMPTY
+    let mut scratch = VOXEL_SCRATCH_EMPTY
     f(shape.StaticWorld(
         voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
@@ -2538,16 +2614,7 @@ pub fn with_static_world[R](
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            match k {
-                Box(half_extents: _)
-                    | Hull(
-                        _,
-                    ) => push_manifold_contacts(
-                    collide_shape_with_voxels(grid, voxel_size_m, k, xf, c),
-                    mut out,
-                ),
-                _ => collide_round_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out),
-            }
+            collide_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out)
         },
         box_has_solid: fn(box: math.Aabb) -> bool noalloc {
             box_has_solid(grid, voxel_size_m, box)

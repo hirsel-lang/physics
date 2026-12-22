@@ -522,20 +522,22 @@ fn generate_contacts(
     }
     // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
+        let mut scratch = voxel_collide.VOXEL_SCRATCH_EMPTY
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {
                 let sh = w.bodies.metas.shape[bi]
-                let mset = voxel_collide.collide_shape_with_voxels(
+                voxel_collide.collide_shape_in_scratch(
                     grid,
                     w.config.voxel_size_m,
                     sh.kind,
                     w.bodies.sims.transform[bi],
                     w.bodies.sims.center[bi],
+                    mut scratch,
                 )
                 let mut mi: u32 = 0u32
-                while mi < mset.count {
-                    let mm = mset.manifolds[mi]
+                while mi < scratch.set.count {
+                    let mm = scratch.set.manifolds[mi]
                     let fric = mix_friction(sh.material.friction, 0.7)
                     let rest = sh.material.restitution
                     let roll = sh.material.rolling_resistance * shape_rolling_radius(sh.kind)
