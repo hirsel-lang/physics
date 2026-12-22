@@ -306,57 +306,71 @@ pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
-        let c = contact.get_contact(pool.contacts, ci)
-        let normal = c.normal
+        let body_a = pool.contacts.body_a[ci]
+        let body_b = pool.contacts.body_b[ci]
+        let point_count = pool.contacts.point_count[ci]
+        let normal = pool.contacts.normal[ci]
+        let friction = pool.contacts.friction_impulse[ci]
+        let rolling = pool.contacts.rolling_impulse[ci]
+        let center_a = pool.contacts.center_a[ci]
+        let center_b = pool.contacts.center_b[ci]
         let mut total_n: f32 = 0.0
         let mut moment_a = math.VEC3_ZERO
         let mut moment_b = math.VEC3_ZERO
         let mut j: u32 = 0u32
-        while j < c.point_count {
-            let cp = c.points[j]
+        while j < point_count {
+            let cp = pool.contacts.points[ci][j]
             total_n = total_n + cp.normal_impulse
             moment_a = math.v3_mul_add(moment_a, cp.normal_impulse, cp.r_a)
             moment_b = math.v3_mul_add(moment_b, cp.normal_impulse, cp.r_b)
             j += 1u32
         }
-        let mut fric_imp = math.v3_scale(c.friction_impulse.x, c.tangent1)
-        fric_imp = math.v3_mul_add(fric_imp, c.friction_impulse.y, c.tangent2)
+        let mut fric_imp = math.v3_scale(friction.x, pool.contacts.tangent1[ci])
+        fric_imp = math.v3_mul_add(fric_imp, friction.y, pool.contacts.tangent2[ci])
         let lin_imp = math.v3_mul_add(fric_imp, total_n, normal)
-        let twist_imp = math.v3_scale(c.twist_impulse, normal)
+        let twist_imp = math.v3_scale(pool.contacts.twist_impulse[ci], normal)
         let ang_a = math.v3_add(
             math.v3_add(
-                math.v3_add(math.v3_cross(moment_a, normal), math.v3_cross(c.center_a, fric_imp)),
+                math.v3_add(math.v3_cross(moment_a, normal), math.v3_cross(center_a, fric_imp)),
                 twist_imp,
             ),
-            c.rolling_impulse,
+            rolling,
         )
         let ang_b = math.v3_add(
             math.v3_add(
-                math.v3_add(math.v3_cross(moment_b, normal), math.v3_cross(c.center_b, fric_imp)),
+                math.v3_add(math.v3_cross(moment_b, normal), math.v3_cross(center_b, fric_imp)),
                 twist_imp,
             ),
-            c.rolling_impulse,
+            rolling,
         )
-        if c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a) {
+        if body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_a) {
             bodies.states.linear_velocity[
-                c.body_a
-            ] = math.v3_mul_sub(bodies.states.linear_velocity[c.body_a], c.inv_mass_a, lin_imp)
+                body_a
+            ] = math.v3_mul_sub(
+                bodies.states.linear_velocity[body_a],
+                pool.contacts.inv_mass_a[ci],
+                lin_imp,
+            )
             bodies.states.angular_velocity[
-                c.body_a
+                body_a
             ] = math.v3_sub(
-                bodies.states.angular_velocity[c.body_a],
-                math.sym3_mul_v(c.inv_i_a, ang_a),
+                bodies.states.angular_velocity[body_a],
+                math.sym3_mul_v(pool.contacts.inv_i_a[ci], ang_a),
             )
         }
-        if c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b) {
+        if body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_b) {
             bodies.states.linear_velocity[
-                c.body_b
-            ] = math.v3_mul_add(bodies.states.linear_velocity[c.body_b], c.inv_mass_b, lin_imp)
+                body_b
+            ] = math.v3_mul_add(
+                bodies.states.linear_velocity[body_b],
+                pool.contacts.inv_mass_b[ci],
+                lin_imp,
+            )
             bodies.states.angular_velocity[
-                c.body_b
+                body_b
             ] = math.v3_add(
-                bodies.states.angular_velocity[c.body_b],
-                math.sym3_mul_v(c.inv_i_b, ang_b),
+                bodies.states.angular_velocity[body_b],
+                math.sym3_mul_v(pool.contacts.inv_i_b[ci], ang_b),
             )
         }
         ci += 1u32
@@ -373,39 +387,41 @@ pub fn push_contacts(
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
-        let mut c = contact.get_contact(pool.contacts, ci)
-        let m_a = c.inv_mass_a
-        let i_a = c.inv_i_a
-        let m_b = c.inv_mass_b
-        let i_b = c.inv_i_b
-        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
-        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let body_a = pool.contacts.body_a[ci]
+        let body_b = pool.contacts.body_b[ci]
+        let point_count = pool.contacts.point_count[ci]
+        let m_a = pool.contacts.inv_mass_a[ci]
+        let i_a = pool.contacts.inv_i_a[ci]
+        let m_b = pool.contacts.inv_mass_b[ci]
+        let i_b = pool.contacts.inv_i_b[ci]
+        let dyn_a = body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_a)
+        let dyn_b = body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_b)
         let mut v_a = math.VEC3_ZERO
         let mut w_a = math.VEC3_ZERO
         let mut dp_a = math.VEC3_ZERO
         let mut dq_a = math.QUAT_IDENTITY
-        if c.body_a != contact.BODY_INDEX_STATIC {
-            v_a = bodies.states.linear_velocity[c.body_a]
-            w_a = bodies.states.angular_velocity[c.body_a]
-            dp_a = bodies.states.delta_position[c.body_a]
-            dq_a = bodies.states.delta_rotation[c.body_a]
+        if body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[body_a]
+            w_a = bodies.states.angular_velocity[body_a]
+            dp_a = bodies.states.delta_position[body_a]
+            dq_a = bodies.states.delta_rotation[body_a]
         }
         let mut v_b = math.VEC3_ZERO
         let mut w_b = math.VEC3_ZERO
         let mut dp_b = math.VEC3_ZERO
         let mut dq_b = math.QUAT_IDENTITY
-        if c.body_b != contact.BODY_INDEX_STATIC {
-            v_b = bodies.states.linear_velocity[c.body_b]
-            w_b = bodies.states.angular_velocity[c.body_b]
-            dp_b = bodies.states.delta_position[c.body_b]
-            dq_b = bodies.states.delta_rotation[c.body_b]
+        if body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[body_b]
+            w_b = bodies.states.angular_velocity[body_b]
+            dp_b = bodies.states.delta_position[body_b]
+            dq_b = bodies.states.delta_rotation[body_b]
         }
         let dp = math.v3_sub(dp_b, dp_a)
-        let soft = c.softness
-        let normal = c.normal
+        let soft = pool.contacts.softness[ci]
+        let normal = pool.contacts.normal[ci]
         let mut pi: u32 = 0u32
-        while pi < c.point_count {
-            let mut cp = c.points[pi]
+        while pi < point_count {
+            let cp = pool.contacts.points[ci][pi]
             let r_a = cp.r_a
             let r_b = cp.r_b
             let ds = math.v3_add(
@@ -431,8 +447,7 @@ pub fn push_contacts(
             let mut d_imp = -cp.normal_mass * (ms * vn + v_bias) - is_v * cp.normal_impulse
             let new_imp = math.max_f32(cp.normal_impulse + d_imp, 0.0)
             d_imp = new_imp - cp.normal_impulse
-            cp.normal_impulse = new_imp
-            c.points[pi] = cp
+            pool.contacts.points[ci][pi].normal_impulse = new_imp
             let p = math.v3_scale(d_imp, normal)
             v_a = math.v3_mul_sub(v_a, m_a, p)
             w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
@@ -440,14 +455,13 @@ pub fn push_contacts(
             w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
             pi += 1u32
         }
-        contact.set_contact(mut pool.contacts, ci, c)
         if dyn_a {
-            bodies.states.linear_velocity[c.body_a] = v_a
-            bodies.states.angular_velocity[c.body_a] = w_a
+            bodies.states.linear_velocity[body_a] = v_a
+            bodies.states.angular_velocity[body_a] = w_a
         }
         if dyn_b {
-            bodies.states.linear_velocity[c.body_b] = v_b
-            bodies.states.angular_velocity[c.body_b] = w_b
+            bodies.states.linear_velocity[body_b] = v_b
+            bodies.states.angular_velocity[body_b] = w_b
         }
         ci += 1u32
     }
@@ -503,43 +517,45 @@ pub fn relax_contacts(
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
-        let mut c = contact.get_contact(pool.contacts, ci)
-        let m_a = c.inv_mass_a
-        let i_a = c.inv_i_a
-        let m_b = c.inv_mass_b
-        let i_b = c.inv_i_b
-        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
-        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let body_a = pool.contacts.body_a[ci]
+        let body_b = pool.contacts.body_b[ci]
+        let point_count = pool.contacts.point_count[ci]
+        let m_a = pool.contacts.inv_mass_a[ci]
+        let i_a = pool.contacts.inv_i_a[ci]
+        let m_b = pool.contacts.inv_mass_b[ci]
+        let i_b = pool.contacts.inv_i_b[ci]
+        let dyn_a = body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_a)
+        let dyn_b = body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_b)
         let mut v_a = math.VEC3_ZERO
         let mut w_a = math.VEC3_ZERO
         let mut dp_a = math.VEC3_ZERO
         let mut dq_a = math.QUAT_IDENTITY
-        if c.body_a != contact.BODY_INDEX_STATIC {
-            v_a = bodies.states.linear_velocity[c.body_a]
-            w_a = bodies.states.angular_velocity[c.body_a]
-            dp_a = bodies.states.delta_position[c.body_a]
-            dq_a = bodies.states.delta_rotation[c.body_a]
+        if body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[body_a]
+            w_a = bodies.states.angular_velocity[body_a]
+            dp_a = bodies.states.delta_position[body_a]
+            dq_a = bodies.states.delta_rotation[body_a]
         }
         let mut v_b = math.VEC3_ZERO
         let mut w_b = math.VEC3_ZERO
         let mut dp_b = math.VEC3_ZERO
         let mut dq_b = math.QUAT_IDENTITY
-        if c.body_b != contact.BODY_INDEX_STATIC {
-            v_b = bodies.states.linear_velocity[c.body_b]
-            w_b = bodies.states.angular_velocity[c.body_b]
-            dp_b = bodies.states.delta_position[c.body_b]
-            dq_b = bodies.states.delta_rotation[c.body_b]
+        if body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[body_b]
+            w_b = bodies.states.angular_velocity[body_b]
+            dp_b = bodies.states.delta_position[body_b]
+            dq_b = bodies.states.delta_rotation[body_b]
         }
         let dp = math.v3_sub(dp_b, dp_a)
-        let normal = c.normal
-        let friction = c.friction
-        let rolling_res = c.rolling_resistance
+        let normal = pool.contacts.normal[ci]
+        let friction = pool.contacts.friction[ci]
+        let rolling_res = pool.contacts.rolling_resistance[ci]
         let mut total_normal_imp: f32 = 0.0
         let mut total_twist_limit: f32 = 0.0
         // 1. Normal relax (speculative bias only; zero overlap bias)
         let mut pi: u32 = 0u32
-        while pi < c.point_count {
-            let mut cp = c.points[pi]
+        while pi < point_count {
+            let cp = pool.contacts.points[ci][pi]
             let r_a = cp.r_a
             let r_b = cp.r_b
             let ds = math.v3_add(
@@ -558,11 +574,10 @@ pub fn relax_contacts(
             let mut d_imp = -cp.normal_mass * (vn + v_bias)
             let new_imp = math.max_f32(cp.normal_impulse + d_imp, 0.0)
             d_imp = new_imp - cp.normal_impulse
-            cp.normal_impulse = new_imp
-            cp.total_normal_impulse = cp.total_normal_impulse + new_imp
+            pool.contacts.points[ci][pi].normal_impulse = new_imp
+            pool.contacts.points[ci][pi].total_normal_impulse = cp.total_normal_impulse + new_imp
             total_normal_imp = total_normal_imp + new_imp
             total_twist_limit = total_twist_limit + cp.lever_arm * new_imp
-            c.points[pi] = cp
             let p = math.v3_scale(d_imp, normal)
             v_a = math.v3_mul_sub(v_a, m_a, p)
             w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
@@ -573,63 +588,62 @@ pub fn relax_contacts(
         // 2. Central twist friction
         let twist_speed = math.v3_dot(normal, math.v3_sub(w_b, w_a))
         let max_twist = friction * total_twist_limit
-        let raw_twist = -c.twist_mass * twist_speed
-        let old_twist = c.twist_impulse
-        c.twist_impulse = math.clamp(old_twist + raw_twist, -max_twist, max_twist)
-        let d_twist = c.twist_impulse - old_twist
+        let raw_twist = -pool.contacts.twist_mass[ci] * twist_speed
+        let old_twist = pool.contacts.twist_impulse[ci]
+        let new_twist = math.clamp(old_twist + raw_twist, -max_twist, max_twist)
+        pool.contacts.twist_impulse[ci] = new_twist
+        let d_twist = new_twist - old_twist
         let p_twist = math.v3_scale(d_twist, normal)
         w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, p_twist))
         w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, p_twist))
         // 3. Rolling resistance
         if float.gt(rolling_res, 0.0f32) {
-            let d_roll0 = math.v3_neg(math.m3_mul_v(c.rolling_mass, math.v3_sub(w_b, w_a)))
-            let old_roll = c.rolling_impulse
+            let d_roll0 = math
+                .v3_neg(math.m3_mul_v(pool.contacts.rolling_mass[ci], math.v3_sub(w_b, w_a)))
+            let old_roll = pool.contacts.rolling_impulse[ci]
             let mut new_roll = math.v3_add(old_roll, d_roll0)
             let max_roll = rolling_res * total_normal_imp
             let mag_sqr = math.v3_dot(new_roll, new_roll)
             if float.gt(mag_sqr, max_roll * max_roll + math.FLT_EPSILON) {
                 new_roll = math.v3_scale(max_roll / float.sqrt(mag_sqr), new_roll)
             }
-            c.rolling_impulse = new_roll
+            pool.contacts.rolling_impulse[ci] = new_roll
             let d_roll = math.v3_sub(new_roll, old_roll)
             w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, d_roll))
             w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, d_roll))
         }
         // 4. Coupled 2D central friction cone
-        let t1 = c.tangent1
-        let t2 = c.tangent2
-        let r_a = c.center_a
-        let r_b = c.center_b
+        let t1 = pool.contacts.tangent1[ci]
+        let t2 = pool.contacts.tangent2[ci]
+        let r_a = pool.contacts.center_a[ci]
+        let r_b = pool.contacts.center_b[ci]
         let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
         let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
         let vr = math.v3_sub(vr_b, vr_a)
         let vt = math3d.Vec2(x: math.v3_dot(vr, t1), y: math.v3_dot(vr, t2))
-        let tm = math.sym2_mul_v(c.tangent_mass, vt)
-        let mut new_fric = math3d.Vec2(
-            x: c.friction_impulse.x - tm.x,
-            y: c.friction_impulse.y - tm.y,
-        )
+        let tm = math.sym2_mul_v(pool.contacts.tangent_mass[ci], vt)
+        let old_fric = pool.contacts.friction_impulse[ci]
+        let mut new_fric = math3d.Vec2(x: old_fric.x - tm.x, y: old_fric.y - tm.y)
         let max_fric = friction * total_normal_imp
         let len_sq = math.v2_dot(new_fric, new_fric)
         if float.gt(len_sq, max_fric * max_fric) {
             let scale = max_fric / float.sqrt(math.max_f32(1.0e-16, len_sq))
             new_fric = math3d.Vec2(x: new_fric.x * scale, y: new_fric.y * scale)
         }
-        let d_fric = math.v2_sub(new_fric, c.friction_impulse)
-        c.friction_impulse = new_fric
+        let d_fric = math.v2_sub(new_fric, old_fric)
+        pool.contacts.friction_impulse[ci] = new_fric
         let p_fric = math.v3_blend2(d_fric.x, t1, d_fric.y, t2)
         v_a = math.v3_mul_sub(v_a, m_a, p_fric)
         w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p_fric)))
         v_b = math.v3_mul_add(v_b, m_b, p_fric)
         w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p_fric)))
-        contact.set_contact(mut pool.contacts, ci, c)
         if dyn_a {
-            bodies.states.linear_velocity[c.body_a] = v_a
-            bodies.states.angular_velocity[c.body_a] = w_a
+            bodies.states.linear_velocity[body_a] = v_a
+            bodies.states.angular_velocity[body_a] = w_a
         }
         if dyn_b {
-            bodies.states.linear_velocity[c.body_b] = v_b
-            bodies.states.angular_velocity[c.body_b] = w_b
+            bodies.states.linear_velocity[body_b] = v_b
+            bodies.states.angular_velocity[body_b] = w_b
         }
         ci += 1u32
     }
@@ -645,43 +659,45 @@ pub fn apply_restitution(
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
-        let mut c = contact.get_contact(pool.contacts, ci)
-        let rest: f32 = c.restitution
+        let rest: f32 = pool.contacts.restitution[ci]
         if float.le(rest, 0.0f32) {
             ci += 1u32
             continue
         }
-        let m_a = c.inv_mass_a
-        let i_a = c.inv_i_a
-        let m_b = c.inv_mass_b
-        let i_b = c.inv_i_b
-        let dyn_a = c.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_a)
-        let dyn_b = c.body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, c.body_b)
+        let body_a = pool.contacts.body_a[ci]
+        let body_b = pool.contacts.body_b[ci]
+        let point_count = pool.contacts.point_count[ci]
+        let m_a = pool.contacts.inv_mass_a[ci]
+        let i_a = pool.contacts.inv_i_a[ci]
+        let m_b = pool.contacts.inv_mass_b[ci]
+        let i_b = pool.contacts.inv_i_b[ci]
+        let dyn_a = body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_a)
+        let dyn_b = body_b != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, body_b)
         let mut v_a = math.VEC3_ZERO
         let mut w_a = math.VEC3_ZERO
         let mut dp_a = math.VEC3_ZERO
         let mut dq_a = math.QUAT_IDENTITY
-        if c.body_a != contact.BODY_INDEX_STATIC {
-            v_a = bodies.states.linear_velocity[c.body_a]
-            w_a = bodies.states.angular_velocity[c.body_a]
-            dp_a = bodies.states.delta_position[c.body_a]
-            dq_a = bodies.states.delta_rotation[c.body_a]
+        if body_a != contact.BODY_INDEX_STATIC {
+            v_a = bodies.states.linear_velocity[body_a]
+            w_a = bodies.states.angular_velocity[body_a]
+            dp_a = bodies.states.delta_position[body_a]
+            dq_a = bodies.states.delta_rotation[body_a]
         }
         let mut v_b = math.VEC3_ZERO
         let mut w_b = math.VEC3_ZERO
         let mut dp_b = math.VEC3_ZERO
         let mut dq_b = math.QUAT_IDENTITY
-        if c.body_b != contact.BODY_INDEX_STATIC {
-            v_b = bodies.states.linear_velocity[c.body_b]
-            w_b = bodies.states.angular_velocity[c.body_b]
-            dp_b = bodies.states.delta_position[c.body_b]
-            dq_b = bodies.states.delta_rotation[c.body_b]
+        if body_b != contact.BODY_INDEX_STATIC {
+            v_b = bodies.states.linear_velocity[body_b]
+            w_b = bodies.states.angular_velocity[body_b]
+            dp_b = bodies.states.delta_position[body_b]
+            dq_b = bodies.states.delta_rotation[body_b]
         }
         let dp = math.v3_sub(dp_b, dp_a)
-        let normal = c.normal
+        let normal = pool.contacts.normal[ci]
         let mut pi: u32 = 0u32
-        while pi < c.point_count {
-            let mut cp = c.points[pi]
+        while pi < point_count {
+            let mut cp = pool.contacts.points[ci][pi]
             let r_a = cp.r_a
             let r_b = cp.r_b
             let comp_imp = cp.total_normal_impulse - cp.restitution_impulse
@@ -719,7 +735,7 @@ pub fn apply_restitution(
             cp.normal_impulse = cp.normal_impulse + imp
             cp.restitution_impulse = cp.restitution_impulse + (imp - approach)
             cp.total_normal_impulse = cp.total_normal_impulse + imp
-            c.points[pi] = cp
+            pool.contacts.points[ci][pi] = cp
             let p = math.v3_scale(imp, normal)
             v_a = math.v3_mul_sub(v_a, m_a, p)
             w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, math.v3_cross(r_a, p)))
@@ -727,14 +743,13 @@ pub fn apply_restitution(
             w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
             pi += 1u32
         }
-        contact.set_contact(mut pool.contacts, ci, c)
         if dyn_a {
-            bodies.states.linear_velocity[c.body_a] = v_a
-            bodies.states.angular_velocity[c.body_a] = w_a
+            bodies.states.linear_velocity[body_a] = v_a
+            bodies.states.angular_velocity[body_a] = w_a
         }
         if dyn_b {
-            bodies.states.linear_velocity[c.body_b] = v_b
-            bodies.states.angular_velocity[c.body_b] = w_b
+            bodies.states.linear_velocity[body_b] = v_b
+            bodies.states.angular_velocity[body_b] = w_b
         }
         ci += 1u32
     }
@@ -745,33 +760,34 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     let n = pool.count
     let mut ci: u32 = 0u32
     while ci < n {
-        let c = contact.get_contact(pool.contacts, ci)
+        let point_count = pool.contacts.point_count[ci]
         let mut fids: Inline[
             u32,
             4,
         ] = [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32]
         let mut nimps: Inline[f32, 4] = [0.0, 0.0, 0.0, 0.0]
         let mut j: u32 = 0u32
-        while j < c.point_count {
-            fids[j] = c.points[j].feature_id
-            nimps[j] = c.points[j].normal_impulse
+        while j < point_count {
+            fids[j] = pool.contacts.points[ci][j].feature_id
+            nimps[j] = pool.contacts.points[ci][j].normal_impulse
             j += 1u32
         }
+        let friction = pool.contacts.friction_impulse[ci]
         let world_fric = math.v3_blend2(
-            c.friction_impulse.x,
-            c.tangent1,
-            c.friction_impulse.y,
-            c.tangent2,
+            friction.x,
+            pool.contacts.tangent1[ci],
+            friction.y,
+            pool.contacts.tangent2[ci],
         )
         let entry = contact.WarmStartEntry(
-            key: c.sort_key,
+            key: pool.contacts.sort_key[ci],
             stamp: 0u32,
-            point_count: c.point_count,
+            point_count: point_count,
             feature_ids: fids,
             normal_impulses: nimps,
             friction_impulse: world_fric,
-            twist_impulse: c.twist_impulse,
-            rolling_impulse: c.rolling_impulse,
+            twist_impulse: pool.contacts.twist_impulse[ci],
+            rolling_impulse: pool.contacts.rolling_impulse[ci],
         )
         contact.warm_start_store(mut pool.warm_start, entry)
         ci += 1u32
