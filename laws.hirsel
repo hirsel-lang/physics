@@ -486,6 +486,415 @@ fn p0_box3d_tire_scene() -> Result[(), ()] {
     Ok(())
 }
 
+// The joint scenes of `tools/box3d_oracle.c`: one joint per case, each between its own two bodies and
+// 5 m from the next along z. Body A is a static anchor, or a second weightless box for a pair.
+type JointRig {
+    world: World,
+    b: List[body.BodyId],
+}
+
+fn new_joint_rig() -> JointRig {
+    JointRig(world: new_world(default_world_config(0.25)), b: list.new())
+}
+
+fn rig_box(
+    mut rig: JointRig,
+    kind: body.BodyKind,
+    weightless: bool,
+    at: math.Vec3,
+    v: math.Vec3,
+    w: math.Vec3,
+) -> body.BodyId {
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let half = match kind {
+        Static => math3d.Vec3(x: 0.01, y: 0.01, z: 0.01),
+        _ => math3d.Vec3(x: 0.3, y: 0.2, z: 0.25),
+    }
+    let mut def = body.default_body_def(kind, shape.make_box(half, mat))
+    let case: f32 = float.from_int(list.len(rig.b))
+    def.position = math3d.Vec3(x: at.x, y: at.y, z: at.z + 5.0 * case)
+    def.gravity_scale = if weightless {
+        0.0
+    } else {
+        1.0
+    }
+    def.linear_velocity = v
+    def.angular_velocity = w
+    def.enable_gyroscopic_torque = true
+    create_body(mut rig.world, def)
+}
+
+fn rig_bodies(mut rig: JointRig, pair: bool, at: math.Vec3) -> (u32, u32) {
+    let top = math3d.Vec3(x: 0.0, y: 10.0, z: 0.0)
+    let zero = math.VEC3_ZERO
+    let (a, b) = if pair {
+        (
+            rig_box(mut rig, Dynamic, true, top, zero, math3d.Vec3(x: 0.0, y: 0.5, z: 1.0)),
+            rig_box(
+                mut rig,
+                Dynamic,
+                true,
+                at,
+                math3d.Vec3(x: 0.0, y: 1.0, z: 0.5),
+                math3d.Vec3(x: 1.0, y: 0.0, z: -1.0),
+            ),
+        )
+    } else {
+        (
+            rig_box(mut rig, Static, false, top, zero, zero),
+            rig_box(mut rig, Dynamic, false, at, zero, zero),
+        )
+    }
+    list.push(mut rig.b, b)
+    (a.index, b.index)
+}
+
+fn local_point(x: f32) -> math.Transform noalloc {
+    math.Transform(p: math3d.Vec3(x: x, y: 0.0, z: 0.0), q: math.QUAT_IDENTITY)
+}
+
+fn distance_joint(a: u32, b: u32) -> joint.DistanceJoint noalloc {
+    joint.DistanceJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_anchor_a: math.VEC3_ZERO,
+        local_anchor_b: math.VEC3_ZERO,
+        length: 1.0,
+        min_length: 0.0,
+        max_length: 0.0,
+        enable_spring: false,
+        enable_limit: false,
+        hertz: 0.0,
+        damping_ratio: 0.3,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: math.MAT3_ZERO,
+        inv_i_b: math.MAT3_ZERO,
+        anchor_a: math.VEC3_ZERO,
+        anchor_b: math.VEC3_ZERO,
+        delta_center: math.VEC3_ZERO,
+        axial_mass: 0.0,
+        softness: math.SOFTNESS_ZERO,
+        constraint_softness: math.SOFTNESS_ZERO,
+        impulse: 0.0,
+        lower_impulse: 0.0,
+        upper_impulse: 0.0,
+    )
+}
+
+fn weld_joint(a: u32, b: u32, linear_hertz: f32, angular_hertz: f32) -> joint.WeldJoint noalloc {
+    joint.WeldJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_frame_a: local_point(0.5),
+        local_frame_b: local_point(-0.5),
+        linear_hertz,
+        linear_damping_ratio: 0.5,
+        angular_hertz,
+        angular_damping_ratio: 0.5,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: math.MAT3_ZERO,
+        inv_i_b: math.MAT3_ZERO,
+        frame_a: math.TRANSFORM_IDENTITY,
+        frame_b: math.TRANSFORM_IDENTITY,
+        delta_center: math.VEC3_ZERO,
+        angular_mass: math.MAT3_ZERO,
+        linear_spring: math.SOFTNESS_ZERO,
+        angular_spring: math.SOFTNESS_ZERO,
+        linear_impulse: math.VEC3_ZERO,
+        angular_impulse: math.VEC3_ZERO,
+        fixed_rotation: false,
+    )
+}
+
+fn revolute_joint(
+    a: u32,
+    b: u32,
+    motor_speed: f32,
+    max_motor_torque: f32,
+    enable_limit: bool,
+) -> joint.RevoluteJoint noalloc {
+    joint.RevoluteJoint(
+        active: true,
+        body_a: a,
+        body_b: b,
+        local_frame_a: local_point(0.0),
+        local_frame_b: local_point(-1.0),
+        enable_motor: float.gt(max_motor_torque, 0.0),
+        motor_speed,
+        max_motor_torque,
+        enable_limit,
+        lower_angle: -0.5,
+        upper_angle: 0.8,
+        inv_mass_a: 0.0,
+        inv_mass_b: 0.0,
+        inv_i_a: math.MAT3_ZERO,
+        inv_i_b: math.MAT3_ZERO,
+        frame_a: math.TRANSFORM_IDENTITY,
+        frame_b: math.TRANSFORM_IDENTITY,
+        delta_center: math.VEC3_ZERO,
+        rotation_axis_z: math.VEC3_ZERO,
+        axial_mass: 0.0,
+        constraint_softness: math.SOFTNESS_ZERO,
+        linear_impulse: math.VEC3_ZERO,
+        perp_impulse: math.VEC2_ZERO,
+        motor_impulse: 0.0,
+        lower_impulse: 0.0,
+        upper_impulse: 0.0,
+        fixed_rotation: false,
+    )
+}
+
+fn assert_rig_at(rig: JointRig, expected: scoped fn(u64) -> f32 noalloc, tol: f32) {
+    for i in 0u64 .. list.len(rig.b) {
+        let p = body.get_transform(rig.world.bodies, rig.b[i]).p
+        assert(near_f32(p.x, expected(3 * i), tol))
+        assert(near_f32(p.y, expected(3 * i + 1), tol))
+        assert(near_f32(p.z, expected(3 * i + 2), tol))
+    }
+}
+
+fn assert_rig_follows(
+    mut rig: JointRig,
+    at_60: scoped fn(u64) -> f32 noalloc,
+    at_300: scoped fn(u64) -> f32 noalloc,
+    sleep_step: scoped fn(u64) -> u32 noalloc,
+) {
+    let mut slept: List[u32] = list.new()
+    list.fill(mut slept, list.len(rig.b), 0u32)
+    for step in 1u32 .. 301u32 {
+        step_world(mut rig.world, 1.0 / 60.0)
+        for i in 0u64 .. list.len(rig.b) {
+            if slept[i] == 0u32 && body.is_sleeping(rig.world.bodies, rig.b[i].index) {
+                slept[i] = step
+            }
+        }
+        if step == 60u32 {
+            assert_rig_at(rig, at_60, 1.0e-5)
+        }
+    }
+    assert_rig_at(rig, at_300, 1.0e-5)
+    for i in 0u64 .. list.len(rig.b) {
+        assert(slept[i] == sleep_step(i))
+    }
+}
+
+/// P0 scene — distance joints: a hung box, a pendulum held off centre, a rope at full length, a
+/// spring against its upper limit, a box on the lower limit and a tumbling pair.
+@test
+fn p0_box3d_distance_joint_scene() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let below = math3d.Vec3(x: 0.0, y: 9.0, z: 0.0)
+    let (a0, b0) = rig_bodies(mut rig, false, below)
+    let _ = add_distance_joint(mut rig.world, distance_joint(a0, b0))
+    let (a1, b1) = rig_bodies(mut rig, false, math3d.Vec3(x: 0.8, y: 9.2, z: 0.0))
+    let mut pendulum = distance_joint(a1, b1)
+    pendulum.local_anchor_b = math3d.Vec3(x: 0.0, y: 0.2, z: 0.0)
+    let _ = add_distance_joint(mut rig.world, pendulum)
+    let limited: Inline[
+        (f32, f32, f32, f32),
+        3,
+    ] = [(9.0, 0.0, 0.2, 1.5), (9.0, 1.0, 0.9, 1.1), (11.0, 0.0, 0.8, 1.5)]
+    for i in 0u64 .. 3u64 {
+        let (y, hertz, min_length, max_length) = limited[i]
+        let (a, b) = rig_bodies(mut rig, false, math3d.Vec3(x: 0.0, y: y, z: 0.0))
+        let mut j = distance_joint(a, b)
+        j.enable_spring = true
+        j.hertz = hertz
+        j.enable_limit = true
+        j.min_length = min_length
+        j.max_length = max_length
+        let _ = add_distance_joint(mut rig.world, j)
+    }
+    let (a5, b5) = rig_bodies(mut rig, true, below)
+    let mut pair = distance_joint(a5, b5)
+    pair.local_anchor_b = math3d.Vec3(x: 0.1, y: 0.0, z: 0.0)
+    let _ = add_distance_joint(mut rig.world, pair)
+    assert_rig_follows(
+        mut rig,
+        fn(i) noalloc {
+            ORACLE_DISTANCE_AT_60[i]
+        },
+        fn(i) noalloc {
+            ORACLE_DISTANCE_AT_300[i]
+        },
+        fn(i) noalloc {
+            ORACLE_DISTANCE_SLEEP_STEP[i]
+        },
+    )
+    Ok(())
+}
+
+/// P0 scene — weld joints: a rigid cantilever, one with a soft angle and a tumbling pair with a soft
+/// point.
+@test
+fn p0_box3d_weld_joint_scene() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let cases: Inline[
+        (bool, f32, f32),
+        3,
+    ] = [(false, 0.0, 0.0), (false, 0.0, 4.0), (true, 5.0, 0.0)]
+    for i in 0u64 .. 3u64 {
+        let (pair, linear_hertz, angular_hertz) = cases[i]
+        let (a, b) = rig_bodies(mut rig, pair, math3d.Vec3(x: 1.0, y: 10.0, z: 0.0))
+        let _ = add_weld_joint(mut rig.world, weld_joint(a, b, linear_hertz, angular_hertz))
+    }
+    assert_rig_follows(
+        mut rig,
+        fn(i) noalloc {
+            ORACLE_WELD_AT_60[i]
+        },
+        fn(i) noalloc {
+            ORACLE_WELD_AT_300[i]
+        },
+        fn(i) noalloc {
+            ORACLE_WELD_SLEEP_STEP[i]
+        },
+    )
+    Ok(())
+}
+
+/// P0 scene — revolute joints: a free pendulum, one that falls onto its lower limit, a motor that
+/// lifts a box to the upper limit and a tumbling pair with a weak motor.
+@test
+fn p0_box3d_revolute_joint_scene() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let cases: Inline[
+        (bool, f32, f32, bool),
+        4,
+    ] = [
+        (false, 0.0, 0.0, false),
+        (false, 0.0, 0.0, true),
+        (false, 1.5, 5.0, true),
+        (true, 2.0, 0.01, false),
+    ]
+    for i in 0u64 .. 4u64 {
+        let (pair, speed, torque, limit) = cases[i]
+        let (a, b) = rig_bodies(mut rig, pair, math3d.Vec3(x: 1.0, y: 10.0, z: 0.0))
+        let _ = add_revolute_joint(mut rig.world, revolute_joint(a, b, speed, torque, limit))
+    }
+    assert_rig_follows(
+        mut rig,
+        fn(i) noalloc {
+            ORACLE_REVOLUTE_AT_60[i]
+        },
+        fn(i) noalloc {
+            ORACLE_REVOLUTE_AT_300[i]
+        },
+        fn(i) noalloc {
+            ORACLE_REVOLUTE_SLEEP_STEP[i]
+        },
+    )
+    Ok(())
+}
+
+fn hang(mut w: World, joint_kind: u32, a: body.BodyId, b: body.BodyId) {
+    let _ = match joint_kind {
+        0u32 => add_distance_joint(mut w, distance_joint(a.index, b.index)),
+        1u32 => {
+            let mut j = weld_joint(a.index, b.index, 0.0, 0.0)
+            j.local_frame_a.p = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
+            j.local_frame_b.p = math3d.Vec3(x: 0.0, y: 0.5, z: 0.0)
+            add_weld_joint(mut w, j)
+        },
+        _ => {
+            let mut j = revolute_joint(a.index, b.index, 0.0, 0.0, false)
+            j.local_frame_b.p = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+            add_revolute_joint(mut w, j)
+        },
+    }
+}
+
+/// Two boxes hang 1 m apart from an anchor by a distance, weld or revolute joint. They come to rest
+/// and sleep as one island. Then the lower box is struck, the anchor starts to rise, or the anchor is
+/// disabled: the upper box wakes in that step, and is lifted with the anchor or falls. Catches a jointed rig that
+/// never sleeps, or that stays asleep in the air when what holds it moves or goes.
+@test
+fn law_a_hung_pair_sleeps_and_wakes_together() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
+    let zero = math.VEC3_ZERO
+    for joint_kind in 0u32 .. 3u32 {
+        for event in 0u32 .. 3u32 {
+            let mut rig = new_joint_rig()
+            let anchor = rig_box(
+                mut rig,
+                Kinematic,
+                false,
+                math3d.Vec3(x: 0.0, y: 10.0, z: 0.0),
+                zero,
+                zero,
+            )
+            let upper = rig_box(
+                mut rig,
+                Dynamic,
+                false,
+                math3d.Vec3(x: 0.0, y: 9.0, z: 0.0),
+                zero,
+                zero,
+            )
+            let lower = rig_box(
+                mut rig,
+                Dynamic,
+                false,
+                math3d.Vec3(x: 0.0, y: 8.0, z: 0.0),
+                zero,
+                zero,
+            )
+            // The lower box takes longer to sleep, so the upper one waits only as part of its island.
+            rig.world.bodies.metas.time_to_sleep[lower.index] = 1.0
+            hang(mut rig.world, joint_kind, anchor, upper)
+            hang(mut rig.world, joint_kind, upper, lower)
+            for _ in 0u32 .. 120u32 {
+                step_world(mut rig.world, dt)
+                assert(
+                    body.is_sleeping(rig.world.bodies, upper.index)
+                        == body.is_sleeping(rig.world.bodies, lower.index),
+                )
+            }
+            assert(body.is_sleeping(rig.world.bodies, lower.index))
+            assert(near_f32(body.get_transform(rig.world.bodies, upper).p.y, 9.0, 0.01))
+            assert(near_f32(body.get_transform(rig.world.bodies, lower).p.y, 8.0, 0.02))
+            let rise = math3d.Vec3(x: 0.0, y: 1.0, z: 0.0)
+            match event {
+                0u32 => body.apply_impulse(
+                    mut rig.world.bodies,
+                    lower,
+                    math3d.Vec3(x: 0.5, y: 0.0, z: 0.0),
+                ),
+                1u32 => body.set_velocity(mut rig.world.bodies, anchor, rise, zero),
+                _ => disable_body(mut rig.world, anchor),
+            }
+            for tick in 1u32 .. 31u32 {
+                if event == 1u32 {
+                    let t: f32 = float.from_int(tick)
+                    let at = math3d.Vec3(x: 0.0, y: 10.0 + t * dt, z: 0.0)
+                    body.set_transform(mut rig.world.bodies, anchor, at, math.QUAT_IDENTITY)
+                }
+                step_world(mut rig.world, dt)
+                if tick == 1u32 {
+                    assert(!body.is_sleeping(rig.world.bodies, upper.index))
+                }
+            }
+            let up = body.get_transform(rig.world.bodies, upper).p
+            match event {
+                0u32 => {},
+                1u32 => assert(near_f32(up.y, 9.5, 0.05)),
+                // Free fall for 0.5 s.
+                _ => assert(near_f32(up.y, 9.0 - 0.5 * 9.81 * 0.25, 0.05)),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool noalloc {
     let xa = body.get_transform(wa.bodies, a)
     let xb = body.get_transform(wb.bodies, b)

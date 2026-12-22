@@ -110,15 +110,35 @@ pub fn disable_body(mut w: World, id: body.BodyId) noalloc {
         body.disable_index(mut w.bodies, idx)
         contact.forget_body_and_wake(mut w.contacts, mut w.bodies, idx)
         vehicle.forget_support_body(mut w.vehicles, w.veh_count, mut w.bodies, idx)
-        for slot in w.spherical_joints {
-            if let Some(j) = slot.joint {
-                if j.body_a == idx {
-                    body.wake_index(mut w.bodies, j.body_b)
-                } else if j.body_b == idx {
-                    body.wake_index(mut w.bodies, j.body_a)
-                }
+        for j in w.distance_joints {
+            if j.active {
+                wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
             }
         }
+        for j in w.weld_joints {
+            if j.active {
+                wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
+            }
+        }
+        for j in w.revolute_joints {
+            if j.active {
+                wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
+            }
+        }
+        for slot in w.spherical_joints {
+            if let Some(j) = slot.joint {
+                wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
+            }
+        }
+    }
+}
+
+// Wake the other body of a joint between `a` and `b` that holds slot `idx`.
+fn wake_partner(mut bodies: body.BodyStore, idx: u32, a: u32, b: u32) noalloc {
+    if a == idx {
+        body.wake_index(mut bodies, b)
+    } else if b == idx {
+        body.wake_index(mut bodies, a)
     }
 }
 
@@ -297,31 +317,41 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
     true
 }
 
-fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
-    // Propagate wake across active edges. A fully sleeping or disabled rig
-    // stays idle and its cached substep impulses are discarded in preparation.
-    let mut changed = true
-    while changed {
-        changed = false
-        for slot in w.spherical_joints {
-            if let Some(j) = slot.joint {
-                if joint.spherical_enabled(j, w.bodies) {
-                    if body.is_awake_dynamic(w.bodies, j.body_a)
-                        && body.is_sleeping(w.bodies, j.body_b)
-                        && body.is_dynamic(w.bodies, j.body_b) {
-                        body.wake_index(mut w.bodies, j.body_b)
-                        changed = true
-                    }
-                    if body.is_awake_dynamic(w.bodies, j.body_b)
-                        && body.is_sleeping(w.bodies, j.body_a)
-                        && body.is_dynamic(w.bodies, j.body_a) {
-                        body.wake_index(mut w.bodies, j.body_a)
-                        changed = true
-                    }
-                }
+// Wake the bodies joined to a moving one, once over every distance, weld and revolute joint. Returns
+// whether it woke one.
+fn wake_across_joints(mut w: World) -> bool noalloc {
+    let mut woke = false
+    for j in w.distance_joints {
+        if j.active && joint.wake_pair(mut w.bodies, j.body_a, j.body_b) {
+            woke = true
+        }
+    }
+    for j in w.weld_joints {
+        if j.active && joint.wake_pair(mut w.bodies, j.body_a, j.body_b) {
+            woke = true
+        }
+    }
+    for j in w.revolute_joints {
+        if j.active && joint.wake_pair(mut w.bodies, j.body_a, j.body_b) {
+            woke = true
+        }
+    }
+    woke
+}
+
+fn wake_across_spherical_joints(mut w: World) -> bool noalloc {
+    let mut woke = false
+    for slot in w.spherical_joints {
+        if let Some(j) = slot.joint {
+            if joint.wake_pair(mut w.bodies, j.body_a, j.body_b) {
+                woke = true
             }
         }
     }
+    woke
+}
+
+fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
     for i in 0u64 .. list.len(w.spherical_joints) {
         if let Some(mut j) = w.spherical_joints[i].joint {
             joint.prepare_spherical_joint(mut j, w.bodies, softness)
@@ -362,18 +392,24 @@ pub fn add_tire_joint(mut w: World, j: joint.TireJoint) -> u32 {
     idx
 }
 
+/// Switching the joint off or changing it does not wake its bodies: call
+/// `wake_body`.
 pub fn add_distance_joint(mut w: World, j: joint.DistanceJoint) -> u32 {
     let idx: u32 = int.truncate(list.len(w.distance_joints))
     list.push(mut w.distance_joints, j)
     idx
 }
 
+/// Switching the joint off or changing it does not wake its bodies: call
+/// `wake_body`.
 pub fn add_weld_joint(mut w: World, j: joint.WeldJoint) -> u32 {
     let idx: u32 = int.truncate(list.len(w.weld_joints))
     list.push(mut w.weld_joints, j)
     idx
 }
 
+/// Switching the joint off or changing it does not wake its bodies: call
+/// `wake_body`.
 pub fn add_revolute_joint(mut w: World, j: joint.RevoluteJoint) -> u32 {
     let idx: u32 = int.truncate(list.len(w.revolute_joints))
     list.push(mut w.revolute_joints, j)
@@ -640,6 +676,7 @@ pub fn step_world_after_characters(
                 grid,
                 veh_inputs,
                 dt,
+                wake_across_spherical_joints,
                 prepare_spherical_joints,
                 solve_spherical_joints,
             )
@@ -671,6 +708,9 @@ pub fn step_world_after_characters_without_spherical_joints(
                 grid,
                 veh_inputs,
                 dt,
+                fn(mut _world: World) noalloc {
+                    false
+                },
                 fn(mut _world: World, _softness: math.Softness) noalloc {},
                 fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
             )
@@ -684,6 +724,7 @@ fn step_after_characters(
     grid: voxel_collide.VoxelGrid,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
+    wake_spherical: scoped fn(mut World) -> bool noalloc,
     prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
     solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
 ) noalloc {
@@ -728,6 +769,11 @@ fn step_after_characters(
         )
         tji += 1u64
     }
+    // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
+    let next_ctx = generate_contacts(mut w, grid, mut ctx)
+    ctx = next_ctx
+    // Wake across joints until nothing more wakes, then prepare them.
+    while wake_across_joints(mut w) || wake_spherical(mut w) {}
     let ndj: u64 = list.len(w.distance_joints)
     let mut dji: u64 = 0u64
     while dji < ndj {
@@ -763,9 +809,6 @@ fn step_after_characters(
         )
         rji += 1u64
     }
-    // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
-    let next_ctx = generate_contacts(mut w, grid, mut ctx)
-    ctx = next_ctx
     prepare_spherical(mut w, ctx.contact_softness)
     // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
@@ -782,6 +825,15 @@ fn step_after_characters(
             while tji < ntj {
                 joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
                 tji += 1u64
+            }
+            for dj in w.distance_joints {
+                joint.warm_start_distance_joint(dj, mut w.bodies)
+            }
+            for wj in w.weld_joints {
+                joint.warm_start_weld_joint(wj, mut w.bodies)
+            }
+            for rj in w.revolute_joints {
+                joint.warm_start_revolute_joint(rj, mut w.bodies)
             }
         }
         // Push with bias, integrate positions, then relax the same constraints.
@@ -885,6 +937,9 @@ fn step_after_characters(
     solver.finalize_bodies_with_joints(
         mut w.bodies,
         w.contacts,
+        w.distance_joints,
+        w.weld_joints,
+        w.revolute_joints,
         w.spherical_joints,
         w.vehicles,
         w.veh_count,
@@ -921,6 +976,7 @@ pub fn step_world_with_voxels(
                 grid,
                 veh_inputs,
                 dt,
+                wake_across_spherical_joints,
                 prepare_spherical_joints,
                 solve_spherical_joints,
             )

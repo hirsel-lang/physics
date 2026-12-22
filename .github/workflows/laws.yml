@@ -30,6 +30,7 @@ jobs:
         hirsel.ai/physics@1/physics/bits_stacks_sleep_and_are_struck
         hirsel.ai/physics@1/physics/bits_vehicles_over_bumps_and_crates
         hirsel.ai/physics@1/physics/bits_voxel_queries
+        hirsel.ai/physics@1/physics/law_a_hung_pair_sleeps_and_wakes_together
         hirsel.ai/physics@1/physics/law_a_moving_support_wakes_its_vehicle
         hirsel.ai/physics@1/physics/law_a_sleeping_vehicle_does_not_step
         hirsel.ai/physics@1/physics/law_after_character_step_without_spherical_joints
@@ -65,11 +66,14 @@ jobs:
         hirsel.ai/physics@1/physics/law_wheel_reaction_reaches_the_crate
         hirsel.ai/physics@1/physics/law_wheel_stands_on_a_steep_face_and_droops_to_its_limit
         hirsel.ai/physics@1/physics/p0_box3d_box_drop_scene
+        hirsel.ai/physics@1/physics/p0_box3d_distance_joint_scene
         hirsel.ai/physics@1/physics/p0_box3d_primitives
         hirsel.ai/physics@1/physics/p0_box3d_ramp_scene
+        hirsel.ai/physics@1/physics/p0_box3d_revolute_joint_scene
         hirsel.ai/physics@1/physics/p0_box3d_rolling_sphere_scene
         hirsel.ai/physics@1/physics/p0_box3d_tire_scene
         hirsel.ai/physics@1/physics/p0_box3d_tower_scene
+        hirsel.ai/physics@1/physics/p0_box3d_weld_joint_scene
         hirsel.ai/physics@1/physics/p0_nonfinite_body_pose_refused
         hirsel.ai/physics@1/physics/p0_upstream_gjk_witnesses
         hirsel.ai/physics@1/physics/p0_upstream_sphere_penetration

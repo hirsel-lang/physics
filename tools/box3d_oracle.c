@@ -427,9 +427,176 @@ static void emit_scenes( FILE* f )
 			b3World_Step( world, dt, substeps );
 		}
 		b3Pos p = b3Body_GetPosition( chassis );
-		fprintf( f, "pub const ORACLE_TIRE_SETTLED_Y: f32 = %.7f\n", (float)p.y );
+		fprintf( f, "pub const ORACLE_TIRE_SETTLED_Y: f32 = %.7f\n\n", (float)p.y );
 		b3DestroyWorld( world );
 	}
+}
+
+// Joint scenes. Each case is one joint between its own two bodies, 5 m from the next along z, so
+// constraint order cannot matter. A static body A is a bare anchor; a dynamic pair has no gravity.
+// The joints use this package's joint softness, 30 Hz and a damping ratio of 10.
+#define MAX_JOINT_CASES 8
+
+typedef struct JointScene
+{
+	b3WorldId world;
+	b3BodyId b[MAX_JOINT_CASES];
+	int count;
+} JointScene;
+
+static JointScene joint_scene( void )
+{
+	JointScene s = { 0 };
+	b3WorldDef wdef = b3DefaultWorldDef();
+	wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
+	s.world = b3CreateWorld( &wdef );
+	return s;
+}
+
+static b3BodyId joint_box( JointScene* s, b3Vec3 at, bool weightless, b3Vec3 v, b3Vec3 w )
+{
+	b3BodyDef def = b3DefaultBodyDef();
+	def.type = b3_dynamicBody;
+	def.position = (b3Pos){ at.x, at.y, at.z + 5.0f * (float)s->count };
+	def.gravityScale = weightless ? 0.0f : 1.0f;
+	def.linearVelocity = v;
+	def.angularVelocity = w;
+	b3BodyId id = b3CreateBody( s->world, &def );
+	b3ShapeDef sdef = b3DefaultShapeDef();
+	sdef.density = 1.0f;
+	b3BoxHull hull = b3MakeBoxHull( 0.3f, 0.2f, 0.25f );
+	b3CreateHullShape( id, &sdef, &hull.base );
+	return id;
+}
+
+static void joint_bodies( JointScene* s, b3JointDef* base, bool pair, b3Vec3 at, b3Vec3 frame_a, b3Vec3 frame_b )
+{
+	b3Vec3 zero = { 0.0f, 0.0f, 0.0f };
+	b3BodyId a;
+	if ( pair )
+	{
+		a = joint_box( s, (b3Vec3){ 0.0f, 10.0f, 0.0f }, true, zero, (b3Vec3){ 0.0f, 0.5f, 1.0f } );
+		s->b[s->count] = joint_box( s, at, true, (b3Vec3){ 0.0f, 1.0f, 0.5f }, (b3Vec3){ 1.0f, 0.0f, -1.0f } );
+	}
+	else
+	{
+		b3BodyDef def = b3DefaultBodyDef();
+		def.position = (b3Pos){ 0.0f, 10.0f, 5.0f * (float)s->count };
+		a = b3CreateBody( s->world, &def );
+		s->b[s->count] = joint_box( s, at, false, zero, zero );
+	}
+	base->bodyIdA = a;
+	base->bodyIdB = s->b[s->count];
+	base->localFrameA.p = frame_a;
+	base->localFrameB.p = frame_b;
+	base->constraintHertz = 30.0f;
+	base->constraintDampingRatio = 10.0f;
+	s->count += 1;
+}
+
+static void emit_joint_scene( FILE* f, JointScene* s, const char* name )
+{
+	int sleep_step[MAX_JOINT_CASES] = { 0 };
+	for ( int step = 1; step <= 300; ++step )
+	{
+		b3World_Step( s->world, 1.0f / 60.0f, 4 );
+		for ( int i = 0; i < s->count; ++i )
+		{
+			if ( sleep_step[i] == 0 && b3Body_IsAwake( s->b[i] ) == false )
+			{
+				sleep_step[i] = step;
+			}
+		}
+		if ( step == 60 || step == 300 )
+		{
+			fprintf( f, "pub const ORACLE_%s_AT_%d: Inline[f32, %d] = [", name, step, 3 * s->count );
+			for ( int i = 0; i < s->count; ++i )
+			{
+				b3Pos p = b3Body_GetPosition( s->b[i] );
+				fprintf( f, "%s%.7f, %.7f, %.7f", i ? ", " : "", (float)p.x, (float)p.y, (float)p.z );
+			}
+			fprintf( f, "]\n\n" );
+		}
+	}
+	fprintf( f, "pub const ORACLE_%s_SLEEP_STEP: Inline[u32, %d] = [", name, s->count );
+	for ( int i = 0; i < s->count; ++i )
+	{
+		fprintf( f, "%s%du32", i ? ", " : "", sleep_step[i] );
+	}
+	fprintf( f, "]\n\n" );
+	b3DestroyWorld( s->world );
+}
+
+static void add_distance( JointScene* s, bool pair, b3Vec3 at, b3Vec3 frame_b, bool spring, float hertz, bool limit, float min_length,
+						  float max_length )
+{
+	b3DistanceJointDef def = b3DefaultDistanceJointDef();
+	joint_bodies( s, &def.base, pair, at, (b3Vec3){ 0.0f, 0.0f, 0.0f }, frame_b );
+	def.length = 1.0f;
+	def.enableSpring = spring;
+	def.hertz = hertz;
+	def.dampingRatio = 0.3f;
+	def.enableLimit = limit;
+	def.minLength = min_length;
+	def.maxLength = max_length;
+	b3CreateDistanceJoint( s->world, &def );
+}
+
+static void add_weld( JointScene* s, bool pair, float linear_hertz, float angular_hertz )
+{
+	b3WeldJointDef def = b3DefaultWeldJointDef();
+	joint_bodies( s, &def.base, pair, (b3Vec3){ 1.0f, 10.0f, 0.0f }, (b3Vec3){ 0.5f, 0.0f, 0.0f }, (b3Vec3){ -0.5f, 0.0f, 0.0f } );
+	def.linearHertz = linear_hertz;
+	def.linearDampingRatio = 0.5f;
+	def.angularHertz = angular_hertz;
+	def.angularDampingRatio = 0.5f;
+	b3CreateWeldJoint( s->world, &def );
+}
+
+static void add_revolute( JointScene* s, bool pair, float motor_speed, float motor_torque, bool limit )
+{
+	b3RevoluteJointDef def = b3DefaultRevoluteJointDef();
+	joint_bodies( s, &def.base, pair, (b3Vec3){ 1.0f, 10.0f, 0.0f }, (b3Vec3){ 0.0f, 0.0f, 0.0f }, (b3Vec3){ -1.0f, 0.0f, 0.0f } );
+	def.enableMotor = motor_torque > 0.0f;
+	def.motorSpeed = motor_speed;
+	def.maxMotorTorque = motor_torque;
+	def.enableLimit = limit;
+	def.lowerAngle = -0.5f;
+	def.upperAngle = 0.8f;
+	b3CreateRevoluteJoint( s->world, &def );
+}
+
+static void emit_joint_scenes( FILE* f )
+{
+	const b3Vec3 zero = { 0.0f, 0.0f, 0.0f };
+	const b3Vec3 below = { 0.0f, 9.0f, 0.0f };
+
+	// A hung box, a pendulum held off centre, a rope that falls to its full length, a spring pulled
+	// against its upper limit, a box that falls onto the lower limit, and a tumbling pair.
+	JointScene d = joint_scene();
+	add_distance( &d, false, below, zero, false, 0.0f, false, 0.0f, 0.0f );
+	add_distance( &d, false, (b3Vec3){ 0.8f, 9.2f, 0.0f }, (b3Vec3){ 0.0f, 0.2f, 0.0f }, false, 0.0f, false, 0.0f, 0.0f );
+	add_distance( &d, false, below, zero, true, 0.0f, true, 0.2f, 1.5f );
+	add_distance( &d, false, below, zero, true, 1.0f, true, 0.9f, 1.1f );
+	add_distance( &d, false, (b3Vec3){ 0.0f, 11.0f, 0.0f }, zero, true, 0.0f, true, 0.8f, 1.5f );
+	add_distance( &d, true, below, (b3Vec3){ 0.1f, 0.0f, 0.0f }, false, 0.0f, false, 0.0f, 0.0f );
+	emit_joint_scene( f, &d, "DISTANCE" );
+
+	// A rigid cantilever, one with a soft angle, and a tumbling pair with a soft point.
+	JointScene w = joint_scene();
+	add_weld( &w, false, 0.0f, 0.0f );
+	add_weld( &w, false, 0.0f, 4.0f );
+	add_weld( &w, true, 5.0f, 0.0f );
+	emit_joint_scene( f, &w, "WELD" );
+
+	// A free pendulum, one that falls onto its lower limit, a motor that lifts a box to the upper
+	// limit, and a tumbling pair with a weak motor.
+	JointScene r = joint_scene();
+	add_revolute( &r, false, 0.0f, 0.0f, false );
+	add_revolute( &r, false, 0.0f, 0.0f, true );
+	add_revolute( &r, false, 1.5f, 5.0f, true );
+	add_revolute( &r, true, 2.0f, 0.01f, false );
+	emit_joint_scene( f, &r, "REVOLUTE" );
 }
 
 int main( int argc, char** argv )
@@ -444,6 +611,7 @@ int main( int argc, char** argv )
 	emit_header( f );
 	emit_primitives( f );
 	emit_scenes( f );
+	emit_joint_scenes( f );
 	if ( out_path )
 	{
 		fclose( f );

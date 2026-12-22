@@ -791,6 +791,9 @@ pub fn finalize_bodies(
         mut bodies,
         pool,
         list.new(),
+        list.new(),
+        list.new(),
+        list.new(),
         columns.new(),
         0u32,
         static_world,
@@ -816,9 +819,18 @@ fn union_islands(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
     }
 }
 
+fn union_joined(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
+    if body.is_enabled(bodies, a) && body.is_enabled(bodies, b) {
+        union_islands(mut bodies, a, b)
+    }
+}
+
 pkg fn finalize_bodies_with_joints(
     mut bodies: body.BodyStore,
     pool: contact.ContactPool,
+    distance: List[joint.DistanceJoint],
+    weld: List[joint.WeldJoint],
+    revolute: List[joint.RevoluteJoint],
     spherical: List[joint.SphericalSlot],
     vehicles: Columns[vehicle.Vehicle],
     veh_count: u32,
@@ -994,8 +1006,8 @@ pkg fn finalize_bodies_with_joints(
         )
         i += 1u32
     }
-    // Island sleeping pass: connected components over active dynamic-dynamic contacts, spherical
-    // joints and grounded vehicle tires.
+    // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and
+    // grounded vehicle tires.
     if cfg.enable_sleep && n > 0u32 {
         // Preserve islands of sleeping bodies (broadphase skips sleeping-sleeping pairs): re-root
         // any sleeping group whose prior root is no longer sleeping, then reset non-sleeping
@@ -1026,11 +1038,24 @@ pkg fn finalize_bodies_with_joints(
             union_islands(mut bodies, pool.contacts.body_a[ci], pool.contacts.body_b[ci])
             ci += 1u32
         }
+        for j in distance {
+            if j.active {
+                union_joined(mut bodies, j.body_a, j.body_b)
+            }
+        }
+        for j in weld {
+            if j.active {
+                union_joined(mut bodies, j.body_a, j.body_b)
+            }
+        }
+        for j in revolute {
+            if j.active {
+                union_joined(mut bodies, j.body_a, j.body_b)
+            }
+        }
         for slot in spherical {
             if let Some(j) = slot.joint {
-                if joint.spherical_enabled(j, bodies) {
-                    union_islands(mut bodies, j.body_a, j.body_b)
-                }
+                union_joined(mut bodies, j.body_a, j.body_b)
             }
         }
         let mut vi: u32 = 0u32

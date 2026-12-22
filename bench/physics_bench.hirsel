@@ -2,6 +2,7 @@
 // Reports the serial tick, the per-character cost, and the 8-shard tick: the slowest shard's
 // character stage plus the merge and the rest of the tick. Shards are timed one after another on
 // one core, so the 8-shard figure is what 8 free cores would give, not a threaded measurement.
+// Fails when the two arms end in different states or a character ends where the map does not allow.
 const CHARACTERS: u32 = 254u32
 
 const SHARDS: u32 = 8u32
@@ -14,6 +15,8 @@ const MAP_VOXELS: i32 = 512i32
 
 const VOXEL_SIZE_M: f32 = 0.25
 
+const CONTACT_TOLERANCE_M: f32 = 0.05
+
 fn write_line(out: Stdout, s: String) waits {
     let _ = result.unwrap(stdout.write(out, s))
 }
@@ -22,22 +25,27 @@ fn terrain_height(x: i32, z: i32) -> i32 noalloc {
     6i32 + ((x / 8i32 + z / 12i32) % 4i32)
 }
 
+fn column_height(x: i32, z: i32) -> i32 noalloc {
+    let edge = x < 4i32 || z < 4i32 || x >= MAP_VOXELS - 4i32 || z >= MAP_VOXELS - 4i32
+    let wall = (x % 40i32) < 2i32 && (z % 24i32) >= 6i32
+    let pillar = (x % 28i32) >= 13i32
+        && (x % 28i32) < 15i32
+        && (z % 28i32) >= 13i32
+        && (z % 28i32) < 15i32
+    if edge || wall || pillar {
+        terrain_height(x, z) + 14i32
+    } else {
+        terrain_height(x, z)
+    }
+}
+
 fn build_map() -> physics.voxel_collide.VoxelGrid {
     let mut grid = physics.voxel_collide.empty_voxel_grid()
     let mut z: i32 = 0i32
     while z < MAP_VOXELS {
         let mut x: i32 = 0i32
         while x < MAP_VOXELS {
-            let mut h = terrain_height(x, z)
-            let edge = x < 4i32 || z < 4i32 || x >= MAP_VOXELS - 4i32 || z >= MAP_VOXELS - 4i32
-            let wall = (x % 40i32) < 2i32 && (z % 24i32) >= 6i32
-            let pillar = (x % 28i32) >= 13i32
-                && (x % 28i32) < 15i32
-                && (z % 28i32) >= 13i32
-                && (z % 28i32) < 15i32
-            if edge || wall || pillar {
-                h = h + 14i32
-            }
+            let h = column_height(x, z)
             let mut y: i32 = 0i32
             while y < h {
                 physics.voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
@@ -132,6 +140,60 @@ fn report(out: Stdout, label: String, mut samples: List[u64]) waits {
     write_line(out, "\(label): mean=\(mean_us)us p50=\(p50_us)us p99=\(p99_us)us max=\(max_us)us\n")
 }
 
+// The distance from the centre of a character's lower capsule sphere to the nearest solid column.
+fn ground_distance(feet: physics.math.Vec3) -> f32 noalloc {
+    let y = feet.y + physics.character.CHAR_RADIUS
+    let x = physics.math.floor_to_i32(feet.x / VOXEL_SIZE_M)
+    let z = physics.math.floor_to_i32(feet.z / VOXEL_SIZE_M)
+    let mut nearest_sq = physics.math.FLT_MAX
+    for cz in z - 2i32 .. z + 3i32 {
+        for cx in x - 2i32 .. x + 3i32 {
+            let dx = gap_to_cell(feet.x, cx)
+            let dz = gap_to_cell(feet.z, cz)
+            let top: f32 = float.from_int(column_height(cx, cz))
+            let dy = physics.math.max_f32(y - top * VOXEL_SIZE_M, 0.0)
+            nearest_sq = physics.math.min_f32(nearest_sq, dx * dx + dy * dy + dz * dz)
+        }
+    }
+    float.sqrt(nearest_sq)
+}
+
+fn gap_to_cell(at: f32, cell: i32) -> f32 noalloc {
+    let low: f32 = float.from_int(cell)
+    let below = low * VOXEL_SIZE_M - at
+    physics.math.max_f32(0.0, physics.math.max_f32(below, -below - VOXEL_SIZE_M))
+}
+
+// Check a finished world against the map formula: no character is inside the ground, each one on the
+// ground touches it, and they walked, by more than 1 m on average. Returns how many are on the
+// ground.
+fn check_characters(w: physics.World) -> u32 {
+    let mut grounded: u32 = 0u32
+    let mut travel: f32 = 0.0
+    for i in 0u32 .. CHARACTERS {
+        let p = w.characters.position[i]
+        let clearance = ground_distance(p) - physics.character.CHAR_RADIUS
+        if !float.ge(clearance, -CONTACT_TOLERANCE_M) {
+            fail("character \(i) is inside the ground")
+        }
+        if let OnGround = w.characters.ground_state[i] {
+            grounded += 1u32
+            if !float.le(clearance, CONTACT_TOLERANCE_M) {
+                fail("character \(i) stands on nothing")
+            }
+        }
+        let from = spawn_position(i)
+        let dx = p.x - from.x
+        let dz = p.z - from.z
+        travel += float.sqrt(dx * dx + dz * dz)
+    }
+    let count: f32 = float.from_int(CHARACTERS)
+    if !float.gt(travel, count) {
+        fail("the characters did not walk")
+    }
+    grounded
+}
+
 pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
     let grid = build_map()
     let chunks = list.len(grid.chunks)
@@ -160,17 +222,7 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
         serial_sum += t
     }
     let per_char_ns = serial_sum / int.widen(TICKS) / int.widen(CHARACTERS)
-    let mut grounded: u32 = 0u32
-    let mut ci: u32 = 0u32
-    while ci < CHARACTERS {
-        match w.characters.ground_state[ci] {
-            OnGround => {
-                grounded += 1u32
-            },
-            _ => {},
-        }
-        ci += 1u32
-    }
+    let grounded = check_characters(w)
     write_line(
         out, "map: chunks=\(chunks) characters=\(CHARACTERS) hz=120 ticks=\(TICKS) grounded_at_end=\(grounded)\n",
     )
@@ -230,5 +282,8 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
         tick += 1u32
     }
     report(out, "8-shard full tick (slowest shard + merge + rest)", mut sharded)
+    if physics.hash_world_sha256(ws) != physics.hash_world_sha256(w) {
+        fail("the 8-shard world differs from the serial one")
+    }
     Ok(())
 }

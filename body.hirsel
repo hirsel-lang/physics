@@ -416,6 +416,18 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
         }
 }
 
+// Whether a body moves this tick: an awake dynamic body, or a kinematic body with a velocity.
+pkg fn is_moving(store: BodyStore, idx: u32) -> bool noalloc {
+    if is_dynamic(store, idx) {
+        return is_awake_dynamic(store, idx)
+    }
+    is_enabled(store, idx)
+        && (
+            float.gt(math.v3_len_sq(store.states.linear_velocity[idx]), 0.0)
+                || float.gt(math.v3_len_sq(store.states.angular_velocity[idx]), 0.0)
+        )
+}
+
 // The body's flags with its lifecycle, as the state hash covers them.
 pkg fn state_word(store: BodyStore, idx: u32) -> u32 noalloc {
     let life_bits: u32 = match store.life.state[int.widen(idx)] {
