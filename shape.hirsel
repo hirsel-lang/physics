@@ -190,34 +190,19 @@ pub fn make_box(half_extents: math.Vec3, material: ShapeMaterial) -> Shape noall
 // Build a Box3D-topology half-edge SmallHull for an axis-aligned box [-hx..hx, -hy..hy, -hz..hz].
 // Matches Box3D's exact 8 vertices, 6 CCW faces, 24 half-edges (12 twin pairs).
 pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
-    let hx = h.x
-    let hy = h.y
-    let hz = h.z
     let z3 = math.VEC3_ZERO
     let zp = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
     let zf = HullFace(edge: 0u8, count: 0u8)
     let ze = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
-    let mut points: Inline[
-        math.Vec3,
-        16,
-    ] = [z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3, z3]
     // Exact Box3D s_boxHull vertex, plane, face, and half-edge topology (hull.c:2928-3030)
-    points[0] = math3d.Vec3(x: hx, y: hy, z: hz)
-    points[1] = math3d.Vec3(x: -hx, y: hy, z: hz)
-    points[2] = math3d.Vec3(x: -hx, y: -hy, z: hz)
-    points[3] = math3d.Vec3(x: hx, y: -hy, z: hz)
-    points[4] = math3d.Vec3(x: hx, y: hy, z: -hz)
-    points[5] = math3d.Vec3(x: -hx, y: hy, z: -hz)
-    points[6] = math3d.Vec3(x: -hx, y: -hy, z: -hz)
-    points[7] = math3d.Vec3(x: hx, y: -hy, z: -hz)
     let mut planes: Inline[math.Plane, 28] = [zp; 28]
     // Face 0: -X, Face 1: +X, Face 2: -Y, Face 3: +Y, Face 4: -Z, Face 5: +Z
-    planes[0] = math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: hx)
-    planes[1] = math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: hx)
-    planes[2] = math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: hy)
-    planes[3] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: hy)
-    planes[4] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: hz)
-    planes[5] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: hz)
+    planes[0] = math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: 0.0)
+    planes[1] = math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: 0.0)
+    planes[2] = math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: 0.0)
+    planes[3] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: 0.0)
+    planes[4] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: 0.0)
+    planes[5] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: 0.0)
     let mut faces: Inline[HullFace, 28] = [zf; 28]
     let mut edges: Inline[HullHalfEdge, 84] = [ze; 84]
     edges[0] = HullHalfEdge(origin: 2u8, twin: 1u8, face: 0u8, next: 2u8)
@@ -262,28 +247,56 @@ pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
     vertex_edges[5] = 3u8
     vertex_edges[6] = 5u8
     vertex_edges[7] = 11u8
-    // A box's bulk in closed form: volume 8xyz, central inertia V/3 * (y²+z², x²+z², x²+y²).
-    let volume = 8.0 * h.x * h.y * h.z
-    let third = volume / 3.0
-    SmallHull(
+    let mut hull = SmallHull(
         vertex_count: 8u8,
         face_count: 6u8,
         edge_count: 24u8,
         center: math.VEC3_ZERO,
-        volume,
-        central_inertia: math.Mat3(
-            cx: math3d.Vec3(x: third * (h.y * h.y + h.z * h.z), y: 0.0, z: 0.0),
-            cy: math3d.Vec3(x: 0.0, y: third * (h.x * h.x + h.z * h.z), z: 0.0),
-            cz: math3d.Vec3(x: 0.0, y: 0.0, z: third * (h.x * h.x + h.y * h.y)),
-        ),
-        min_extent: math.min_f32(h.x, math.min_f32(h.y, h.z)),
-        max_extent: h,
-        points,
+        volume: 0.0,
+        central_inertia: math.Mat3(cx: z3, cy: z3, cz: z3),
+        min_extent: 0.0,
+        max_extent: z3,
+        points: [z3; 16],
         vertex_edges,
         planes,
         faces,
         edges,
     )
+    resize_box_hull(mut hull, h)
+    hull
+}
+
+// Give a hull from `make_box_hull` other half-extents; its topology and normals stay.
+pkg fn resize_box_hull(mut hull: SmallHull, h: math.Vec3) noalloc {
+    let hx = h.x
+    let hy = h.y
+    let hz = h.z
+    hull.points[0] = math3d.Vec3(x: hx, y: hy, z: hz)
+    hull.points[1] = math3d.Vec3(x: -hx, y: hy, z: hz)
+    hull.points[2] = math3d.Vec3(x: -hx, y: -hy, z: hz)
+    hull.points[3] = math3d.Vec3(x: hx, y: -hy, z: hz)
+    hull.points[4] = math3d.Vec3(x: hx, y: hy, z: -hz)
+    hull.points[5] = math3d.Vec3(x: -hx, y: hy, z: -hz)
+    hull.points[6] = math3d.Vec3(x: -hx, y: -hy, z: -hz)
+    hull.points[7] = math3d.Vec3(x: hx, y: -hy, z: -hz)
+    hull.planes[0].offset = hx
+    hull.planes[1].offset = hx
+    hull.planes[2].offset = hy
+    hull.planes[3].offset = hy
+    hull.planes[4].offset = hz
+    hull.planes[5].offset = hz
+    // A box's bulk in closed form: volume 8xyz, central inertia V/3 * (y²+z², x²+z², x²+y²).
+    let volume = 8.0 * h.x * h.y * h.z
+    let third = volume / 3.0
+    hull.volume = volume
+    hull
+        .central_inertia = math.Mat3(
+        cx: math3d.Vec3(x: third * (h.y * h.y + h.z * h.z), y: 0.0, z: 0.0),
+        cy: math3d.Vec3(x: 0.0, y: third * (h.x * h.x + h.z * h.z), z: 0.0),
+        cz: math3d.Vec3(x: 0.0, y: 0.0, z: third * (h.x * h.x + h.y * h.y)),
+    )
+    hull.min_extent = math.min_f32(h.x, math.min_f32(h.y, h.z))
+    hull.max_extent = h
 }
 
 // Box3D b3UpdateHullBulkProperties (hull.c:2104, after Kallay): fan each face into tetrahedra

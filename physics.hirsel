@@ -522,7 +522,7 @@ fn generate_contacts(
     }
     // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
-        let mut scratch = voxel_collide.VOXEL_SCRATCH_EMPTY
+        let mut scratch = voxel_collide.new_voxel_scratch()
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {

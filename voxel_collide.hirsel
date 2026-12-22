@@ -1219,6 +1219,34 @@ pub fn add_canonical_contacts(
     xf: math.Transform,
     is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
 ) noalloc {
+    let mut cell_hull = shape.make_box_hull(math.VEC3_ZERO)
+    add_cell_contacts(
+        mut g,
+        mut cell_hull,
+        r,
+        voxel_size_m,
+        k,
+        mat_id,
+        shape_hull,
+        kind,
+        xf,
+        is_solid,
+    )
+}
+
+// `add_canonical_contacts` with the canonical shape built in `cell_hull`, any box hull.
+fn add_cell_contacts(
+    mut g: VoxelContactGroups,
+    mut cell_hull: shape.SmallHull,
+    r: VoxelQueryRange,
+    voxel_size_m: f32,
+    k: VoxelKey,
+    mat_id: u8,
+    shape_hull: shape.SmallHull,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
+) noalloc {
     g.narrowphase_tests += 1u32
     let size = voxel_size_m
     let inv_voxel_size = 1.0 / size
@@ -1233,7 +1261,8 @@ pub fn add_canonical_contacts(
     let cc = math.v3_scale(0.5, math.v3_add(bmin, bmax))
     let ch = math.v3_scale(0.5, math.v3_sub(bmax, bmin))
     let rel = math.Transform(p: math.v3_sub(xf.p, cc), q: xf.q)
-    let cm = narrowphase.collide_hulls_unreduced(shape.make_box_hull(ch), shape_hull, rel)
+    shape.resize_box_hull(mut cell_hull, ch)
+    let cm = narrowphase.collide_hulls_unreduced(cell_hull, shape_hull, rel)
     if cm.point_count == 0u32 {
         return
     }
@@ -1640,7 +1669,7 @@ pub fn collide_shape_with_voxels(
     xf: math.Transform,
     body_center: math.Vec3,
 ) -> VoxelManifoldSet noalloc {
-    let mut scratch = VOXEL_SCRATCH_EMPTY
+    let mut scratch = new_voxel_scratch()
     collide_shape_in_scratch(grid, voxel_size_m, kind, xf, body_center, mut scratch)
     scratch.set
 }
@@ -1651,13 +1680,19 @@ pkg type VoxelScratch {
     groups: VoxelContactGroups,
     table: VoxelKeyTable,
     set: VoxelManifoldSet,
+    body_hull: shape.SmallHull,
+    cell_hull: shape.SmallHull,
 }
 
-pkg const VOXEL_SCRATCH_EMPTY: VoxelScratch = VoxelScratch(
-    groups: VOXEL_CONTACT_GROUPS_EMPTY,
-    table: VOXEL_KEY_TABLE_EMPTY,
-    set: VOXEL_MANIFOLD_SET_EMPTY,
-)
+pkg fn new_voxel_scratch() -> VoxelScratch noalloc {
+    VoxelScratch(
+        groups: VOXEL_CONTACT_GROUPS_EMPTY,
+        table: VOXEL_KEY_TABLE_EMPTY,
+        set: VOXEL_MANIFOLD_SET_EMPTY,
+        body_hull: shape.make_box_hull(math.VEC3_ZERO),
+        cell_hull: shape.make_box_hull(math.VEC3_ZERO),
+    )
+}
 
 fn reset_groups(mut g: VoxelContactGroups) noalloc {
     g.count = 0u32
@@ -1681,17 +1716,19 @@ pkg fn collide_shape_in_scratch(
     }
     reset_groups(mut scratch.groups)
     match kind {
-        Box(
-            half_extents: h,
-        ) => collide_hull_faces(
-            grid,
-            voxel_size_m,
-            shape.make_box_hull(h),
-            kind,
-            xf,
-            mut scratch.table,
-            mut scratch.groups,
-        ),
+        Box(half_extents: h) => {
+            shape.resize_box_hull(mut scratch.body_hull, h)
+            collide_hull_faces(
+                grid,
+                voxel_size_m,
+                scratch.body_hull,
+                kind,
+                xf,
+                mut scratch.table,
+                mut scratch.cell_hull,
+                mut scratch.groups,
+            )
+        },
         Hull(
             h,
         ) => collide_hull_faces(
@@ -1701,6 +1738,7 @@ pkg fn collide_shape_in_scratch(
             kind,
             xf,
             mut scratch.table,
+            mut scratch.cell_hull,
             mut scratch.groups,
         ),
         _ => collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups),
@@ -1752,6 +1790,7 @@ fn collide_hull_faces(
     kind: shape.ShapeKind,
     xf: math.Transform,
     mut table: VoxelKeyTable,
+    mut cell_hull: shape.SmallHull,
     mut groups: VoxelContactGroups,
 ) noalloc {
     let r = voxel_query_range(kind, xf, voxel_size_m)
@@ -1775,8 +1814,9 @@ fn collide_hull_faces(
         )
         let mut ti: u32 = 0u32
         while ti < table.count {
-            add_canonical_contacts(
+            add_cell_contacts(
                 mut groups,
+                mut cell_hull,
                 r,
                 voxel_size_m,
                 table.keys[ti],
@@ -2501,7 +2541,7 @@ pub fn collide_shape_into_batch(
     center: math.Vec3,
     mut out: shape.StaticContactBatch,
 ) noalloc {
-    let mut scratch = VOXEL_SCRATCH_EMPTY
+    let mut scratch = new_voxel_scratch()
     collide_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out)
 }
 
@@ -2596,7 +2636,7 @@ pub fn with_static_world[R](
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
     assert(float.gt(voxel_size_m, 0.0))
-    let mut scratch = VOXEL_SCRATCH_EMPTY
+    let mut scratch = new_voxel_scratch()
     f(shape.StaticWorld(
         voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
