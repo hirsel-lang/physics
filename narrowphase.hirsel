@@ -857,6 +857,8 @@ fn hull_sat(
         points_b[vb] = math.tf_point(xf_b_to_a, hull_b.points[vb])
         vb += 1u32
     }
+    // Each face normal of B along the current edge of A.
+    let mut along_a: Inline[f32, 28] = [0.0; 28]
     let mut ia: u32 = 0u32
     while ia < ec_a {
         let e1 = hull_a.edges[ia]
@@ -867,23 +869,28 @@ fn hull_sat(
         let len_sq_a = math.v3_len_sq(vec_a)
         let u_a = hull_a.planes[e1.face].normal
         let v_a = hull_a.planes[t1.face].normal
+        fb = 0u32
+        while fb < fc_b {
+            along_a[fb] = math.v3_dot(normals_b[fb], vec_a)
+            fb += 1u32
+        }
         let mut ib: u32 = 0u32
         while ib < ec_b {
             let e2 = hull_b.edges[ib]
             let t2 = hull_b.edges[ib + 1u32]
-            let p_b = points_b[e2.origin]
-            let q_b = points_b[t2.origin]
-            let vec_b = math.v3_sub(q_b, p_b)
-            let u_b = normals_b[e2.face]
-            let v_b = normals_b[t2.face]
-            let cba = math.v3_dot(u_b, vec_a)
-            let dba = math.v3_dot(v_b, vec_a)
-            let adc = -math.v3_dot(u_a, vec_b)
-            let bdc = -math.v3_dot(v_a, vec_b)
-            if float.lt(cba * dba, 0.0) && float.lt(adc * bdc, 0.0) && float.gt(cba * bdc, 0.0) {
-                if float.ge(math.max_f32(cba * cba, dba * dba), sq_tol * len_sq_a) {
+            let cba = along_a[e2.face]
+            let dba = along_a[t2.face]
+            if float.lt(cba * dba, 0.0) {
+                let q_b = points_b[t2.origin]
+                let vec_b = math.v3_sub(q_b, points_b[e2.origin])
+                let adc = -math.v3_dot(u_a, vec_b)
+                let bdc = -math.v3_dot(v_a, vec_b)
+                if float.lt(adc * bdc, 0.0)
+                    && float.gt(cba * bdc, 0.0)
+                    && float.ge(math.max_f32(cba * cba, dba * dba), sq_tol * len_sq_a) {
                     let frac = cba / (cba - dba)
-                    let axis = math.v3_normalize(math.v3_lerp(u_b, v_b, frac))
+                    let axis = math
+                        .v3_normalize(math.v3_lerp(normals_b[e2.face], normals_b[t2.face], frac))
                     let sep = math.v3_dot(axis, math.v3_sub(q_a, q_b))
                     if float.gt(sep, spec) {
                         return None
