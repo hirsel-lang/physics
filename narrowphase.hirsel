@@ -811,10 +811,13 @@ fn hull_sat(
     let mut best_face_b: u32 = 0u32
     let mut best_support_a: u32 = 0u32
     let fc_b: u32 = int.widen(hull_b.face_count)
+    let mut normals_b: Inline[math.Vec3, 28] = [math.VEC3_ZERO; 28]
     let mut fb: u32 = 0u32
     while fb < fc_b {
         let plane = hull_b.planes[fb]
-        let dir_in_a = math.v3_neg(math.q_rotate(xf_b_to_a.q, plane.normal))
+        let normal_in_a = math.q_rotate(xf_b_to_a.q, plane.normal)
+        normals_b[fb] = normal_in_a
+        let dir_in_a = math.v3_neg(normal_in_a)
         let v_idx = shape.hull_support_index(hull_a, dir_in_a)
         let support = math.tf_point(xf_a_to_b, hull_a.points[v_idx])
         let sep = math.plane_separation(plane, support)
@@ -836,6 +839,13 @@ fn hull_sat(
     let sq_tol = math.PARALLEL_EDGE_TOL * math.PARALLEL_EDGE_TOL
     let ec_a: u32 = int.widen(hull_a.edge_count)
     let ec_b: u32 = int.widen(hull_b.edge_count)
+    let vc_b: u32 = int.widen(hull_b.vertex_count)
+    let mut points_b: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut vb: u32 = 0u32
+    while vb < vc_b {
+        points_b[vb] = math.tf_point(xf_b_to_a, hull_b.points[vb])
+        vb += 1u32
+    }
     let mut ia: u32 = 0u32
     while ia < ec_a {
         let e1 = hull_a.edges[ia]
@@ -850,11 +860,11 @@ fn hull_sat(
         while ib < ec_b {
             let e2 = hull_b.edges[ib]
             let t2 = hull_b.edges[ib + 1u32]
-            let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
-            let q_b = math.tf_point(xf_b_to_a, hull_b.points[t2.origin])
+            let p_b = points_b[e2.origin]
+            let q_b = points_b[t2.origin]
             let vec_b = math.v3_sub(q_b, p_b)
-            let u_b = math.q_rotate(xf_b_to_a.q, hull_b.planes[e2.face].normal)
-            let v_b = math.q_rotate(xf_b_to_a.q, hull_b.planes[t2.face].normal)
+            let u_b = normals_b[e2.face]
+            let v_b = normals_b[t2.face]
             let cba = math.v3_dot(u_b, vec_a)
             let dba = math.v3_dot(v_b, vec_a)
             let adc = -math.v3_dot(u_a, vec_b)

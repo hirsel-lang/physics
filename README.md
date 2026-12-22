@@ -36,7 +36,7 @@ Additional algorithmic mechanisms studied from:
 
 `bench/run.sh` runs the character-step bench in release mode: 254 characters on a 256-chunk terraced map at 120 Hz, reporting the serial tick, the per-character cost and the 8-shard tick.
 
-`bench/crowd_bench.hirsel` times the whole tick with many characters, jointed bodies, hulls and vehicles on a voxel arena: build it with `hirsel build bench --release --entry local/physics_bench@0/crowd/main --grant Clock --grant Stdout -o crowd` and run `crowd CHARACTERS TICKS`. `crowd CHARACTERS TICKS SCENE`, with a scene from 0 to 5, prints digests of the full state instead, to compare two versions bit for bit.
+`bench/crowd_bench.hirsel` times the whole tick with many characters, jointed bodies, hulls and vehicles on a voxel arena: build it with `hirsel build bench --release --entry local/physics_bench@0/crowd/main --grant Clock --grant Stdout -o crowd` and run `crowd CHARACTERS TICKS`. `crowd CHARACTERS TICKS SCENE`, with a scene from 0 to 7, prints digests of the full state instead, to compare two versions bit for bit. Scene 6 has many joints and scene 7 many hulls; add `time` after the scene to time it.
 
 ## Fractional pose history
 
