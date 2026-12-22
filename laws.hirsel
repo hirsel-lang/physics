@@ -65,12 +65,10 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     Ok(())
 }
 
-/// P0 — Differential oracle against Erin Catto's Box3D@c49bcc6 (-ffp-contract=off).
-/// Catches operation-order drift, wrong softness/matrix/quaternion equations, and solver divergence.
-/// Pure solver primitives must match at 0 ULP; 300-tick multi-body scenes must match Box3D
-/// within <= 1e-5 m with identical sleep step and contact counts.
+/// P0 — Differential oracle against Box3D@c49bcc6 (-ffp-contract=off): solver primitives match at 0 ULP.
+/// Catches operation-order drift and wrong softness, matrix, quaternion or plane-solver equations.
 @test
-fn p0_box3d_differential_oracle() -> Result[(), ()] {
+fn p0_box3d_primitives() -> Result[(), ()] {
     let dt: f32 = 1.0 / 60.0
     let h: f32 = dt / 4.0
     let inv_h: f32 = 1.0 / h
@@ -245,7 +243,15 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(bits_eq(clipped.x, ORACLE_PLANES_BITS[3]))
     assert(bits_eq(clipped.y, ORACLE_PLANES_BITS[4]))
     assert(bits_eq(clipped.z, ORACLE_PLANES_BITS[5]))
-    // 7. 300-tick Scene A: 10-box vertical tower vs Box3D C oracle
+    Ok(())
+}
+
+/// P0 scene — ten stacked unit boxes for 300 ticks against Box3D: the same contacts, the bottom box
+/// within 3e-5 m and the others within 4 mm, because this solver sweeps contacts in canonical
+/// static-last order where Box3D sweeps by graph colour.
+@test
+fn p0_box3d_tower_scene() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
     let mut w_tower = new_world(default_world_config(0.25))
     let gmat = shape.ShapeMaterial(
         friction: 0.6,
@@ -260,7 +266,7 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     gdef.position = math3d.Vec3(x: 0.0, y: -0.5, z: 0.0)
     let _ = create_body(mut w_tower, gdef)
     let mut box_ids: List[body.BodyId] = list.with_capacity(10u64)
-    i = 0u32
+    let mut i: u32 = 0u32
     while i < 10u32 {
         let mut bdef = body.default_body_def(
             Dynamic,
@@ -272,32 +278,15 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         i += 1u32
     }
     let mut max_contacts: u32 = 0u32
-    let mut sleep_step: u32 = 0u32
     let mut step: u32 = 1u32
     while step <= 300u32 {
         step_world(mut w_tower, dt)
         if w_tower.contacts.count > max_contacts {
             max_contacts = w_tower.contacts.count
         }
-        if sleep_step == 0u32 {
-            let mut any_awake = false
-            let mut k: u32 = 0u32
-            while k < 10u32 {
-                if !body.is_sleeping(w_tower.bodies, box_ids[k].index) {
-                    any_awake = true
-                }
-                k += 1u32
-            }
-            if !any_awake {
-                sleep_step = step
-            }
-        }
         step += 1u32
     }
     assert(max_contacts == ORACLE_TOWER_CONTACTS)
-    // Bottom box matches Box3D to ~2.7e-5 m; upper boxes converge faster under canonical
-    // static-last sequential Gauss-Seidel vs Box3D red-black graph coloring (within 4 mm),
-    // and the resting stack sleeps cleanly without contact recycling.
     assert(near_f32(body.get_transform(w_tower.bodies, box_ids[0]).p.y, ORACLE_TOWER_Y[0], 3.0e-5))
     i = 1u32
     while i < 10u32 {
@@ -305,7 +294,13 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         assert(near_f32(p.y, ORACLE_TOWER_Y[i], 4.0e-3))
         i += 1u32
     }
-    // 8. 300-tick Scene B: Rolling sphere with rolling resistance vs Box3D C oracle
+    Ok(())
+}
+
+/// P0 scene — a sphere with rolling resistance slows as in Box3D for 300 ticks, within 1e-5 m.
+@test
+fn p0_box3d_rolling_sphere_scene() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
     let mut w_roll = new_world(default_world_config(0.25))
     let rmat = shape.ShapeMaterial(
         friction: 0.6,
@@ -324,7 +319,7 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     sdef.linear_velocity = math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
     let ball = create_body(mut w_roll, sdef)
     let mut roll_sleep: u32 = 0u32
-    step = 1u32
+    let mut step: u32 = 1u32
     while step <= 300u32 {
         step_world(mut w_roll, dt)
         if roll_sleep == 0u32 && body.is_sleeping(w_roll.bodies, ball.index) {
@@ -336,7 +331,13 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(roll_sleep == ORACLE_ROLL_SLEEP_STEP)
     assert(near_f32(bp.x, ORACLE_ROLL_FINAL_X, 1.0e-5))
     assert(near_f32(bp.y, ORACLE_ROLL_FINAL_Y, 1.0e-5))
-    // 9. 300-tick Scene D: Single box drop and settle to sleep vs Box3D C oracle
+    Ok(())
+}
+
+/// P0 scene — a dropped box lands and sleeps on the same step as in Box3D, within 1e-5 m.
+@test
+fn p0_box3d_box_drop_scene() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
     let mut w_drop = new_world(default_world_config(0.25))
     let dmat = shape.ShapeMaterial(
         friction: 0.6,
@@ -358,7 +359,7 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     let dbox = create_body(mut w_drop, dbdef)
     let mut drop_sleep: u32 = 0u32
     let mut drop_contacts: u32 = 0u32
-    step = 1u32
+    let mut step: u32 = 1u32
     while step <= 300u32 {
         step_world(mut w_drop, dt)
         if w_drop.contacts.count > drop_contacts {
@@ -373,7 +374,14 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(drop_contacts == ORACLE_BOXDROP_CONTACTS)
     assert(drop_sleep == ORACLE_BOXDROP_SLEEP_STEP)
     assert(near_f32(dp.y, ORACLE_BOXDROP_Y, 1.0e-5))
-    // 10. 300-tick Scene E: 20-degree inclined ramp friction slide to rest vs Box3D C oracle
+    Ok(())
+}
+
+/// P0 scene — a box slides down a 20-degree ramp and sleeps on the same step as in Box3D, within
+/// 2 mm along and 1 mm down.
+@test
+fn p0_box3d_ramp_scene() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
     let mut w_ramp = new_world(default_world_config(0.25))
     let ramp_q = math.q_from_axis_angle(math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), -0.34906585)
     let rmp_mat = shape.ShapeMaterial(
@@ -398,7 +406,7 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     rmp_b.linear_velocity = math3d.Vec3(x: 2.0, y: -0.7, z: 0.0)
     let rbox = create_body(mut w_ramp, rmp_b)
     let mut ramp_sleep: u32 = 0u32
-    step = 1u32
+    let mut step: u32 = 1u32
     while step <= 300u32 {
         step_world(mut w_ramp, dt)
         if ramp_sleep == 0u32 && body.is_sleeping(w_ramp.bodies, rbox.index) {
@@ -410,7 +418,13 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
     assert(ramp_sleep == ORACLE_RAMP_SLEEP_STEP)
     assert(near_f32(rp.x, ORACLE_RAMP_X, 2.0e-3))
     assert(near_f32(rp.y, ORACLE_RAMP_Y, 1.0e-3))
-    // 11. 300-tick Scene C: 4-wheel TireJoint drop test vs Box3D C oracle
+    Ok(())
+}
+
+/// P0 scene — a chassis on four tire joints settles at Box3D's height, within 1e-5 m.
+@test
+fn p0_box3d_tire_scene() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
     let mut w_tire = new_world(default_world_config(0.25))
     let cmat = shape.ShapeMaterial(
         friction: 0.6,
@@ -434,7 +448,7 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         math3d.Vec3(x: 0.9, y: -0.1, z: -1.4),
     ]
     let wheel_q = math3d.Quat(x: 0.5, y: 0.5, z: 0.5, w: 0.5)
-    i = 0u32
+    let mut i: u32 = 0u32
     while i < 4u32 {
         let mut tj = joint.TIRE_JOINT_DEFAULT
         tj.active = true
@@ -462,14 +476,14 @@ fn p0_box3d_differential_oracle() -> Result[(), ()] {
         let _ = add_tire_joint(mut w_tire, tj)
         i += 1u32
     }
-    step = 1u32
+    let mut step: u32 = 1u32
     while step <= 300u32 {
         step_world(mut w_tire, dt)
         step += 1u32
     }
     let cp = body.get_transform(w_tire.bodies, chassis).p
     assert(near_f32(cp.y, ORACLE_TIRE_SETTLED_Y, 1.0e-5))
-    holds(true)
+    Ok(())
 }
 
 fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool noalloc {
@@ -3044,8 +3058,7 @@ fn p5_ballistics_dda_penetration_and_rewind() -> Result[(), ()] {
     holds(true)
 }
 
-// Cross-target SHA-256 pin for P6: the digest every target must reproduce (x86_64
-// Linux, aarch64 Darwin), not one host's output.
+// SHA-256 pin for P6: the digest every target must reproduce. CI runs x86-64 Linux only.
 // Re-pinned in 1.10.0: a character in this scene now stands in a steep crease that a wall or a
 // body side pins it in, where 1.9.0 left it OnSteepGround (lane 4521).
 const P6_PINNED_SHA256: Inline[
@@ -3239,7 +3252,7 @@ fn p6_sharded_hash(shards: u32) -> Inline[u8, 32] {
     hash_world_sha256(w)
 }
 
-/// P6 — Cross-arch SHA-256 determinism (x86_64/aarch64) and bit-exact rollback replay.
+/// P6 — Pinned SHA-256 state digest and bit-exact rollback replay.
 /// Catches any hidden non-determinism, target FP drift, stale warm-start cache state across
 /// rollbacks, or a character stage whose result depends on how it is split into shards.
 @test
@@ -3287,7 +3300,7 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
         assert(hash_cont[bi] == hash_rb[bi])
         bi += 1u64
     }
-    // 2. Compare against pinned cross-arch SHA-256 (pins x86_64 <-> aarch64 agreement)
+    // 2. Compare against pinned SHA-256
     bi = 0u64
     while bi < 32u64 {
         assert(hash_cont[bi] == P6_PINNED_SHA256[bi])

@@ -1,0 +1,976 @@
+// Bit identity with a recorded revision. Each scenario digests what a caller can read after every
+// tick, and its running digest at each checkpoint is the one recorded from revision 44d54ba on
+// x86-64. A change that alters any result bit fails the scenario it reaches and prints the digests,
+// so the first differing word names the tick range. Solver internals (warm-start entries, wide
+// bundles, iteration and narrow-phase counts) are left out: they may change freely.
+// A deliberate change of results replaces the recorded words in the same commit and says why.
+type Recording {
+    hash: std.sha256.Sha256,
+    words: List[u64],
+}
+
+fn new_recording() -> Recording {
+    Recording(hash: std.sha256.start(), words: list.new())
+}
+
+fn rec_u32(mut r: Recording, v: u32) noalloc {
+    let mut word: Inline[u8, 4] = [0; 4]
+    inline.set_word_le(mut word, 0, v)
+    for i in 0u64 .. 4u64 {
+        std.sha256.add_byte(mut r.hash, word[i])
+    }
+}
+
+fn rec_i32(mut r: Recording, v: i32) noalloc {
+    rec_u32(mut r, int.truncate(v))
+}
+
+fn rec_bool(mut r: Recording, v: bool) noalloc {
+    rec_u32(
+        mut r,
+        if v {
+            1u32
+        } else {
+            0u32
+        },
+    )
+}
+
+fn rec_f32(mut r: Recording, v: f32) noalloc {
+    rec_u32(mut r, float.to_bits32(v))
+}
+
+fn rec_v3(mut r: Recording, v: math.Vec3) noalloc {
+    rec_f32(mut r, v.x)
+    rec_f32(mut r, v.y)
+    rec_f32(mut r, v.z)
+}
+
+// Everything a caller reads back from a world after a tick.
+fn rec_world(mut r: Recording, w: World) noalloc {
+    let state = hash_world_sha256(w)
+    for i in 0u64 .. 32u64 {
+        std.sha256.add_byte(mut r.hash, state[i])
+    }
+    for i in 0u32 .. w.char_count {
+        let ch = character.get_character(w.characters, i)
+        rec_v3(mut r, ch.ground_normal)
+        rec_v3(mut r, ch.vault_end)
+        rec_f32(mut r, ch.vault_t)
+        rec_f32(mut r, ch.step_height_offset)
+        rec_f32(mut r, ch.time_since_grounded)
+        rec_f32(mut r, ch.buffered_jump_time)
+        rec_bool(mut r, ch.jumped_since_grounded)
+        rec_u32(mut r, stance_ordinal(ch.stance))
+        rec_u32(mut r, ground_ordinal(ch.ground_state))
+        rec_u32(mut r, ch.ground_body_id)
+    }
+    rec_u32(mut r, w.projectile_hit_count)
+    for i in 0u32 .. w.projectile_hit_count {
+        let h = w.projectile_hits[int.widen(i)]
+        rec_u32(mut r, h.shot)
+        rec_v3(mut r, h.point)
+        rec_v3(mut r, h.normal)
+        match h.target {
+            HitVoxel(vx, vy, vz, material_id) => {
+                rec_i32(mut r, vx)
+                rec_i32(mut r, vy)
+                rec_i32(mut r, vz)
+                rec_u32(mut r, int.widen(material_id))
+            },
+            HitBody(body_id) => rec_u32(mut r, body_id),
+        }
+    }
+}
+
+fn rec_manifold(mut r: Recording, m: narrowphase.WorldManifold) noalloc {
+    rec_u32(mut r, m.point_count)
+    if m.point_count > 0u32 {
+        rec_v3(mut r, m.normal)
+    }
+    for i in 0u32 .. m.point_count {
+        let p = m.points[i]
+        rec_v3(mut r, p.point)
+        rec_v3(mut r, p.anchor_a)
+        rec_v3(mut r, p.anchor_b)
+        rec_f32(mut r, p.separation)
+        rec_u32(mut r, p.feature_id)
+    }
+}
+
+// Close a checkpoint: the first eight digest bytes of everything recorded so far, big-endian.
+fn checkpoint(mut r: Recording) {
+    let digest = std.sha256.finish(r.hash)
+    let mut word: u64 = 0u64
+    for i in 0u64 .. 8u64 {
+        word = (word << 8u64) | int.widen(digest[i])
+    }
+    list.push(mut r.words, word)
+}
+
+fn matches_recording(r: Recording, want: List[u64]) {
+    let mut same = list.len(r.words) == list.len(want)
+    let mut i: u64 = 0u64
+    while same && i < list.len(want) {
+        same = r.words[i] == want[i]
+        i += 1u64
+    }
+    if !same {
+        let mut text = "results differ from the recording; checkpoints are now"
+        for k in 0u64 .. list.len(r.words) {
+            let mark = if k < list.len(want) && r.words[k] == want[k] {
+                " same"
+            } else {
+                " DIFFERS"
+            }
+            text = "\(text)\n\(r.words[k])u64,\(mark)"
+        }
+        fail(take text)
+    }
+}
+
+fn unit_range(seed: u32, k: u32, lo: f32, hi: f32) -> f32 noalloc {
+    lo + (hi - lo) * eq_unit(eq_rand(seed, k), 4096u32) / 4096.0
+}
+
+fn random_v3(seed: u32, k: u32, lo: math.Vec3, hi: math.Vec3) -> math.Vec3 noalloc {
+    v3(
+        unit_range(seed, k, lo.x, hi.x),
+        unit_range(seed, k + 1u32, lo.y, hi.y),
+        unit_range(seed, k + 2u32, lo.z, hi.z),
+    )
+}
+
+fn random_rotation(seed: u32, k: u32) -> math.Quat noalloc {
+    math
+        .q_normalize(math3d.Quat(
+        x: unit_range(seed, k, -1.0, 1.0),
+        y: unit_range(seed, k + 1u32, -1.0, 1.0),
+        z: unit_range(seed, k + 2u32, -1.0, 1.0),
+        w: unit_range(seed, k + 3u32, 0.1, 1.0),
+    ))
+}
+
+// Shape `i % 4` of {sphere, capsule, box, hull}, sized by the seed.
+fn random_shape(seed: u32, i: u32, mat: shape.ShapeMaterial) -> shape.Shape {
+    let k = i * 64u32
+    let a = unit_range(seed, k, 0.12, 0.3)
+    let b = unit_range(seed, k + 1u32, 0.1, 0.3)
+    let c = unit_range(seed, k + 2u32, 0.1, 0.35)
+    if i % 4u32 == 0u32 {
+        shape.make_sphere(a, mat)
+    } else if i % 4u32 == 1u32 {
+        shape.make_capsule(v3(-b, 0.0, 0.0), v3(b, 0.05, 0.0), a * 0.7, mat)
+    } else if i % 4u32 == 2u32 {
+        shape.make_box(v3(a, b, c), mat)
+    } else {
+        // Six jittered octahedron corners and one inner point.
+        let mut points: List[math.Vec3] = list.with_capacity(7u64)
+        let axes: Inline[
+            math.Vec3,
+            6,
+        ] = [
+            v3(a, 0.0, 0.0),
+            v3(-a, 0.0, 0.0),
+            v3(0.0, b, 0.0),
+            v3(0.0, -b, 0.0),
+            v3(0.0, 0.0, c),
+            v3(0.0, 0.0, -c),
+        ]
+        for p in 0u32 .. 6u32 {
+            let jitter = random_v3(
+                seed,
+                k + 8u32 + p * 3u32,
+                v3(-0.04, -0.04, -0.04),
+                v3(0.04, 0.04, 0.04),
+            )
+            list.push(mut points, math.v3_add(axes[p], jitter))
+        }
+        list.push(mut points, v3(0.01, 0.0, 0.0))
+        shape.Shape(kind: Hull(hull_of(points)), material: mat)
+    }
+}
+
+fn material(friction: f32, restitution: f32, rolling: f32) -> shape.ShapeMaterial noalloc {
+    shape.ShapeMaterial(friction, restitution, rolling_resistance: rolling, density: 1.5)
+}
+
+fn any_sleeping(w: World) -> bool noalloc {
+    for i in 0u32 .. w.bodies.count {
+        if body.is_sleeping(w.bodies, i) {
+            return true
+        }
+    }
+    false
+}
+
+fn carve_and_wake(
+    mut w: World,
+    mut grid: voxel_collide.VoxelGrid,
+    x: i32,
+    z: i32,
+    y0: i32,
+    y1: i32,
+) noalloc {
+    let mut vx = x
+    while vx < x + 4i32 {
+        let mut vz = z
+        while vz < z + 4i32 {
+            let mut vy = y0
+            while vy < y1 {
+                voxel_collide.carve_voxel_noalloc(mut grid, vx, vy, vz)
+                vy += 1i32
+            }
+            vz += 1i32
+        }
+        vx += 1i32
+    }
+    notify_voxel_edit(mut w, x, y0, z, x + 4i32, y1, z + 4i32)
+}
+
+/// Forty spheres, capsules, boxes and hulls fall onto rough voxel ground, collide and settle; at
+/// tick 180 the ground under some of them is carved away.
+@test
+fn bits_mixed_bodies_on_carved_voxel_terrain() -> Result[(), ()] {
+    let mut grid = eq_grid(eq_scene(7u32))
+    let mut w = new_world(default_world_config(0.25))
+    for i in 0u32 .. 40u32 {
+        let k = i * 32u32
+        let sh = random_shape(11u32, i, material(0.5, unit_range(12u32, k, 0.0, 0.4), 0.02))
+        let mut def = body.default_body_def(Dynamic, sh)
+        def.position = random_v3(13u32, k, v3(6.0, 2.8, -1.8), v3(9.6, 6.0, 1.8))
+        def.rotation = random_rotation(14u32, k)
+        def.linear_velocity = random_v3(15u32, k, v3(-2.0, -3.0, -2.0), v3(2.0, 1.0, 2.0))
+        def.angular_velocity = random_v3(16u32, k, v3(-6.0, -6.0, -6.0), v3(6.0, 6.0, 6.0))
+        let _ = create_body(mut w, def)
+    }
+    let chars: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut r = new_recording()
+    let mut slept = false
+    for tick in 0u32 .. 360u32 {
+        if tick == 180u32 {
+            carve_and_wake(mut w, mut grid, 28i32, -2i32, -6i32, 6i32)
+        }
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        slept = slept || any_sleeping(w)
+        if tick % 60u32 == 59u32 {
+            checkpoint(mut r)
+        }
+    }
+    assert(slept)
+    matches_recording(
+        r,
+        [
+            17428167222073769759u64,
+            5329803974966198661u64,
+            13590332515182907545u64,
+            9506606732312222161u64,
+            9981255435916816079u64,
+            2190346208438585256u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Stacks of boxes, hulls and capsules on a static slab and on a moving kinematic platform sleep,
+/// then a fast heavy sphere breaks them up.
+@test
+fn bits_stacks_sleep_and_are_struck() -> Result[(), ()] {
+    let mut w = new_world(default_world_config(0.25))
+    let mat = material(0.6, 0.0, 0.0)
+    let mut slab = body.default_body_def(Static, shape.make_box(v3(12.0, 0.5, 12.0), mat))
+    slab.position = v3(0.0, -0.5, 0.0)
+    let _ = create_body(mut w, slab)
+    let mut lift = body.default_body_def(Kinematic, shape.make_box(v3(1.5, 0.2, 1.5), mat))
+    lift.position = v3(5.0, 0.5, 0.0)
+    let lift_id = create_body(mut w, lift)
+    body.set_velocity(mut w.bodies, lift_id, v3(0.0, 0.25, 0.1), v3(0.0, 0.3, 0.0))
+    for i in 0u32 .. 30u32 {
+        let level: f32 = float.from_int(i / 6u32)
+        let column: f32 = float.from_int(i % 6u32)
+        let sh = if i % 6u32 == 5u32 {
+            shape.make_capsule(v3(-0.4, 0.0, 0.0), v3(0.4, 0.0, 0.0), 0.3, mat)
+        } else if i % 2u32 == 0u32 {
+            shape.make_box(v3(0.3, 0.3, 0.3), mat)
+        } else {
+            shape.Shape(kind: Hull(hull_of(box_cloud(v3(0.35, 0.3, 0.3)))), material: mat)
+        }
+        let mut def = body.default_body_def(Dynamic, sh)
+        def.position = if i % 6u32 == 4u32 {
+            v3(5.0, 1.01 + level * 0.605, 0.0)
+        } else {
+            v3(column * 0.9 - 2.0, 0.305 + level * 0.605, 0.0)
+        }
+        let _ = create_body(mut w, def)
+    }
+    let mut r = new_recording()
+    let mut slept = false
+    for tick in 0u32 .. 360u32 {
+        if tick == 200u32 {
+            slept = any_sleeping(w)
+            let mut ball = body.default_body_def(Dynamic, shape.make_sphere(0.5, mat))
+            ball.position = v3(-6.0, 1.2, 0.05)
+            ball.linear_velocity = v3(25.0, 1.0, 0.0)
+            let _ = create_body(mut w, ball)
+        }
+        step_world(mut w, 1.0 / 60.0)
+        rec_world(mut r, w)
+        if tick % 60u32 == 59u32 {
+            checkpoint(mut r)
+        }
+    }
+    assert(slept)
+    matches_recording(
+        r,
+        [
+            5751055663921909761u64,
+            9259388374300471930u64,
+            10595474599100085974u64,
+            1084890562983831264u64,
+            6743335923317992127u64,
+            2168841514350088543u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Two hanging chains of capsules on spherical joints with swing and twist limits, one of which
+/// loses a joint half way, fall over a voxel floor, beside a chassis on four standalone tire joints.
+@test
+fn bits_spherical_chains_and_tire_joints() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(-24i32, 24i32, -12i32, 12i32, 1u8)
+    let mut w = new_world(default_world_config(0.25))
+    let mat = material(0.6, 0.0, 0.02)
+    let mut cut: List[joint.SphericalJointId] = list.new()
+    for chain in 0u32 .. 2u32 {
+        let z: f32 = float.from_int(chain) * 1.5
+        let mut post = body.default_body_def(Static, shape.make_sphere(0.1, mat))
+        post.position = v3(0.0, 2.5, z)
+        let mut previous = create_body(mut w, post)
+        let mut anchor = v3(0.0, 0.0, 0.0)
+        for link in 0u32 .. 7u32 {
+            let sh = shape.make_capsule(v3(-0.2, 0.0, 0.0), v3(0.2, 0.0, 0.0), 0.08, mat)
+            let mut def = body.default_body_def(Dynamic, sh)
+            def.position = v3(0.3 + float.from_int(link) * 0.6, 2.5, z)
+            def.angular_velocity = v3(1.0, 0.5, float.from_int(chain))
+            let next = create_body(mut w, def)
+            let id = add_spherical_joint(
+                mut w,
+                previous,
+                next,
+                joint.SphericalJointDef(
+                    local_frame_a: at_pos(anchor),
+                    local_frame_b: at_pos(v3(-0.3, 0.0, 0.0)),
+                    swing_limit: if link == 0u32 {
+                        None
+                    } else {
+                        Some(0.6f32)
+                    },
+                    twist_limits: if link % 2u32 == 0u32 {
+                        None
+                    } else {
+                        Some((-0.3f32, 0.2f32))
+                    },
+                    collide_connected: false,
+                ),
+            )
+            if chain == 1u32 && link == 3u32 {
+                list.push(mut cut, id)
+            }
+            previous = next
+            anchor = v3(0.3, 0.0, 0.0)
+        }
+    }
+    let mut heavy = mat
+    heavy.density = 250.0
+    let mut frame = body.default_body_def(Dynamic, shape.make_box(v3(0.9, 0.35, 1.8), heavy))
+    frame.position = v3(-4.0, 1.4, 0.0)
+    frame.linear_velocity = v3(0.5, 0.0, 2.0)
+    frame.enable_sleep = false
+    let chassis = create_body(mut w, frame)
+    for i in 0u32 .. 4u32 {
+        let x: f32 = if i % 2u32 == 0u32 {
+            -0.9
+        } else {
+            0.9
+        }
+        let z: f32 = if i < 2u32 {
+            1.4
+        } else {
+            -1.4
+        }
+        let mut tj = joint.TIRE_JOINT_DEFAULT
+        tj.active = true
+        tj.grounded = true
+        tj.body_a = contact.BODY_INDEX_STATIC
+        tj.body_b = chassis.index
+        tj.local_point_a = v3(x - 4.0, 0.0, z)
+        tj.local_normal = math.VEC3_AXIS_Y
+        tj
+            .local_frame_b = math.Transform(
+            p: v3(x, -0.1, z),
+            q: math3d.Quat(x: 0.5, y: 0.5, z: 0.5, w: 0.5),
+        )
+        tj.radius = 0.4
+        tj.half_width = 0.15
+        tj.max_length = 0.6
+        tj.rest_length = 0.5
+        tj.hertz = 2.2
+        tj.damping_ratio = 0.65
+        tj.bump_damping_ratio = 0.35
+        tj.max_suspension_force = 25000.0
+        tj.stop_hertz = 30.0
+        tj.stop_damping_ratio = 1.0
+        tj.lateral_friction = 1.2
+        tj.rolling_friction = 1.1
+        tj.rolling_resistance = 0.02
+        tj.force_height = 0.2
+        tj.warmstart_rolling = true
+        let _ = add_tire_joint(mut w, tj)
+    }
+    let chars: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut r = new_recording()
+    for tick in 0u32 .. 240u32 {
+        if tick == 120u32 {
+            assert(remove_spherical_joint(mut w, cut[0u64]))
+        }
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        if tick % 60u32 == 59u32 {
+            checkpoint(mut r)
+        }
+    }
+    matches_recording(
+        r,
+        [
+            16883789266097580013u64,
+            9097289100084878321u64,
+            1360120510835094307u64,
+            3491501427135279432u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Bullets of every shape cross a room at 40 to 140 m/s into one-voxel walls and hanging boxes, and
+/// free tops tumble with gyroscopic torque.
+@test
+fn bits_continuous_sweeps_and_gyroscopic_spin() -> Result[(), ()] {
+    let mut grid = build_flat_voxel_floor(-20i32, 40i32, -20i32, 20i32, 2u8)
+    let mut vy: i32 = 0i32
+    while vy < 16i32 {
+        let mut vz: i32 = -20i32
+        while vz <= 20i32 {
+            voxel_collide.set_voxel(mut grid, 24i32, vy, vz, 2u8)
+            voxel_collide.set_voxel(mut grid, -16i32, vy, vz, 2u8)
+            vz += 1i32
+        }
+        vy += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut w = new_world(default_world_config(0.25))
+    for i in 0u32 .. 12u32 {
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(v3(0.2, 0.3, 0.25), material(0.5, 0.1, 0.0)),
+        )
+        def
+            .position = v3(
+            3.0,
+            0.35 + float.from_int(i / 6u32) * 0.65,
+            float.from_int(i % 6u32) - 2.5,
+        )
+        let _ = create_body(mut w, def)
+    }
+    for i in 0u32 .. 32u32 {
+        let k = i * 32u32
+        let mut def = body.default_body_def(
+            Dynamic,
+            random_shape(21u32, i, material(0.4, unit_range(22u32, k, 0.0, 0.8), 0.0)),
+        )
+        def.position = random_v3(23u32, k, v3(-2.0, 0.6, -3.0), v3(1.0, 3.0, 3.0))
+        def.rotation = random_rotation(24u32, k)
+        def.linear_velocity = random_v3(25u32, k, v3(40.0, -10.0, -15.0), v3(140.0, 10.0, 15.0))
+        def.angular_velocity = random_v3(26u32, k, v3(-20.0, -20.0, -20.0), v3(20.0, 20.0, 20.0))
+        def.is_bullet = i % 3u32 != 0u32
+        let _ = create_body(mut w, def)
+    }
+    for i in 0u32 .. 6u32 {
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(v3(0.05, 0.3 + float.from_int(i) * 0.02, 0.15), material(0.5, 0.0, 0.0)),
+        )
+        def.position = v3(float.from_int(i) - 3.0, 6.0, 4.0)
+        def.angular_velocity = v3(0.1, 9.0, 0.2)
+        def.gravity_scale = 0.05
+        def.enable_gyroscopic_torque = true
+        let _ = create_body(mut w, def)
+    }
+    let chars: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut r = new_recording()
+    for tick in 0u32 .. 180u32 {
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        if tick < 4u32 || tick % 45u32 == 44u32 {
+            checkpoint(mut r)
+        }
+    }
+    matches_recording(
+        r,
+        [
+            4134555009537349553u64,
+            12943363135754493737u64,
+            10302872813368497464u64,
+            15845627598882367100u64,
+            18374307933892809479u64,
+            2173941706181159945u64,
+            7160868306680559377u64,
+            9123844808858423568u64,
+        ],
+    )
+    Ok(())
+}
+
+// A walled 10 m square: low steps strewn over the floor and a 1 m block to vault onto in every 2 m.
+fn arena_grid() -> voxel_collide.VoxelGrid {
+    let mut grid = build_flat_voxel_floor(-20i32, 19i32, -20i32, 19i32, 2u8)
+    let mut z: i32 = -20i32
+    while z < 20i32 {
+        let mut x: i32 = -20i32
+        while x < 20i32 {
+            let cell: u32 = int.truncate((z + 20i32) * 40i32 + x + 20i32)
+            let bx = (x + 20i32) % 8i32
+            let bz = (z + 20i32) % 8i32
+            let height: i32 = if x == -20i32 || x == 19i32 || z == -20i32 || z == 19i32 {
+                12i32
+            } else if bx >= 2i32 && bx < 5i32 && bz >= 2i32 && bz < 5i32 {
+                4i32
+            } else if eq_rand(31u32, cell) % 11u32 == 0u32 {
+                1i32
+            } else {
+                0i32
+            }
+            let mut y: i32 = 0i32
+            while y < height {
+                voxel_collide.set_voxel(mut grid, x, y, z, 2u8)
+                y += 1i32
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+/// Thirty-two characters run, jump, crouch, crawl and vault in a walled arena among loose crates and
+/// a moving platform, with inputs that change every quarter second.
+@test
+fn bits_character_crowd_in_an_arena() -> Result[(), ()] {
+    let mut grid = arena_grid()
+    let mut w = new_world(default_world_config(0.25))
+    let mut lift = body.default_body_def(
+        Kinematic,
+        shape.make_box(v3(0.8, 0.1, 0.8), material(0.6, 0.0, 0.0)),
+    )
+    lift.position = v3(-1.5, 0.3, -0.5)
+    let lift_id = create_body(mut w, lift)
+    body.set_velocity(mut w.bodies, lift_id, v3(0.4, 0.1, 0.2), v3(0.0, 0.4, 0.0))
+    for i in 0u32 .. 10u32 {
+        let k = i * 8u32
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(v3(0.25, 0.25, 0.25), material(0.5, 0.0, 0.0)),
+        )
+        def.position = random_v3(32u32, k, v3(-4.5, 1.5, -4.5), v3(4.3, 3.0, 4.3))
+        def.rotation = random_rotation(33u32, k)
+        let _ = create_body(mut w, def)
+    }
+    for i in 0u32 .. 32u32 {
+        let _ = add_character(
+            mut w,
+            random_v3(34u32, i * 8u32, v3(-4.4, 1.05, -4.4), v3(4.2, 1.5, 4.2)),
+        )
+    }
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut r = new_recording()
+    let mut stances: u32 = 0u32
+    let mut grounds: u32 = 0u32
+    for tick in 0u32 .. 300u32 {
+        let mut chars: List[character.CharacterInput] = list.with_capacity(32u64)
+        for i in 0u32 .. 32u32 {
+            let q = eq_rand(35u32 + tick / 15u32, i)
+            let strafe: i32 = int.truncate(q % 201u32)
+            list.push(
+                mut chars,
+                character.CharacterInput(
+                    move_x: int.truncate(strafe - 100i32),
+                    move_y: 90i8,
+                    yaw: eq_unit(q >> 8u32, 100u32) * 0.063,
+                    jump: tick % 15u32 == 9u32 && q % 3u32 == 0u32,
+                    sprint: (q >> 14u32) % 2u32 == 0u32,
+                    desired_stance: if (q >> 16u32) % 8u32 == 0u32 {
+                        Prone
+                    } else if (q >> 16u32) % 4u32 == 1u32 {
+                        Crouch
+                    } else {
+                        Stand
+                    },
+                ),
+            )
+        }
+        if tick == 150u32 {
+            carve_and_wake(mut w, mut grid, -2i32, -2i32, -1i32, 4i32)
+        }
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        for i in 0u32 .. 32u32 {
+            stances = stances | (1u32 << stance_ordinal(w.characters.stance[i]))
+            grounds = grounds | (1u32 << ground_ordinal(w.characters.ground_state[i]))
+        }
+        if tick % 50u32 == 49u32 {
+            checkpoint(mut r)
+        }
+    }
+    // Every stance, and every ground state but Seated, which only a vehicle's passenger has.
+    if stances != 0b111u32 || grounds != 0b10111u32 {
+        fail("stances \(stances), grounds \(grounds)")
+    }
+    matches_recording(
+        r,
+        [
+            2747174398119430856u64,
+            18210365992046196463u64,
+            9677173078449767674u64,
+            3537525648761597561u64,
+            9396718316642388170u64,
+            12348679888400541408u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Wheeled, tracked and helicopter vehicles drive through bumps, crates and each other.
+@test
+fn bits_vehicles_over_bumps_and_crates() -> Result[(), ()] {
+    let mut grid = build_flat_voxel_floor(-40i32, 60i32, -40i32, 60i32, 2u8)
+    let mut z: i32 = -40i32
+    while z <= 60i32 {
+        let mut x: i32 = -40i32
+        while x <= 60i32 {
+            let cell: u32 = int.truncate((z + 40i32) * 128i32 + x + 40i32)
+            if eq_rand(41u32, cell) % 23u32 == 0u32 {
+                voxel_collide.set_voxel(mut grid, x, 0i32, z, 2u8)
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    voxel_collide.rebuild_all_pyramids(mut grid)
+    let mut w = new_world(default_world_config(0.25))
+    let mut heavy = material(0.6, 0.0, 0.0)
+    heavy.density = 200.0
+    let mut vehicles: List[vehicle.VehicleInput] = list.new()
+    for i in 0u32 .. 6u32 {
+        let half = if i % 3u32 == 0u32 {
+            v3(0.9, 0.35, 1.8)
+        } else if i % 3u32 == 1u32 {
+            v3(1.3, 0.45, 2.2)
+        } else {
+            v3(1.2, 0.6, 2.5)
+        }
+        let mut def = body.default_body_def(Dynamic, shape.make_box(half, heavy))
+        def
+            .position = v3(
+            float.from_int(i % 3u32) * 4.0 - 4.0,
+            1.4 + float.from_int(i % 3u32) * 0.4,
+            float.from_int(i / 3u32) * 7.0 - 5.0,
+        )
+        let id = create_body(mut w, def)
+        let veh = if i % 3u32 == 0u32 {
+            vehicle.make_wheeled_vehicle(id.index, 0.85, 1.35, -0.1)
+        } else if i % 3u32 == 1u32 {
+            vehicle.make_tracked_vehicle(id.index, 1.2, 1.8, -0.15)
+        } else {
+            vehicle.make_helicopter(id.index)
+        }
+        let _ = add_vehicle(mut w, veh)
+        list.push(mut vehicles, vehicle.VEHICLE_INPUT_ZERO)
+    }
+    for i in 0u32 .. 16u32 {
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_box(v3(0.3, 0.25, 0.3), material(0.5, 0.1, 0.0)),
+        )
+        def
+            .position = v3(
+            float.from_int(i % 4u32) * 2.5 - 5.0,
+            0.6,
+            float.from_int(i / 4u32) * 3.0 - 1.5,
+        )
+        let _ = create_body(mut w, def)
+    }
+    let chars: List[character.CharacterInput] = list.new()
+    let mut r = new_recording()
+    for tick in 0u32 .. 300u32 {
+        for i in 0u32 .. 6u32 {
+            let q = eq_rand(42u32 + tick / 30u32, i)
+            let mut input = vehicle.VEHICLE_INPUT_ZERO
+            input.throttle = eq_unit(q, 100u32) * 0.02 - 0.6
+            input.steer = eq_unit(q >> 7u32, 100u32) * 0.02 - 1.0
+            input.brake = if (q >> 14u32) % 5u32 == 0u32 {
+                0.8
+            } else {
+                0.0
+            }
+            input.handbrake = (q >> 16u32) % 7u32 == 0u32
+            input.collective = 0.4 + eq_unit(q >> 9u32, 100u32) * 0.003
+            input.pitch = eq_unit(q >> 11u32, 100u32) * 0.006 - 0.3
+            input.roll = eq_unit(q >> 13u32, 100u32) * 0.006 - 0.3
+            input.yaw = eq_unit(q >> 5u32, 100u32) * 0.01 - 0.5
+            vehicles[int.widen(i)] = input
+        }
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        if tick % 60u32 == 59u32 {
+            checkpoint(mut r)
+        }
+    }
+    matches_recording(
+        r,
+        [
+            16191724779048300247u64,
+            15705769299380299214u64,
+            13186483050704897782u64,
+            5837154226202123935u64,
+            17165731813719004070u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Two hundred shots with drag and several ricochets fly through four voxel materials and moving
+/// bodies of every shape.
+@test
+fn bits_projectiles_through_materials_and_bodies() -> Result[(), ()] {
+    let mut cells = eq_scene(51u32)
+    for i in 0u64 .. list.len(cells) {
+        if cells[i] != 0u8 && i % 5u64 == 0u64 {
+            cells[i] = 4u8
+        }
+    }
+    let grid = eq_grid(cells)
+    let mut w = new_world(default_world_config(0.25))
+    w.projectiles.materials = test_ballistic_materials()
+    for i in 0u32 .. 24u32 {
+        let k = i * 16u32
+        let mut def = body.default_body_def(
+            Dynamic,
+            random_shape(52u32, i, material(0.5, 0.2, 0.0)),
+        )
+        def.position = random_v3(53u32, k, v3(6.0, 1.0, -2.0), v3(9.8, 4.0, 2.0))
+        def.rotation = random_rotation(54u32, k)
+        def.angular_velocity = random_v3(55u32, k, v3(-3.0, -3.0, -3.0), v3(3.0, 3.0, 3.0))
+        let _ = create_body(mut w, def)
+    }
+    for i in 0u32 .. 200u32 {
+        let k = i * 16u32
+        let mut p = ballistics.PROJECTILE_INACTIVE
+        p.pos = random_v3(56u32, k, v3(-6.0, 0.2, -2.4), v3(4.5, 3.5, 2.4))
+        p.vel = random_v3(57u32, k, v3(120.0, -60.0, -20.0), v3(700.0, 15.0, 20.0))
+        p.energy_j = unit_range(58u32, k, 400.0, 6000.0)
+        p.bounces_left = int.truncate(i % 4u32)
+        let _ = ballistics.spawn_projectile(mut w.projectiles, p)
+    }
+    let chars: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut r = new_recording()
+    let mut voxel_hits: u32 = 0u32
+    let mut body_hits: u32 = 0u32
+    for tick in 0u32 .. 40u32 {
+        step_world_with_voxels(mut w, grid, chars, vehicles, 1.0 / 60.0)
+        rec_world(mut r, w)
+        for i in 0u32 .. w.projectile_hit_count {
+            match w.projectile_hits[int.widen(i)].target {
+                HitVoxel(vx: _, vy: _, vz: _, material_id: _) => {
+                    voxel_hits += 1u32
+                },
+                HitBody(body_id: _) => {
+                    body_hits += 1u32
+                },
+            }
+        }
+        if tick % 10u32 == 9u32 {
+            checkpoint(mut r)
+        }
+    }
+    assert(voxel_hits > 0u32 && body_hits > 0u32)
+    matches_recording(
+        r,
+        [
+            17663230478597428051u64,
+            6441560187809830879u64,
+            2100137885521044691u64,
+            12321768936074469758u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Contact manifolds, separations, sweeps and hull mass of shape pairs at random close poses, for
+/// all sixteen ordered pairings of sphere, capsule, box and hull.
+@test
+fn bits_shape_pair_queries() -> Result[(), ()] {
+    let mut r = new_recording()
+    let mat = material(0.5, 0.0, 0.0)
+    for pairing in 0u32 .. 16u32 {
+        let mut touching: u32 = 0u32
+        let mut struck: u32 = 0u32
+        for case in 0u32 .. 60u32 {
+            let i = pairing * 256u32 + case * 4u32
+            let k = i * 32u32
+            let a = random_shape(61u32, i + pairing % 4u32, mat)
+            let b = random_shape(62u32, i + pairing / 4u32, mat)
+            let xa = math.Transform(p: v3(1.0, 2.0, -3.0), q: random_rotation(63u32, k))
+            let xb = math.Transform(
+                p: math.v3_add(xa.p, random_v3(64u32, k, v3(-0.5, -0.5, -0.5), v3(0.5, 0.5, 0.5))),
+                q: random_rotation(65u32, k),
+            )
+            let m = narrowphase.collide_shapes(a.kind, xa, xa.p, b.kind, xb, xb.p)
+            rec_manifold(mut r, m)
+            if m.point_count > 0u32 {
+                touching += 1u32
+            }
+            let d = narrowphase.shape_distance(a.kind, xa, b.kind, xb)
+            rec_f32(mut r, d.distance)
+            rec_v3(mut r, d.point_a)
+            rec_v3(mut r, d.point_b)
+            rec_v3(mut r, d.normal)
+            let from = math.Transform(p: math.v3_add(xb.p, v3(2.0, 0.3, -0.4)), q: xa.q)
+            let to = math.Transform(p: math.v3_add(xb.p, v3(-2.0, 0.0, 0.2)), q: xb.q)
+            let hit = narrowphase.shape_cast_toi(a.kind, from, to, 0.6, b.kind, xb, 1.0)
+            rec_bool(mut r, hit.hit)
+            rec_f32(mut r, hit.fraction)
+            if hit.hit {
+                rec_v3(mut r, hit.normal)
+                rec_v3(mut r, hit.point)
+                struck += 1u32
+            }
+            let mass = shape.shape_mass_properties(b)
+            rec_f32(mut r, mass.mass)
+            rec_v3(mut r, mass.center)
+            rec_v3(mut r, mass.inertia.cx)
+            rec_v3(mut r, mass.inertia.cy)
+            rec_v3(mut r, mass.inertia.cz)
+        }
+        assert(touching > 0u32 && struck > 0u32)
+        checkpoint(mut r)
+    }
+    matches_recording(
+        r,
+        [
+            8919375461044001789u64,
+            5313370013895149993u64,
+            3551453366591826417u64,
+            12760269322836246290u64,
+            5539948876750790438u64,
+            1933838239626633279u64,
+            3663520283212332963u64,
+            6569007088575485574u64,
+            464217917198942838u64,
+            16993566257600186613u64,
+            10519192681158708398u64,
+            14669774944372317820u64,
+            2976196012748400546u64,
+            17333320225778995719u64,
+            5184644178359547992u64,
+            9125833357602559061u64,
+        ],
+    )
+    Ok(())
+}
+
+/// Voxel contacts, overlap, box occupancy and rays against rough terrain at both voxel sizes for
+/// shapes in air, touching and buried.
+@test
+fn bits_voxel_queries() -> Result[(), ()] {
+    let mut r = new_recording()
+    let mat = material(0.5, 0.0, 0.0)
+    for scene in 0u32 .. 4u32 {
+        let grid = eq_grid(eq_scene(70u32 + scene))
+        let size: f32 = if scene % 2u32 == 0u32 {
+            0.25
+        } else {
+            0.5
+        }
+        let lo = math.v3_scale(size, v3(22.0, -5.0, -10.0))
+        let hi = math.v3_scale(size, v3(42.0, 10.0, 10.0))
+        let mut contacts: u32 = 0u32
+        let mut hits: u32 = 0u32
+        for i in 0u32 .. 160u32 {
+            let k = i * 32u32
+            let sh = random_shape(80u32 + scene, i, mat)
+            let xf = math.Transform(
+                p: random_v3(84u32 + scene, k, lo, hi),
+                q: random_rotation(88u32 + scene, k),
+            )
+            let mut batch = shape.STATIC_CONTACT_BATCH_EMPTY
+            voxel_collide.collide_shape_into_batch(grid, size, sh.kind, xf, xf.p, mut batch)
+            rec_u32(mut r, batch.count)
+            contacts += batch.count
+            for c in 0u32 .. batch.count {
+                let p = batch.contacts[c]
+                rec_v3(mut r, p.point)
+                rec_v3(mut r, p.normal)
+                rec_f32(mut r, p.separation)
+                rec_u32(mut r, p.feature_id)
+                rec_u32(mut r, int.widen(p.material_id))
+            }
+            match voxel_collide.first_overlapping_voxel(grid, size, sh.kind, xf).voxel {
+                Some(c) => {
+                    rec_i32(mut r, c.x)
+                    rec_i32(mut r, c.y)
+                    rec_i32(mut r, c.z)
+                },
+                None => rec_bool(mut r, false),
+            }
+            rec_bool(mut r, voxel_collide.box_has_solid(grid, size, shape.shape_aabb(sh.kind, xf)))
+            let ray = voxel_collide.raycast_voxels(
+                grid,
+                size,
+                math3d.Ray(
+                    origin: xf.p,
+                    dir: random_v3(92u32 + scene, k, v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0)),
+                ),
+                12.0,
+            )
+            rec_bool(mut r, ray.hit)
+            if ray.hit {
+                hits += 1u32
+                rec_f32(mut r, ray.fraction)
+                rec_v3(mut r, ray.point)
+                rec_v3(mut r, ray.normal)
+                rec_u32(mut r, int.widen(ray.material_id))
+                rec_i32(mut r, ray.vx)
+                rec_i32(mut r, ray.vy)
+                rec_i32(mut r, ray.vz)
+            }
+        }
+        assert(contacts > 0u32 && hits > 0u32)
+        checkpoint(mut r)
+    }
+    matches_recording(
+        r,
+        [
+            14286313977697835101u64,
+            13393255045706040379u64,
+            10926694561952669458u64,
+            2811298117520876279u64,
+        ],
+    )
+    Ok(())
+}
