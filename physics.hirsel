@@ -1,7 +1,6 @@
 //! Pure-Hirsel deterministic 3D physics world, stepping pipeline, and queries.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Root module for hirsel.ai/physics: pre-allocated World orchestration and zero-alloc fixed tick.
 pub const DEFAULT_BODY_CAP: u32 = 128u32
 
 pub const DEFAULT_CONTACT_CAP: u32 = 1024u32
@@ -437,7 +436,7 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
-// Broadphase + narrowphase contact generation (body-body + body-voxel) — 100% noalloc!
+// Broadphase + narrowphase contact generation (body-body + body-voxel), without allocating.
 fn generate_contacts(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
@@ -446,7 +445,7 @@ fn generate_contacts(
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
     let enable_ws = w.config.solver.enable_warm_starting
-    // 1. Body vs Body pairs (deterministic O(n^2) AABB broadphase with sleeping skip)
+    // Body vs Body pairs (deterministic O(n^2) AABB broadphase with sleeping skip)
     let mut i: u32 = 0u32
     while i < n {
         if !body.is_enabled(w.bodies, i) {
@@ -520,7 +519,7 @@ fn generate_contacts(
         }
         i += 1u32
     }
-    // 2. Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
+    // Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
         let mut scratch = voxel_collide.new_voxel_scratch()
         let mut bi: u32 = 0u32
@@ -565,7 +564,7 @@ fn generate_contacts(
             bi += 1u32
         }
     }
-    // 3. Deterministic canonical sort & 4-wide SoA bundle pack
+    // Deterministic canonical sort & 4-wide SoA bundle pack
     contact.sort_contacts(mut w.contacts)
     let _ = contact.pack_wide4_bundles(mut w.contacts)
     ctx
@@ -659,7 +658,7 @@ fn wake_across_vehicle_tires(mut w: World, wake_chassis: bool) noalloc {
 }
 
 // Everything in a tick after the character stage: vehicles, joints, contacts, the solver substeps,
-// projectiles and body finalization — 100% noalloc (runs inside `bound bytes 0`)!
+// projectiles and body finalization. Allocates nothing.
 pub fn step_world_after_characters(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
@@ -731,7 +730,7 @@ fn step_after_characters(
 ) noalloc {
     let cfg = w.config.solver
     let mut ctx = solver.make_step_context(cfg, dt)
-    // Stage 2: Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces).
+    // Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces).
     // Wake across last tick's tire edges first, so a vehicle whose support moved steps this tick;
     // sleeping vehicles are then skipped, and the wheels' new supports wake.
     wake_across_vehicle_tires(mut w, true)
@@ -758,7 +757,6 @@ fn step_after_characters(
         vi += 1u32
     }
     wake_across_vehicle_tires(mut w, false)
-    // Prepare standalone joints
     let ntj: u64 = list.len(w.tire_joints)
     let mut tji: u64 = 0u64
     while tji < ntj {
@@ -770,7 +768,6 @@ fn step_after_characters(
         )
         tji += 1u64
     }
-    // Stage 3: Broadphase + Narrowphase + Canonical Contact Sort
     let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
     // Wake across joints until nothing more wakes, then prepare them.
@@ -811,7 +808,7 @@ fn step_after_characters(
         rji += 1u64
     }
     prepare_spherical(mut w, ctx.contact_softness)
-    // Stage 4: Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
+    // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
         solver.integrate_velocities(mut w.bodies, cfg.gravity, ctx.h)
@@ -924,7 +921,6 @@ fn step_after_characters(
     }
     // Store warm-start impulses
     solver.store_impulses(mut w.contacts)
-    // Stage 5: Ballistics
     w
         .projectile_hit_count = ballistics.step_projectiles(
         mut w.projectiles,
@@ -934,7 +930,6 @@ fn step_after_characters(
         dt,
         mut w.projectile_hits,
     )
-    // Stage 6: Finalize bodies, TOI continuous sweep, and island sleeping
     solver.finalize_bodies_with_joints(
         mut w.bodies,
         w.contacts,
@@ -951,7 +946,7 @@ fn step_after_characters(
     w.tick = w.tick + 1u32
 }
 
-// Execute one complete deterministic fixed-step physics tick against a voxel grid — 100% noalloc!
+// Execute one complete deterministic fixed-step physics tick against a voxel grid. Allocates nothing.
 pub fn step_world_with_voxels(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
@@ -964,7 +959,6 @@ pub fn step_world_with_voxels(
         grid,
         voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
-            // Stage 1: Kinematic Character Controllers
             let mut ci: u32 = 0u32
             while ci < w.char_count {
                 let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
@@ -985,7 +979,7 @@ pub fn step_world_with_voxels(
     )
 }
 
-// Execute one complete deterministic fixed-step physics tick without voxel terrain — 100% noalloc!
+// Execute one complete deterministic fixed-step physics tick without voxel terrain. Allocates nothing.
 pub fn step_world_with_inputs(
     mut w: World,
     char_inputs: List[character.CharacterInput],

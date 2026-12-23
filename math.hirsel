@@ -1,7 +1,6 @@
 //! Exact-order f32 math primitives for cross-architecture deterministic physics.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Exact-order f32 math primitives for cross-architecture bit-identical physics (SEM-2).
 pub const PI: f32 = std.float.PI_F32
 
 pub const TWO_PI: f32 = std.float.TAU_F32
@@ -437,7 +436,6 @@ pub fn b3_arbitrary_perp(v: Vec3) -> Vec3 noalloc {
     v3_normalize(p)
 }
 
-// Vec2 operations.
 pub fn v2_add(a: Vec2, b: Vec2) -> Vec2 noalloc {
     math3d.Vec2(x: a.x + b.x, y: a.y + b.y)
 }
@@ -625,7 +623,6 @@ pub fn q_nlerp(q1_in: Quat, q2: Quat, alpha: f32) -> Quat noalloc {
     q_normalize(q_from_vs(v, s))
 }
 
-// Transform operations.
 pub fn tf_point(t: Transform, v: Vec3) -> Vec3 noalloc {
     v3_add(q_rotate(t.q, v), t.p)
 }
@@ -646,7 +643,6 @@ pub fn tf_invert(t: Transform) -> Transform noalloc {
     Transform(p: q_inv_rotate(t.q, v3_neg(t.p)), q: q_conj(t.q))
 }
 
-// Plane operations.
 pub fn plane_from_normal_point(normal: Vec3, point: Vec3) -> Plane noalloc {
     Plane(normal, offset: v3_dot(normal, point))
 }
@@ -835,7 +831,6 @@ pub fn b3_solve_point_constraint(
     VEC3_ZERO
 }
 
-// AABB helpers.
 pub fn aabb_overlaps(a: Aabb, b: Aabb) -> bool noalloc {
     if float.lt(a.max.x, b.min.x) || float.gt(a.min.x, b.max.x) {
         return false

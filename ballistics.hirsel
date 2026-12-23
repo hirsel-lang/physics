@@ -1,7 +1,6 @@
 //! Fixed-step projectile ballistics, hierarchical voxel DDA penetration, and PoseRing rewind.
 
-// Fixed-step ballistics, hierarchical voxel DDA penetration/ricochet, and 64-tick PoseRing rewind.
-// Policy note: this package owns the 64-tick PoseRing and rewind query; the caller supplies
+// This package owns the 64-tick PoseRing and rewind query; the caller supplies
 // rewind_tick, max_rewind_ticks and the hitbox capacity of each frame.
 pub const MAX_PROJECTILES: u32 = 2500u32
 
@@ -182,7 +181,7 @@ pub fn spawn_projectile(mut pool: ProjectilePool, proj: Projectile) -> Option[u3
     None
 }
 
-// Semi-implicit ballistic integration (exact SEM-2 f32 operation order, PROSPECT-PHYSICS §6.1).
+// Semi-implicit ballistic integration in exact f32 operation order.
 pub fn integrate_ballistic_step(
     pos: math.Vec3,
     vel: math.Vec3,
@@ -223,7 +222,6 @@ pub fn ray_vs_capsule(
     let ba_len_sq = math.v3_dot(ba, ba)
     let mut best_t: f32 = 2.0
     let mut best_n = math.VEC3_AXIS_Y
-    // Test cylinder body if non-degenerate
     if float.gt(ba_len_sq, 1.0e-8) {
         let oa = math.v3_sub(p0, cap.a)
         let d_dot_ba = math.v3_dot(d, ba)
@@ -247,7 +245,6 @@ pub fn ray_vs_capsule(
             }
         }
     }
-    // Test endcap spheres at cap.a and cap.b
     let dd = math.v3_dot(d, d)
     let mut end_i: u32 = 0u32
     while end_i < 2u32 {
@@ -291,7 +288,6 @@ pub fn ray_vs_obb(
     let mut tmax: f32 = 1.0
     let mut hit_axis: u32 = 0u32
     let mut hit_sign: f32 = 1.0
-    // X slab
     if float.lt(math.abs_f32(ld.x), 1.0e-8) {
         if float.lt(lp0.x, -half_extents.x) || float.gt(lp0.x, half_extents.x) {
             return None
@@ -319,7 +315,6 @@ pub fn ray_vs_obb(
             return None
         }
     }
-    // Y slab
     if float.lt(math.abs_f32(ld.y), 1.0e-8) {
         if float.lt(lp0.y, -half_extents.y) || float.gt(lp0.y, half_extents.y) {
             return None
@@ -347,7 +342,6 @@ pub fn ray_vs_obb(
             return None
         }
     }
-    // Z slab
     if float.lt(math.abs_f32(ld.z), 1.0e-8) {
         if float.lt(lp0.z, -half_extents.z) || float.gt(lp0.z, half_extents.z) {
             return None
@@ -402,7 +396,7 @@ const BALLISTIC_LEG_NONE: BallisticLeg = BallisticLeg(
     touches_world: false,
 )
 
-// Multi-segment voxel DDA with ricochet and thickness penetration (PROSPECT-PHYSICS §6.2).
+// Multi-segment voxel DDA with ricochet and thickness penetration.
 pub type SegmentResult {
     stopped: bool,
     final_pos: math.Vec3,
@@ -617,7 +611,7 @@ pub fn trace_ballistic_segment(
         let mat_id_u32: u32 = int.widen(hit.material_id)
         let mat_idx: u32 = mat_id_u32 & 15u32
         let mat = materials[mat_idx]
-        // 1. Ricochet check at grazing angle
+        // Ricochet check at grazing angle
         let cos_inc = math.abs_f32(math.v3_dot(dir, hit.normal))
         if bounces > 0u8 && float.lt(cos_inc, mat.ricochet_cos) {
             dir = math.v3_mul_sub(dir, 2.0 * math.v3_dot(dir, hit.normal), hit.normal)
@@ -649,7 +643,7 @@ pub fn trace_ballistic_segment(
             seg_iter += 1u32
             continue
         }
-        // 2. Thickness penetration integration through contiguous solid voxels
+        // Thickness penetration integration through contiguous solid voxels
         let step_size: f32 = 0.05
         let mut pen_len: f32 = 0.0
         let mut inside_pos = math.v3_mul_add(entry_pos, 0.002, dir)
@@ -831,7 +825,7 @@ pub fn step_projectiles(
     hit_count
 }
 
-// 64-tick PoseRing for lag-compensated hitbox rewind queries (PROSPECT-PHYSICS §6.3).
+// 64-tick PoseRing for lag-compensated hitbox rewind queries.
 // The convex hulls hitboxes may take, each held once. Built once, before any frame names one of
 // its hulls, and never changed after; pass the same table to every ring query whose frames name
 // its hulls. Rings that share hulls share one table.
@@ -1241,7 +1235,7 @@ pub type RewindQueryResult {
     final_vel: math.Vec3,
 }
 
-// Rewind ballistic catch-up query (PROSPECT-PHYSICS §6.3):
+// Rewind ballistic catch-up query:
 // Caller passes `rewind_tick` and `max_rewind_ticks` (policy lives in netcode, not here).
 // Rejects requests older than `server_tick - max_rewind_ticks`.
 // Otherwise steps projectile from `rewind_tick` to `server_tick`, checking both voxel DDA

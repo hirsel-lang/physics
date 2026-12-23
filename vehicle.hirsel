@@ -231,7 +231,7 @@ pub fn set_vehicle(mut cols: Columns[Vehicle], idx: u32, v: Vehicle) noalloc {
     cols.heli[idx] = v.heli
 }
 
-// Helper: construct a standard 4-wheel vehicle attached to chassis body_id.
+// Construct a standard 4-wheel vehicle attached to chassis body_id.
 pub fn make_wheeled_vehicle(
     body_id: u32,
     half_track: f32,
@@ -270,7 +270,7 @@ pub fn make_wheeled_vehicle(
     v
 }
 
-// Helper: construct an 8-wheel tracked vehicle (4 left track, 4 right track).
+// Construct an 8-wheel tracked vehicle (4 left track, 4 right track).
 pub fn make_tracked_vehicle(
     body_id: u32,
     half_track: f32,
@@ -312,7 +312,7 @@ pub fn make_tracked_vehicle(
     v
 }
 
-// Helper: construct a helicopter flight controller attached to chassis body_id.
+// Construct a helicopter flight controller attached to chassis body_id.
 pub fn make_helicopter(body_id: u32) -> Vehicle noalloc {
     let mut v = VEHICLE_DEFAULT
     v.active = true
@@ -332,7 +332,7 @@ pub fn make_helicopter(body_id: u32) -> Vehicle noalloc {
 //   rolling forward (+Z) -> normal (+Y) x axle (-X) = +Z
 fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc {
     // Base rotation mapping local X -> chassis +Y, local Y -> chassis -Z, local Z -> chassis -X:
-    // Verify right-handed: X=(0,1,0), Y=(0,0,-1), Z=(-1,0,0) -> X x Y = (-1,0,0) = Z!
+    // Right-handed: X=(0,1,0), Y=(0,0,-1), Z=(-1,0,0) -> X x Y = (-1,0,0) = Z
     let base_q = math3d.Quat(x: -0.5, y: -0.5, z: 0.5, w: 0.5)
     let steer_q = math.q_from_axis_angle(math.VEC3_AXIS_Y, steer_rad)
     math.Transform(p: mount, q: math.q_mul(steer_q, base_q))
@@ -544,7 +544,7 @@ pub fn pre_step_vehicle(
     let xf = bodies.sims.transform[bid]
     let lin_vel = bodies.states.linear_velocity[bid]
     let ang_vel = bodies.states.angular_velocity[bid]
-    // Helicopter 6-DOF flight model (PROSPECT-PHYSICS §5.3)
+    // Helicopter 6-DOF flight model
     match veh.kind {
         Helicopter => {
             let mass = bodies.sims.mass[bid]
@@ -630,7 +630,7 @@ pub fn pre_step_vehicle(
         math.lerp_f32(35.0, 12.0, frac)
     }
     let steer_rad = math.clamp(input.steer, -1.0, 1.0) * steer_deg * math.DEG_TO_RAD
-    // Tracked differential target track velocities (PROSPECT-PHYSICS §5.2)
+    // Tracked differential target track velocities
     let mut v_left_target: f32 = 0.0
     let mut v_right_target: f32 = 0.0
     let mut is_pivot = false

@@ -1,7 +1,6 @@
 //! Canonical contact manifold sorting and fixed-capacity warm-starting cache.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Canonical contact sorting, fixed-capacity warm-start cache, and 4-wide SoA contact bundles.
 pub const WARM_START_CAP: u32 = 4096u32
 
 pub const WARM_START_MASK: u32 = 4095u32
@@ -615,7 +614,7 @@ pub fn pack_wide4_bundles(mut pool: ContactPool) -> u32 noalloc {
     bundle_idx
 }
 
-// Vectorized Simd[f32, 4] Soft Step normal impulse kernel on a 4-wide bundle (exact SEM-2 f32 order).
+// Vectorized Simd[f32, 4] Soft Step normal impulse kernel on a 4-wide bundle (exact f32 order).
 pub fn eval_wide4_push_impulse(
     b: ContactWide4,
     sep_lanes: Inline[f32, 4],

@@ -1,7 +1,6 @@
 //! Physics joints including TireJoint suspension, constraints, and angular limits.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Joints: TireJoint (implicit suspension + elliptical friction), RevoluteJoint, WeldJoint, DistanceJoint.
 pub type TireJoint {
     active: bool,
     body_a: u32,
@@ -360,7 +359,6 @@ pkg fn solve_tire_joint_in_place(
     let dp = math.v3_sub(dp_b, dp_a)
     let separation = math.v3_add(math.v3_add(dp, j.delta_center), math.v3_sub(mount_b, origin_a))
     let clearance = math.v3_dot(separation, normal) - j.contact_radius
-    // 1. Suspension
     let old_susp = j.suspension_impulse
     let mut new_susp: f32 = 0.0
     let band = math.LINEAR_SLOP
@@ -425,7 +423,6 @@ pkg fn solve_tire_joint_in_place(
     w_a = math.v3_sub(w_a, math.m3_mul_v(i_a, math.v3_cross(anchor_a, p_susp)))
     v_b = math.v3_mul_add(v_b, m_b, p_susp)
     w_b = math.v3_add(w_b, math.m3_mul_v(i_b, math.v3_cross(anchor_b, p_susp)))
-    // 2. Bottom out
     let mut stop_bias: f32 = 0.0
     let mut stop_ms: f32 = 1.0
     let mut stop_is: f32 = 0.0
@@ -467,7 +464,7 @@ pkg fn solve_tire_joint_in_place(
     w_a = math.v3_sub(w_a, math.m3_mul_v(i_a, math.v3_cross(anchor_a, p_stop)))
     v_b = math.v3_mul_add(v_b, m_b, p_stop)
     w_b = math.v3_add(w_b, math.m3_mul_v(i_b, math.v3_cross(anchor_b, p_stop)))
-    // 3. Coupled elliptical tire friction (tire_joint.c:445-495)
+    // Coupled elliptical tire friction (tire_joint.c:445-495)
     let fric_anchor_b = j.friction_anchor_b
     let lateral = j.lateral_axis
     let rolling = j.rolling_axis

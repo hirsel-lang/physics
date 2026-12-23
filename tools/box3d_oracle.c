@@ -31,7 +31,7 @@ static void emit_header( FILE* f )
 
 static void emit_primitives( FILE* f )
 {
-	// 1. b3MakeSoft bit-exact vectors (5 cases)
+	// b3MakeSoft bit-exact vectors (5 cases)
 	const float dt = 1.0f / 60.0f;
 	const float h = dt / 4.0f;
 	const float inv_h = 1.0f / h;
@@ -63,7 +63,7 @@ static void emit_primitives( FILE* f )
 	}
 	fprintf( f, "]\n\n" );
 
-	// 2. b3Perp and b3ArbitraryPerp across 6 unit normals
+	// b3Perp and b3ArbitraryPerp across 6 unit normals
 	const b3Vec3 raw_n[6] = {
 		{ 1.0f, 0.0f, 0.0f },
 		{ 0.0f, 1.0f, 0.0f },
@@ -88,7 +88,7 @@ static void emit_primitives( FILE* f )
 	}
 	fprintf( f, "]\n\n" );
 
-	// 3. b3ComputeCosSin & b3Atan2
+	// b3ComputeCosSin & b3Atan2
 	const float angles[6] = { 0.0f, 0.5f, 1.234567f, -2.5f, 3.14159265f, 7.5f };
 	fprintf( f, "pub const ORACLE_COSSIN_BITS: Inline[u32, 12] = [" );
 	for ( int i = 0; i < 6; ++i )
@@ -108,7 +108,7 @@ static void emit_primitives( FILE* f )
 	}
 	fprintf( f, "]\n\n" );
 
-	// 4. b3IntegrateRotation & b3QuatFromExponentialMap & b3DeltaQuatToRotation
+	// b3IntegrateRotation & b3QuatFromExponentialMap & b3DeltaQuatToRotation
 	b3Quat q0 = b3NormalizeQuat( (b3Quat){ { 0.1f, -0.2f, 0.3f }, 0.9f } );
 	b3Vec3 dw = { 0.05f, -0.12f, 0.08f };
 	b3Quat q1 = b3IntegrateRotation( q0, dw );
@@ -126,7 +126,7 @@ static void emit_primitives( FILE* f )
 			 f32_bits( dq_rot.x ), f32_bits( dq_rot.y ), f32_bits( dq_rot.z ) );
 	fprintf( f, "]\n\n" );
 
-	// 5. b3Invert2, b3InvertMatrix, b3Solve3
+	// b3Invert2, b3InvertMatrix, b3Solve3
 	b3Matrix2 m2 = { { 4.2f, 1.3f }, { 1.3f, 3.7f } };
 	b3Matrix2 inv2 = b3Invert2( m2 );
 	b3Matrix3 m3 = { { 3.5f, 0.4f, -0.2f }, { 0.4f, 2.8f, 0.6f }, { -0.2f, 0.6f, 4.1f } };
@@ -141,7 +141,7 @@ static void emit_primitives( FILE* f )
 	fprintf( f, "    0x%08xu32, 0x%08xu32, 0x%08xu32,\n", f32_bits( sol3.x ), f32_bits( sol3.y ), f32_bits( sol3.z ) );
 	fprintf( f, "]\n\n" );
 
-	// 6. b3SolvePlanes + b3ClipVector (capsule corner press against 3 converging planes)
+	// b3SolvePlanes + b3ClipVector (capsule corner press against 3 converging planes)
 	b3CollisionPlane planes[3];
 	planes[0].plane = (b3Plane){ b3Normalize( (b3Vec3){ 1.0f, 0.0f, 0.0f } ), 0.05f };
 	planes[0].pushLimit = FLT_MAX;

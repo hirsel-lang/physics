@@ -228,7 +228,7 @@ pub fn prepare_single_contact(
     c
 }
 
-// Step 2a: Integrate velocities with Pade damping and optional implicit gyroscopic torque (solver.c:59-164).
+// Integrate velocities with Pade damping and optional implicit gyroscopic torque (solver.c:59-164).
 pub fn integrate_velocities(mut bodies: body.BodyStore, gravity: math.Vec3, h: f32) noalloc {
     let n = bodies.count
     let mut i: u32 = 0u32
@@ -301,7 +301,7 @@ pub fn integrate_velocities(mut bodies: body.BodyStore, gravity: math.Vec3, h: f
     }
 }
 
-// Step 2b: Warm start contacts (exact Box3D contact_solver.c:286-366).
+// Warm start contacts (exact Box3D contact_solver.c:286-366).
 pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore) noalloc {
     let n = pool.count
     let mut ci: u32 = 0u32
@@ -377,7 +377,7 @@ pub fn warm_start_contacts(pool: contact.ContactPool, mut bodies: body.BodyStore
     }
 }
 
-// Step 2c: Push Pass — soft non-penetration only (exact Box3D contact_solver.c:370-484).
+// Push Pass — soft non-penetration only (exact Box3D contact_solver.c:370-484).
 pub fn push_contacts(
     mut pool: contact.ContactPool,
     mut bodies: body.BodyStore,
@@ -467,7 +467,7 @@ pub fn push_contacts(
     }
 }
 
-// Step 2d: Integrate positions into delta_position / delta_rotation (exact Box3D solver.c:166-209).
+// Integrate positions into delta_position / delta_rotation (exact Box3D solver.c:166-209).
 pub fn integrate_positions(
     mut bodies: body.BodyStore,
     h: f32,
@@ -507,7 +507,7 @@ pub fn integrate_positions(
     }
 }
 
-// Step 2e: Relax Pass — normal (no overlap bias), central twist, rolling resistance, coupled 2D friction cone.
+// Relax Pass — normal (no overlap bias), central twist, rolling resistance, coupled 2D friction cone.
 // Exact port of Box3D b3SolveContacts_Overflow (contact_solver.c:487-672).
 pub fn relax_contacts(
     mut pool: contact.ContactPool,
@@ -552,7 +552,7 @@ pub fn relax_contacts(
         let rolling_res = pool.contacts.rolling_resistance[ci]
         let mut total_normal_imp: f32 = 0.0
         let mut total_twist_limit: f32 = 0.0
-        // 1. Normal relax (speculative bias only; zero overlap bias)
+        // Normal relax (speculative bias only; zero overlap bias)
         let mut pi: u32 = 0u32
         while pi < point_count {
             let cp = pool.contacts.points[ci][pi]
@@ -585,7 +585,6 @@ pub fn relax_contacts(
             w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, math.v3_cross(r_b, p)))
             pi += 1u32
         }
-        // 2. Central twist friction
         let twist_speed = math.v3_dot(normal, math.v3_sub(w_b, w_a))
         let max_twist = friction * total_twist_limit
         let raw_twist = -pool.contacts.twist_mass[ci] * twist_speed
@@ -596,7 +595,6 @@ pub fn relax_contacts(
         let p_twist = math.v3_scale(d_twist, normal)
         w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, p_twist))
         w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, p_twist))
-        // 3. Rolling resistance
         if float.gt(rolling_res, 0.0f32) {
             let d_roll0 = math
                 .v3_neg(math.m3_mul_v(pool.contacts.rolling_mass[ci], math.v3_sub(w_b, w_a)))
@@ -612,7 +610,6 @@ pub fn relax_contacts(
             w_a = math.v3_sub(w_a, math.sym3_mul_v(i_a, d_roll))
             w_b = math.v3_add(w_b, math.sym3_mul_v(i_b, d_roll))
         }
-        // 4. Coupled 2D central friction cone
         let t1 = pool.contacts.tangent1[ci]
         let t2 = pool.contacts.tangent2[ci]
         let r_a = pool.contacts.center_a[ci]
@@ -649,7 +646,7 @@ pub fn relax_contacts(
     }
 }
 
-// Step 3: Post-substep Poisson kinetic restitution (exact Box3D contact_solver.c:674-798).
+// Post-substep Poisson kinetic restitution (exact Box3D contact_solver.c:674-798).
 pub fn apply_restitution(
     mut pool: contact.ContactPool,
     mut bodies: body.BodyStore,
@@ -795,7 +792,7 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     contact.warm_start_advance_stamp(mut pool.warm_start)
 }
 
-// Step 4: Finalize bodies, continuous TOI sweep against static bodies & static world, and island sleeping.
+// Finalize bodies, continuous TOI sweep against static bodies & static world, and island sleeping.
 pub fn finalize_bodies(
     mut bodies: body.BodyStore,
     pool: contact.ContactPool,
@@ -914,7 +911,6 @@ pkg fn finalize_bodies_with_joints(
                 let max_rad = math.v3_len(max_ext)
                 let mut best_frac: f32 = 1.0
                 let mut hit_normal = math.VEC3_AXIS_Y
-                // 1. Sweep against static bodies in BodyStore
                 let swept_aabb = math.aabb_inflate(
                     math.aabb_union(shape.shape_aabb(sh.kind, xf0), shape.shape_aabb(sh.kind, xf1)),
                     math.SPECULATIVE_DISTANCE,
@@ -943,7 +939,7 @@ pkg fn finalize_bodies_with_joints(
                     }
                     sj += 1u32
                 }
-                // 2. Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
+                // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
                 let disp = math.v3_sub(new_center, c0)
                 let disp_len = math.v3_len(disp)
                 if float.gt(disp_len, 1.0e-5) {

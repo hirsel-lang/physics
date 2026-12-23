@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["bench"],
     root_package: Some(Package(
         name: "hirsel.ai/physics",
-        version: "1.11.3",
+        version: "1.11.4",
         min_hirsel: "0.5.1",
         description: Some(
             "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics).",

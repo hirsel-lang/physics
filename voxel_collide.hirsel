@@ -1,7 +1,6 @@
 //! Convex-shape collision, box overlap queries, and raycasts against 32^3 voxel chunks.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Convex-shape collision, box queries and raycasts over hirsel.ai/voxel's 32^3 chunk world.
 pub const CHUNK_DIM: i32 = 32i32
 
 // Extra reach, in metres, the cheap capsule reject leaves around the narrowphase contact range so
@@ -151,7 +150,7 @@ pub fn pack_voxel_feature(vx: i32, vy: i32, vz: i32, face_dir: u32, corner: u32)
     (lx << 15u32) | (ly << 10u32) | (lz << 5u32) | ((face_dir & 7u32) << 2u32) | (corner & 3u32)
 }
 
-// Exact O(1) Voxel Internal-Edge Normal Clamping (PROSPECT-PHYSICS §3.2).
+// Exact O(1) Voxel Internal-Edge Normal Clamping.
 // Eliminates ghost-seam snags on flat voxel floors and walls using 6 neighbor solid bits.
 // The separation is measured from the shape's support along the clamped normal: the raw normal's
 // support is another vertex whenever clamping removed a component, and overstates the gap.
@@ -307,7 +306,7 @@ fn normal_axis_bucket(n: math.Vec3) -> u32 noalloc {
 }
 
 // Coplanar manifold merging: groups voxel contacts sharing axis normal & plane offset within 2 mm
-// into at most 1 merged 4-point manifold per plane (PROSPECT-PHYSICS §3.2).
+// into at most 1 merged 4-point manifold per plane.
 pub type MergedVoxelManifold {
     manifold: narrowphase.WorldManifold,
     sub_key: u32,
@@ -1661,7 +1660,7 @@ fn scan_voxels(
 // voxel shape (`VoxelKey`), so its cost follows the shape of the patch under it, not its area.
 // A shape that overlaps solid voxels yet gets no contact from the faces near it (sunk past where
 // parry's guard keeps a point, or buried with no voxel in range exposed) gets its exit contact from
-// `deep_exit_contacts`. Zero-alloc hot path!
+// `deep_exit_contacts`. Allocates nothing.
 pub fn collide_shape_with_voxels(
     grid: VoxelGrid,
     voxel_size_m: f32,
@@ -2470,7 +2469,7 @@ pub fn raycast_voxels(
     let mut steps: u32 = 0u32
     let max_steps: u32 = 2048u32
     while steps < max_steps {
-        // Strict X -> Y -> Z deterministic tie-break (PROSPECT-PHYSICS §6.2)
+        // Strict X -> Y -> Z deterministic tie-break
         if float.le(t_max_x, t_max_y) && float.le(t_max_x, t_max_z) {
             t = t_max_x
             vx = vx + step_x

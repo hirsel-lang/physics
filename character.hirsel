@@ -3,7 +3,6 @@
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 // Kinematic swept-capsule character controller combining Box3D b3SolvePlanes, Jolt CharacterVirtual
 // stair/slope/stance/moving-platform mechanics, and directional ground movement.
-// Caller-configurable character kinematics and capsule geometry parameters.
 /// Every movement tunable `step_character` reads. Capsule geometry (radius, stance heights,
 /// contact padding) is not here: it is the `CHAR_*` constants below, shared with the hitboxes
 /// built by `character_capsule`, and the radius is per character (`Character.radius`).
@@ -430,7 +429,6 @@ fn gather_capsule_contacts(
     out.count = 0u32
     out.min_sep = 1.0
     let xf = math.Transform(p: pos, q: math.QUAT_IDENTITY)
-    // 1. StaticWorld contacts
     out.batch.count = 0u32
     static_world.collide_shape(kind, xf, pos, mut out.batch)
     let mut i: u32 = 0u32
@@ -439,7 +437,6 @@ fn gather_capsule_contacts(
         push_plane(mut out, sc.normal, sc.separation, contact.BODY_INDEX_STATIC)
         i += 1u32
     }
-    // 2. Rigid bodies in BodyStore
     let cap_aabb = math.aabb_inflate(
         shape.shape_aabb(kind, xf),
         CHAR_PADDING + math.SPECULATIVE_DISTANCE,
@@ -842,7 +839,7 @@ const VALLEY_SAME_COS: f32 = 0.999
 
 const VALLEY_EPS: f32 = 1.0e-4
 
-/// Per-tick deterministic kinematic character update (PROSPECT-PHYSICS §4.1). `config` supplies
+/// Per-tick deterministic kinematic character update. `config` supplies
 /// every movement tunable: speeds, acceleration, friction, air control, jump speed, step-up,
 /// floor snap, slope limit, vault window and the coyote and jump-buffer windows.
 pub fn step_character(
@@ -859,7 +856,6 @@ pub fn step_character(
     }
     ch.yaw = input.yaw
     ch.step_height_offset = 0.0
-    // 1a. Seated occupant lock
     if ch.seated_body_id != contact.BODY_INDEX_STATIC {
         let veh_xf = bodies.sims.transform[ch.seated_body_id]
         let world_seat = math.tf_mul(veh_xf, ch.seat_local_pose)
@@ -870,7 +866,6 @@ pub fn step_character(
     }
     let near = find_near_bodies(step_query_box(ch, config, gravity, dt), bodies)
     let mut hits = CAPSULE_CONTACTS_EMPTY
-    // 1b. Active vault Hermite arc
     match ch.ground_state {
         Vaulting => {
             ch.vault_t = ch.vault_t + dt / config.vault_duration
@@ -905,7 +900,7 @@ pub fn step_character(
         },
         _ => {},
     }
-    // 1c. Moving platform / vehicle deck velocity inheritance (Jolt CharacterVirtual.cpp:1501-1515)
+    // Moving platform / vehicle deck velocity inheritance (Jolt CharacterVirtual.cpp:1501-1515)
     let was_on_ground = match ch.ground_state {
         OnGround => true,
         _ => false,
@@ -925,7 +920,7 @@ pub fn step_character(
             ch.yaw = ch.yaw + yaw_delta
         }
     }
-    // 2. Stance transition clearance check (Jolt CharacterVirtual.cpp:1555-1587)
+    // Stance transition clearance check (Jolt CharacterVirtual.cpp:1555-1587)
     let cur_h = stance_height(ch.stance)
     let want_h = stance_height(input.desired_stance)
     if float.gt(want_h, cur_h) {
@@ -943,7 +938,7 @@ pub fn step_character(
     } else {
         ch.stance = input.desired_stance
     }
-    // 3. Input normalization (eliminate sqrt(2) diagonal boost) before applying friction and acceleration
+    // Input normalization (eliminate sqrt(2) diagonal boost) before applying friction and acceleration
     let mx_raw: f32 = float.from_int(input.move_x)
     let my_raw: f32 = float.from_int(input.move_y)
     let mx_f: f32 = mx_raw / 127.0
@@ -1089,7 +1084,6 @@ pub fn step_character(
     let old_pos = ch.position
     let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0, z: vel.z * dt)
     let desired_horiz_len = math.v3_len(desired_horiz_disp)
-    // 4. Swept-capsule collide-and-slide
     let (
         pos0,
         next_vel0,
@@ -1108,14 +1102,13 @@ pub fn step_character(
     )
     let mut pos = pos0
     let mut next_vel = next_vel0
-    // 5. Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, `step_up`: 0.50 m = 2 voxels)
+    // Stair & rubble step-up (Jolt CharacterVirtual WalkStairs, `step_up`: 0.50 m = 2 voxels)
     let mut stepped_up = false
     if was_on_ground && !jumped && blocked_wall && float.gt(desired_horiz_len, 1.0e-5) {
         let achieved_horiz = math
             .v3_len(math3d.Vec3(x: pos.x - old_pos.x, y: 0.0, z: pos.z - old_pos.z))
         if float.lt(achieved_horiz + 1.0e-4, desired_horiz_len) {
             let walk_dir = math.v3_scale(1.0 / desired_horiz_len, desired_horiz_disp)
-            // Step 5a: cast up by STEP_UP
             let up_disp = math3d.Vec3(x: 0.0, y: config.step_up, z: 0.0)
             let up_hit = sweep_capsule(pos, up_disp, kind, static_world, bodies, near, mut hits)
             let up_traveled = if up_hit.hit {
@@ -1125,7 +1118,7 @@ pub fn step_character(
             }
             if float.gt(up_traveled, 0.02) {
                 let elev_pos = math3d.Vec3(x: pos.x, y: pos.y + up_traveled, z: pos.z)
-                // Step 5b: min step forward 0.02 m prevents 120 Hz micro-dt step-up failure!
+                // Min step forward 0.02 m prevents 120 Hz micro-dt step-up failure
                 let rem_fwd = math.max_f32(
                     config.min_step_forward,
                     desired_horiz_len - achieved_horiz,
@@ -1154,9 +1147,8 @@ pub fn step_character(
                 )
                 let progress = math.v3_dot(fwd_delta, walk_dir)
                 let anti_dot = math.v3_dot(math.v3_neg(wall_normal), walk_dir)
-                // Step 5c: Jolt progress gate (CharacterVirtual.cpp:1666-1685)
+                // Jolt progress gate (CharacterVirtual.cpp:1666-1685)
                 if float.gt(anti_dot, 0.5) && float.ge(progress, 0.05 * rem_fwd) {
-                    // Step 5d: cast down by -up_traveled
                     let down_disp = math3d.Vec3(x: 0.0, y: -up_traveled, z: 0.0)
                     let down_hit = sweep_capsule(
                         fwd_pos,
@@ -1204,7 +1196,7 @@ pub fn step_character(
             }
         }
     }
-    // 6. Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
+    // Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
     gather_capsule_contacts(pos, kind, static_world, bodies, near, mut hits)
     let ov_cnt = hits.count
     if ov_cnt > 0u32 {
@@ -1212,7 +1204,7 @@ pub fn step_character(
         pos = math.v3_add(pos, sol.delta)
         next_vel = b3_clip_vector(next_vel, solved_planes, ov_cnt)
     }
-    // 7. Ground probe & Stick-To-Floor (`stick_to_floor` down-stairs snap, Jolt CharacterVirtual.cpp:1773-1830)
+    // Ground probe & Stick-To-Floor (`stick_to_floor` down-stairs snap, Jolt CharacterVirtual.cpp:1773-1830)
     if stepped_up {
         ch.ground_state = OnGround
         ch.ground_normal = math.VEC3_AXIS_Y

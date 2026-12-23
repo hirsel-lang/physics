@@ -1,8 +1,6 @@
 //! Convex narrowphase collision detection for spheres, capsules, boxes, and hulls.
 
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
-// Narrowphase collision detection: Sphere, Capsule, Box/OBB, SmallHull SAT + Sutherland-Hodgman
-// 4-point reduction, GJK distance, and Conservative Advancement TOI sweep.
 pub type LocalManifoldPoint {
     point: math.Vec3,
     separation: f32,
@@ -130,7 +128,7 @@ pub fn reduce_manifold_points(
     let spec = math.SPECULATIVE_DISTANCE
     let tol_sqr = spec * spec
     let bias: f32 = 0.95
-    // Step 1: extreme touching point along arbitrary perp direction
+    // Extreme touching point along arbitrary perp direction
     let search_dir = math.b3_arbitrary_perp(normal)
     let mut best_idx: u32 = 0xffff_ffffu32
     let mut best_score: f32 = -math.FLT_MAX
@@ -154,7 +152,7 @@ pub fn reduce_manifold_points(
     count = count - 1u32
     pts[best_idx] = pts[count]
     let a = out.points[0].point
-    // Step 2: farthest point in tangent plane
+    // Farthest point in tangent plane
     best_score = 0.0
     best_idx = 0xffff_ffffu32
     i = 0u32
@@ -179,7 +177,7 @@ pub fn reduce_manifold_points(
     count = count - 1u32
     pts[best_idx] = pts[count]
     let b = out.points[1].point
-    // Step 3: point maximizing triangle area
+    // Point maximizing triangle area
     best_score = tol_sqr
     best_idx = 0xffff_ffffu32
     let mut best_signed_area: f32 = 0.0
@@ -204,7 +202,7 @@ pub fn reduce_manifold_points(
     count = count - 1u32
     pts[best_idx] = pts[count]
     let c = out.points[2].point
-    // Step 4: point adding most area outside triangle (a, b, c)
+    // Point adding most area outside triangle (a, b, c)
     best_score = tol_sqr
     best_idx = 0xffff_ffffu32
     let sign: f32 = if float.lt(best_signed_area, 0.0) {
@@ -817,7 +815,6 @@ fn hull_sat(
     xf_b_to_a: math.Transform,
 ) -> Option[HullSat] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
-    // 1. Face A query
     let mut best_face_a_sep: f32 = -math.FLT_MAX
     let mut best_face_a: u32 = 0u32
     let mut best_support_b: u32 = 0u32
@@ -839,7 +836,6 @@ fn hull_sat(
         }
         fa += 1u32
     }
-    // 2. Face B query
     let xf_a_to_b = math.tf_invert(xf_b_to_a)
     let mut best_face_b_sep: f32 = -math.FLT_MAX
     let mut best_face_b: u32 = 0u32
@@ -865,7 +861,7 @@ fn hull_sat(
         }
         fb += 1u32
     }
-    // 3. Edge-Edge Gauss map query (Box3D convex_manifold.c:1404-1435)
+    // Edge-Edge Gauss map query (Box3D convex_manifold.c:1404-1435)
     let mut best_edge_sep: f32 = -math.FLT_MAX
     let mut best_edge_a: u32 = 0xffff_ffffu32
     let mut best_edge_b: u32 = 0xffff_ffffu32
@@ -1340,7 +1336,7 @@ fn hull_capsule_into(
         }
         out.point_count = cnt
     }
-    // Fallback: closest point on capsule segment to hull edges if segment clipped away
+    // Closest point on capsule segment to hull edges if segment clipped away
     if out.point_count == 0u32 {
         let mut best_dist_sq: f32 = max_sep * max_sep
         let mut found = false
