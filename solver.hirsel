@@ -792,6 +792,72 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     contact.warm_start_advance_stamp(mut pool.warm_start)
 }
 
+pkg type SweepEntry {
+    x: f32,
+    index: u32,
+}
+
+pkg fn earlier(a: SweepEntry, b: SweepEntry) -> bool noalloc {
+    float.lt(a.x, b.x) || (float.eq(a.x, b.x) && a.index < b.index)
+}
+
+fn index_static_bodies(
+    mut entries: List[SweepEntry],
+    sorted_count: u64,
+    bodies: body.BodyStore,
+) -> Option[u64] noalloc {
+    if list.len(entries) == 0 {
+        return None
+    }
+    let mut count = 0u64
+    if sorted_count > 0 {
+        for at in 0u64 .. sorted_count {
+            let entry = entries[at]
+            if !body.is_dynamic(bodies, entry.index) {
+                entries[count] = entry
+                count += 1
+            }
+        }
+    } else {
+        for i in 0u32 .. bodies.count {
+            if !body.is_dynamic(bodies, i) && body.is_enabled(bodies, i) {
+                let x = bodies.metas.aabb[i].min.x
+                if !math.is_finite(x) {
+                    return None
+                }
+                entries[count] = SweepEntry(x, index: i)
+                count += 1
+            }
+        }
+        contact.shell_sort(mut entries, count, earlier)
+    }
+    let mut prefix_max = -math.FLT_MAX
+    for at in 0u64 .. count {
+        let i = entries[at].index
+        let end = bodies.metas.aabb[i].max.x
+        if !math.is_finite(end) {
+            return None
+        }
+        prefix_max = math.max_f32(prefix_max, end)
+        entries[at] = SweepEntry(x: prefix_max, index: i)
+    }
+    Some(count)
+}
+
+fn first_overlap(entries: List[SweepEntry], count: u64, min_x: f32) -> u64 noalloc {
+    let mut lo = 0u64
+    let mut hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if float.lt(entries[mid].x, min_x) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 // Finalize bodies, continuous TOI sweep against static bodies & static world, and island sleeping.
 pub fn finalize_bodies(
     mut bodies: body.BodyStore,
@@ -800,6 +866,7 @@ pub fn finalize_bodies(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
+    let mut entries: List[SweepEntry] = list.new()
     finalize_bodies_with_joints(
         mut bodies,
         pool,
@@ -808,6 +875,8 @@ pub fn finalize_bodies(
         list.new(),
         list.new(),
         list.new(),
+        mut entries,
+        0u64,
         columns.new(),
         0u32,
         static_world,
@@ -847,12 +916,16 @@ pkg fn finalize_bodies_with_joints(
     revolute: List[joint.RevoluteJoint],
     spherical: List[joint.SphericalSlot],
     filtered: List[bool],
+    mut entries: List[SweepEntry],
+    sorted_count: u64,
     vehicles: Columns[vehicle.Vehicle],
     veh_count: u32,
     static_world: shape.StaticWorld,
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
+    let mut indexed = false
+    let mut static_count: Option[u64] = None
     let n = bodies.count
     let mut i: u32 = 0u32
     while i < n {
@@ -917,29 +990,54 @@ pkg fn finalize_bodies_with_joints(
                     math.aabb_union(shape.shape_aabb(sh.kind, xf0), shape.shape_aabb(sh.kind, xf1)),
                     math.SPECULATIVE_DISTANCE,
                 )
-                let mut sj: u32 = 0u32
-                while sj < n {
-                    if sj != i
-                        && !body.is_dynamic(bodies, sj)
-                        && body.is_enabled(bodies, sj)
-                        && math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
-                        if joint.spherical_pair_collides(spherical, filtered, i, sj) {
-                            let toi = narrowphase.shape_cast_toi(
-                                sh.kind,
-                                xf0,
-                                xf1,
-                                max_rad,
-                                bodies.metas.shape[sj].kind,
-                                bodies.sims.transform[sj],
-                                best_frac,
-                            )
-                            if toi.hit && float.lt(toi.fraction, best_frac) {
-                                best_frac = toi.fraction
-                                hit_normal = toi.normal
-                            }
+                if !indexed {
+                    static_count = index_static_bodies(mut entries, sorted_count, bodies)
+                    indexed = true
+                }
+                let mut at = 0u64
+                let mut end: u64 = int.widen(n)
+                if let Some(count) = static_count {
+                    at = first_overlap(entries, count, swept_aabb.min.x)
+                    end = count
+                }
+                let mut best_sj = contact.BODY_INDEX_STATIC
+                while at < end {
+                    let mut sj: u32 = int.truncate(at)
+                    if let Some(_) = static_count {
+                        sj = entries[at].index
+                        if float.gt(bodies.metas.aabb[sj].min.x, swept_aabb.max.x) {
+                            break
+                        }
+                    } else if body.is_dynamic(bodies, sj) || !body.is_enabled(bodies, sj) {
+                        at += 1
+                        continue
+                    }
+                    at += 1
+                    if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
+                        && joint.spherical_pair_collides(spherical, filtered, i, sj) {
+                        let toi = narrowphase.shape_cast_toi(
+                            sh.kind,
+                            xf0,
+                            xf1,
+                            max_rad,
+                            bodies.metas.shape[sj].kind,
+                            bodies.sims.transform[sj],
+                            if sj < best_sj {
+                                1.0
+                            } else {
+                                best_frac
+                            },
+                        )
+                        if toi.hit
+                            && (
+                                float.lt(toi.fraction, best_frac)
+                                    || (float.eq(toi.fraction, best_frac) && sj < best_sj)
+                            ) {
+                            best_frac = toi.fraction
+                            hit_normal = toi.normal
+                            best_sj = sj
                         }
                     }
-                    sj += 1u32
                 }
                 // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
                 let disp = math.v3_sub(new_center, c0)

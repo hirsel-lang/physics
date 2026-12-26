@@ -438,13 +438,9 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
-type SweepEntry {
-    min_x: f32,
-    index: u32,
-}
-
 pub opaque type Broadphase {
-    entries: List[SweepEntry],
+    entries: List[solver.SweepEntry],
+    sorted_count: u64,
     pairs: List[u64],
     filtered: List[bool],
 }
@@ -452,17 +448,13 @@ pub opaque type Broadphase {
 fn new_broadphase(cfg: WorldConfig) -> Broadphase {
     let n: u64 = int.widen(cfg.body_capacity)
     let cap: u64 = int.widen(cfg.contact_capacity)
-    let mut entries: List[SweepEntry] = list.with_capacity(n)
-    list.fill(mut entries, n, SweepEntry(min_x: 0.0, index: 0u32))
+    let mut entries: List[solver.SweepEntry] = list.with_capacity(n)
+    list.fill(mut entries, n, solver.SweepEntry(x: 0.0, index: 0u32))
     let mut pairs: List[u64] = list.with_capacity(cap)
     list.fill(mut pairs, cap, 0u64)
     let mut filtered: List[bool] = list.with_capacity(n)
     list.fill(mut filtered, n, false)
-    Broadphase(entries, pairs, filtered)
-}
-
-fn earlier(a: SweepEntry, b: SweepEntry) -> bool noalloc {
-    float.lt(a.min_x, b.min_x) || (float.eq(a.min_x, b.min_x) && a.index < b.index)
+    Broadphase(entries, sorted_count: 0u64, pairs, filtered)
 }
 
 fn pair_key(i: u32, j: u32) -> u64 noalloc {
@@ -485,17 +477,18 @@ fn sweep_pairs(mut scratch: Broadphase, bodies: body.BodyStore) -> Option[u64] n
             if !math.is_finite(min_x) {
                 return None
             }
-            scratch.entries[n] = SweepEntry(min_x, index: i)
+            scratch.entries[n] = solver.SweepEntry(x: min_x, index: i)
             n += 1
         }
     }
-    contact.shell_sort(mut scratch.entries, n, earlier)
+    contact.shell_sort(mut scratch.entries, n, solver.earlier)
+    scratch.sorted_count = n
     let mut count = 0u64
     for a in 0u64 .. n {
         let i = scratch.entries[a].index
         let box = bodies.metas.aabb[i]
         let mut b = a + 1
-        while b < n && !float.gt(scratch.entries[b].min_x, box.max.x) {
+        while b < n && !float.gt(scratch.entries[b].x, box.max.x) {
             let j = scratch.entries[b].index
             if math.aabb_overlaps(box, bodies.metas.aabb[j]) {
                 if count == list.len(scratch.pairs) {
@@ -575,6 +568,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
 
 fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
     let n = w.bodies.count
+    w.broadphase.sorted_count = 0u64
     if n >= 32u32 {
         if let Some(end) = sweep_pairs(mut w.broadphase, w.bodies) {
             let mut at = 0u64
@@ -1033,6 +1027,8 @@ fn step_after_characters(
         w.revolute_joints,
         w.spherical_joints,
         w.broadphase.filtered,
+        mut w.broadphase.entries,
+        w.broadphase.sorted_count,
         w.vehicles,
         w.veh_count,
         static_world,
