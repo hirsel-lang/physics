@@ -807,6 +807,7 @@ pub fn finalize_bodies(
         list.new(),
         list.new(),
         list.new(),
+        list.new(),
         columns.new(),
         0u32,
         static_world,
@@ -845,6 +846,7 @@ pkg fn finalize_bodies_with_joints(
     weld: List[joint.WeldJoint],
     revolute: List[joint.RevoluteJoint],
     spherical: List[joint.SphericalSlot],
+    filtered: List[bool],
     vehicles: Columns[vehicle.Vehicle],
     veh_count: u32,
     static_world: shape.StaticWorld,
@@ -920,8 +922,8 @@ pkg fn finalize_bodies_with_joints(
                     if sj != i
                         && !body.is_dynamic(bodies, sj)
                         && body.is_enabled(bodies, sj)
-                        && joint.spherical_pair_collides(spherical, i, sj) {
-                        if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
+                        && math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj]) {
+                        if joint.spherical_pair_collides(spherical, filtered, i, sj) {
                             let toi = narrowphase.shape_cast_toi(
                                 sh.kind,
                                 xf0,

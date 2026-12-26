@@ -62,6 +62,227 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
+    let mut pool = contact.new_contact_pool(769u32)
+    for i in 0u32 .. 769u32 {
+        let mut row = contact.ACTIVE_CONTACT_ZERO
+        let key = (i * 313u32) % 769u32
+        row.sort_key = int.widen(key)
+        row.body_a = i
+        row.points[3].feature_id = key
+        row.normal.x = float.from_int(i)
+        contact.push_contact(mut pool, row)
+    }
+    result.unwrap(
+        bound bytes 0 {
+            contact.sort_contacts(mut pool)
+            contact.forget_body(mut pool, 17u32)
+        },
+    )
+    let mut at = 0u32
+    for key in 0u32 .. 769u32 {
+        if key == (17u32 * 313u32) % 769u32 {
+            continue
+        }
+        let row = contact.get_contact(pool.contacts, at)
+        assert(row.sort_key == int.widen(key) && row.points[3].feature_id == key)
+        assert((row.body_a * 313u32) % 769u32 == key)
+        assert(float.eq(row.normal.x, float.from_int(row.body_a)))
+        at += 1u32
+    }
+    assert(pool.count == at)
+    contact.reset_contacts(mut pool)
+    for i in 0u32 .. 5u32 {
+        let mut row = contact.ACTIVE_CONTACT_ZERO
+        row.body_a = i
+        row.sort_key = if i == 4u32 {
+            1u64
+        } else {
+            2u64
+        }
+        contact.push_contact(mut pool, row)
+    }
+    contact.sort_contacts(mut pool)
+    let expected: Inline[u32, 5] = [4, 1, 2, 3, 0]
+    for i in 0u32 .. 5u32 {
+        assert(pool.contacts.body_a[i] == expected[i])
+    }
+    assert(contact.pack_wide4_bundles(mut pool) == 2u32)
+    assert(pool.wide4.lane_count[0] == 4u32 && pool.wide4.lane_count[1] == 1u32)
+    Ok(())
+}
+
+@test
+fn law_sweep_matches_ordered_all_pairs() -> Result[(), ()] {
+    let mut w = new_world(default_world_config(0.25))
+    let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
+    let mut free = body.BODY_ID_NULL
+    for i in 0u32 .. 96u32 {
+        let id = create_body(mut w, def)
+        if i == 29u32 {
+            free = id
+        }
+        if i % 11u32 == 0u32 {
+            disable_body(mut w, id)
+        }
+    }
+    recycle_body(mut w, free)
+    for seed in 0u32 .. 16u32 {
+        for i in 0u32 .. w.bodies.count {
+            let x: f32 = float.from_int((i * (seed + 13u32)) % 31u32)
+            let y: f32 = float.from_int((i * 7u32 + seed) % 5u32)
+            let z: f32 = float.from_int((i + seed) % 3u32)
+            let width: f32 = float.from_int((i + seed) % 6u32)
+            w.bodies.metas.aabb[
+                i
+            ] = math3d.Aabb(
+                min: math3d.Vec3(x: x - 15.0, y, z),
+                max: math3d.Vec3(x: x - 15.0 + width, y: y + 1.0, z: z + 1.0),
+            )
+        }
+        let Some(count) = sweep_pairs(mut w.broadphase, w.bodies) else {
+            fail("unexpected sweep overflow")
+        }
+        let mut at = 0u64
+        for i in 0u32 .. w.bodies.count {
+            for j in i + 1u32 .. w.bodies.count {
+                if body.is_enabled(w.bodies, i)
+                    && body.is_enabled(w.bodies, j)
+                    && math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
+                    assert(at < count)
+                    let key = w.broadphase.pairs[at]
+                    assert(key >> 32u64 == int.widen(i) && int.truncate(key) == j)
+                    at += 1
+                }
+            }
+        }
+        assert(at == count)
+    }
+    Ok(())
+}
+
+@test
+fn law_spherical_filter_skips_only_pairs_with_collisions_disabled() -> Result[(), ()] {
+    for capacity in [64u32, 128u32] {
+        let mut cfg = default_world_config(0.25)
+        cfg.body_capacity = capacity
+        let mut w = new_world(cfg)
+        let mut ids: List[body.BodyId] = list.new()
+        let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
+        for i in 0u32 .. capacity {
+            list.push(mut ids, create_body(mut w, def))
+        }
+        let mut j = joint.SphericalJointDef(
+            local_frame_a: math.TRANSFORM_IDENTITY,
+            local_frame_b: math.TRANSFORM_IDENTITY,
+            swing_limit: None,
+            twist_limits: None,
+            collide_connected: false,
+        )
+        let first = add_spherical_joint(mut w, ids[63], ids[0], j)
+        let _ = add_spherical_joint(mut w, ids[0], ids[1], j)
+        j.collide_connected = true
+        let _ = add_spherical_joint(mut w, ids[1], ids[63], j)
+        for removed in [false, true] {
+            if removed {
+                assert(remove_spherical_joint(mut w, first))
+            }
+            joint.mark_filtered(mut w.broadphase.filtered, w.spherical_joints, capacity)
+            for a in 0u32 .. capacity {
+                for b in 0u32 .. capacity {
+                    let blocked = (a == 0u32 && (b == 1u32 || (!removed && b == 63u32)))
+                        || (b == 0u32 && (a == 1u32 || (!removed && a == 63u32)))
+                    assert(
+                        joint.spherical_pair_collides(
+                            w.spherical_joints,
+                            w.broadphase.filtered,
+                            a,
+                            b,
+                        )
+                            == !blocked,
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_sweep_replays_wakes_filters_and_contacts_after_restore() -> Result[(), ()] {
+    let cfg = default_world_config(0.25)
+    let mut w = new_world(cfg)
+    let mut ids: List[body.BodyId] = list.new()
+    for i in 0u32 .. 48u32 {
+        let kind: body.BodyKind = if i % 9u32 == 0u32 {
+            Static
+        } else {
+            Dynamic
+        }
+        let mut def = body.default_body_def(kind, shape.make_sphere(0.5, shape.default_material()))
+        let x: f32 = float.from_int((i * 5u32) % 8u32)
+        let y: f32 = float.from_int(i / 8u32)
+        def.position = math3d.Vec3(x: x * 0.96, y: y * 0.96, z: 0.0)
+        let id = create_body(mut w, def)
+        list.push(mut ids, id)
+        if i % 3u32 == 1u32 {
+            sleep_body(mut w, id)
+        }
+    }
+    let id = add_spherical_joint(
+        mut w,
+        ids[5],
+        ids[2],
+        joint.SphericalJointDef(
+            local_frame_a: math.TRANSFORM_IDENTITY,
+            local_frame_b: math.TRANSFORM_IDENTITY,
+            swing_limit: None,
+            twist_limits: None,
+            collide_connected: false,
+        ),
+    )
+    let snap = capture_world_snapshot(w)
+    assert(remove_spherical_joint(mut w, id))
+    disable_body(mut w, ids[3])
+    step_world(mut w, 1.0 / 60.0)
+    restore_world_snapshot(mut w, snap)
+    let mut oracle = new_world(cfg)
+    restore_world_snapshot(mut oracle, snap)
+    let Some(candidates) = sweep_pairs(mut w.broadphase, w.bodies) else {
+        fail("expected the sweep to fit")
+    }
+    assert(candidates > 8)
+    list.truncate(mut oracle.broadphase.pairs, 8)
+    assert(sweep_pairs(mut oracle.broadphase, oracle.bodies) == None)
+    list.truncate(mut oracle.broadphase.pairs, 0)
+    for tick in 0u32 .. 20u32 {
+        if tick == 6u32 {
+            assert(remove_spherical_joint(mut w, id))
+            assert(remove_spherical_joint(mut oracle, id))
+        }
+        result.unwrap(
+            bound bytes 0 {
+                step_world(mut w, 1.0 / 60.0)
+                step_world(mut oracle, 1.0 / 60.0)
+            },
+        )
+        assert(hash_world_sha256(w) == hash_world_sha256(oracle))
+        assert(w.contacts.count == oracle.contacts.count)
+        for i in 0u32 .. w.contacts.count {
+            if tick == 0u32 {
+                assert(
+                    w.contacts.contacts.sort_key[i]
+                        != contact.make_contact_key(2u32, 5u32, 0u32, false),
+                )
+            }
+            assert(w.contacts.contacts.sort_key[i] == oracle.contacts.contacts.sort_key[i])
+            assert(w.contacts.contacts.point_count[i] == oracle.contacts.contacts.point_count[i])
+        }
+    }
+    Ok(())
+}
+
 /// P0 — Differential oracle against Box3D@c49bcc6 (-ffp-contract=off): solver primitives match at 0 ULP.
 /// Catches operation-order drift and wrong softness, matrix, quaternion or plane-solver equations.
 @test

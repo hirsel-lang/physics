@@ -400,6 +400,7 @@ pub fn match_warm_start(
 pub type ContactPool {
     contacts: Columns[ActiveContact],
     wide4: Columns[ContactWide4],
+    order: List[u32],
     count: u32,
     capacity: u32,
     warm_start: WarmStartTable,
@@ -412,7 +413,16 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     let wide_cap64: u64 = (cap64 + 3u64) / 4u64
     let mut wide4: Columns[ContactWide4] = columns.with_capacity(wide_cap64)
     columns.fill(mut wide4, wide_cap64, CONTACT_WIDE4_ZERO)
-    ContactPool(contacts, wide4, count: 0u32, capacity: cap, warm_start: new_warm_start_table())
+    let mut order: List[u32] = list.with_capacity(cap64)
+    list.fill(mut order, cap64, 0u32)
+    ContactPool(
+        contacts,
+        wide4,
+        order,
+        count: 0u32,
+        capacity: cap,
+        warm_start: new_warm_start_table(),
+    )
 }
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
@@ -433,8 +443,7 @@ pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
     while ci < pool.count {
         if pool.contacts.body_a[ci] != body_index && pool.contacts.body_b[ci] != body_index {
             if kept != ci {
-                let c = get_contact(pool.contacts, ci)
-                set_contact(mut pool.contacts, kept, c)
+                move_contact(mut pool.contacts, kept, ci)
             }
             kept += 1u32
         }
@@ -466,8 +475,7 @@ pkg fn forget_body_and_wake(
         let b = pool.contacts.body_b[ci]
         if a != body_index && b != body_index {
             if kept != ci {
-                let c = get_contact(pool.contacts, ci)
-                set_contact(mut pool.contacts, kept, c)
+                move_contact(mut pool.contacts, kept, ci)
             }
             kept += 1u32
         } else {
@@ -515,35 +523,96 @@ pub fn push_contact(mut pool: ContactPool, c: ActiveContact) noalloc {
     }
 }
 
-// Deterministic zero-alloc in-place Shell sort by canonical sort_key, followed by Box3D-style
-// greedy deterministic graph coloring (dynamic-dynamic in lowest vertex-disjoint color 0..11,
-// static contacts in color 15 so ground/walls always solve last, matching constraint_graph.c:96-137).
+fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {
+    rows.sort_key[dst] = rows.sort_key[src]
+    rows.body_a[dst] = rows.body_a[src]
+    rows.body_b[dst] = rows.body_b[src]
+    rows.is_static[dst] = rows.is_static[src]
+    rows.friction[dst] = rows.friction[src]
+    rows.restitution[dst] = rows.restitution[src]
+    rows.rolling_resistance[dst] = rows.rolling_resistance[src]
+    rows.normal[dst] = rows.normal[src]
+    rows.tangent1[dst] = rows.tangent1[src]
+    rows.tangent2[dst] = rows.tangent2[src]
+    rows.center_a[dst] = rows.center_a[src]
+    rows.center_b[dst] = rows.center_b[src]
+    rows.inv_mass_a[dst] = rows.inv_mass_a[src]
+    rows.inv_mass_b[dst] = rows.inv_mass_b[src]
+    rows.inv_i_a[dst] = rows.inv_i_a[src]
+    rows.inv_i_b[dst] = rows.inv_i_b[src]
+    rows.tangent_mass[dst] = rows.tangent_mass[src]
+    rows.twist_mass[dst] = rows.twist_mass[src]
+    rows.rolling_mass[dst] = rows.rolling_mass[src]
+    rows.friction_impulse[dst] = rows.friction_impulse[src]
+    rows.twist_impulse[dst] = rows.twist_impulse[src]
+    rows.rolling_impulse[dst] = rows.rolling_impulse[src]
+    rows.softness[dst] = rows.softness[src]
+    rows.point_count[dst] = rows.point_count[src]
+    rows.points[dst] = rows.points[src]
+}
+
+pkg fn shell_sort[T: plain](
+    mut items: List[T],
+    end: u64,
+    before: scoped fn(T, T) -> bool noalloc,
+) noalloc {
+    let gaps: Inline[u64, 8] = [701, 301, 132, 57, 23, 10, 4, 1]
+    for gap in gaps {
+        let mut i = gap
+        while i < end {
+            let item = items[i]
+            let mut j = i
+            while j >= gap && before(item, items[j - gap]) {
+                items[j] = items[j - gap]
+                j -= gap
+            }
+            if j != i {
+                items[j] = item
+            }
+            i += 1
+        }
+    }
+}
+
+fn sort_indices(mut order: List[u32], rows: Columns[ActiveContact], n: u64) noalloc {
+    shell_sort(
+        mut order,
+        n,
+        fn(a: u32, b: u32) -> bool noalloc {
+            rows.sort_key[a] < rows.sort_key[b]
+        },
+    )
+}
+
 fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     let n = pool.count
-    if n <= 1u32 {
+    let mut first = 1u32
+    while first < n && pool.contacts.sort_key[first - 1u32] <= pool.contacts.sort_key[first] {
+        first += 1u32
+    }
+    if first >= n {
         return
     }
-    let gaps: Inline[u32, 8] = [701u32, 301u32, 132u32, 57u32, 23u32, 10u32, 4u32, 1u32]
-    let mut g_idx: u32 = 0u32
-    while g_idx < 8u32 {
-        let gap = gaps[g_idx]
-        let mut i = gap
-        while i < n {
-            let key_i = pool.contacts.sort_key[i]
-            let mut j = i
-            if j >= gap && pool.contacts.sort_key[j - gap] > key_i {
-                let tmp = get_contact(pool.contacts, i)
-                while j >= gap && pool.contacts.sort_key[j - gap] > key_i {
-                    let prev = j - gap
-                    let prev_row = get_contact(pool.contacts, prev)
-                    set_contact(mut pool.contacts, j, prev_row)
-                    j = prev
-                }
-                set_contact(mut pool.contacts, j, tmp)
-            }
-            i += 1u32
+    for i in 0u32 .. n {
+        pool.order[int.widen(i)] = i
+    }
+    sort_indices(mut pool.order, pool.contacts, int.widen(n))
+    // order[dst] names the original row. Close each cycle with its saved first row.
+    for start in 0u32 .. n {
+        let mut dst = start
+        let mut src = pool.order[int.widen(dst)]
+        if src == start {
+            continue
         }
-        g_idx += 1u32
+        let saved = get_contact(pool.contacts, start)
+        while src != start {
+            move_contact(mut pool.contacts, dst, src)
+            pool.order[int.widen(dst)] = dst
+            dst = src
+            src = pool.order[int.widen(dst)]
+        }
+        set_contact(mut pool.contacts, dst, saved)
+        pool.order[int.widen(dst)] = dst
     }
 }
 

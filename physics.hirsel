@@ -43,6 +43,7 @@ pub type World {
     config: WorldConfig,
     bodies: body.BodyStore,
     contacts: contact.ContactPool,
+    broadphase: Broadphase,
     characters: Columns[character.Character],
     char_count: u32,
     char_capacity: u32,
@@ -76,6 +77,7 @@ pub fn new_world(cfg: WorldConfig) -> World {
         config: cfg,
         bodies: body.new_body_store(cfg.body_capacity),
         contacts: contact.new_contact_pool(cfg.contact_capacity),
+        broadphase: new_broadphase(cfg),
         characters,
         char_count: 0u32,
         char_capacity: cfg.character_capacity,
@@ -436,6 +438,173 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
+type SweepEntry {
+    min_x: f32,
+    index: u32,
+}
+
+pub opaque type Broadphase {
+    entries: List[SweepEntry],
+    pairs: List[u64],
+    filtered: List[bool],
+}
+
+fn new_broadphase(cfg: WorldConfig) -> Broadphase {
+    let n: u64 = int.widen(cfg.body_capacity)
+    let cap: u64 = int.widen(cfg.contact_capacity)
+    let mut entries: List[SweepEntry] = list.with_capacity(n)
+    list.fill(mut entries, n, SweepEntry(min_x: 0.0, index: 0u32))
+    let mut pairs: List[u64] = list.with_capacity(cap)
+    list.fill(mut pairs, cap, 0u64)
+    let mut filtered: List[bool] = list.with_capacity(n)
+    list.fill(mut filtered, n, false)
+    Broadphase(entries, pairs, filtered)
+}
+
+fn earlier(a: SweepEntry, b: SweepEntry) -> bool noalloc {
+    float.lt(a.min_x, b.min_x) || (float.eq(a.min_x, b.min_x) && a.index < b.index)
+}
+
+fn pair_key(i: u32, j: u32) -> u64 noalloc {
+    let a: u64 = int.widen(i)
+    let b: u64 = int.widen(j)
+    if a < b {
+        (a << 32u64) | b
+    } else {
+        (b << 32u64) | a
+    }
+}
+
+// Replay in slot order: a contact can wake a later body, and a full pool keeps the first hits.
+// Fall back before any wake or insertion if the scratch cannot hold every candidate.
+fn sweep_pairs(mut scratch: Broadphase, bodies: body.BodyStore) -> Option[u64] noalloc {
+    let mut n = 0u64
+    for i in 0u32 .. bodies.count {
+        if body.is_enabled(bodies, i) {
+            let min_x = bodies.metas.aabb[i].min.x
+            if !math.is_finite(min_x) {
+                return None
+            }
+            scratch.entries[n] = SweepEntry(min_x, index: i)
+            n += 1
+        }
+    }
+    contact.shell_sort(mut scratch.entries, n, earlier)
+    let mut count = 0u64
+    for a in 0u64 .. n {
+        let i = scratch.entries[a].index
+        let box = bodies.metas.aabb[i]
+        let mut b = a + 1
+        while b < n && !float.gt(scratch.entries[b].min_x, box.max.x) {
+            let j = scratch.entries[b].index
+            if math.aabb_overlaps(box, bodies.metas.aabb[j]) {
+                if count == list.len(scratch.pairs) {
+                    return None
+                }
+                scratch.pairs[count] = pair_key(i, j)
+                count += 1
+            }
+            b += 1
+        }
+    }
+    contact.shell_sort(
+        mut scratch.pairs,
+        count,
+        fn(a: u64, b: u64) -> bool noalloc {
+            a < b
+        },
+    )
+    Some(count)
+}
+
+fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) noalloc {
+    let dyn_i = body.is_dynamic(w.bodies, i)
+    let dyn_j = body.is_dynamic(w.bodies, j)
+    let sleep_j = body.is_sleeping(w.bodies, j)
+    if !((dyn_i && !sleep_i) || (dyn_j && !sleep_j))
+        || !joint.spherical_pair_collides(w.spherical_joints, w.broadphase.filtered, i, j) {
+        return
+    }
+    let sh_i = w.bodies.metas.shape[i]
+    let sh_j = w.bodies.metas.shape[j]
+    let wm = narrowphase.collide_shapes(
+        sh_i.kind,
+        w.bodies.sims.transform[i],
+        w.bodies.sims.center[i],
+        sh_j.kind,
+        w.bodies.sims.transform[j],
+        w.bodies.sims.center[j],
+    )
+    if wm.point_count > 0u32 {
+        // Wake sleeping dynamic partner on awake impact
+        if dyn_i && sleep_i {
+            body.wake_index(mut w.bodies, i)
+        }
+        if dyn_j && sleep_j {
+            body.wake_index(mut w.bodies, j)
+        }
+        let is_stat = !dyn_i || !dyn_j
+        let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
+        let rest = mix_restitution(sh_i.material.restitution, sh_j.material.restitution)
+        let roll = mix_rolling(
+            sh_i.material.rolling_resistance,
+            sh_j.material.rolling_resistance,
+            sh_i.kind,
+            sh_j.kind,
+        )
+        if float.gt(rest, 0.0) {
+            ctx.any_restitution = true
+        }
+        let c = solver.prepare_single_contact(
+            w.bodies,
+            w.contacts.warm_start,
+            i,
+            j,
+            0u32,
+            is_stat,
+            fric,
+            rest,
+            roll,
+            wm,
+            ctx,
+            w.config.solver.enable_warm_starting,
+        )
+        contact.push_contact(mut w.contacts, c)
+    }
+}
+
+fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
+    let n = w.bodies.count
+    if n >= 32u32 {
+        if let Some(end) = sweep_pairs(mut w.broadphase, w.bodies) {
+            let mut at = 0u64
+            while at < end {
+                let i: u32 = int.truncate(w.broadphase.pairs[at] >> 32u64)
+                // The all-pairs loop samples sleep once per outer body, even if a hit wakes it.
+                let sleep_i = body.is_sleeping(w.bodies, i)
+                while at < end && (w.broadphase.pairs[at] >> 32u64) == int.widen(i) {
+                    let j: u32 = int.truncate(w.broadphase.pairs[at])
+                    collide_pair(mut w, mut ctx, i, j, sleep_i)
+                    at += 1
+                }
+            }
+            return
+        }
+    }
+    for i in 0u32 .. n {
+        if !body.is_enabled(w.bodies, i) {
+            continue
+        }
+        let sleep_i = body.is_sleeping(w.bodies, i)
+        let aabb_i = w.bodies.metas.aabb[i]
+        for j in i + 1u32 .. n {
+            if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
+                collide_pair(mut w, mut ctx, i, j, sleep_i)
+            }
+        }
+    }
+}
+
 // Broadphase + narrowphase contact generation (body-body + body-voxel), without allocating.
 fn generate_contacts(
     mut w: World,
@@ -445,80 +614,8 @@ fn generate_contacts(
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
     let enable_ws = w.config.solver.enable_warm_starting
-    // Body vs Body pairs (deterministic O(n^2) AABB broadphase with sleeping skip)
-    let mut i: u32 = 0u32
-    while i < n {
-        if !body.is_enabled(w.bodies, i) {
-            i += 1u32
-            continue
-        }
-        let dyn_i = body.is_dynamic(w.bodies, i)
-        let sleep_i = body.is_sleeping(w.bodies, i)
-        let aabb_i = w.bodies.metas.aabb[i]
-        let mut j = i + 1u32
-        while j < n {
-            if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
-                let dyn_j = body.is_dynamic(w.bodies, j)
-                let sleep_j = body.is_sleeping(w.bodies, j)
-                // Skip static-static and sleeping-sleeping/static pairs
-                if (dyn_i && !sleep_i) || (dyn_j && !sleep_j) {
-                    if joint.spherical_pair_collides(w.spherical_joints, i, j) {
-                        let sh_i = w.bodies.metas.shape[i]
-                        let sh_j = w.bodies.metas.shape[j]
-                        let wm = narrowphase.collide_shapes(
-                            sh_i.kind,
-                            w.bodies.sims.transform[i],
-                            w.bodies.sims.center[i],
-                            sh_j.kind,
-                            w.bodies.sims.transform[j],
-                            w.bodies.sims.center[j],
-                        )
-                        if wm.point_count > 0u32 {
-                            // Wake sleeping dynamic partner on awake impact
-                            if dyn_i && sleep_i {
-                                body.wake_index(mut w.bodies, i)
-                            }
-                            if dyn_j && sleep_j {
-                                body.wake_index(mut w.bodies, j)
-                            }
-                            let is_stat = !dyn_i || !dyn_j
-                            let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
-                            let rest = mix_restitution(
-                                sh_i.material.restitution,
-                                sh_j.material.restitution,
-                            )
-                            let roll = mix_rolling(
-                                sh_i.material.rolling_resistance,
-                                sh_j.material.rolling_resistance,
-                                sh_i.kind,
-                                sh_j.kind,
-                            )
-                            if float.gt(rest, 0.0) {
-                                ctx.any_restitution = true
-                            }
-                            let c = solver.prepare_single_contact(
-                                w.bodies,
-                                w.contacts.warm_start,
-                                i,
-                                j,
-                                0u32,
-                                is_stat,
-                                fric,
-                                rest,
-                                roll,
-                                wm,
-                                ctx,
-                                enable_ws,
-                            )
-                            contact.push_contact(mut w.contacts, c)
-                        }
-                    }
-                }
-            }
-            j += 1u32
-        }
-        i += 1u32
-    }
+    joint.mark_filtered(mut w.broadphase.filtered, w.spherical_joints, n)
+    generate_body_contacts(mut w, mut ctx)
     // Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
         let mut scratch = voxel_collide.new_voxel_scratch()
@@ -564,9 +661,7 @@ fn generate_contacts(
             bi += 1u32
         }
     }
-    // Deterministic canonical sort & 4-wide SoA bundle pack
     contact.sort_contacts(mut w.contacts)
-    let _ = contact.pack_wide4_bundles(mut w.contacts)
     ctx
 }
 
@@ -937,6 +1032,7 @@ fn step_after_characters(
         w.weld_joints,
         w.revolute_joints,
         w.spherical_joints,
+        w.broadphase.filtered,
         w.vehicles,
         w.veh_count,
         static_world,
