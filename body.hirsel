@@ -126,9 +126,13 @@ pub type BodyStore {
     integration: List[Integration],
     contact_depth: List[u32],
     awake_count: u32,
-    // This step's awake dynamic bodies, in slot order.
+    // The awake dynamic bodies in slot order, as of `listed`.
     active: List[u32],
     active_count: u32,
+    listed: u32,
+    // Changes whenever a body is added, removed, moved by hand, or starts or stops being awake. While
+    // it holds, only the bodies in `active` move. Direct writes to a row must call `touch`.
+    revision: u32,
     // Every sleeping body links straight to a sleeping root, and no other body that is not awake and
     // dynamic links away from itself. Then sleeping bodies need no island work. False is always safe.
     settled: bool,
@@ -253,10 +257,16 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         awake_count: 0u32,
         active,
         active_count: 0u32,
+        listed: 0u32,
+        revision: 1u32,
         settled: false,
         count: 0u32,
         capacity: cap,
     )
+}
+
+pkg fn touch(mut store: BodyStore) noalloc {
+    store.revision = int.wrapping_add(store.revision, 1u32)
 }
 
 // Add a body in the most recently freed slot, or else in the next unused one.
@@ -376,6 +386,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     let generation = store.life.generation[i64] + 1u32
     store.life.state[i64] = Awake
     store.life.generation[i64] = generation
+    touch(mut store)
     store.life.sleep_time[i64] = 0.0
     store.life.island_id[i64] = idx
     BodyId(index: idx, generation)
@@ -482,6 +493,10 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
 
 // List this step's awake dynamic bodies, in slot order.
 pkg fn list_awake(mut store: BodyStore) noalloc {
+    if store.listed == store.revision {
+        return
+    }
+    store.listed = store.revision
     let mut count = 0u64
     for i in 0u32 .. store.count {
         match store.life.state[int.widen(i)] {
@@ -541,6 +556,7 @@ pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
     match store.life.state[i64] {
         Awake => {
             store.settled = false
+            touch(mut store)
             store.life.state[i64] = Sleeping
             store.states.linear_velocity[idx] = math.VEC3_ZERO
             store.states.angular_velocity[idx] = math.VEC3_ZERO
@@ -558,6 +574,7 @@ pkg fn wake_index(mut store: BodyStore, idx: u32) noalloc {
     match store.life.state[i64] {
         Sleeping => {
             store.settled = false
+            touch(mut store)
             store.life.state[i64] = Awake
             store.life.sleep_time[i64] = 0.0
         },
@@ -609,6 +626,7 @@ fn leave_island(mut store: BodyStore, idx: u32) noalloc {
 
 // Disable an enabled body. The caller drops its contacts (`contact.forget_body`).
 pkg fn disable_index(mut store: BodyStore, idx: u32) noalloc {
+    touch(mut store)
     leave_island(mut store, idx)
     let i64: u64 = int.widen(idx)
     store.life.state[i64] = Disabled
@@ -617,6 +635,7 @@ pkg fn disable_index(mut store: BodyStore, idx: u32) noalloc {
 
 // Enable a disabled body, awake.
 pkg fn enable_index(mut store: BodyStore, idx: u32) noalloc {
+    touch(mut store)
     let i64: u64 = int.widen(idx)
     store.life.state[i64] = Awake
     store.life.sleep_time[i64] = 0.0
@@ -625,6 +644,7 @@ pkg fn enable_index(mut store: BodyStore, idx: u32) noalloc {
 
 // Free slot `idx` for the next `add_body`. The caller drops its contacts first.
 pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
+    touch(mut store)
     if is_enabled(store, idx) {
         leave_island(mut store, idx)
     }
@@ -680,6 +700,7 @@ pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
         i += 1u64
     }
     store.life.free_count = life.free_count
+    touch(mut store)
     store.settled = false
 }
 
@@ -759,6 +780,7 @@ pub fn set_velocity(
 
 pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math.Quat) noalloc {
     let idx = id.index
+    touch(mut store)
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     let q = math.q_normalize(rot)
     let xf = math.Transform(p: pos, q)

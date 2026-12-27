@@ -676,24 +676,54 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
 // Replay in slot order: a contact can wake a later body, and a full pool keeps the first hits.
 fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
     if let Some(end) = broadphase.update_pairs(mut w.broadphase, w.bodies) {
+        let revision = w.bodies.revision
+        let mut count = end
+        let mut listed = false
+        let mut listing = false
+        if let Some(live) = broadphase.live_count(w.broadphase, revision) {
+            count = live
+            listed = true
+        } else {
+            listing = broadphase.start_live(mut w.broadphase, w.bodies.active_count)
+        }
         let mut outer = contact.BODY_INDEX_STATIC
         let mut sleep_i = false
         let mut awake_i = false
-        for at in 0u64 .. end {
-            let (i, j) = broadphase.pair_at(w.broadphase, at)
+        let mut next = 0u64
+        while next < count {
+            let at = if listed {
+                broadphase.live_at(w.broadphase, next)
+            } else {
+                next
+            }
+            next += 1
+            let key = broadphase.pair_at(w.broadphase, at)
+            let i: u32 = int.truncate(key >> 32u64)
+            let j: u32 = int.truncate(key)
             if i != outer {
                 // The all-pairs loop samples sleep once per outer body, even if a hit wakes it.
                 outer = i
                 sleep_i = body.is_sleeping(w.bodies, i)
                 awake_i = !sleep_i && body.is_dynamic(w.bodies, i)
             }
-            if !awake_i && body.is_sleeping(w.bodies, j) {
+            if !awake_i && !body.is_awake_dynamic(w.bodies, j) {
                 continue
             }
-            if (awake_i || body.is_awake_dynamic(w.bodies, j))
-                && math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                collide_pair(mut w, mut ctx, i, j, sleep_i)
+            if listing {
+                broadphase.add_live(mut w.broadphase, at)
             }
+            if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
+                collide_pair(mut w, mut ctx, i, j, sleep_i)
+                if listed && w.bodies.revision != revision {
+                    // The hit woke a body, so any later candidate may have an awake one now.
+                    listed = false
+                    next = at + 1
+                    count = end
+                }
+            }
+        }
+        if listing {
+            broadphase.finish_live(mut w.broadphase, revision)
         }
         return
     }

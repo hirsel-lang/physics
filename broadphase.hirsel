@@ -60,6 +60,13 @@ pub opaque type Broadphase {
     keys: List[f32],
     hits: List[u32],
     valid: bool,
+    // The body revision of the last update.
+    seen: u32,
+    // The candidates with an awake dynamic body at body revision `live_seen`, while `live_valid`.
+    live: List[u32],
+    live_count: u64,
+    live_seen: u32,
+    live_valid: bool,
 }
 
 fn new_tree(cap: u64) -> Tree {
@@ -104,6 +111,8 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(mut keys, n, 0.0f32)
     let mut hits: List[u32] = list.with_capacity(n)
     list.fill(mut hits, n, 0u32)
+    let mut live: List[u32] = list.with_capacity(cap)
+    list.fill(mut live, cap, 0u32)
     Broadphase(
         records,
         tracked: 0u32,
@@ -116,6 +125,11 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         dirty,
         keys,
         hits,
+        seen: 0u32,
+        live,
+        live_count: 0,
+        live_seen: 0u32,
+        live_valid: false,
         valid: false,
     )
 }
@@ -134,6 +148,11 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         dirty: list.new(),
         keys: list.new(),
         hits: list.new(),
+        seen: 0u32,
+        live: list.new(),
+        live_count: 0,
+        live_seen: 0u32,
+        live_valid: false,
         valid: false,
     )
 }
@@ -489,6 +508,9 @@ fn settle(
 pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] noalloc {
     let was_valid = b.valid
     b.valid = false
+    // While the revision holds, only the bodies the last step moved can have left their bounds.
+    let only_active = was_valid && b.seen == bodies.revision
+    b.seen = bodies.revision
     if !was_valid {
         b.pair_count = 0
         b.moving.count = 0
@@ -505,7 +527,17 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
     let mut count = 0u64
     let mut rebuild_moving = !was_valid
     let mut rebuild_fixed = !was_valid
-    for i in 0u32 .. end {
+    let steps = if only_active {
+        bodies.active_count
+    } else {
+        end
+    }
+    for s in 0u32 .. steps {
+        let i = if only_active {
+            bodies.active[int.widen(s)]
+        } else {
+            s
+        }
         let kind = kind_of(bodies, i)
         if kind == b.records[i].kind
             && (kind == ABSENT || is_inside(bodies.metas.aabb[i], b.records[i])) {
@@ -578,6 +610,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
         b.valid = true
         return Some(b.pair_count)
     }
+    b.live_valid = false
     settle(mut b.moving, mut b.records, mut b.keys, MOVING, end, b.changed, count, rebuild_moving)
     settle(mut b.fixed, mut b.records, mut b.keys, FIXED, end, b.changed, count, rebuild_fixed)
     for c in 0u64 .. count {
@@ -666,10 +699,39 @@ pkg fn pair_key(i: u32, j: u32) -> u64 noalloc {
     }
 }
 
-/// Candidate `at` as its lower slot and its higher one.
-pkg fn pair_at(b: Broadphase, at: u64) -> (u32, u32) noalloc {
-    let key = b.pairs[at]
-    (int.truncate(key >> 32u64), int.truncate(key))
+/// Candidate `at` as its `pair_key`: the lower slot in the high half and the higher one in the low.
+pkg fn pair_at(b: Broadphase, at: u64) -> u64 noalloc {
+    b.pairs[at]
+}
+
+/// How many candidates `live_at` lists: those with a body awake at `revision`. None when not known.
+pkg fn live_count(b: Broadphase, revision: u32) -> Option[u64] noalloc {
+    if b.live_valid && b.live_seen == revision {
+        return Some(b.live_count)
+    }
+    None
+}
+
+pkg fn live_at(b: Broadphase, k: u64) -> u64 noalloc {
+    int.widen(b.live[k])
+}
+
+/// Empty the list. False when it is not worth filling: about all moving bodies are awake.
+pkg fn start_live(mut b: Broadphase, awake: u32) -> bool noalloc {
+    b.live_valid = false
+    b.live_count = 0
+    b.moving.count > int.widen(awake)
+}
+
+pkg fn add_live(mut b: Broadphase, at: u64) noalloc {
+    b.live[b.live_count] = int.truncate(at)
+    b.live_count += 1
+}
+
+/// The candidates added since `start_live` are all those with a body awake at `revision`.
+pkg fn finish_live(mut b: Broadphase, revision: u32) noalloc {
+    b.live_seen = revision
+    b.live_valid = true
 }
 
 pkg fn hit_at(b: Broadphase, at: u64) -> u32 noalloc {

@@ -424,6 +424,8 @@ pub fn finalize_bodies(
     ctx: StepContext,
 ) noalloc {
     let mut broad = broadphase.no_broadphase()
+    // No broad phase sees the bodies this moves.
+    body.touch(mut bodies)
     body.list_awake(mut bodies)
     finalize_bodies_with_joints(
         mut bodies,
