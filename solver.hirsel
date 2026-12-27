@@ -96,6 +96,19 @@ pkg fn prepare_integration(
     no_joints: bool,
     have_contacts: bool,
 ) noalloc {
+    let empty: List[joint.JointNode] = list.new()
+    prepare_integration_with(mut bodies, cfg, ctx, no_joints, have_contacts, false, empty)
+}
+
+pkg fn prepare_integration_with(
+    mut bodies: body.BodyStore,
+    cfg: SolverConfig,
+    ctx: StepContext,
+    no_joints: bool,
+    have_contacts: bool,
+    hold_lots: bool,
+    nodes: List[joint.JointNode],
+) noalloc {
     let h = ctx.h
     let step: contact.Lane = simd.splat(h)
     let gravity = body.vector(cfg.gravity)
@@ -109,6 +122,9 @@ pkg fn prepare_integration(
     body.list_awake(mut bodies)
     for k in 0u32 .. bodies.active_count {
         let i = bodies.active[int.widen(k)]
+        if hold_lots && nodes[int.widen(i)].lot != 0u32 {
+            continue
+        }
         let gyro = (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32
         let lin_damp = 1.0 / (1.0 + h * bodies.sims.linear_damping[i])
         let ang_damp = 1.0 / (1.0 + h * bodies.sims.angular_damping[i])

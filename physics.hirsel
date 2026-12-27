@@ -489,24 +489,17 @@ fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
     )
 }
 
-fn warm_start_spherical_joints(mut w: World) noalloc {
-    // These joints solve last, so without contacts and other joints their push comes next.
-    let alone = w.contacts.count == 0u32
-        && w.veh_count == 0u32
-        && list.len(w.tire_joints) == 0u64
-        && list.len(w.distance_joints) == 0u64
-        && list.len(w.weld_joints) == 0u64
-        && list.len(w.revolute_joints) == 0u64
+fn warm_start_spherical_joints(mut w: World, hold: bool) noalloc {
     joint.warm_start_spherical(
         mut w.spherical_plan,
         w.spherical_batches,
         mut w.spherical_joints,
         mut w.bodies,
-        alone,
+        hold,
     )
 }
 
-fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
+fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool, hold: bool) noalloc {
     joint.solve_spherical(
         mut w.spherical_plan,
         mut w.spherical_batches,
@@ -514,6 +507,7 @@ fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
         mut w.bodies,
         inv_h,
         use_bias,
+        hold,
     )
 }
 
@@ -1681,8 +1675,8 @@ pub fn step_world_after_characters_without_spherical_joints(
         veh_inputs,
         dt,
         fn(mut _world: World, _softness: math.Softness) noalloc {},
-        fn(mut _world: World) noalloc {},
-        fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
+        fn(mut _world: World, _hold: bool) noalloc {},
+        fn(mut _world: World, _inv_h: f32, _use_bias: bool, _hold: bool) noalloc {},
     )
 }
 
@@ -1692,8 +1686,8 @@ fn step_after_characters(
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
     prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
-    warm_start_spherical: scoped fn(mut World) -> () noalloc,
-    solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
+    warm_start_spherical: scoped fn(mut World, bool) -> () noalloc,
+    solve_spherical: scoped fn(mut World, f32, bool, bool) -> () noalloc,
 ) {
     let mut ctx = solver.make_step_context(w.config.solver, dt)
     let voxel_size_m = w.config.voxel_size_m
@@ -1777,8 +1771,8 @@ fn solve_step(
     static_world: shape.StaticWorld,
     ctx: solver.StepContext,
     prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
-    warm_start_spherical: scoped fn(mut World) -> () noalloc,
-    solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
+    warm_start_spherical: scoped fn(mut World, bool) -> () noalloc,
+    solve_spherical: scoped fn(mut World, f32, bool, bool) -> () noalloc,
 ) noalloc {
     let cfg = w.config.solver
     let ntj: u64 = list.len(w.tire_joints)
@@ -1829,18 +1823,39 @@ fn solve_step(
         ctx.static_softness,
         cfg.enable_warm_starting,
     )
-    let no_joints = w.veh_count == 0u32
-        && ntj == 0u64
-        && ndj == 0u64
-        && nwj == 0u64
-        && nrj == 0u64
-        && list.len(w.spherical_order) == 0u64
-    solver.prepare_integration(mut w.bodies, cfg, ctx, no_joints, w.contacts.count != 0u32)
+    let other_joints = w.veh_count != 0u32
+        || ntj != 0u64
+        || ndj != 0u64
+        || nwj != 0u64
+        || nrj != 0u64
+    let has_spherical = list.len(w.spherical_order) != 0u64
+    let no_joints = !other_joints && !has_spherical
+    let have_contacts = w.contacts.count != 0u32
+    let hold_lots = !other_joints
+        && has_spherical
+        && cfg.substep_count != 0u32
+        && joint.can_hold_lots(w.spherical_plan, w.bodies, have_contacts)
+    let hold_warm = hold_lots || (!other_joints && !have_contacts)
+    solver.prepare_integration_with(
+        mut w.bodies,
+        cfg,
+        ctx,
+        no_joints,
+        have_contacts,
+        hold_lots,
+        w.spherical_plan.nodes,
+    )
+    if hold_lots {
+        joint.prepare_lot_gains(mut w.spherical_plan, w.bodies, cfg.gravity, ctx.h)
+    }
     // Nothing runs between the warm start and the push of a contact, so one walk does both.
     let together = no_joints && w.contacts.independent
     // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
+        if hold_lots {
+            joint.gain_lots(mut w.spherical_plan)
+        }
         solver.integrate_velocities(mut w.bodies, ctx.h)
         // With warm starting off each tick starts from zero, and its substeps still carry impulses.
         let warm = cfg.enable_warm_starting || sub != 0u32
@@ -1868,7 +1883,7 @@ fn solve_step(
                 for rj in w.revolute_joints {
                     joint.warm_start_revolute_joint(rj, mut w.bodies)
                 }
-                warm_start_spherical(mut w)
+                warm_start_spherical(mut w, hold_warm)
             }
         }
         // Push with bias, integrate positions, then relax the same constraints.
@@ -1949,10 +1964,20 @@ fn solve_step(
                     )
                     rji += 1u64
                 }
-                solve_spherical(mut w, ctx.inv_h, use_bias)
+                let keep = hold_lots && (use_bias || sub + 1u32 < cfg.substep_count)
+                solve_spherical(mut w, ctx.inv_h, use_bias, keep)
             }
             if !use_bias {
                 break
+            }
+            if hold_lots {
+                joint.integrate_lots(
+                    mut w.spherical_plan,
+                    mut w.bodies,
+                    ctx.h,
+                    ctx.inv_dt,
+                    cfg.max_linear_speed,
+                )
             }
             solver.integrate_positions(mut w.bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
             use_bias = false

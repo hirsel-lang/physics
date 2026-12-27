@@ -1940,6 +1940,17 @@ pub type LotKind {
     // Whether the speeds are here, and whether some span has listed the lot.
     live: bool,
     placed: bool,
+    // Whether `Relax` still has to write its pose back, or already has its pose for this substep.
+    dirty: bool,
+    fresh: bool,
+}
+
+// Per-substep velocity gain and damping for one held lot.
+pub type LotGain {
+    lin_damp: contact.Lane8,
+    ang_damp: contact.Lane8,
+    dv: contact.Wide8,
+    dw: contact.Wide8,
 }
 
 // One end of eight joints.
@@ -1996,6 +2007,10 @@ pub type JointSpan {
     // For a pass that starts with every speed in its body, and for one right after another.
     cold: LotMoves,
     warm: LotMoves,
+    // Split points inside `warm` for a relaxation that starts with held lots: motion before speed.
+    save_motion: u64,
+    load_motion: u64,
+    tail_motion: u64,
 }
 
 // A joint being planned.
@@ -2028,6 +2043,7 @@ pub type SphericalPlan {
     a: List[JointEnd],
     b: List[JointEnd],
     lots: List[JointLot],
+    gains: List[LotGain],
     kinds: List[LotKind],
     lot_count: u64,
     // What ends with still bodies add to the point masses: of batch k, rows 2k and 2k + 1.
@@ -2035,8 +2051,10 @@ pub type SphericalPlan {
     spans: List[JointSpan],
     span_count: u64,
     moves: List[u32],
-    // Lots to write back after a pass, as rows of `moves`.
+    // Lots to write back after a pass, as rows of `moves`. On a relaxation flush, `last_save ..
+    // last_speed` also write their poses back, and `last_speed .. last_end` write speeds alone.
     last_save: u64,
+    last_speed: u64,
     last_end: u64,
     // The warm start left the speeds in their lots.
     held: bool,
@@ -2072,6 +2090,15 @@ const NO_KIND: LotKind = LotKind(
     keeps: false,
     live: false,
     placed: false,
+    dirty: false,
+    fresh: false,
+)
+
+const EMPTY_GAIN: LotGain = LotGain(
+    lin_damp: simd.splat(0.0f32),
+    ang_damp: simd.splat(0.0f32),
+    dv: contact.ZERO8,
+    dw: contact.ZERO8,
 )
 
 const EMPTY_END: JointEnd = JointEnd(
@@ -2109,6 +2136,9 @@ const EMPTY_SPAN: JointSpan = JointSpan(
     fresh: 0u64,
     cold: NO_MOVES,
     warm: NO_MOVES,
+    save_motion: 0u64,
+    load_motion: 0u64,
+    tail_motion: 0u64,
 )
 
 const EMPTY_PICK: JointPick = JointPick(
@@ -2138,6 +2168,7 @@ pkg fn new_plan() -> SphericalPlan {
         a: list.new(),
         b: list.new(),
         lots: list.new(),
+        gains: list.new(),
         kinds: list.new(),
         lot_count: 0u64,
         still: list.new(),
@@ -2145,6 +2176,7 @@ pkg fn new_plan() -> SphericalPlan {
         span_count: 0u64,
         moves: list.new(),
         last_save: 0u64,
+        last_speed: 0u64,
         last_end: 0u64,
         held: false,
         singles: list.new(),
@@ -2190,6 +2222,7 @@ pkg fn reserve_plan(
     grow(mut plan.a, most, EMPTY_END)
     grow(mut plan.b, most, EMPTY_END)
     grow(mut plan.lots, 2u64 * most, EMPTY_LOT)
+    grow(mut plan.gains, 2u64 * most, EMPTY_GAIN)
     grow(mut plan.kinds, 2u64 * most, NO_KIND)
     grow(mut plan.still, 2u64 * most, contact.NO_INERTIA8)
     // A pass reads each end at most once, and writes back no more than it or the one before read.
@@ -2654,6 +2687,46 @@ fn save_live(mut plan: SphericalPlan, mut at: u64) noalloc {
     }
 }
 
+fn save_unkept(mut plan: SphericalPlan, mut at: u64) noalloc {
+    for l in 0u64 .. plan.lot_count {
+        if plan.kinds[l].live && !plan.kinds[l].keeps {
+            save_lot(mut plan, mut at, int.truncate(l))
+        }
+    }
+}
+
+// Put lots whose poses have not yet been written back first in `plan.moves[from .. to]`,
+// clear their `dirty` flag, and return where the speed-only lots begin.
+fn partition_dirty(mut plan: SphericalPlan, from: u64, to: u64) -> u64 noalloc {
+    let mut mid = from
+    for i in from .. to {
+        let l = plan.moves[i]
+        if plan.kinds[l].dirty {
+            plan.kinds[l].dirty = false
+            plan.moves[i] = plan.moves[mid]
+            plan.moves[mid] = l
+            mid += 1u64
+        }
+    }
+    mid
+}
+
+// Put lots whose poses are not yet loaded for this substep first in `plan.moves[from .. to]`,
+// mark them `fresh`, and return where the speed-only loads begin.
+fn partition_fresh(mut plan: SphericalPlan, from: u64, to: u64) -> u64 noalloc {
+    let mut mid = from
+    for i in from .. to {
+        let l = plan.moves[i]
+        if !plan.kinds[l].fresh {
+            plan.kinds[l].fresh = true
+            plan.moves[i] = plan.moves[mid]
+            plan.moves[mid] = l
+            mid += 1u64
+        }
+    }
+    mid
+}
+
 // List when each lot reads its bodies and writes them back, and return how many reads that makes in
 // a warm start, a push right after it and a relaxation.
 fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
@@ -2686,6 +2759,13 @@ fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
     }
     for warm in [false, true] {
         let before = reads
+        if warm {
+            for l in 0u64 .. plan.lot_count {
+                let live = plan.kinds[l].live
+                plan.kinds[l].dirty = live
+                plan.kinds[l].fresh = live
+            }
+        }
         for s in 0u64 .. plan.span_count {
             let span = plan.spans[s]
             let save = at
@@ -2723,10 +2803,18 @@ fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
             let tail = at
             if span.first != span.last {
                 save_live(mut plan, mut at)
+            } else if s + 1u64 == plan.span_count {
+                save_unkept(mut plan, mut at)
             }
             let moves = LotMoves(save, load, tail, end: at)
             if warm {
+                let save_motion = partition_dirty(mut plan, save, load)
+                let load_motion = partition_fresh(mut plan, load, tail)
+                let tail_motion = partition_dirty(mut plan, tail, at)
                 plan.spans[s].warm = moves
+                plan.spans[s].save_motion = save_motion
+                plan.spans[s].load_motion = load_motion
+                plan.spans[s].tail_motion = tail_motion
             } else {
                 plan.spans[s].cold = moves
             }
@@ -2735,10 +2823,18 @@ fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
             reads += reads - before
         }
     }
-    // Each lot has its last use in a pass, so any pass leaves the same lots to write back.
+    // Each lot has its last use in a pass, so any pass leaves the same kept lots live. Keep
+    // `plan.nodes[i].lot` nonzero for their bodies so `prepare_integration` can tell them apart.
     plan.last_save = at
-    save_live(mut plan, mut at)
+    for l in 0u64 .. plan.lot_count {
+        if plan.kinds[l].live {
+            list_lot(mut plan, mut at, int.truncate(l))
+            plan.kinds[l].live = false
+        }
+    }
     plan.last_end = at
+    let last_speed = partition_dirty(mut plan, plan.last_save, plan.last_end)
+    plan.last_speed = last_speed
     reads
 }
 
@@ -3265,6 +3361,387 @@ fn save_speeds(
     }
 }
 
+// Write both the speeds and the poses of the lots `which[at .. end]` back.
+fn save_motion(
+    lots: List[JointLot],
+    which: List[u32],
+    mut states: Columns[body.BodyState],
+    at: u64,
+    end: u64,
+) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0)
+    for i in at .. end {
+        let row = view lots[which[i]]
+        let v = row.v
+        let w = row.w
+        let low = contact.down8(contact.starts(v, w), zero)
+        let high = contact.down8(contact.ends(v, w), zero)
+        inline.set_lanes(mut states.motion[row.out[0]].row, 0u64, low.a)
+        inline.set_lanes(mut states.motion[row.out[1]].row, 0u64, low.b)
+        inline.set_lanes(mut states.motion[row.out[2]].row, 0u64, low.c)
+        inline.set_lanes(mut states.motion[row.out[3]].row, 0u64, low.d)
+        inline.set_lanes(mut states.motion[row.out[4]].row, 0u64, high.a)
+        inline.set_lanes(mut states.motion[row.out[5]].row, 0u64, high.b)
+        inline.set_lanes(mut states.motion[row.out[6]].row, 0u64, high.c)
+        inline.set_lanes(mut states.motion[row.out[7]].row, 0u64, high.d)
+        let q = contact.Wide8(
+            x: inline.lanes(row.turn, 0u64),
+            y: inline.lanes(row.turn, 8u64),
+            z: inline.lanes(row.turn, 16u64),
+        )
+        let qw: contact.Lane8 = inline.lanes(row.turn, 24u64)
+        let p = contact.Wide8(
+            x: inline.lanes(row.turn, 32u64),
+            y: inline.lanes(row.turn, 40u64),
+            z: inline.lanes(row.turn, 48u64),
+        )
+        let qs = contact.down8(q, qw)
+        let ps = contact.down8(p, zero)
+        inline.set_lanes(
+            mut states.pose[row.out[0]].row,
+            0u64,
+            simd.shuffle(ps.a, qs.a, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[4]].row,
+            0u64,
+            simd.shuffle(ps.a, qs.a, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[1]].row,
+            0u64,
+            simd.shuffle(ps.b, qs.b, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[5]].row,
+            0u64,
+            simd.shuffle(ps.b, qs.b, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[2]].row,
+            0u64,
+            simd.shuffle(ps.c, qs.c, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[6]].row,
+            0u64,
+            simd.shuffle(ps.c, qs.c, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[3]].row,
+            0u64,
+            simd.shuffle(ps.d, qs.d, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        inline.set_lanes(
+            mut states.pose[row.out[7]].row,
+            0u64,
+            simd.shuffle(ps.d, qs.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+        )
+    }
+}
+
+// Whether the held lots at the end of a pass can keep their speeds and poses across integration
+// and substeps: none of their bodies turns with a gyroscopic torque or touches a contact.
+pkg fn can_hold_lots(
+    plan: SphericalPlan,
+    bodies: body.BodyStore,
+    have_contacts: bool,
+) -> bool noalloc {
+    if plan.last_save == plan.last_end {
+        return false
+    }
+    for m in plan.last_save .. plan.last_end {
+        let lot = view plan.lots[plan.moves[m]]
+        for lane in 0u64 .. 8u64 {
+            let i = lot.ids[lane]
+            if lot.out[lane] != i {
+                break
+            }
+            if (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32 {
+                return false
+            }
+            if have_contacts && bodies.contact_colors[int.widen(i)] != 0u32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Pack forces, damping and initial speeds into the held lots. Empty lanes read `bodies.capacity`,
+// whose row holds zeros, so this loop has no branch and runs in 256-bit registers.
+pkg fn prepare_lot_gains(
+    mut plan: SphericalPlan,
+    bodies: body.BodyStore,
+    gravity: math.Vec3,
+    h: f32,
+) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let one: contact.Lane8 = simd.splat(1.0f32)
+    let step: contact.Lane8 = simd.splat(h)
+    let gx: contact.Lane8 = simd.splat(gravity.x)
+    let gy: contact.Lane8 = simd.splat(gravity.y)
+    let gz: contact.Lane8 = simd.splat(gravity.z)
+    let sims = view bodies.sims
+    let at = plan.last_save
+    for m in at .. plan.last_end {
+        let l = plan.moves[m]
+        let lot = view plan.lots[l]
+        let i0 = lot.ids[0]
+        let i1 = lot.ids[1]
+        let i2 = lot.ids[2]
+        let i3 = lot.ids[3]
+        let i4 = lot.ids[4]
+        let i5 = lot.ids[5]
+        let i6 = lot.ids[6]
+        let i7 = lot.ids[7]
+        let ld = simd
+            .from([
+            sims.linear_damping[i0],
+            sims.linear_damping[i1],
+            sims.linear_damping[i2],
+            sims.linear_damping[i3],
+            sims.linear_damping[i4],
+            sims.linear_damping[i5],
+            sims.linear_damping[i6],
+            sims.linear_damping[i7],
+        ])
+        let ad = simd
+            .from([
+            sims.angular_damping[i0],
+            sims.angular_damping[i1],
+            sims.angular_damping[i2],
+            sims.angular_damping[i3],
+            sims.angular_damping[i4],
+            sims.angular_damping[i5],
+            sims.angular_damping[i6],
+            sims.angular_damping[i7],
+        ])
+        let im = simd
+            .from([
+            sims.inv_mass[i0],
+            sims.inv_mass[i1],
+            sims.inv_mass[i2],
+            sims.inv_mass[i3],
+            sims.inv_mass[i4],
+            sims.inv_mass[i5],
+            sims.inv_mass[i6],
+            sims.inv_mass[i7],
+        ])
+        let raw_gs = simd
+            .from([
+            sims.gravity_scale[i0],
+            sims.gravity_scale[i1],
+            sims.gravity_scale[i2],
+            sims.gravity_scale[i3],
+            sims.gravity_scale[i4],
+            sims.gravity_scale[i5],
+            sims.gravity_scale[i6],
+            sims.gravity_scale[i7],
+        ])
+        let gs = simd.select(simd.gt(im, zero), raw_gs, zero)
+        let f0 = sims.force[i0]
+        let f1 = sims.force[i1]
+        let f2 = sims.force[i2]
+        let f3 = sims.force[i3]
+        let f4 = sims.force[i4]
+        let f5 = sims.force[i5]
+        let f6 = sims.force[i6]
+        let f7 = sims.force[i7]
+        let fx = simd.from([f0.x, f1.x, f2.x, f3.x, f4.x, f5.x, f6.x, f7.x])
+        let fy = simd.from([f0.y, f1.y, f2.y, f3.y, f4.y, f5.y, f6.y, f7.y])
+        let fz = simd.from([f0.z, f1.z, f2.z, f3.z, f4.z, f5.z, f6.z, f7.z])
+        let t0 = sims.torque[i0]
+        let t1 = sims.torque[i1]
+        let t2 = sims.torque[i2]
+        let t3 = sims.torque[i3]
+        let t4 = sims.torque[i4]
+        let t5 = sims.torque[i5]
+        let t6 = sims.torque[i6]
+        let t7 = sims.torque[i7]
+        let torque = contact.Wide8(
+            x: simd.from([t0.x, t1.x, t2.x, t3.x, t4.x, t5.x, t6.x, t7.x]),
+            y: simd.from([t0.y, t1.y, t2.y, t3.y, t4.y, t5.y, t6.y, t7.y]),
+            z: simd.from([t0.z, t1.z, t2.z, t3.z, t4.z, t5.z, t6.z, t7.z]),
+        )
+        let lin_damp = simd.div(one, simd.add(one, simd.mul(step, ld)))
+        let ang_damp = simd.div(one, simd.add(one, simd.mul(step, ad)))
+        let push = simd.mul(step, im)
+        let fall = simd.mul(step, gs)
+        let dv = contact.Wide8(
+            x: simd.add(simd.mul(push, fx), simd.mul(fall, gx)),
+            y: simd.add(simd.mul(push, fy), simd.mul(fall, gy)),
+            z: simd.add(simd.mul(push, fz), simd.mul(fall, gz)),
+        )
+        let ixx: contact.Lane8 = inline.lanes(lot.inertia, 0u64)
+        let ixy: contact.Lane8 = inline.lanes(lot.inertia, 8u64)
+        let ixz: contact.Lane8 = inline.lanes(lot.inertia, 16u64)
+        let iyy: contact.Lane8 = inline.lanes(lot.inertia, 24u64)
+        let iyz: contact.Lane8 = inline.lanes(lot.inertia, 32u64)
+        let izz: contact.Lane8 = inline.lanes(lot.inertia, 40u64)
+        let ix = contact.Wide8(x: ixx, y: ixy, z: ixz)
+        let iy = contact.Wide8(x: ixy, y: iyy, z: iyz)
+        let iz = contact.Wide8(x: ixz, y: iyz, z: izz)
+        let dw = contact.scale8(
+            step,
+            contact.Wide8(
+                x: contact.dot8(ix, torque),
+                y: contact.dot8(iy, torque),
+                z: contact.dot8(iz, torque),
+            ),
+        )
+        plan.gains[m - at] = LotGain(lin_damp, ang_damp, dv, dw)
+    }
+    load_speeds(mut plan.lots, plan.moves, bodies.states, plan.last_save, plan.last_end)
+    plan.held = true
+}
+
+pkg fn gain_lots(mut plan: SphericalPlan) noalloc {
+    let at = plan.last_save
+    for m in at .. plan.last_end {
+        let l = plan.moves[m]
+        let g = view plan.gains[m - at]
+        plan.lots[l].v = contact.add8(g.dv, contact.scale8(g.lin_damp, plan.lots[l].v))
+        plan.lots[l].w = contact.add8(g.dw, contact.scale8(g.ang_damp, plan.lots[l].w))
+    }
+}
+
+fn cap_held_lots(
+    mut plan: SphericalPlan,
+    mut bodies: body.BodyStore,
+    max_linear_speed: f32,
+    max_ang_speed: f32,
+) noalloc {
+    let max_lin_sq = max_linear_speed * max_linear_speed
+    let max_ang_sq = max_ang_speed * max_ang_speed
+    for m in plan.last_save .. plan.last_end {
+        let l = plan.moves[m]
+        let mut vx: Inline[f32, 8] = [0.0f32; 8]
+        let mut vy: Inline[f32, 8] = [0.0f32; 8]
+        let mut vz: Inline[f32, 8] = [0.0f32; 8]
+        let mut wx: Inline[f32, 8] = [0.0f32; 8]
+        let mut wy: Inline[f32, 8] = [0.0f32; 8]
+        let mut wz: Inline[f32, 8] = [0.0f32; 8]
+        inline.set_lanes(mut vx, 0u64, plan.lots[l].v.x)
+        inline.set_lanes(mut vy, 0u64, plan.lots[l].v.y)
+        inline.set_lanes(mut vz, 0u64, plan.lots[l].v.z)
+        inline.set_lanes(mut wx, 0u64, plan.lots[l].w.x)
+        inline.set_lanes(mut wy, 0u64, plan.lots[l].w.y)
+        inline.set_lanes(mut wz, 0u64, plan.lots[l].w.z)
+        let mut changed = false
+        for lane in 0u64 .. 8u64 {
+            let i = plan.lots[l].ids[lane]
+            if plan.lots[l].out[lane] != i {
+                break
+            }
+            let v = math3d.Vec3(x: vx[lane], y: vy[lane], z: vz[lane])
+            if float.gt(math.v3_dot(v, v), max_lin_sq) {
+                let ratio = max_linear_speed / math.v3_len(v)
+                let nv = math.v3_scale(ratio, v)
+                vx[lane] = nv.x
+                vy[lane] = nv.y
+                vz[lane] = nv.z
+                bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+                changed = true
+            }
+            let w = math3d.Vec3(x: wx[lane], y: wy[lane], z: wz[lane])
+            if float.gt(math.v3_dot(w, w), max_ang_sq)
+                && (bodies.sims.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+                let ratio = max_ang_speed / math.v3_len(w)
+                let nw = math.v3_scale(ratio, w)
+                wx[lane] = nw.x
+                wy[lane] = nw.y
+                wz[lane] = nw.z
+                bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+                changed = true
+            }
+        }
+        if changed {
+            plan.lots[l]
+                .v = contact.Wide8(
+                x: inline.lanes(vx, 0u64),
+                y: inline.lanes(vy, 0u64),
+                z: inline.lanes(vz, 0u64),
+            )
+            plan.lots[l]
+                .w = contact.Wide8(
+                x: inline.lanes(wx, 0u64),
+                y: inline.lanes(wy, 0u64),
+                z: inline.lanes(wz, 0u64),
+            )
+        }
+    }
+}
+
+// Integrate the poses of the held lots in place, in the same operation order as
+// `solver.integrate_positions`.
+pkg fn integrate_lots(
+    mut plan: SphericalPlan,
+    mut bodies: body.BodyStore,
+    h: f32,
+    inv_dt: f32,
+    max_linear_speed: f32,
+) noalloc {
+    let max_ang_speed = math.MAX_ROTATION * inv_dt
+    let max_lin_sq: contact.Lane8 = simd.splat(max_linear_speed * max_linear_speed)
+    let max_ang_sq: contact.Lane8 = simd.splat(max_ang_speed * max_ang_speed)
+    let step: contact.Lane8 = simd.splat(h)
+    let half: contact.Lane8 = simd.splat(0.5f32)
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let one: contact.Lane8 = simd.splat(1.0f32)
+    let tiny: contact.Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    let at = plan.last_save
+    let end = plan.last_end
+    let mut any_over: Simd[u32, 8] = simd.splat(0u32)
+    for m in at .. end {
+        let lot = view plan.lots[plan.moves[m]]
+        let v = lot.v
+        let w = lot.w
+        any_over = any_over
+            | simd.gt(contact.dot8(v, v), max_lin_sq)
+            | simd.gt(contact.dot8(w, w), max_ang_sq)
+    }
+    if simd.any(any_over) {
+        cap_held_lots(mut plan, mut bodies, max_linear_speed, max_ang_speed)
+    }
+    for m in at .. end {
+        let l = plan.moves[m]
+        let lot = view plan.lots[l]
+        let px: contact.Lane8 = inline.lanes(lot.turn, 32u64)
+        let py: contact.Lane8 = inline.lanes(lot.turn, 40u64)
+        let pz: contact.Lane8 = inline.lanes(lot.turn, 48u64)
+        let np = contact.add8(contact.Wide8(x: px, y: py, z: pz), contact.scale8(step, lot.v))
+        let q = contact.Wide8(
+            x: inline.lanes(lot.turn, 0u64),
+            y: inline.lanes(lot.turn, 8u64),
+            z: inline.lanes(lot.turn, 16u64),
+        )
+        let qw: contact.Lane8 = inline.lanes(lot.turn, 24u64)
+        let d = contact.scale8(half, contact.scale8(step, lot.w))
+        let cross_x = simd.sub(simd.mul(d.y, q.z), simd.mul(d.z, q.y))
+        let cross_y = simd.sub(simd.mul(d.z, q.x), simd.mul(d.x, q.z))
+        let cross_z = simd.sub(simd.mul(d.x, q.y), simd.mul(d.y, q.x))
+        let dot = simd.add(simd.add(simd.mul(d.x, q.x), simd.mul(d.y, q.y)), simd.mul(d.z, q.z))
+        let x = simd.add(q.x, simd.add(cross_x, simd.mul(qw, d.x)))
+        let y = simd.add(q.y, simd.add(cross_y, simd.mul(qw, d.y)))
+        let z = simd.add(q.z, simd.add(cross_z, simd.mul(qw, d.z)))
+        let s = simd.sub(qw, dot)
+        let length = simd.add(
+            simd.add(simd.add(simd.mul(x, x), simd.mul(y, y)), simd.mul(z, z)),
+            simd.mul(s, s),
+        )
+        let sound = simd.gt(length, tiny)
+        let scale = simd.div(one, simd.sqrt(length))
+        inline.set_lanes(mut plan.lots[l].turn, 0u64, simd.select(sound, simd.mul(scale, x), zero))
+        inline.set_lanes(mut plan.lots[l].turn, 8u64, simd.select(sound, simd.mul(scale, y), zero))
+        inline.set_lanes(mut plan.lots[l].turn, 16u64, simd.select(sound, simd.mul(scale, z), zero))
+        inline.set_lanes(mut plan.lots[l].turn, 24u64, simd.select(sound, simd.mul(scale, s), one))
+        inline.set_lanes(mut plan.lots[l].turn, 32u64, np.x)
+        inline.set_lanes(mut plan.lots[l].turn, 40u64, np.y)
+        inline.set_lanes(mut plan.lots[l].turn, 48u64, np.z)
+    }
+}
+
 // Apply the impulses `push` to one end, against it when `against`.
 fn push_ends(
     ends: List[JointEnd],
@@ -3373,6 +3850,33 @@ fn relax_lots(
     }
 }
 
+// `relax_lots` when the held lots kept their speeds and updated their poses in place.
+fn relax_warm(
+    mut plan: SphericalPlan,
+    mut states: Columns[body.BodyState],
+    span: JointSpan,
+) noalloc {
+    let moves = span.warm
+    if moves.save != span.save_motion {
+        save_motion(plan.lots, plan.moves, mut states, moves.save, span.save_motion)
+    }
+    if span.save_motion != moves.load {
+        save_speeds(plan.lots, plan.moves, mut states, span.save_motion, moves.load)
+    }
+    if moves.load != span.load_motion {
+        load_motion(mut plan.lots, plan.moves, states, moves.load, span.load_motion)
+    }
+    if span.load_motion != moves.tail {
+        load_speeds(mut plan.lots, plan.moves, states, span.load_motion, moves.tail)
+    }
+    if !span.moves_a && !span.still_a {
+        load_turns(mut plan.lots, plan.moves, states, span.new_a, span.new_b)
+    }
+    if !span.moves_b && !span.still_b {
+        load_turns(mut plan.lots, plan.moves, states, span.new_b, span.new_end)
+    }
+}
+
 fn push_span(mut plan: SphericalPlan, span: JointSpan, warm: bool) noalloc {
     if span.moves_a {
         push_ends(plan.a, mut plan.lots, plan.push[0], span.at, span.end, true, warm)
@@ -3391,15 +3895,21 @@ pkg fn warm_start_spherical(
     mut bodies: body.BodyStore,
     hold: bool,
 ) noalloc {
+    let held = plan.held
     for s in 0u64 .. plan.span_count {
         let span = plan.spans[s]
-        swap_lots(mut plan, mut bodies.states, span.cold)
+        let moves = if held {
+            span.warm
+        } else {
+            span.cold
+        }
+        swap_lots(mut plan, mut bodies.states, moves)
         for k in span.at .. span.end {
             plan.push[0][k - span.at] = rows[k].point
         }
         push_span(mut plan, span, true)
-        if span.cold.tail != span.cold.end {
-            save_speeds(plan.lots, plan.moves, mut bodies.states, span.cold.tail, span.cold.end)
+        if moves.tail != moves.end {
+            save_speeds(plan.lots, plan.moves, mut bodies.states, moves.tail, moves.end)
         }
         for i in span.first .. span.last {
             if let Some(mut j) = slots[plan.singles[i]].joint {
@@ -3408,7 +3918,7 @@ pkg fn warm_start_spherical(
         }
     }
     plan.held = hold
-    if !hold {
+    if !hold && plan.last_save != plan.last_end {
         save_speeds(plan.lots, plan.moves, mut bodies.states, plan.last_save, plan.last_end)
     }
 }
@@ -3523,9 +4033,10 @@ pkg fn solve_spherical(
     mut bodies: body.BodyStore,
     inv_h: f32,
     use_bias: bool,
+    hold: bool,
 ) noalloc {
     let held = plan.held
-    plan.held = false
+    plan.held = hold
     for s in 0u64 .. plan.span_count {
         let span = plan.spans[s]
         let moves = if held {
@@ -3537,7 +4048,11 @@ pkg fn solve_spherical(
             if use_bias {
                 swap_lots(mut plan, mut bodies.states, moves)
             } else {
-                relax_lots(mut plan, mut bodies.states, span)
+                if held {
+                    relax_warm(mut plan, mut bodies.states, span)
+                } else {
+                    relax_lots(mut plan, mut bodies.states, span)
+                }
                 refresh_span(mut plan, mut rows, span)
             }
             if span.still_a {
@@ -3550,7 +4065,14 @@ pkg fn solve_spherical(
             hold_points(mut rows, mut plan.push[0], plan.softness, span.at, span.end, use_bias)
             push_span(mut plan, span, false)
         }
-        if moves.tail != moves.end {
+        if !use_bias && held {
+            if moves.tail != span.tail_motion {
+                save_motion(plan.lots, plan.moves, mut bodies.states, moves.tail, span.tail_motion)
+            }
+            if span.tail_motion != moves.end {
+                save_speeds(plan.lots, plan.moves, mut bodies.states, span.tail_motion, moves.end)
+            }
+        } else if moves.tail != moves.end {
             save_speeds(plan.lots, plan.moves, mut bodies.states, moves.tail, moves.end)
         }
         for i in span.first .. span.last {
@@ -3559,7 +4081,30 @@ pkg fn solve_spherical(
             }
         }
     }
-    save_speeds(plan.lots, plan.moves, mut bodies.states, plan.last_save, plan.last_end)
+    if !hold {
+        if !use_bias && held {
+            if plan.last_save != plan.last_speed {
+                save_motion(
+                    plan.lots,
+                    plan.moves,
+                    mut bodies.states,
+                    plan.last_save,
+                    plan.last_speed,
+                )
+            }
+            if plan.last_speed != plan.last_end {
+                save_speeds(
+                    plan.lots,
+                    plan.moves,
+                    mut bodies.states,
+                    plan.last_speed,
+                    plan.last_end,
+                )
+            }
+        } else if plan.last_save != plan.last_end {
+            save_speeds(plan.lots, plan.moves, mut bodies.states, plan.last_save, plan.last_end)
+        }
+    }
 }
 
 pkg fn store_spherical(
