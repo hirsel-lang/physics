@@ -99,46 +99,55 @@ pkg fn move_four(
     let old_b = bodies.sims.transform[b].q
     let old_c = bodies.sims.transform[c].q
     let old_d = bodies.sims.transform[d].q
-    let old_x: contact.Lane = simd.from([old_a.x, old_b.x, old_c.x, old_d.x])
-    let old_y: contact.Lane = simd.from([old_a.y, old_b.y, old_c.y, old_d.y])
-    let old_z: contact.Lane = simd.from([old_a.z, old_b.z, old_c.z, old_d.z])
-    let old_w: contact.Lane = simd.from([old_a.w, old_b.w, old_c.w, old_d.w])
+    let old_x: contact.Lane = inline.lanes([old_a.x, old_b.x, old_c.x, old_d.x], 0u64)
+    let old_y: contact.Lane = inline.lanes([old_a.y, old_b.y, old_c.y, old_d.y], 0u64)
+    let old_z: contact.Lane = inline.lanes([old_a.z, old_b.z, old_c.z, old_d.z], 0u64)
+    let old_w: contact.Lane = inline.lanes([old_a.w, old_b.w, old_c.w, old_d.w], 0u64)
     let dq_a = bodies.states.delta_rotation[a]
     let dq_b = bodies.states.delta_rotation[b]
     let dq_c = bodies.states.delta_rotation[c]
     let dq_d = bodies.states.delta_rotation[d]
-    let dq_x: contact.Lane = simd.from([dq_a.x, dq_b.x, dq_c.x, dq_d.x])
-    let dq_y: contact.Lane = simd.from([dq_a.y, dq_b.y, dq_c.y, dq_d.y])
-    let dq_z: contact.Lane = simd.from([dq_a.z, dq_b.z, dq_c.z, dq_d.z])
-    let dq_w: contact.Lane = simd.from([dq_a.w, dq_b.w, dq_c.w, dq_d.w])
+    let dq_x: contact.Lane = inline.lanes([dq_a.x, dq_b.x, dq_c.x, dq_d.x], 0u64)
+    let dq_y: contact.Lane = inline.lanes([dq_a.y, dq_b.y, dq_c.y, dq_d.y], 0u64)
+    let dq_z: contact.Lane = inline.lanes([dq_a.z, dq_b.z, dq_c.z, dq_d.z], 0u64)
+    let dq_w: contact.Lane = inline.lanes([dq_a.w, dq_b.w, dq_c.w, dq_d.w], 0u64)
     let dp_a = bodies.states.delta_position[a]
     let dp_b = bodies.states.delta_position[b]
     let dp_c = bodies.states.delta_position[c]
     let dp_d = bodies.states.delta_position[d]
-    let dp_x: contact.Lane = simd.from([dp_a.x, dp_b.x, dp_c.x, dp_d.x])
-    let dp_y: contact.Lane = simd.from([dp_a.y, dp_b.y, dp_c.y, dp_d.y])
-    let dp_z: contact.Lane = simd.from([dp_a.z, dp_b.z, dp_c.z, dp_d.z])
+    let dp_x: contact.Lane = inline.lanes([dp_a.x, dp_b.x, dp_c.x, dp_d.x], 0u64)
+    let dp_y: contact.Lane = inline.lanes([dp_a.y, dp_b.y, dp_c.y, dp_d.y], 0u64)
+    let dp_z: contact.Lane = inline.lanes([dp_a.z, dp_b.z, dp_c.z, dp_d.z], 0u64)
     let v_a = bodies.states.linear_velocity[a]
     let v_b = bodies.states.linear_velocity[b]
     let v_c = bodies.states.linear_velocity[c]
     let v_d = bodies.states.linear_velocity[d]
-    let v_x: contact.Lane = simd.from([v_a.x, v_b.x, v_c.x, v_d.x])
-    let v_y: contact.Lane = simd.from([v_a.y, v_b.y, v_c.y, v_d.y])
-    let v_z: contact.Lane = simd.from([v_a.z, v_b.z, v_c.z, v_d.z])
+    let v_x: contact.Lane = inline.lanes([v_a.x, v_b.x, v_c.x, v_d.x], 0u64)
+    let v_y: contact.Lane = inline.lanes([v_a.y, v_b.y, v_c.y, v_d.y], 0u64)
+    let v_z: contact.Lane = inline.lanes([v_a.z, v_b.z, v_c.z, v_d.z], 0u64)
     let w_a = bodies.states.angular_velocity[a]
     let w_b = bodies.states.angular_velocity[b]
     let w_c = bodies.states.angular_velocity[c]
     let w_d = bodies.states.angular_velocity[d]
-    let w_x: contact.Lane = simd.from([w_a.x, w_b.x, w_c.x, w_d.x])
-    let w_y: contact.Lane = simd.from([w_a.y, w_b.y, w_c.y, w_d.y])
-    let w_z: contact.Lane = simd.from([w_a.z, w_b.z, w_c.z, w_d.z])
+    let w_x: contact.Lane = inline.lanes([w_a.x, w_b.x, w_c.x, w_d.x], 0u64)
+    let w_y: contact.Lane = inline.lanes([w_a.y, w_b.y, w_c.y, w_d.y], 0u64)
+    let w_z: contact.Lane = inline.lanes([w_a.z, w_b.z, w_c.z, w_d.z], 0u64)
     let extent_a = bodies.sims.max_extent[a]
     let extent_b = bodies.sims.max_extent[b]
     let extent_c = bodies.sims.max_extent[c]
     let extent_d = bodies.sims.max_extent[d]
-    let extent_x: contact.Lane = simd.from([extent_a.x, extent_b.x, extent_c.x, extent_d.x])
-    let extent_y: contact.Lane = simd.from([extent_a.y, extent_b.y, extent_c.y, extent_d.y])
-    let extent_z: contact.Lane = simd.from([extent_a.z, extent_b.z, extent_c.z, extent_d.z])
+    let extent_x: contact.Lane = inline.lanes(
+        [extent_a.x, extent_b.x, extent_c.x, extent_d.x],
+        0u64,
+    )
+    let extent_y: contact.Lane = inline.lanes(
+        [extent_a.y, extent_b.y, extent_c.y, extent_d.y],
+        0u64,
+    )
+    let extent_z: contact.Lane = inline.lanes(
+        [extent_a.z, extent_b.z, extent_c.z, extent_d.z],
+        0u64,
+    )
     // How fast the farthest corner moves, and how far it moved.
     let spin_t_x = simd.sub(
         simd.sub(simd.mul(old_y, w_z), simd.mul(old_z, w_y)),
@@ -267,16 +276,25 @@ pkg fn move_four(
     let center_b = bodies.sims.center[b]
     let center_c = bodies.sims.center[c]
     let center_d = bodies.sims.center[d]
-    let center_x: contact.Lane = simd.from([center_a.x, center_b.x, center_c.x, center_d.x])
-    let center_y: contact.Lane = simd.from([center_a.y, center_b.y, center_c.y, center_d.y])
-    let center_z: contact.Lane = simd.from([center_a.z, center_b.z, center_c.z, center_d.z])
+    let center_x: contact.Lane = inline.lanes(
+        [center_a.x, center_b.x, center_c.x, center_d.x],
+        0u64,
+    )
+    let center_y: contact.Lane = inline.lanes(
+        [center_a.y, center_b.y, center_c.y, center_d.y],
+        0u64,
+    )
+    let center_z: contact.Lane = inline.lanes(
+        [center_a.z, center_b.z, center_c.z, center_d.z],
+        0u64,
+    )
     let local_a = bodies.sims.local_center[a]
     let local_b = bodies.sims.local_center[b]
     let local_c = bodies.sims.local_center[c]
     let local_d = bodies.sims.local_center[d]
-    let local_x: contact.Lane = simd.from([local_a.x, local_b.x, local_c.x, local_d.x])
-    let local_y: contact.Lane = simd.from([local_a.y, local_b.y, local_c.y, local_d.y])
-    let local_z: contact.Lane = simd.from([local_a.z, local_b.z, local_c.z, local_d.z])
+    let local_x: contact.Lane = inline.lanes([local_a.x, local_b.x, local_c.x, local_d.x], 0u64)
+    let local_y: contact.Lane = inline.lanes([local_a.y, local_b.y, local_c.y, local_d.y], 0u64)
+    let local_z: contact.Lane = inline.lanes([local_a.z, local_b.z, local_c.z, local_d.z], 0u64)
     let new_x = simd.add(center_x, dp_x)
     let new_y = simd.add(center_y, dp_y)
     let new_z = simd.add(center_z, dp_z)
@@ -337,12 +355,12 @@ pkg fn move_four(
     let i_b = bodies.sims.inv_inertia_local[b]
     let i_c = bodies.sims.inv_inertia_local[c]
     let i_d = bodies.sims.inv_inertia_local[d]
-    let i_xx: contact.Lane = simd.from([i_a.xx, i_b.xx, i_c.xx, i_d.xx])
-    let i_xy: contact.Lane = simd.from([i_a.xy, i_b.xy, i_c.xy, i_d.xy])
-    let i_xz: contact.Lane = simd.from([i_a.xz, i_b.xz, i_c.xz, i_d.xz])
-    let i_yy: contact.Lane = simd.from([i_a.yy, i_b.yy, i_c.yy, i_d.yy])
-    let i_yz: contact.Lane = simd.from([i_a.yz, i_b.yz, i_c.yz, i_d.yz])
-    let i_zz: contact.Lane = simd.from([i_a.zz, i_b.zz, i_c.zz, i_d.zz])
+    let i_xx: contact.Lane = inline.lanes([i_a.xx, i_b.xx, i_c.xx, i_d.xx], 0u64)
+    let i_xy: contact.Lane = inline.lanes([i_a.xy, i_b.xy, i_c.xy, i_d.xy], 0u64)
+    let i_xz: contact.Lane = inline.lanes([i_a.xz, i_b.xz, i_c.xz, i_d.xz], 0u64)
+    let i_yy: contact.Lane = inline.lanes([i_a.yy, i_b.yy, i_c.yy, i_d.yy], 0u64)
+    let i_yz: contact.Lane = inline.lanes([i_a.yz, i_b.yz, i_c.yz, i_d.yz], 0u64)
+    let i_zz: contact.Lane = inline.lanes([i_a.zz, i_b.zz, i_c.zz, i_d.zz], 0u64)
     let tx_x = simd.add(simd.add(simd.mul(rx_x, i_xx), simd.mul(ry_x, i_xy)), simd.mul(rz_x, i_xz))
     let tx_y = simd.add(simd.add(simd.mul(rx_x, i_xy), simd.mul(ry_x, i_yy)), simd.mul(rz_x, i_yz))
     let tx_z = simd.add(simd.add(simd.mul(rx_x, i_xz), simd.mul(ry_x, i_yz)), simd.mul(rz_x, i_zz))
