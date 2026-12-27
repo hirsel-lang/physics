@@ -53,33 +53,36 @@ pub type WideInertia {
 }
 
 pub type WidePoint {
-    r_a: Wide3,
-    r_b: Wide3,
-    // Anchor cross normal, and that arm through the inverse inertia.
-    arm_a: Wide3,
-    arm_b: Wide3,
+    // Each arm below, through the inverse inertia.
     turn_a: Wide3,
     turn_b: Wide3,
-    base: Lane,
-    separation: Lane,
-    neg_mass: Lane,
     impulse: Lane,
+    neg_mass: Lane,
+    // Anchor cross normal.
+    arm_a: Wide3,
+    arm_b: Wide3,
+    separation: Lane,
+    lever: Lane,
+    r_a: Wide3,
+    r_b: Wide3,
+    base: Lane,
     total: Lane,
     restitution: Lane,
     relative: Lane,
-    lever: Lane,
 }
 
-// One body's part in friction at the manifold centre: each tangent's arm, that arm through the
-// inverse inertia, and the normal through the inverse inertia.
+// One body's part in friction at the manifold centre: each tangent's arm through the inverse
+// inertia, the normal through the inverse inertia, and the arms.
 pub type Grip {
-    arm1: Wide3,
-    arm2: Wide3,
     turn1: Wide3,
     turn2: Wide3,
     spin: Wide3,
+    arm1: Wide3,
+    arm2: Wide3,
 }
 
+// Large stacks do not fit in the cache, so the fields each substep reads come first and together.
+// Those only preparation, rolling and restitution read come last.
 pub type ContactWide4 {
     lane_count: u32,
     rows: Inline[u32, 4],
@@ -89,34 +92,34 @@ pub type ContactWide4 {
     write_b: u32,
     point_count: u32,
     normal: Wide3,
-    t1: Wide3,
-    t2: Wide3,
-    center_a: Wide3,
-    center_b: Wide3,
     m_a: Lane,
     m_b: Lane,
-    i_a: WideInertia,
-    i_b: WideInertia,
     bias_rate: Lane,
     mass_scale: Lane,
     impulse_scale: Lane,
-    friction: Lane,
-    restitution: Lane,
+    friction_x: Lane,
+    friction_y: Lane,
+    twist: Lane,
     rolling: Lane,
+    t1: Wide3,
+    t2: Wide3,
+    grip_a: Grip,
+    grip_b: Grip,
     tangent_xx: Lane,
     tangent_xy: Lane,
     tangent_yy: Lane,
     neg_twist_mass: Lane,
-    grip_a: Grip,
-    grip_b: Grip,
+    friction: Lane,
+    points: Inline[WidePoint, 4],
+    center_a: Wide3,
+    center_b: Wide3,
+    i_a: WideInertia,
+    i_b: WideInertia,
+    restitution: Lane,
     rolling_x: Wide3,
     rolling_y: Wide3,
     rolling_z: Wide3,
-    friction_x: Lane,
-    friction_y: Lane,
-    twist: Lane,
     roll: Wide3,
-    points: Inline[WidePoint, 4],
 }
 
 pkg const ZERO3: Wide3 = Wide3(x: simd.splat(0.0f32), y: simd.splat(0.0f32), z: simd.splat(0.0f32))
