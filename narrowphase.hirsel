@@ -954,9 +954,9 @@ fn query_faces(
         let c = faces.planes[base + 2u32]
         let d = faces.planes[base + 3u32]
         let local = FourVectors(
-            x: simd.from([a.normal.x, b.normal.x, c.normal.x, d.normal.x]),
-            y: simd.from([a.normal.y, b.normal.y, c.normal.y, d.normal.y]),
-            z: simd.from([a.normal.z, b.normal.z, c.normal.z, d.normal.z]),
+            x: inline.lanes([a.normal.x, b.normal.x, c.normal.x, d.normal.x], 0u64),
+            y: inline.lanes([a.normal.y, b.normal.y, c.normal.y, d.normal.y], 0u64),
+            z: inline.lanes([a.normal.z, b.normal.z, c.normal.z, d.normal.z], 0u64),
         )
         let tx = simd.add(
             simd.sub(simd.mul(y, local.z), simd.mul(z, local.y)),
@@ -998,7 +998,7 @@ fn query_faces(
         } else {
             simd.neg(translation)
         }
-        let offset: Four = simd.from([a.offset, b.offset, c.offset, d.offset])
+        let offset: Four = inline.lanes([a.offset, b.offset, c.offset, d.offset], 0u64)
         let sep = simd.add(simd.sub(plane, offset), support)
         let values: Inline[
             f32,

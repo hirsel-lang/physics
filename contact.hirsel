@@ -1103,83 +1103,95 @@ fn pack_batch(
         sims.inv_inertia_world[ib[3]],
     )
     batch
-        .m_a = simd
-        .from([
-        sims.inv_mass[ia[0]],
-        sims.inv_mass[ia[1]],
-        sims.inv_mass[ia[2]],
-        sims.inv_mass[ia[3]],
-    ])
+        .m_a = inline.lanes(
+        [sims.inv_mass[ia[0]], sims.inv_mass[ia[1]], sims.inv_mass[ia[2]], sims.inv_mass[ia[3]]],
+        0u64,
+    )
     batch
-        .m_b = simd
-        .from([
-        sims.inv_mass[ib[0]],
-        sims.inv_mass[ib[1]],
-        sims.inv_mass[ib[2]],
-        sims.inv_mass[ib[3]],
-    ])
+        .m_b = inline.lanes(
+        [sims.inv_mass[ib[0]], sims.inv_mass[ib[1]], sims.inv_mass[ib[2]], sims.inv_mass[ib[3]]],
+        0u64,
+    )
     batch
-        .bias_rate = simd
-        .from([
-        rows.softness[a].bias_rate,
-        rows.softness[b].bias_rate,
-        rows.softness[c].bias_rate,
-        rows.softness[d].bias_rate,
-    ])
+        .bias_rate = inline.lanes(
+        [
+            rows.softness[a].bias_rate,
+            rows.softness[b].bias_rate,
+            rows.softness[c].bias_rate,
+            rows.softness[d].bias_rate,
+        ],
+        0u64,
+    )
     batch
-        .mass_scale = simd
-        .from([
-        rows.softness[a].mass_scale,
-        rows.softness[b].mass_scale,
-        rows.softness[c].mass_scale,
-        rows.softness[d].mass_scale,
-    ])
+        .mass_scale = inline.lanes(
+        [
+            rows.softness[a].mass_scale,
+            rows.softness[b].mass_scale,
+            rows.softness[c].mass_scale,
+            rows.softness[d].mass_scale,
+        ],
+        0u64,
+    )
     batch
-        .impulse_scale = simd
-        .from([
-        rows.softness[a].impulse_scale,
-        rows.softness[b].impulse_scale,
-        rows.softness[c].impulse_scale,
-        rows.softness[d].impulse_scale,
-    ])
+        .impulse_scale = inline.lanes(
+        [
+            rows.softness[a].impulse_scale,
+            rows.softness[b].impulse_scale,
+            rows.softness[c].impulse_scale,
+            rows.softness[d].impulse_scale,
+        ],
+        0u64,
+    )
     batch
-        .friction = simd
-        .from([rows.friction[a], rows.friction[b], rows.friction[c], rows.friction[d]])
+        .friction = inline.lanes(
+        [rows.friction[a], rows.friction[b], rows.friction[c], rows.friction[d]],
+        0u64,
+    )
     batch
-        .restitution = simd
-        .from([rows.restitution[a], rows.restitution[b], rows.restitution[c], rows.restitution[d]])
+        .restitution = inline.lanes(
+        [rows.restitution[a], rows.restitution[b], rows.restitution[c], rows.restitution[d]],
+        0u64,
+    )
     batch
-        .rolling = simd
-        .from([
-        rows.rolling_resistance[a],
-        rows.rolling_resistance[b],
-        rows.rolling_resistance[c],
-        rows.rolling_resistance[d],
-    ])
+        .rolling = inline.lanes(
+        [
+            rows.rolling_resistance[a],
+            rows.rolling_resistance[b],
+            rows.rolling_resistance[c],
+            rows.rolling_resistance[d],
+        ],
+        0u64,
+    )
     batch
-        .friction_x = simd
-        .from([
-        rows.friction_impulse[a].x,
-        rows.friction_impulse[b].x,
-        rows.friction_impulse[c].x,
-        rows.friction_impulse[d].x,
-    ])
+        .friction_x = inline.lanes(
+        [
+            rows.friction_impulse[a].x,
+            rows.friction_impulse[b].x,
+            rows.friction_impulse[c].x,
+            rows.friction_impulse[d].x,
+        ],
+        0u64,
+    )
     batch
-        .friction_y = simd
-        .from([
-        rows.friction_impulse[a].y,
-        rows.friction_impulse[b].y,
-        rows.friction_impulse[c].y,
-        rows.friction_impulse[d].y,
-    ])
+        .friction_y = inline.lanes(
+        [
+            rows.friction_impulse[a].y,
+            rows.friction_impulse[b].y,
+            rows.friction_impulse[c].y,
+            rows.friction_impulse[d].y,
+        ],
+        0u64,
+    )
     batch
-        .twist = simd
-        .from([
-        rows.twist_impulse[a],
-        rows.twist_impulse[b],
-        rows.twist_impulse[c],
-        rows.twist_impulse[d],
-    ])
+        .twist = inline.lanes(
+        [
+            rows.twist_impulse[a],
+            rows.twist_impulse[b],
+            rows.twist_impulse[c],
+            rows.twist_impulse[d],
+        ],
+        0u64,
+    )
     if simd.any(simd.gt(batch.rolling, simd.splat(0.0f32))) {
         let ra = rolling_mass(sims, ia[0], ib[0])
         let rb = rolling_mass(sims, ia[1], ib[1])
@@ -1208,36 +1220,44 @@ fn pack_batch(
             rows.points[d][j].r_b,
         )
         batch.points[j]
-            .base = simd
-            .from([
-            rows.points[a][j].base_separation,
-            rows.points[b][j].base_separation,
-            rows.points[c][j].base_separation,
-            rows.points[d][j].base_separation,
-        ])
+            .base = inline.lanes(
+            [
+                rows.points[a][j].base_separation,
+                rows.points[b][j].base_separation,
+                rows.points[c][j].base_separation,
+                rows.points[d][j].base_separation,
+            ],
+            0u64,
+        )
         batch.points[j]
-            .impulse = simd
-            .from([
-            rows.points[a][j].normal_impulse,
-            rows.points[b][j].normal_impulse,
-            rows.points[c][j].normal_impulse,
-            rows.points[d][j].normal_impulse,
-        ])
+            .impulse = inline.lanes(
+            [
+                rows.points[a][j].normal_impulse,
+                rows.points[b][j].normal_impulse,
+                rows.points[c][j].normal_impulse,
+                rows.points[d][j].normal_impulse,
+            ],
+            0u64,
+        )
         batch.points[j]
-            .relative = simd
-            .from([
-            rows.points[a][j].relative_velocity,
-            rows.points[b][j].relative_velocity,
-            rows.points[c][j].relative_velocity,
-            rows.points[d][j].relative_velocity,
-        ])
-        let weight: Lane = simd
-            .from([
-            rows.points[a][j].friction_weight,
-            rows.points[b][j].friction_weight,
-            rows.points[c][j].friction_weight,
-            rows.points[d][j].friction_weight,
-        ])
+            .relative = inline.lanes(
+            [
+                rows.points[a][j].relative_velocity,
+                rows.points[b][j].relative_velocity,
+                rows.points[c][j].relative_velocity,
+                rows.points[d][j].relative_velocity,
+            ],
+            0u64,
+        )
+        let weight: Lane = inline.lanes(
+            [
+                rows.points[a][j].friction_weight,
+                rows.points[b][j].friction_weight,
+                rows.points[c][j].friction_weight,
+                rows.points[d][j].friction_weight,
+            ],
+            0u64,
+        )
         let ra = batch.points[j].r_a
         let rb = batch.points[j].r_b
         ca.x = simd.add(ca.x, simd.mul(weight, ra.x))
