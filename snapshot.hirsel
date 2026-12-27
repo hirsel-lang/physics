@@ -215,6 +215,14 @@ fn sha_add_quat(mut h: std.sha256.Sha256, q: math.Quat) noalloc {
     sha_add_f32(mut h, q.w)
 }
 
+// The first `count` numbers of a row.
+fn sha_add_row(mut h: std.sha256.Sha256, row: contact.Lane, count: u64) noalloc {
+    let v = contact.lanes(row)
+    for i in 0u64 .. count {
+        sha_add_f32(mut h, v[i])
+    }
+}
+
 fn sha_add_u64(mut h: std.sha256.Sha256, v: u64) noalloc {
     sha_add_u32(mut h, int.truncate(v))
     sha_add_u32(mut h, int.truncate(v >> 32u64))
@@ -224,25 +232,24 @@ fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
     sha_add_u64(mut h, pair.key)
     sha_add_u64(mut h, pair.revision_a)
     sha_add_u64(mut h, pair.revision_b)
-    sha_add_quat(mut h, pair.rotation_a)
-    sha_add_quat(mut h, pair.rotation_b)
-    sha_add_v3(mut h, pair.relative.p)
-    sha_add_quat(mut h, pair.relative.q)
+    sha_add_row(mut h, pair.rotation_a, 4u64)
+    sha_add_row(mut h, pair.rotation_b, 4u64)
+    sha_add_row(mut h, pair.relative_p, 3u64)
+    sha_add_row(mut h, pair.relative_q, 4u64)
     sha_add_u32(mut h, pair.axis.kind)
     if pair.axis.kind != 0u32 {
         sha_add_u32(mut h, pair.axis.index_a)
         sha_add_u32(mut h, pair.axis.index_b)
         sha_add_f32(mut h, pair.axis.separation)
     }
-    sha_add_v3(mut h, pair.manifold.normal)
-    sha_add_u32(mut h, pair.manifold.point_count)
-    for i in 0u32 .. pair.manifold.point_count {
-        let p = pair.manifold.points[i]
-        sha_add_v3(mut h, p.point)
-        sha_add_v3(mut h, p.anchor_a)
-        sha_add_v3(mut h, p.anchor_b)
-        sha_add_f32(mut h, p.separation)
-        sha_add_u32(mut h, p.feature_id)
+    sha_add_row(mut h, pair.normal, 3u64)
+    sha_add_u32(mut h, pair.point_count)
+    for i in 0u32 .. pair.point_count {
+        sha_add_row(mut h, pair.points[i].point, 3u64)
+        sha_add_row(mut h, pair.points[i].anchor_a, 3u64)
+        sha_add_row(mut h, pair.points[i].anchor_b, 3u64)
+        sha_add_f32(mut h, simd.extract(pair.points[i].anchor_a, 3))
+        sha_add_u32(mut h, pair.feature_ids[i])
     }
 }
 

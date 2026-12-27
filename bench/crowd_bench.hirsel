@@ -480,6 +480,15 @@ pub fn mix_v(mut h: u64, v: physics.math.Vec3) noalloc {
     mix_f(mut h, v.z)
 }
 
+// The first `count` numbers of a row.
+fn mix_row(mut h: u64, row: physics.contact.Lane, count: u64) noalloc {
+    let mut v = [0.0f32; 4]
+    inline.set_lanes(mut v, 0u64, row)
+    for i in 0u64 .. count {
+        mix_f(mut h, v[i])
+    }
+}
+
 fn mix_t(mut h: u64, t: physics.math.Transform) noalloc {
     mix_v(mut h, t.p)
     mix_f(mut h, t.q.x)
@@ -520,18 +529,18 @@ pub fn mix_world(mut h: u64, w: physics.World) noalloc {
         mix(mut h, int.truncate(c.sort_key))
         mix(mut h, int.truncate(c.sort_key >> 32))
         let pair = w.contacts.pairs.rows[int.widen(c.pair)]
-        mix_v(mut h, pair.manifold.normal)
-        mix_f(mut h, pair.friction)
-        mix_f(mut h, pair.restitution)
-        mix_v(mut h, pair.impulses.friction)
-        mix_f(mut h, pair.impulses.twist)
-        mix_v(mut h, pair.impulses.rolling)
+        mix_row(mut h, pair.normal, 3u64)
+        mix_row(mut h, pair.materials, 2u64)
+        mix_row(mut h, pair.impulses.slide, 4u64)
+        mix_row(mut h, pair.impulses.roll, 3u64)
+        let mut push = [0.0f32; 4]
+        inline.set_lanes(mut push, 0u64, pair.impulses.push)
         for k in 0u32 .. c.point_count {
-            mix_v(mut h, pair.manifold.points[k].anchor_a)
-            mix_v(mut h, pair.manifold.points[k].anchor_b)
-            mix_f(mut h, pair.manifold.points[k].separation)
-            mix_f(mut h, pair.impulses.normal[k])
-            mix(mut h, pair.manifold.points[k].feature_id)
+            mix_row(mut h, pair.points[k].anchor_a, 3u64)
+            mix_row(mut h, pair.points[k].anchor_b, 3u64)
+            mix_f(mut h, simd.extract(pair.points[k].anchor_a, 3))
+            mix_f(mut h, push[k])
+            mix(mut h, pair.feature_ids[k])
         }
     }
     for i in 0u32 .. w.char_count {

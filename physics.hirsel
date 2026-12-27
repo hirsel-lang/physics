@@ -586,6 +586,16 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
+fn row_quat(row: contact.Lane) -> math.Quat noalloc {
+    let v = contact.lanes(row)
+    math3d.Quat(x: v[0], y: v[1], z: v[2], w: v[3])
+}
+
+fn row_vec3(row: contact.Lane) -> math.Vec3 noalloc {
+    let v = contact.lanes(row)
+    math3d.Vec3(x: v[0], y: v[1], z: v[2])
+}
+
 fn can_recycle(
     pair: contact.CachedPair,
     key: u64,
@@ -600,24 +610,24 @@ fn can_recycle(
         return false
     }
     let distance = 10.0f32 * math.LINEAR_SLOP
-    let tolerance = if pair.manifold.point_count > 0u32 {
+    let tolerance = if pair.point_count > 0u32 {
         distance
     } else {
         math.min_f32(distance, math.SPECULATIVE_DISTANCE)
     }
-    let da = math.q_dot(bodies.sims.transform[i].q, pair.rotation_a)
-    let db = math.q_dot(bodies.sims.transform[j].q, pair.rotation_b)
+    let da = math.q_dot(bodies.sims.transform[i].q, row_quat(pair.rotation_a))
+    let db = math.q_dot(bodies.sims.transform[j].q, row_quat(pair.rotation_b))
     if !float.gt(da * da, 0.99240388) || !float.gt(db * db, 0.99240388) {
         return false
     }
     let relative = math.tf_inv_mul(bodies.sims.transform[i], bodies.sims.transform[j])
-    let d2 = math.v3_dist_sq(relative.p, pair.relative.p)
+    let d2 = math.v3_dist_sq(relative.p, row_vec3(pair.relative_p))
     if !float.lt(d2, tolerance * tolerance) {
         return false
     }
     let slack = tolerance - float.sqrt(d2)
-    let rotation = math.q_inv_mul(pair.relative.q, relative.q)
-    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), pair.extent)
+    let rotation = math.q_inv_mul(row_quat(pair.relative_q), relative.q)
+    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), row_vec3(pair.extent))
     float.lt(4.0 * math.v3_len_sq(arc), slack * slack)
 }
 
@@ -648,13 +658,14 @@ fn refill_pair(
     }
     let known = pair.key == key
     let old_count = if known {
-        pair.manifold.point_count
+        pair.point_count
     } else {
         0u32
     }
-    let old_ids = contact.feature_ids(pair.manifold)
+    let old_ids = contact.feature_ids(pair)
+    let mut manifold = narrowphase.WORLD_MANIFOLD_EMPTY
     narrowphase.collide_relative(
-        mut pair.manifold,
+        mut manifold,
         bodies.metas.shape[i].kind,
         a,
         bodies.sims.center[i],
@@ -666,42 +677,44 @@ fn refill_pair(
     pair.key = key
     pair.revision_a = revision_a
     pair.revision_b = revision_b
-    pair.rotation_a = a.q
-    pair.rotation_b = b.q
-    pair.relative = relative
-    pair.extent = math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j))
-    pair.axis = axis
+    pair.rotation_a = contact.quat_row(a.q)
+    pair.rotation_b = contact.quat_row(b.q)
+    pair.relative_q = contact.quat_row(relative.q)
+    pair.relative_p = contact.vec3_row(relative.p, 0.0)
     pair
-        .friction = mix_friction(
+        .extent = contact.vec3_row(
+        math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j)),
+        0.0,
+    )
+    contact.keep_manifold(mut pair, manifold)
+    pair.axis = axis
+    let friction = mix_friction(
         bodies.metas.shape[i].material.friction,
         bodies.metas.shape[j].material.friction,
     )
-    pair
-        .restitution = mix_restitution(
+    let restitution = mix_restitution(
         bodies.metas.shape[i].material.restitution,
         bodies.metas.shape[j].material.restitution,
     )
-    pair
-        .rolling_resistance = mix_rolling(
+    let rolling = mix_rolling(
         bodies.metas.shape[i].material.rolling_resistance,
         bodies.metas.shape[j].material.rolling_resistance,
         bodies.metas.shape[i].kind,
         bodies.metas.shape[j].kind,
     )
-    if pair.manifold.point_count > 0u32 {
-        pair.impulses = if old_count > 0u32 {
-            contact.match_impulses(pair.manifold, old_count, old_ids, pair.impulses)
-        } else if known {
-            contact.NO_IMPULSES
-        } else {
-            // The pair may have found the cache full in the last step.
-            contact.stored_impulses(
-                warm,
-                contact.make_contact_key(i, j, 0u32, false),
-                pair.manifold,
-            )
-        }
+    pair.materials = inline.lanes([friction, restitution, rolling, 0.0f32], 0u64)
+    if manifold.point_count == 0u32 {
+        return
     }
+    let impulses = if old_count > 0u32 {
+        contact.match_impulses(manifold, old_count, old_ids, contact.kept_impulses(pair))
+    } else if known {
+        contact.NO_IMPULSES
+    } else {
+        // The pair may have found the cache full in the last step.
+        contact.stored_impulses(warm, contact.make_contact_key(i, j, 0u32, false), manifold)
+    }
+    contact.keep_impulses(mut pair, impulses)
 }
 
 fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) {
@@ -719,7 +732,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
     if !recycled {
         refill_pair(mut w.contacts.pairs.rows[at], w.contacts.warm_start, key, w.bodies, i, j)
     }
-    if w.contacts.pairs.rows[at].manifold.point_count > 0u32 {
+    if w.contacts.pairs.rows[at].point_count > 0u32 {
         // Wake sleeping dynamic partner on awake impact
         if dyn_i && sleep_i {
             body.wake_index(mut w.bodies, i)
@@ -728,7 +741,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             body.wake_index(mut w.bodies, j)
         }
         let is_stat = !dyn_i || !dyn_j
-        if float.gt(w.contacts.pairs.rows[at].restitution, 0.0) {
+        if float.gt(simd.extract(w.contacts.pairs.rows[at].materials, 1), 0.0) {
             ctx.any_restitution = true
         }
         contact.list_contact(

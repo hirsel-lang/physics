@@ -77,11 +77,14 @@ pub fn prepare_single_contact(
 ) {
     let key = contact.make_contact_key(body_a, body_b, sub_key, is_static)
     let at = contact.loose_row(mut pool.pairs)
-    pool.pairs.rows[at].friction = friction
-    pool.pairs.rows[at].restitution = restitution
-    pool.pairs.rows[at].rolling_resistance = rolling_resistance
-    pool.pairs.rows[at].manifold = manifold
-    pool.pairs.rows[at].impulses = contact.stored_impulses(pool.warm_start, key, manifold)
+    let materials: contact.Lane = inline.lanes(
+        [friction, restitution, rolling_resistance, 0.0f32],
+        0u64,
+    )
+    pool.pairs.rows[at].materials = materials
+    contact.keep_manifold(mut pool.pairs.rows[at], manifold)
+    let impulses = contact.stored_impulses(pool.warm_start, key, manifold)
+    contact.keep_impulses(mut pool.pairs.rows[at], impulses)
     contact.list_contact(mut pool, at, key, body_a, body_b, is_static, false)
 }
 
@@ -383,8 +386,8 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
                 key,
                 stamp: pool.warm_start.stamp,
                 point_count: pool.contacts.point_count[ci],
-                feature_ids: contact.feature_ids(pool.pairs.rows[at].manifold),
-                impulses: pool.pairs.rows[at].impulses,
+                feature_ids: contact.feature_ids(pool.pairs.rows[at]),
+                impulses: contact.kept_impulses(pool.pairs.rows[at]),
             ),
         )
     }
