@@ -99,6 +99,11 @@ pub type WideInertia {
 pub type WidePoint {
     r_a: Wide3,
     r_b: Wide3,
+    // Anchor cross normal, and that arm through the inverse inertia.
+    arm_a: Wide3,
+    arm_b: Wide3,
+    turn_a: Wide3,
+    turn_b: Wide3,
     base: Lane,
     separation: Lane,
     neg_mass: Lane,
@@ -107,6 +112,16 @@ pub type WidePoint {
     restitution: Lane,
     relative: Lane,
     lever: Lane,
+}
+
+// One body's part in friction at the manifold centre: each tangent's arm, that arm through the
+// inverse inertia, and the normal through the inverse inertia.
+pub type Grip {
+    arm1: Wide3,
+    arm2: Wide3,
+    turn1: Wide3,
+    turn2: Wide3,
+    spin: Wide3,
 }
 
 pub type ContactWide4 {
@@ -136,6 +151,8 @@ pub type ContactWide4 {
     tangent_xy: Lane,
     tangent_yy: Lane,
     neg_twist_mass: Lane,
+    grip_a: Grip,
+    grip_b: Grip,
     rolling_x: Wide3,
     rolling_y: Wide3,
     rolling_z: Wide3,
@@ -157,9 +174,15 @@ pkg const NO_INERTIA: WideInertia = WideInertia(
     zz: simd.splat(0.0f32),
 )
 
+const NO_GRIP: Grip = Grip(arm1: ZERO3, arm2: ZERO3, turn1: ZERO3, turn2: ZERO3, spin: ZERO3)
+
 const NO_POINT: WidePoint = WidePoint(
     r_a: ZERO3,
     r_b: ZERO3,
+    arm_a: ZERO3,
+    arm_b: ZERO3,
+    turn_a: ZERO3,
+    turn_b: ZERO3,
     base: simd.splat(0.0f32),
     separation: simd.splat(0.0f32),
     neg_mass: simd.splat(-0.0f32),
@@ -197,6 +220,8 @@ pub const CONTACT_WIDE4_ZERO: ContactWide4 = ContactWide4(
     tangent_xy: simd.splat(0.0f32),
     tangent_yy: simd.splat(0.0f32),
     neg_twist_mass: simd.splat(-0.0f32),
+    grip_a: NO_GRIP,
+    grip_b: NO_GRIP,
     rolling_x: ZERO3,
     rolling_y: ZERO3,
     rolling_z: ZERO3,
@@ -1037,51 +1062,53 @@ fn rolling_mass(sims: Columns[body.BodySim], a: u32, b: u32) -> math.Mat3 noallo
     math.b3_invert3(math.sym3_to_mat3(inertia))
 }
 
-fn angular_term(i: WideInertia, anchor: Wide3, n: Wide3) -> Lane noalloc {
-    let a = Wide3(
-        x: simd.sub(simd.mul(anchor.y, n.z), simd.mul(anchor.z, n.y)),
-        y: simd.sub(simd.mul(anchor.z, n.x), simd.mul(anchor.x, n.z)),
-        z: simd.sub(simd.mul(anchor.x, n.y), simd.mul(anchor.y, n.x)),
-    )
-    let b = Wide3(
-        x: simd.add(simd.add(simd.mul(i.xx, a.x), simd.mul(i.xy, a.y)), simd.mul(i.xz, a.z)),
-        y: simd.add(simd.add(simd.mul(i.xy, a.x), simd.mul(i.yy, a.y)), simd.mul(i.yz, a.z)),
-        z: simd.add(simd.add(simd.mul(i.xz, a.x), simd.mul(i.yz, a.y)), simd.mul(i.zz, a.z)),
-    )
-    simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
-}
-
-type TangentTerm {
-    xx: Lane,
-    xy: Lane,
-    yy: Lane,
-}
-
-fn tangent_term(i: WideInertia, center: Wide3, t1: Wide3, t2: Wide3) -> TangentTerm noalloc {
-    let a = Wide3(
+fn grip(i: WideInertia, center: Wide3, t1: Wide3, t2: Wide3, n: Wide3) -> Grip noalloc {
+    let arm1 = Wide3(
         x: simd.sub(simd.mul(center.y, t1.z), simd.mul(center.z, t1.y)),
         y: simd.sub(simd.mul(center.z, t1.x), simd.mul(center.x, t1.z)),
         z: simd.sub(simd.mul(center.x, t1.y), simd.mul(center.y, t1.x)),
     )
-    let b = Wide3(
+    let arm2 = Wide3(
         x: simd.sub(simd.mul(center.y, t2.z), simd.mul(center.z, t2.y)),
         y: simd.sub(simd.mul(center.z, t2.x), simd.mul(center.x, t2.z)),
         z: simd.sub(simd.mul(center.x, t2.y), simd.mul(center.y, t2.x)),
     )
-    let ia = Wide3(
-        x: simd.add(simd.add(simd.mul(i.xx, a.x), simd.mul(i.xy, a.y)), simd.mul(i.xz, a.z)),
-        y: simd.add(simd.add(simd.mul(i.xy, a.x), simd.mul(i.yy, a.y)), simd.mul(i.yz, a.z)),
-        z: simd.add(simd.add(simd.mul(i.xz, a.x), simd.mul(i.yz, a.y)), simd.mul(i.zz, a.z)),
-    )
-    let ib = Wide3(
-        x: simd.add(simd.add(simd.mul(i.xx, b.x), simd.mul(i.xy, b.y)), simd.mul(i.xz, b.z)),
-        y: simd.add(simd.add(simd.mul(i.xy, b.x), simd.mul(i.yy, b.y)), simd.mul(i.yz, b.z)),
-        z: simd.add(simd.add(simd.mul(i.xz, b.x), simd.mul(i.yz, b.y)), simd.mul(i.zz, b.z)),
-    )
-    TangentTerm(
-        xx: simd.add(simd.add(simd.mul(a.x, ia.x), simd.mul(a.y, ia.y)), simd.mul(a.z, ia.z)),
-        xy: simd.add(simd.add(simd.mul(a.x, ib.x), simd.mul(a.y, ib.y)), simd.mul(a.z, ib.z)),
-        yy: simd.add(simd.add(simd.mul(b.x, ib.x), simd.mul(b.y, ib.y)), simd.mul(b.z, ib.z)),
+    Grip(
+        arm1,
+        arm2,
+        turn1: Wide3(
+            x: simd.add(
+                simd.add(simd.mul(i.xx, arm1.x), simd.mul(i.xy, arm1.y)),
+                simd.mul(i.xz, arm1.z),
+            ),
+            y: simd.add(
+                simd.add(simd.mul(i.xy, arm1.x), simd.mul(i.yy, arm1.y)),
+                simd.mul(i.yz, arm1.z),
+            ),
+            z: simd.add(
+                simd.add(simd.mul(i.xz, arm1.x), simd.mul(i.yz, arm1.y)),
+                simd.mul(i.zz, arm1.z),
+            ),
+        ),
+        turn2: Wide3(
+            x: simd.add(
+                simd.add(simd.mul(i.xx, arm2.x), simd.mul(i.xy, arm2.y)),
+                simd.mul(i.xz, arm2.z),
+            ),
+            y: simd.add(
+                simd.add(simd.mul(i.xy, arm2.x), simd.mul(i.yy, arm2.y)),
+                simd.mul(i.yz, arm2.z),
+            ),
+            z: simd.add(
+                simd.add(simd.mul(i.xz, arm2.x), simd.mul(i.yz, arm2.y)),
+                simd.mul(i.zz, arm2.z),
+            ),
+        ),
+        spin: Wide3(
+            x: simd.add(simd.add(simd.mul(i.xx, n.x), simd.mul(i.xy, n.y)), simd.mul(i.xz, n.z)),
+            y: simd.add(simd.add(simd.mul(i.xy, n.x), simd.mul(i.yy, n.y)), simd.mul(i.yz, n.z)),
+            z: simd.add(simd.add(simd.mul(i.xz, n.x), simd.mul(i.yz, n.y)), simd.mul(i.zz, n.z)),
+        ),
     )
 }
 
@@ -1092,6 +1119,7 @@ fn prepare_masses(mut batch: ContactWide4) noalloc {
     let minus: Lane = simd.splat(-1.0)
     let neg_zero: Lane = simd.splat(-0.0)
     let m = simd.add(batch.m_a, batch.m_b)
+    let n = batch.normal
     for j in 0u32 .. batch.point_count {
         let dx = simd.sub(batch.center_a.x, batch.points[j].r_a.x)
         let dy = simd.sub(batch.center_a.y, batch.points[j].r_a.y)
@@ -1099,47 +1127,116 @@ fn prepare_masses(mut batch: ContactWide4) noalloc {
         batch.points[j]
             .lever = simd
             .sqrt(simd.add(simd.add(simd.mul(dx, dx), simd.mul(dy, dy)), simd.mul(dz, dz)))
-        let ka = angular_term(batch.i_a, batch.points[j].r_a, batch.normal)
-        let kb = angular_term(batch.i_b, batch.points[j].r_b, batch.normal)
+        let ra = batch.points[j].r_a
+        let rb = batch.points[j].r_b
+        let arm_a = Wide3(
+            x: simd.sub(simd.mul(ra.y, n.z), simd.mul(ra.z, n.y)),
+            y: simd.sub(simd.mul(ra.z, n.x), simd.mul(ra.x, n.z)),
+            z: simd.sub(simd.mul(ra.x, n.y), simd.mul(ra.y, n.x)),
+        )
+        let arm_b = Wide3(
+            x: simd.sub(simd.mul(rb.y, n.z), simd.mul(rb.z, n.y)),
+            y: simd.sub(simd.mul(rb.z, n.x), simd.mul(rb.x, n.z)),
+            z: simd.sub(simd.mul(rb.x, n.y), simd.mul(rb.y, n.x)),
+        )
+        let turn_a = Wide3(
+            x: simd.add(
+                simd.add(simd.mul(batch.i_a.xx, arm_a.x), simd.mul(batch.i_a.xy, arm_a.y)),
+                simd.mul(batch.i_a.xz, arm_a.z),
+            ),
+            y: simd.add(
+                simd.add(simd.mul(batch.i_a.xy, arm_a.x), simd.mul(batch.i_a.yy, arm_a.y)),
+                simd.mul(batch.i_a.yz, arm_a.z),
+            ),
+            z: simd.add(
+                simd.add(simd.mul(batch.i_a.xz, arm_a.x), simd.mul(batch.i_a.yz, arm_a.y)),
+                simd.mul(batch.i_a.zz, arm_a.z),
+            ),
+        )
+        let turn_b = Wide3(
+            x: simd.add(
+                simd.add(simd.mul(batch.i_b.xx, arm_b.x), simd.mul(batch.i_b.xy, arm_b.y)),
+                simd.mul(batch.i_b.xz, arm_b.z),
+            ),
+            y: simd.add(
+                simd.add(simd.mul(batch.i_b.xy, arm_b.x), simd.mul(batch.i_b.yy, arm_b.y)),
+                simd.mul(batch.i_b.yz, arm_b.z),
+            ),
+            z: simd.add(
+                simd.add(simd.mul(batch.i_b.xz, arm_b.x), simd.mul(batch.i_b.yz, arm_b.y)),
+                simd.mul(batch.i_b.zz, arm_b.z),
+            ),
+        )
+        let ka = simd.add(
+            simd.add(simd.mul(arm_a.x, turn_a.x), simd.mul(arm_a.y, turn_a.y)),
+            simd.mul(arm_a.z, turn_a.z),
+        )
+        let kb = simd.add(
+            simd.add(simd.mul(arm_b.x, turn_b.x), simd.mul(arm_b.y, turn_b.y)),
+            simd.mul(arm_b.z, turn_b.z),
+        )
+        batch.points[j].arm_a = arm_a
+        batch.points[j].arm_b = arm_b
+        batch.points[j].turn_a = turn_a
+        batch.points[j].turn_b = turn_b
         let k = simd.add(simd.add(m, ka), kb)
         batch.points[j].neg_mass = simd.select(simd.gt(k, zero), simd.div(minus, k), neg_zero)
     }
-    let a = tangent_term(batch.i_a, batch.center_a, batch.t1, batch.t2)
-    let b = tangent_term(batch.i_b, batch.center_b, batch.t1, batch.t2)
-    let xx = simd.add(simd.add(m, a.xx), b.xx)
-    let yy = simd.add(simd.add(m, a.yy), b.yy)
-    let xy = simd.add(a.xy, b.xy)
+    let a = grip(batch.i_a, batch.center_a, batch.t1, batch.t2, n)
+    let b = grip(batch.i_b, batch.center_b, batch.t1, batch.t2, n)
+    batch.grip_a = a
+    batch.grip_b = b
+    let xx = simd.add(
+        simd.add(
+            m,
+            simd.add(
+                simd.add(simd.mul(a.arm1.x, a.turn1.x), simd.mul(a.arm1.y, a.turn1.y)),
+                simd.mul(a.arm1.z, a.turn1.z),
+            ),
+        ),
+        simd.add(
+            simd.add(simd.mul(b.arm1.x, b.turn1.x), simd.mul(b.arm1.y, b.turn1.y)),
+            simd.mul(b.arm1.z, b.turn1.z),
+        ),
+    )
+    let yy = simd.add(
+        simd.add(
+            m,
+            simd.add(
+                simd.add(simd.mul(a.arm2.x, a.turn2.x), simd.mul(a.arm2.y, a.turn2.y)),
+                simd.mul(a.arm2.z, a.turn2.z),
+            ),
+        ),
+        simd.add(
+            simd.add(simd.mul(b.arm2.x, b.turn2.x), simd.mul(b.arm2.y, b.turn2.y)),
+            simd.mul(b.arm2.z, b.turn2.z),
+        ),
+    )
+    let xy = simd.add(
+        simd.add(
+            simd.add(simd.mul(a.arm1.x, a.turn2.x), simd.mul(a.arm1.y, a.turn2.y)),
+            simd.mul(a.arm1.z, a.turn2.z),
+        ),
+        simd.add(
+            simd.add(simd.mul(b.arm1.x, b.turn2.x), simd.mul(b.arm1.y, b.turn2.y)),
+            simd.mul(b.arm1.z, b.turn2.z),
+        ),
+    )
     let det = simd.sub(simd.mul(xx, yy), simd.mul(xy, xy))
     let ok = simd.gt(simd.abs(det), simd.splat(1000.0 * math.FLT_MIN))
     let inv = simd.div(one, det)
     batch.tangent_xx = simd.select(ok, simd.mul(inv, yy), zero)
     batch.tangent_xy = simd.select(ok, simd.mul(simd.neg(inv), xy), zero)
     batch.tangent_yy = simd.select(ok, simd.mul(inv, xx), zero)
-    let sum = WideInertia(
-        xx: simd.add(batch.i_a.xx, batch.i_b.xx),
-        xy: simd.add(batch.i_a.xy, batch.i_b.xy),
-        xz: simd.add(batch.i_a.xz, batch.i_b.xz),
-        yy: simd.add(batch.i_a.yy, batch.i_b.yy),
-        yz: simd.add(batch.i_a.yz, batch.i_b.yz),
-        zz: simd.add(batch.i_a.zz, batch.i_b.zz),
-    )
-    let i_twist = Wide3(
-        x: simd.add(
-            simd.add(simd.mul(sum.xx, batch.normal.x), simd.mul(sum.xy, batch.normal.y)),
-            simd.mul(sum.xz, batch.normal.z),
-        ),
-        y: simd.add(
-            simd.add(simd.mul(sum.xy, batch.normal.x), simd.mul(sum.yy, batch.normal.y)),
-            simd.mul(sum.yz, batch.normal.z),
-        ),
-        z: simd.add(
-            simd.add(simd.mul(sum.xz, batch.normal.x), simd.mul(sum.yz, batch.normal.y)),
-            simd.mul(sum.zz, batch.normal.z),
-        ),
-    )
     let twist = simd.add(
-        simd.add(simd.mul(batch.normal.x, i_twist.x), simd.mul(batch.normal.y, i_twist.y)),
-        simd.mul(batch.normal.z, i_twist.z),
+        simd.add(
+            simd.add(simd.mul(n.x, a.spin.x), simd.mul(n.y, a.spin.y)),
+            simd.mul(n.z, a.spin.z),
+        ),
+        simd.add(
+            simd.add(simd.mul(n.x, b.spin.x), simd.mul(n.y, b.spin.y)),
+            simd.mul(n.z, b.spin.z),
+        ),
     )
     batch.neg_twist_mass = simd.select(simd.gt(twist, zero), simd.div(minus, twist), neg_zero)
 }
@@ -1820,186 +1917,186 @@ fn apply(mut a: Motion, mut b: Motion, row: ContactWide4, p: Wide3, ra: Wide3, r
 
 fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
     let mut total: Lane = simd.splat(0.0f32)
-    let mut ma = ZERO3
-    let mut mb = ZERO3
+    let mut turn_a = ZERO3
+    let mut turn_b = ZERO3
     for i in 0u32 .. row.point_count {
         let impulse = row.points[i].impulse
         total = simd.add(total, impulse)
-        ma = Wide3(
-            x: simd.add(ma.x, simd.mul(impulse, row.points[i].r_a.x)),
-            y: simd.add(ma.y, simd.mul(impulse, row.points[i].r_a.y)),
-            z: simd.add(ma.z, simd.mul(impulse, row.points[i].r_a.z)),
+        turn_a = Wide3(
+            x: simd.add(turn_a.x, simd.mul(impulse, row.points[i].turn_a.x)),
+            y: simd.add(turn_a.y, simd.mul(impulse, row.points[i].turn_a.y)),
+            z: simd.add(turn_a.z, simd.mul(impulse, row.points[i].turn_a.z)),
         )
-        mb = Wide3(
-            x: simd.add(mb.x, simd.mul(impulse, row.points[i].r_b.x)),
-            y: simd.add(mb.y, simd.mul(impulse, row.points[i].r_b.y)),
-            z: simd.add(mb.z, simd.mul(impulse, row.points[i].r_b.z)),
+        turn_b = Wide3(
+            x: simd.add(turn_b.x, simd.mul(impulse, row.points[i].turn_b.x)),
+            y: simd.add(turn_b.y, simd.mul(impulse, row.points[i].turn_b.y)),
+            z: simd.add(turn_b.z, simd.mul(impulse, row.points[i].turn_b.z)),
         )
     }
-    let friction = Wide3(
-        x: simd.add(simd.mul(row.friction_x, row.t1.x), simd.mul(row.friction_y, row.t2.x)),
-        y: simd.add(simd.mul(row.friction_x, row.t1.y), simd.mul(row.friction_y, row.t2.y)),
-        z: simd.add(simd.mul(row.friction_x, row.t1.z), simd.mul(row.friction_y, row.t2.z)),
+    let p = Wide3(
+        x: simd.add(
+            simd.add(simd.mul(row.friction_x, row.t1.x), simd.mul(row.friction_y, row.t2.x)),
+            simd.mul(total, row.normal.x),
+        ),
+        y: simd.add(
+            simd.add(simd.mul(row.friction_x, row.t1.y), simd.mul(row.friction_y, row.t2.y)),
+            simd.mul(total, row.normal.y),
+        ),
+        z: simd.add(
+            simd.add(simd.mul(row.friction_x, row.t1.z), simd.mul(row.friction_y, row.t2.z)),
+            simd.mul(total, row.normal.z),
+        ),
     )
-    let lin = Wide3(
-        x: simd.add(friction.x, simd.mul(total, row.normal.x)),
-        y: simd.add(friction.y, simd.mul(total, row.normal.y)),
-        z: simd.add(friction.z, simd.mul(total, row.normal.z)),
-    )
-    let twist = Wide3(
-        x: simd.mul(row.twist, row.normal.x),
-        y: simd.mul(row.twist, row.normal.y),
-        z: simd.mul(row.twist, row.normal.z),
-    )
+    let rolling = simd.any(simd.gt(row.rolling, simd.splat(0.0f32)))
     if row.write_a != 0u32 {
-        let ang = Wide3(
+        let grip = row.grip_a
+        let mut m = motion(states, row.body_a)
+        m
+            .v = Wide3(
+            x: simd.sub(m.v.x, simd.mul(row.m_a, p.x)),
+            y: simd.sub(m.v.y, simd.mul(row.m_a, p.y)),
+            z: simd.sub(m.v.z, simd.mul(row.m_a, p.z)),
+        )
+        let mut turn = Wide3(
             x: simd.add(
                 simd.add(
-                    simd.add(
-                        simd.sub(simd.mul(ma.y, row.normal.z), simd.mul(ma.z, row.normal.y)),
-                        simd.sub(
-                            simd.mul(row.center_a.y, friction.z),
-                            simd.mul(row.center_a.z, friction.y),
-                        ),
-                    ),
-                    twist.x,
+                    simd.add(turn_a.x, simd.mul(row.friction_x, grip.turn1.x)),
+                    simd.mul(row.friction_y, grip.turn2.x),
                 ),
-                row.roll.x,
+                simd.mul(row.twist, grip.spin.x),
             ),
             y: simd.add(
                 simd.add(
-                    simd.add(
-                        simd.sub(simd.mul(ma.z, row.normal.x), simd.mul(ma.x, row.normal.z)),
-                        simd.sub(
-                            simd.mul(row.center_a.z, friction.x),
-                            simd.mul(row.center_a.x, friction.z),
-                        ),
-                    ),
-                    twist.y,
+                    simd.add(turn_a.y, simd.mul(row.friction_x, grip.turn1.y)),
+                    simd.mul(row.friction_y, grip.turn2.y),
                 ),
-                row.roll.y,
+                simd.mul(row.twist, grip.spin.y),
             ),
             z: simd.add(
                 simd.add(
+                    simd.add(turn_a.z, simd.mul(row.friction_x, grip.turn1.z)),
+                    simd.mul(row.friction_y, grip.turn2.z),
+                ),
+                simd.mul(row.twist, grip.spin.z),
+            ),
+        )
+        if rolling {
+            turn = Wide3(
+                x: simd.add(
+                    turn.x,
                     simd.add(
-                        simd.sub(simd.mul(ma.x, row.normal.y), simd.mul(ma.y, row.normal.x)),
-                        simd.sub(
-                            simd.mul(row.center_a.x, friction.y),
-                            simd.mul(row.center_a.y, friction.x),
+                        simd.add(
+                            simd.mul(row.i_a.xx, row.roll.x),
+                            simd.mul(row.i_a.xy, row.roll.y),
                         ),
+                        simd.mul(row.i_a.xz, row.roll.z),
                     ),
-                    twist.z,
                 ),
-                row.roll.z,
-            ),
-        )
-        let mut a = motion(states, row.body_a)
-        a
-            .v = Wide3(
-            x: simd.sub(a.v.x, simd.mul(row.m_a, lin.x)),
-            y: simd.sub(a.v.y, simd.mul(row.m_a, lin.y)),
-            z: simd.sub(a.v.z, simd.mul(row.m_a, lin.z)),
-        )
-        a
+                y: simd.add(
+                    turn.y,
+                    simd.add(
+                        simd.add(
+                            simd.mul(row.i_a.xy, row.roll.x),
+                            simd.mul(row.i_a.yy, row.roll.y),
+                        ),
+                        simd.mul(row.i_a.yz, row.roll.z),
+                    ),
+                ),
+                z: simd.add(
+                    turn.z,
+                    simd.add(
+                        simd.add(
+                            simd.mul(row.i_a.xz, row.roll.x),
+                            simd.mul(row.i_a.yz, row.roll.y),
+                        ),
+                        simd.mul(row.i_a.zz, row.roll.z),
+                    ),
+                ),
+            )
+        }
+        // One update, as in Box3D: adding the rolling part on its own would round the speed twice.
+        m
             .w = Wide3(
-            x: simd.sub(
-                a.w.x,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xx, ang.x), simd.mul(row.i_a.xy, ang.y)),
-                    simd.mul(row.i_a.xz, ang.z),
-                ),
-            ),
-            y: simd.sub(
-                a.w.y,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xy, ang.x), simd.mul(row.i_a.yy, ang.y)),
-                    simd.mul(row.i_a.yz, ang.z),
-                ),
-            ),
-            z: simd.sub(
-                a.w.z,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xz, ang.x), simd.mul(row.i_a.yz, ang.y)),
-                    simd.mul(row.i_a.zz, ang.z),
-                ),
-            ),
+            x: simd.sub(m.w.x, turn.x),
+            y: simd.sub(m.w.y, turn.y),
+            z: simd.sub(m.w.z, turn.z),
         )
-        scatter(mut states, row.body_a, row.write_a, a)
+        scatter(mut states, row.body_a, row.write_a, m)
     }
     if row.write_b != 0u32 {
-        let ang = Wide3(
-            x: simd.add(
-                simd.add(
-                    simd.add(
-                        simd.sub(simd.mul(mb.y, row.normal.z), simd.mul(mb.z, row.normal.y)),
-                        simd.sub(
-                            simd.mul(row.center_b.y, friction.z),
-                            simd.mul(row.center_b.z, friction.y),
-                        ),
-                    ),
-                    twist.x,
-                ),
-                row.roll.x,
-            ),
-            y: simd.add(
-                simd.add(
-                    simd.add(
-                        simd.sub(simd.mul(mb.z, row.normal.x), simd.mul(mb.x, row.normal.z)),
-                        simd.sub(
-                            simd.mul(row.center_b.z, friction.x),
-                            simd.mul(row.center_b.x, friction.z),
-                        ),
-                    ),
-                    twist.y,
-                ),
-                row.roll.y,
-            ),
-            z: simd.add(
-                simd.add(
-                    simd.add(
-                        simd.sub(simd.mul(mb.x, row.normal.y), simd.mul(mb.y, row.normal.x)),
-                        simd.sub(
-                            simd.mul(row.center_b.x, friction.y),
-                            simd.mul(row.center_b.y, friction.x),
-                        ),
-                    ),
-                    twist.z,
-                ),
-                row.roll.z,
-            ),
-        )
-        let mut b = motion(states, row.body_b)
-        b
+        let grip = row.grip_b
+        let mut m = motion(states, row.body_b)
+        m
             .v = Wide3(
-            x: simd.add(b.v.x, simd.mul(row.m_b, lin.x)),
-            y: simd.add(b.v.y, simd.mul(row.m_b, lin.y)),
-            z: simd.add(b.v.z, simd.mul(row.m_b, lin.z)),
+            x: simd.add(m.v.x, simd.mul(row.m_b, p.x)),
+            y: simd.add(m.v.y, simd.mul(row.m_b, p.y)),
+            z: simd.add(m.v.z, simd.mul(row.m_b, p.z)),
         )
-        b
-            .w = Wide3(
+        let mut turn = Wide3(
             x: simd.add(
-                b.w.x,
                 simd.add(
-                    simd.add(simd.mul(row.i_b.xx, ang.x), simd.mul(row.i_b.xy, ang.y)),
-                    simd.mul(row.i_b.xz, ang.z),
+                    simd.add(turn_b.x, simd.mul(row.friction_x, grip.turn1.x)),
+                    simd.mul(row.friction_y, grip.turn2.x),
                 ),
+                simd.mul(row.twist, grip.spin.x),
             ),
             y: simd.add(
-                b.w.y,
                 simd.add(
-                    simd.add(simd.mul(row.i_b.xy, ang.x), simd.mul(row.i_b.yy, ang.y)),
-                    simd.mul(row.i_b.yz, ang.z),
+                    simd.add(turn_b.y, simd.mul(row.friction_x, grip.turn1.y)),
+                    simd.mul(row.friction_y, grip.turn2.y),
                 ),
+                simd.mul(row.twist, grip.spin.y),
             ),
             z: simd.add(
-                b.w.z,
                 simd.add(
-                    simd.add(simd.mul(row.i_b.xz, ang.x), simd.mul(row.i_b.yz, ang.y)),
-                    simd.mul(row.i_b.zz, ang.z),
+                    simd.add(turn_b.z, simd.mul(row.friction_x, grip.turn1.z)),
+                    simd.mul(row.friction_y, grip.turn2.z),
                 ),
+                simd.mul(row.twist, grip.spin.z),
             ),
         )
-        scatter(mut states, row.body_b, row.write_b, b)
+        if rolling {
+            turn = Wide3(
+                x: simd.add(
+                    turn.x,
+                    simd.add(
+                        simd.add(
+                            simd.mul(row.i_b.xx, row.roll.x),
+                            simd.mul(row.i_b.xy, row.roll.y),
+                        ),
+                        simd.mul(row.i_b.xz, row.roll.z),
+                    ),
+                ),
+                y: simd.add(
+                    turn.y,
+                    simd.add(
+                        simd.add(
+                            simd.mul(row.i_b.xy, row.roll.x),
+                            simd.mul(row.i_b.yy, row.roll.y),
+                        ),
+                        simd.mul(row.i_b.yz, row.roll.z),
+                    ),
+                ),
+                z: simd.add(
+                    turn.z,
+                    simd.add(
+                        simd.add(
+                            simd.mul(row.i_b.xz, row.roll.x),
+                            simd.mul(row.i_b.yz, row.roll.y),
+                        ),
+                        simd.mul(row.i_b.zz, row.roll.z),
+                    ),
+                ),
+            )
+        }
+        // One update, as in Box3D: adding the rolling part on its own would round the speed twice.
+        m
+            .w = Wide3(
+            x: simd.add(m.w.x, turn.x),
+            y: simd.add(m.w.y, turn.y),
+            z: simd.add(m.w.z, turn.z),
+        )
+        scatter(mut states, row.body_b, row.write_b, m)
     }
 }
 
@@ -2029,26 +2126,31 @@ fn at_step_origin(bodies: body.BodyStore) -> bool noalloc {
     true
 }
 
-// Before integration both rotations are identity. Adding the zero offset
-// also normalizes the sign of a zero difference between anchors.
+// Before integration both rotations are identity and the bodies have not moved, so this
+// gives the same bits as `refresh_separation`.
 fn initial_separation(mut row: ContactWide4) -> bool noalloc {
     let zero: Lane = simd.splat(0.0)
+    let n = row.normal
     for i in 0u32 .. row.point_count {
         if simd.bitmask(simd.is_finite(row.points[i].base)) != 15u64 {
             return false
         }
         let ra = row.points[i].r_a
         let rb = row.points[i].r_b
-        let ds = Wide3(
-            x: simd.add(zero, simd.sub(rb.x, ra.x)),
-            y: simd.add(zero, simd.sub(rb.y, ra.y)),
-            z: simd.add(zero, simd.sub(rb.z, ra.z)),
-        )
         row.points[i]
             .separation = simd.add(
             simd.add(
-                simd.add(simd.mul(ds.x, row.normal.x), simd.mul(ds.y, row.normal.y)),
-                simd.mul(ds.z, row.normal.z),
+                zero,
+                simd.sub(
+                    simd.add(
+                        simd.add(simd.mul(n.x, rb.x), simd.mul(n.y, rb.y)),
+                        simd.mul(n.z, rb.z),
+                    ),
+                    simd.add(
+                        simd.add(simd.mul(n.x, ra.x), simd.mul(n.y, ra.y)),
+                        simd.mul(n.z, ra.z),
+                    ),
+                ),
             ),
             row.points[i].base,
         )
@@ -2056,79 +2158,60 @@ fn initial_separation(mut row: ContactWide4) -> bool noalloc {
     true
 }
 
+// Turn the normal into each body's frame once, instead of turning every anchor out of it.
 fn refresh_separation(mut row: ContactWide4, states: Columns[body.BodyState]) noalloc {
     let a = pose(states, row.body_a)
     let b = pose(states, row.body_b)
+    let n = row.normal
     let dp = Wide3(x: simd.sub(b.p.x, a.p.x), y: simd.sub(b.p.y, a.p.y), z: simd.sub(b.p.z, a.p.z))
+    let two: Lane = simd.splat(2.0f32)
+    let zero: Lane = simd.splat(0.0f32)
+    // Starting from zero gives a zero sum its positive sign.
+    let moved = simd.add(
+        zero,
+        simd.add(simd.add(simd.mul(dp.x, n.x), simd.mul(dp.y, n.y)), simd.mul(dp.z, n.z)),
+    )
+    let t_a = Wide3(
+        x: simd.sub(simd.sub(simd.mul(a.q.y, n.z), simd.mul(a.q.z, n.y)), simd.mul(a.qw, n.x)),
+        y: simd.sub(simd.sub(simd.mul(a.q.z, n.x), simd.mul(a.q.x, n.z)), simd.mul(a.qw, n.y)),
+        z: simd.sub(simd.sub(simd.mul(a.q.x, n.y), simd.mul(a.q.y, n.x)), simd.mul(a.qw, n.z)),
+    )
+    let n_a = Wide3(
+        x: simd.add(n.x, simd.mul(two, simd.sub(simd.mul(a.q.y, t_a.z), simd.mul(a.q.z, t_a.y)))),
+        y: simd.add(n.y, simd.mul(two, simd.sub(simd.mul(a.q.z, t_a.x), simd.mul(a.q.x, t_a.z)))),
+        z: simd.add(n.z, simd.mul(two, simd.sub(simd.mul(a.q.x, t_a.y), simd.mul(a.q.y, t_a.x)))),
+    )
+    let t_b = Wide3(
+        x: simd.sub(simd.sub(simd.mul(b.q.y, n.z), simd.mul(b.q.z, n.y)), simd.mul(b.qw, n.x)),
+        y: simd.sub(simd.sub(simd.mul(b.q.z, n.x), simd.mul(b.q.x, n.z)), simd.mul(b.qw, n.y)),
+        z: simd.sub(simd.sub(simd.mul(b.q.x, n.y), simd.mul(b.q.y, n.x)), simd.mul(b.qw, n.z)),
+    )
+    let n_b = Wide3(
+        x: simd.add(n.x, simd.mul(two, simd.sub(simd.mul(b.q.y, t_b.z), simd.mul(b.q.z, t_b.y)))),
+        y: simd.add(n.y, simd.mul(two, simd.sub(simd.mul(b.q.z, t_b.x), simd.mul(b.q.x, t_b.z)))),
+        z: simd.add(n.z, simd.mul(two, simd.sub(simd.mul(b.q.x, t_b.y), simd.mul(b.q.y, t_b.x)))),
+    )
     for i in 0u32 .. row.point_count {
-        let anchor_b = row.points[i].r_b
-        let t_b = Wide3(
-            x: simd.add(
-                simd.sub(simd.mul(b.q.y, anchor_b.z), simd.mul(b.q.z, anchor_b.y)),
-                simd.mul(b.qw, anchor_b.x),
-            ),
-            y: simd.add(
-                simd.sub(simd.mul(b.q.z, anchor_b.x), simd.mul(b.q.x, anchor_b.z)),
-                simd.mul(b.qw, anchor_b.y),
-            ),
-            z: simd.add(
-                simd.sub(simd.mul(b.q.x, anchor_b.y), simd.mul(b.q.y, anchor_b.x)),
-                simd.mul(b.qw, anchor_b.z),
-            ),
-        )
-        let rotated_b = Wide3(
-            x: simd.add(
-                anchor_b.x,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(b.q.y, t_b.z), simd.mul(b.q.z, t_b.y))),
-            ),
-            y: simd.add(
-                anchor_b.y,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(b.q.z, t_b.x), simd.mul(b.q.x, t_b.z))),
-            ),
-            z: simd.add(
-                anchor_b.z,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(b.q.x, t_b.y), simd.mul(b.q.y, t_b.x))),
-            ),
-        )
-        let anchor_a = row.points[i].r_a
-        let t_a = Wide3(
-            x: simd.add(
-                simd.sub(simd.mul(a.q.y, anchor_a.z), simd.mul(a.q.z, anchor_a.y)),
-                simd.mul(a.qw, anchor_a.x),
-            ),
-            y: simd.add(
-                simd.sub(simd.mul(a.q.z, anchor_a.x), simd.mul(a.q.x, anchor_a.z)),
-                simd.mul(a.qw, anchor_a.y),
-            ),
-            z: simd.add(
-                simd.sub(simd.mul(a.q.x, anchor_a.y), simd.mul(a.q.y, anchor_a.x)),
-                simd.mul(a.qw, anchor_a.z),
-            ),
-        )
-        let rotated_a = Wide3(
-            x: simd.add(
-                anchor_a.x,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(a.q.y, t_a.z), simd.mul(a.q.z, t_a.y))),
-            ),
-            y: simd.add(
-                anchor_a.y,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(a.q.z, t_a.x), simd.mul(a.q.x, t_a.z))),
-            ),
-            z: simd.add(
-                anchor_a.z,
-                simd.mul(simd.splat(2.0), simd.sub(simd.mul(a.q.x, t_a.y), simd.mul(a.q.y, t_a.x))),
-            ),
-        )
-        let ds = Wide3(
-            x: simd.add(dp.x, simd.sub(rotated_b.x, rotated_a.x)),
-            y: simd.add(dp.y, simd.sub(rotated_b.y, rotated_a.y)),
-            z: simd.add(dp.z, simd.sub(rotated_b.z, rotated_a.z)),
-        )
         row.points[i]
             .separation = simd.add(
             simd.add(
-                simd.add(simd.mul(ds.x, row.normal.x), simd.mul(ds.y, row.normal.y)),
-                simd.mul(ds.z, row.normal.z),
+                moved,
+                simd.sub(
+                    simd.add(
+                        simd.add(
+                            simd.mul(n_b.x, row.points[i].r_b.x),
+                            simd.mul(n_b.y, row.points[i].r_b.y),
+                        ),
+                        simd.mul(n_b.z, row.points[i].r_b.z),
+                    ),
+                    simd.add(
+                        simd.add(
+                            simd.mul(n_a.x, row.points[i].r_a.x),
+                            simd.mul(n_a.y, row.points[i].r_a.y),
+                        ),
+                        simd.mul(n_a.z, row.points[i].r_a.z),
+                    ),
+                ),
             ),
             row.points[i].base,
         )
@@ -2267,125 +2350,250 @@ fn resist_rolling(mut row: ContactWide4, mut a: Motion, mut b: Motion, total: La
     )
 }
 
-fn friction(
+// Push overlapping points apart with the soft bias. Both solve passes walk the manifold with the
+// relative speed along the normal as one number: the linear velocities change along the normal
+// only, so their total applies once.
+pkg fn push_batch(
     mut row: ContactWide4,
-    mut a: Motion,
-    mut b: Motion,
-    total: Lane,
-    twist_limit: Lane,
+    mut states: Columns[body.BodyState],
+    inv_h: Lane,
+    min_bias: Lane,
 ) noalloc {
-    let speed = simd.add(
-        simd.add(
-            simd.mul(row.normal.x, simd.sub(b.w.x, a.w.x)),
-            simd.mul(row.normal.y, simd.sub(b.w.y, a.w.y)),
-        ),
-        simd.mul(row.normal.z, simd.sub(b.w.z, a.w.z)),
+    let a = motion(states, row.body_a)
+    let b = motion(states, row.body_b)
+    let zero: Lane = simd.splat(0.0f32)
+    let one: Lane = simd.splat(1.0f32)
+    let inv_mass = simd.add(row.m_a, row.m_b)
+    let dv = Wide3(x: simd.sub(b.v.x, a.v.x), y: simd.sub(b.v.y, a.v.y), z: simd.sub(b.v.z, a.v.z))
+    let mut speed = simd.add(
+        simd.add(simd.mul(row.normal.x, dv.x), simd.mul(row.normal.y, dv.y)),
+        simd.mul(row.normal.z, dv.z),
     )
-    let limit = simd.mul(row.friction, twist_limit)
-    let raw = simd.add(row.twist, simd.mul(row.neg_twist_mass, speed))
+    let mut aw = a.w
+    let mut bw = b.w
+    let mut sum: Lane = simd.splat(0.0f32)
+    let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
+    for i in 0u32 .. row.point_count {
+        let vn = simd.add(
+            speed,
+            simd.sub(
+                simd.add(
+                    simd.add(
+                        simd.mul(bw.x, row.points[i].arm_b.x),
+                        simd.mul(bw.y, row.points[i].arm_b.y),
+                    ),
+                    simd.mul(bw.z, row.points[i].arm_b.z),
+                ),
+                simd.add(
+                    simd.add(
+                        simd.mul(aw.x, row.points[i].arm_a.x),
+                        simd.mul(aw.y, row.points[i].arm_a.y),
+                    ),
+                    simd.mul(aw.z, row.points[i].arm_a.z),
+                ),
+            ),
+        )
+        let old = row.points[i].impulse
+        let s = row.points[i].separation
+        // A separated point is rigid and may close its gap within the substep. As weights of one and
+        // zero, that choice takes one comparison. Its bias is positive, so the floor leaves it alone.
+        let rigid = simd.select(simd.gt(s, zero), one, zero)
+        let soft = simd.sub(one, rigid)
+        let raw_bias = simd.mul(simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, inv_h)), s)
+        let bias = simd.select(simd.gt(raw_bias, min_bias), raw_bias, min_bias)
+        let mass_scale = simd.add(simd.mul(soft, row.mass_scale), rigid)
+        let candidate = simd.add(
+            old,
+            simd.sub(
+                simd.mul(row.points[i].neg_mass, simd.add(simd.mul(mass_scale, vn), bias)),
+                simd.mul(simd.mul(soft, row.impulse_scale), old),
+            ),
+        )
+        let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
+        row.points[i].impulse = impulse
+        let change = simd.sub(impulse, old)
+        speed = simd.add(speed, simd.mul(inv_mass, change))
+        sum = simd.add(sum, change)
+        aw = Wide3(
+            x: simd.sub(aw.x, simd.mul(change, row.points[i].turn_a.x)),
+            y: simd.sub(aw.y, simd.mul(change, row.points[i].turn_a.y)),
+            z: simd.sub(aw.z, simd.mul(change, row.points[i].turn_a.z)),
+        )
+        bw = Wide3(
+            x: simd.add(bw.x, simd.mul(change, row.points[i].turn_b.x)),
+            y: simd.add(bw.y, simd.mul(change, row.points[i].turn_b.y)),
+            z: simd.add(bw.z, simd.mul(change, row.points[i].turn_b.z)),
+        )
+    }
+    let p = Wide3(
+        x: simd.mul(sum, row.normal.x),
+        y: simd.mul(sum, row.normal.y),
+        z: simd.mul(sum, row.normal.z),
+    )
+    // Only arithmetic reads the running values. Subtracting zero keeps every bit of a number, so a
+    // NaN needs its one encoding here and not at each point.
+    scatter(
+        mut states,
+        row.body_a,
+        row.write_a,
+        Motion(
+            v: Wide3(
+                x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
+                y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
+                z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
+            ),
+            w: Wide3(x: simd.sub(aw.x, zero), y: simd.sub(aw.y, zero), z: simd.sub(aw.z, zero)),
+        ),
+    )
+    scatter(
+        mut states,
+        row.body_b,
+        row.write_b,
+        Motion(
+            v: Wide3(
+                x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
+                y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
+                z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
+            ),
+            w: Wide3(x: simd.sub(bw.x, zero), y: simd.sub(bw.y, zero), z: simd.sub(bw.z, zero)),
+        ),
+    )
+}
+
+// Solve the normal constraints without bias, then twist, rolling and sliding friction.
+fn relax_batch(mut row: ContactWide4, mut states: Columns[body.BodyState], inv_h: Lane) noalloc {
+    let a = motion(states, row.body_a)
+    let b = motion(states, row.body_b)
+    let zero: Lane = simd.splat(0.0f32)
+    let inv_mass = simd.add(row.m_a, row.m_b)
+    let dv = Wide3(x: simd.sub(b.v.x, a.v.x), y: simd.sub(b.v.y, a.v.y), z: simd.sub(b.v.z, a.v.z))
+    let mut speed = simd.add(
+        simd.add(simd.mul(row.normal.x, dv.x), simd.mul(row.normal.y, dv.y)),
+        simd.mul(row.normal.z, dv.z),
+    )
+    let mut aw = a.w
+    let mut bw = b.w
+    let mut sum: Lane = simd.splat(0.0f32)
+    let mut total: Lane = simd.splat(0.0f32)
+    let mut reach: Lane = simd.splat(0.0f32)
+    for i in 0u32 .. row.point_count {
+        let vn = simd.add(
+            speed,
+            simd.sub(
+                simd.add(
+                    simd.add(
+                        simd.mul(bw.x, row.points[i].arm_b.x),
+                        simd.mul(bw.y, row.points[i].arm_b.y),
+                    ),
+                    simd.mul(bw.z, row.points[i].arm_b.z),
+                ),
+                simd.add(
+                    simd.add(
+                        simd.mul(aw.x, row.points[i].arm_a.x),
+                        simd.mul(aw.y, row.points[i].arm_a.y),
+                    ),
+                    simd.mul(aw.z, row.points[i].arm_a.z),
+                ),
+            ),
+        )
+        let old = row.points[i].impulse
+        let s = row.points[i].separation
+        let gap = simd.select(simd.gt(s, zero), s, zero)
+        let candidate = simd.add(
+            old,
+            simd.mul(row.points[i].neg_mass, simd.add(vn, simd.mul(gap, inv_h))),
+        )
+        let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
+        row.points[i].impulse = impulse
+        row.points[i].total = simd.add(row.points[i].total, impulse)
+        total = simd.add(total, impulse)
+        reach = simd.add(reach, simd.mul(row.points[i].lever, impulse))
+        let change = simd.sub(impulse, old)
+        speed = simd.add(speed, simd.mul(inv_mass, change))
+        sum = simd.add(sum, change)
+        aw = Wide3(
+            x: simd.sub(aw.x, simd.mul(change, row.points[i].turn_a.x)),
+            y: simd.sub(aw.y, simd.mul(change, row.points[i].turn_a.y)),
+            z: simd.sub(aw.z, simd.mul(change, row.points[i].turn_a.z)),
+        )
+        bw = Wide3(
+            x: simd.add(bw.x, simd.mul(change, row.points[i].turn_b.x)),
+            y: simd.add(bw.y, simd.mul(change, row.points[i].turn_b.y)),
+            z: simd.add(bw.z, simd.mul(change, row.points[i].turn_b.z)),
+        )
+    }
+    let spin = simd.add(
+        simd.add(
+            simd.mul(row.normal.x, simd.sub(bw.x, aw.x)),
+            simd.mul(row.normal.y, simd.sub(bw.y, aw.y)),
+        ),
+        simd.mul(row.normal.z, simd.sub(bw.z, aw.z)),
+    )
+    let limit = simd.mul(row.friction, reach)
+    let raw = simd.add(row.twist, simd.mul(row.neg_twist_mass, spin))
     let lower = simd.neg(limit)
     let twist = simd.select(
         simd.lt(raw, lower),
         lower,
         simd.select(simd.lt(limit, raw), limit, raw),
     )
-    let delta_twist = simd.sub(twist, row.twist)
-    let p = Wide3(
-        x: simd.mul(delta_twist, row.normal.x),
-        y: simd.mul(delta_twist, row.normal.y),
-        z: simd.mul(delta_twist, row.normal.z),
-    )
+    let turned = simd.sub(twist, row.twist)
     row.twist = twist
-    a
-        .w = Wide3(
-        x: simd.sub(
-            a.w.x,
-            simd.add(
-                simd.add(simd.mul(row.i_a.xx, p.x), simd.mul(row.i_a.xy, p.y)),
-                simd.mul(row.i_a.xz, p.z),
-            ),
-        ),
-        y: simd.sub(
-            a.w.y,
-            simd.add(
-                simd.add(simd.mul(row.i_a.xy, p.x), simd.mul(row.i_a.yy, p.y)),
-                simd.mul(row.i_a.yz, p.z),
-            ),
-        ),
-        z: simd.sub(
-            a.w.z,
-            simd.add(
-                simd.add(simd.mul(row.i_a.xz, p.x), simd.mul(row.i_a.yz, p.y)),
-                simd.mul(row.i_a.zz, p.z),
-            ),
-        ),
+    aw = Wide3(
+        x: simd.sub(aw.x, simd.mul(turned, row.grip_a.spin.x)),
+        y: simd.sub(aw.y, simd.mul(turned, row.grip_a.spin.y)),
+        z: simd.sub(aw.z, simd.mul(turned, row.grip_a.spin.z)),
     )
-    b
-        .w = Wide3(
-        x: simd.add(
-            b.w.x,
-            simd.add(
-                simd.add(simd.mul(row.i_b.xx, p.x), simd.mul(row.i_b.xy, p.y)),
-                simd.mul(row.i_b.xz, p.z),
-            ),
-        ),
-        y: simd.add(
-            b.w.y,
-            simd.add(
-                simd.add(simd.mul(row.i_b.xy, p.x), simd.mul(row.i_b.yy, p.y)),
-                simd.mul(row.i_b.yz, p.z),
-            ),
-        ),
-        z: simd.add(
-            b.w.z,
-            simd.add(
-                simd.add(simd.mul(row.i_b.xz, p.x), simd.mul(row.i_b.yz, p.y)),
-                simd.mul(row.i_b.zz, p.z),
-            ),
-        ),
+    bw = Wide3(
+        x: simd.add(bw.x, simd.mul(turned, row.grip_b.spin.x)),
+        y: simd.add(bw.y, simd.mul(turned, row.grip_b.spin.y)),
+        z: simd.add(bw.z, simd.mul(turned, row.grip_b.spin.z)),
     )
-    if simd.any(simd.gt(row.rolling, simd.splat(0.0f32))) {
-        resist_rolling(mut row, mut a, mut b, total)
+    if simd.any(simd.gt(row.rolling, zero)) {
+        let mut ra = Motion(
+            v: a.v,
+            w: Wide3(x: simd.sub(aw.x, zero), y: simd.sub(aw.y, zero), z: simd.sub(aw.z, zero)),
+        )
+        let mut rb = Motion(
+            v: b.v,
+            w: Wide3(x: simd.sub(bw.x, zero), y: simd.sub(bw.y, zero), z: simd.sub(bw.z, zero)),
+        )
+        resist_rolling(mut row, mut ra, mut rb, simd.sub(total, zero))
+        aw = ra.w
+        bw = rb.w
     }
-    let vr = Wide3(
-        x: simd.sub(
-            simd.add(
-                b.v.x,
-                simd.sub(simd.mul(b.w.y, row.center_b.z), simd.mul(b.w.z, row.center_b.y)),
-            ),
-            simd.add(
-                a.v.x,
-                simd.sub(simd.mul(a.w.y, row.center_a.z), simd.mul(a.w.z, row.center_a.y)),
-            ),
-        ),
-        y: simd.sub(
-            simd.add(
-                b.v.y,
-                simd.sub(simd.mul(b.w.z, row.center_b.x), simd.mul(b.w.x, row.center_b.z)),
-            ),
-            simd.add(
-                a.v.y,
-                simd.sub(simd.mul(a.w.z, row.center_a.x), simd.mul(a.w.x, row.center_a.z)),
-            ),
-        ),
-        z: simd.sub(
-            simd.add(
-                b.v.z,
-                simd.sub(simd.mul(b.w.x, row.center_b.y), simd.mul(b.w.y, row.center_b.x)),
-            ),
-            simd.add(
-                a.v.z,
-                simd.sub(simd.mul(a.w.x, row.center_a.y), simd.mul(a.w.y, row.center_a.x)),
-            ),
-        ),
-    )
+    // The tangents are normal to the impulses above, which therefore leave `dv` along them alone.
     let vx = simd.add(
-        simd.add(simd.mul(vr.x, row.t1.x), simd.mul(vr.y, row.t1.y)),
-        simd.mul(vr.z, row.t1.z),
+        simd.add(
+            simd.add(simd.mul(row.t1.x, dv.x), simd.mul(row.t1.y, dv.y)),
+            simd.mul(row.t1.z, dv.z),
+        ),
+        simd.sub(
+            simd.add(
+                simd.add(simd.mul(bw.x, row.grip_b.arm1.x), simd.mul(bw.y, row.grip_b.arm1.y)),
+                simd.mul(bw.z, row.grip_b.arm1.z),
+            ),
+            simd.add(
+                simd.add(simd.mul(aw.x, row.grip_a.arm1.x), simd.mul(aw.y, row.grip_a.arm1.y)),
+                simd.mul(aw.z, row.grip_a.arm1.z),
+            ),
+        ),
     )
     let vy = simd.add(
-        simd.add(simd.mul(vr.x, row.t2.x), simd.mul(vr.y, row.t2.y)),
-        simd.mul(vr.z, row.t2.z),
+        simd.add(
+            simd.add(simd.mul(row.t2.x, dv.x), simd.mul(row.t2.y, dv.y)),
+            simd.mul(row.t2.z, dv.z),
+        ),
+        simd.sub(
+            simd.add(
+                simd.add(simd.mul(bw.x, row.grip_b.arm2.x), simd.mul(bw.y, row.grip_b.arm2.y)),
+                simd.mul(bw.z, row.grip_b.arm2.z),
+            ),
+            simd.add(
+                simd.add(simd.mul(aw.x, row.grip_a.arm2.x), simd.mul(aw.y, row.grip_a.arm2.y)),
+                simd.mul(aw.z, row.grip_a.arm2.z),
+            ),
+        ),
     )
     let fx = simd.sub(
         row.friction_x,
@@ -2409,179 +2617,76 @@ fn friction(
     }
     let dx = simd.sub(x, row.friction_x)
     let dy = simd.sub(y, row.friction_y)
-    let impulse = Wide3(
-        x: simd.add(simd.mul(dx, row.t1.x), simd.mul(dy, row.t2.x)),
-        y: simd.add(simd.mul(dx, row.t1.y), simd.mul(dy, row.t2.y)),
-        z: simd.add(simd.mul(dx, row.t1.z), simd.mul(dy, row.t2.z)),
-    )
     row.friction_x = x
     row.friction_y = y
-    apply(mut a, mut b, row, impulse, row.center_a, row.center_b)
-}
-
-// Keep both velocities local while walking the manifold. Passing them through
-// apply at each point would spill every component between dependent impulses.
-pkg fn solve_batch(
-    mut row: ContactWide4,
-    mut states: Columns[body.BodyState],
-    inv_h: Lane,
-    min_bias: Lane,
-    push: bool,
-) noalloc {
-    let a = motion(states, row.body_a)
-    let scaled_rate = simd.mul(row.mass_scale, row.bias_rate)
-    let mut av = a.v
-    let mut aw = a.w
-    let b = motion(states, row.body_b)
-    let mut bv = b.v
-    let mut bw = b.w
-    let mut total: Lane = simd.splat(0.0f32)
-    let mut twist: Lane = simd.splat(0.0f32)
-    for i in 0u32 .. row.point_count {
-        let ra = row.points[i].r_a
-        let rb = row.points[i].r_b
-        let vn = simd.add(
-            simd.add(
-                simd.mul(
-                    simd.sub(
-                        simd.add(bv.x, simd.sub(simd.mul(bw.y, rb.z), simd.mul(bw.z, rb.y))),
-                        simd.add(av.x, simd.sub(simd.mul(aw.y, ra.z), simd.mul(aw.z, ra.y))),
-                    ),
-                    row.normal.x,
-                ),
-                simd.mul(
-                    simd.sub(
-                        simd.add(bv.y, simd.sub(simd.mul(bw.z, rb.x), simd.mul(bw.x, rb.z))),
-                        simd.add(av.y, simd.sub(simd.mul(aw.z, ra.x), simd.mul(aw.x, ra.z))),
-                    ),
-                    row.normal.y,
-                ),
+    let p = Wide3(
+        x: simd.add(
+            simd.add(simd.mul(dx, row.t1.x), simd.mul(dy, row.t2.x)),
+            simd.mul(sum, row.normal.x),
+        ),
+        y: simd.add(
+            simd.add(simd.mul(dx, row.t1.y), simd.mul(dy, row.t2.y)),
+            simd.mul(sum, row.normal.y),
+        ),
+        z: simd.add(
+            simd.add(simd.mul(dx, row.t1.z), simd.mul(dy, row.t2.z)),
+            simd.mul(sum, row.normal.z),
+        ),
+    )
+    aw = Wide3(
+        x: simd.sub(
+            aw.x,
+            simd.add(simd.mul(dx, row.grip_a.turn1.x), simd.mul(dy, row.grip_a.turn2.x)),
+        ),
+        y: simd.sub(
+            aw.y,
+            simd.add(simd.mul(dx, row.grip_a.turn1.y), simd.mul(dy, row.grip_a.turn2.y)),
+        ),
+        z: simd.sub(
+            aw.z,
+            simd.add(simd.mul(dx, row.grip_a.turn1.z), simd.mul(dy, row.grip_a.turn2.z)),
+        ),
+    )
+    bw = Wide3(
+        x: simd.add(
+            bw.x,
+            simd.add(simd.mul(dx, row.grip_b.turn1.x), simd.mul(dy, row.grip_b.turn2.x)),
+        ),
+        y: simd.add(
+            bw.y,
+            simd.add(simd.mul(dx, row.grip_b.turn1.y), simd.mul(dy, row.grip_b.turn2.y)),
+        ),
+        z: simd.add(
+            bw.z,
+            simd.add(simd.mul(dx, row.grip_b.turn1.z), simd.mul(dy, row.grip_b.turn2.z)),
+        ),
+    )
+    scatter(
+        mut states,
+        row.body_a,
+        row.write_a,
+        Motion(
+            v: Wide3(
+                x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
+                y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
+                z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
             ),
-            simd.mul(
-                simd.sub(
-                    simd.add(bv.z, simd.sub(simd.mul(bw.x, rb.y), simd.mul(bw.y, rb.x))),
-                    simd.add(av.z, simd.sub(simd.mul(aw.x, ra.y), simd.mul(aw.y, ra.x))),
-                ),
-                row.normal.z,
+            w: aw,
+        ),
+    )
+    scatter(
+        mut states,
+        row.body_b,
+        row.write_b,
+        Motion(
+            v: Wide3(
+                x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
+                y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
+                z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
             ),
-        )
-        let old = row.points[i].impulse
-        let impulse = if push {
-            let s = row.points[i].separation
-            let mask = simd.gt(s, simd.splat(0.0f32))
-            let spec = simd.mul(s, inv_h)
-            let raw_bias = simd.mul(scaled_rate, s)
-            let overlap = simd.select(simd.gt(raw_bias, min_bias), raw_bias, min_bias)
-            let bias = simd.select(mask, spec, overlap)
-            let ms = simd.select(mask, simd.splat(1.0), row.mass_scale)
-            let is_v = simd.select(mask, simd.splat(0.0f32), row.impulse_scale)
-            let p = row.points[i].impulse
-            let d = simd.sub(
-                simd.mul(row.points[i].neg_mass, simd.add(simd.mul(ms, vn), bias)),
-                simd.mul(is_v, p),
-            )
-            let candidate = simd.add(p, d)
-            simd.select(simd.gt(candidate, simd.splat(0.0f32)), candidate, simd.splat(0.0f32))
-        } else {
-            let s = row.points[i].separation
-            let bias = simd.select(
-                simd.gt(s, simd.splat(0.0f32)),
-                simd.mul(s, inv_h),
-                simd.splat(0.0f32),
-            )
-            let delta = simd.mul(row.points[i].neg_mass, simd.add(vn, bias))
-            let candidate = simd.add(old, delta)
-            let next = simd.select(
-                simd.gt(candidate, simd.splat(0.0f32)),
-                candidate,
-                simd.splat(0.0f32),
-            )
-            row.points[i].total = simd.add(row.points[i].total, next)
-            total = simd.add(total, next)
-            twist = simd.add(twist, simd.mul(row.points[i].lever, next))
-            next
-        }
-        row.points[i].impulse = impulse
-        let change = simd.sub(impulse, old)
-        let p = Wide3(
-            x: simd.mul(change, row.normal.x),
-            y: simd.mul(change, row.normal.y),
-            z: simd.mul(change, row.normal.z),
-        )
-        av = Wide3(
-            x: simd.sub(av.x, simd.mul(row.m_a, p.x)),
-            y: simd.sub(av.y, simd.mul(row.m_a, p.y)),
-            z: simd.sub(av.z, simd.mul(row.m_a, p.z)),
-        )
-        let torque_a = Wide3(
-            x: simd.sub(simd.mul(ra.y, p.z), simd.mul(ra.z, p.y)),
-            y: simd.sub(simd.mul(ra.z, p.x), simd.mul(ra.x, p.z)),
-            z: simd.sub(simd.mul(ra.x, p.y), simd.mul(ra.y, p.x)),
-        )
-        aw = Wide3(
-            x: simd.sub(
-                aw.x,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xx, torque_a.x), simd.mul(row.i_a.xy, torque_a.y)),
-                    simd.mul(row.i_a.xz, torque_a.z),
-                ),
-            ),
-            y: simd.sub(
-                aw.y,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xy, torque_a.x), simd.mul(row.i_a.yy, torque_a.y)),
-                    simd.mul(row.i_a.yz, torque_a.z),
-                ),
-            ),
-            z: simd.sub(
-                aw.z,
-                simd.add(
-                    simd.add(simd.mul(row.i_a.xz, torque_a.x), simd.mul(row.i_a.yz, torque_a.y)),
-                    simd.mul(row.i_a.zz, torque_a.z),
-                ),
-            ),
-        )
-        bv = Wide3(
-            x: simd.add(bv.x, simd.mul(row.m_b, p.x)),
-            y: simd.add(bv.y, simd.mul(row.m_b, p.y)),
-            z: simd.add(bv.z, simd.mul(row.m_b, p.z)),
-        )
-        let torque_b = Wide3(
-            x: simd.sub(simd.mul(rb.y, p.z), simd.mul(rb.z, p.y)),
-            y: simd.sub(simd.mul(rb.z, p.x), simd.mul(rb.x, p.z)),
-            z: simd.sub(simd.mul(rb.x, p.y), simd.mul(rb.y, p.x)),
-        )
-        bw = Wide3(
-            x: simd.add(
-                bw.x,
-                simd.add(
-                    simd.add(simd.mul(row.i_b.xx, torque_b.x), simd.mul(row.i_b.xy, torque_b.y)),
-                    simd.mul(row.i_b.xz, torque_b.z),
-                ),
-            ),
-            y: simd.add(
-                bw.y,
-                simd.add(
-                    simd.add(simd.mul(row.i_b.xy, torque_b.x), simd.mul(row.i_b.yy, torque_b.y)),
-                    simd.mul(row.i_b.yz, torque_b.z),
-                ),
-            ),
-            z: simd.add(
-                bw.z,
-                simd.add(
-                    simd.add(simd.mul(row.i_b.xz, torque_b.x), simd.mul(row.i_b.yz, torque_b.y)),
-                    simd.mul(row.i_b.zz, torque_b.z),
-                ),
-            ),
-        )
-    }
-    let mut a = Motion(v: av, w: aw)
-    let mut b = Motion(v: bv, w: bw)
-    if !push {
-        friction(mut row, mut a, mut b, total, twist)
-    }
-    scatter(mut states, row.body_a, row.write_a, a)
-    scatter(mut states, row.body_b, row.write_b, b)
+            w: bw,
+        ),
+    )
 }
 
 pkg fn solve_contacts(
@@ -2602,13 +2707,11 @@ pkg fn solve_contacts(
         if (first || !push) && (!initial || !initial_separation(mut pool.wide4[k])) {
             refresh_separation(mut pool.wide4[k], bodies.states)
         }
-        solve_batch(
-            mut pool.wide4[k],
-            mut bodies.states,
-            simd.splat(inv_h),
-            simd.splat(-speed),
-            push,
-        )
+        if push {
+            push_batch(mut pool.wide4[k], mut bodies.states, simd.splat(inv_h), simd.splat(-speed))
+        } else {
+            relax_batch(mut pool.wide4[k], mut bodies.states, simd.splat(inv_h))
+        }
     }
 }
 
