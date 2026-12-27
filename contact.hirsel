@@ -1759,6 +1759,8 @@ pub type ContactPool {
     count: u32,
     capacity: u32,
     warm_start: WarmStartTable,
+    // One record, where every hull pair is worked out.
+    hull_work: List[narrowphase.HullWork],
 }
 
 fn new_schedule(cap: u64) -> Schedule {
@@ -1803,6 +1805,8 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut spans, batches, NO_SPAN)
     let mut kept: List[KeptBatch] = list.with_capacity(batches)
     list.fill(mut kept, batches, NOTHING_KEPT)
+    let mut hull_work: List[narrowphase.HullWork] = list.with_capacity(1)
+    list.push(mut hull_work, narrowphase.NO_WORK)
     ContactPool(
         pairs: new_pair_cache(cap64),
         walk: new_pair_walk(cap64),
@@ -1820,6 +1824,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         count: 0u32,
         capacity: cap,
         warm_start: warm_table_for(cap),
+        hull_work,
     )
 }
 

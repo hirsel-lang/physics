@@ -746,6 +746,7 @@ fn refill_pair(
     bodies: body.BodyStore,
     i: u32,
     j: u32,
+    mut work: narrowphase.HullWork,
 ) noalloc {
     let a = bodies.sims.transform[i]
     let b = bodies.sims.transform[j]
@@ -771,6 +772,7 @@ fn refill_pair(
         bodies.shapes[int.widen(j)].kind,
         relative,
         mut axis,
+        mut work,
     )
     pair.key = key
     pair.revision_a = revision_a
@@ -918,6 +920,7 @@ fn close_four(mut w: World, mut open: OpenFour) {
         w.bodies,
         open.fits,
         kept,
+        mut w.contacts.hull_work[0],
     )
     w.contacts.walk.count = f + 1u64
     open.lanes = 0u32
@@ -935,6 +938,7 @@ fn collide_four(
     bodies: body.BodyStore,
     fits: Inline[u32, 4],
     kept: Inline[u32, 4],
+    mut work: narrowphase.HullWork,
 ) noalloc {
     four.recycled = kept
     four.all_recycled = (kept[0] & kept[1] & kept[2] & kept[3]) != 0u32
@@ -969,6 +973,7 @@ fn collide_four(
                 bodies,
                 i,
                 j,
+                mut work,
             )
         }
     }
@@ -1186,6 +1191,7 @@ fn collide_same_pairs(mut w: World) -> bool {
             w.bodies,
             fits,
             kept,
+            mut w.contacts.hull_work[0],
         )
     }
     contact.collide_balls(mut w.contacts.pairs.rows, mut balls, w.bodies.poses)

@@ -2029,7 +2029,7 @@ fn shape_face_normals(
             let n: u32 = int.widen(h.face_count)
             let mut i: u32 = 0u32
             while i < n {
-                out[i] = math.q_rotate(xf.q, h.planes[i].normal)
+                out[i] = math.q_rotate(xf.q, shape.plane(h.planes, int.widen(i)).normal)
                 i += 1u32
             }
             n

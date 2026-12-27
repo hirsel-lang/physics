@@ -426,7 +426,7 @@ pub fn ray_vs_hull(
     let mut fi: u32 = 0u32
     let nf: u32 = int.widen(hull.face_count)
     while fi < nf {
-        let pl = hull.planes[fi]
+        let pl = shape.plane(hull.planes, int.widen(fi))
         let dist0 = math.v3_dot(pl.normal, lp0) - pl.offset
         let denom = math.v3_dot(pl.normal, ld)
         if float.lt(math.abs_f32(denom), 1.0e-8) {

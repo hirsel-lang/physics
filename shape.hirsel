@@ -42,6 +42,35 @@ pub fn set_corner(mut points: HullPoints, i: u64, p: math.Vec3) noalloc {
     points.z[i] = p.z
 }
 
+// Up to 28 face planes, one array per component. `normal . p - offset` is the separation of `p`.
+pub type HullPlanes {
+    x: Inline[f32, 28],
+    y: Inline[f32, 28],
+    z: Inline[f32, 28],
+    offset: Inline[f32, 28],
+}
+
+pub const NO_PLANES: HullPlanes = HullPlanes(
+    x: [0.0; 28],
+    y: [1.0; 28],
+    z: [0.0; 28],
+    offset: [0.0; 28],
+)
+
+pub fn plane(planes: HullPlanes, i: u64) -> math.Plane noalloc {
+    math.Plane(
+        normal: math3d.Vec3(x: planes.x[i], y: planes.y[i], z: planes.z[i]),
+        offset: planes.offset[i],
+    )
+}
+
+pub fn set_plane(mut planes: HullPlanes, i: u64, p: math.Plane) noalloc {
+    planes.x[i] = p.normal.x
+    planes.y[i] = p.normal.y
+    planes.z[i] = p.normal.z
+    planes.offset[i] = p.offset
+}
+
 // Convex polyhedron in Box3D half-edge form: twins are adjacent (2k, 2k + 1), faces wind
 // counter-clockwise seen from outside, and `vertex_edges[v]` is an edge leaving vertex v.
 pub type SmallHull {
@@ -58,7 +87,7 @@ pub type SmallHull {
     max_extent: math.Vec3,
     points: HullPoints,
     vertex_edges: Inline[u8, 16],
-    planes: Inline[math.Plane, 28],
+    planes: HullPlanes,
     faces: Inline[HullFace, 28],
     edges: Inline[HullHalfEdge, 84],
 }
@@ -212,7 +241,6 @@ pub fn make_box(half_extents: math.Vec3, material: ShapeMaterial) -> Shape noall
 
 // Build a Box3D-topology half-edge SmallHull for an axis-aligned box [-hx..hx, -hy..hy, -hz..hz].
 // Matches Box3D's exact 8 vertices, 6 CCW faces, 24 half-edges (12 twin pairs).
-const BOX_HULL_ZERO_PLANE: math.Plane = math.Plane(normal: math.VEC3_ZERO, offset: 0.0)
 
 const BOX_HULL_ZERO_FACE: HullFace = HullFace(edge: 0u8, count: 0u8, pairs: 0u64)
 
@@ -246,36 +274,99 @@ const BOX_HULL_TOPOLOGY: SmallHull = SmallHull(
         0u8,
         0u8,
     ],
-    planes: [
-        math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: 0.0),
-        math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: 0.0),
-        math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: 0.0),
-        math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: 0.0),
-        math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: 0.0),
-        math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: 0.0),
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-        BOX_HULL_ZERO_PLANE,
-    ],
+    planes: HullPlanes(
+        x: [
+            -1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        y: [
+            0.0,
+            0.0,
+            -1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        z: [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        offset: [0.0; 28],
+    ),
     faces: [
         HullFace(edge: 0u8, count: 4u8, pairs: 0xfu64),
         HullFace(edge: 8u8, count: 4u8, pairs: 0xf0u64),
@@ -413,12 +504,12 @@ pkg fn resize_box_hull(mut hull: SmallHull, h: math.Vec3) noalloc {
     set_corner(mut hull.points, 5, math3d.Vec3(x: -hx, y: hy, z: -hz))
     set_corner(mut hull.points, 6, math3d.Vec3(x: -hx, y: -hy, z: -hz))
     set_corner(mut hull.points, 7, math3d.Vec3(x: hx, y: -hy, z: -hz))
-    hull.planes[0].offset = hx
-    hull.planes[1].offset = hx
-    hull.planes[2].offset = hy
-    hull.planes[3].offset = hy
-    hull.planes[4].offset = hz
-    hull.planes[5].offset = hz
+    hull.planes.offset[0] = hx
+    hull.planes.offset[1] = hx
+    hull.planes.offset[2] = hy
+    hull.planes.offset[3] = hy
+    hull.planes.offset[4] = hz
+    hull.planes.offset[5] = hz
     // A box's bulk in closed form: volume 8xyz, central inertia V/3 * (y²+z², x²+z², x²+y²).
     let volume = 8.0 * h.x * h.y * h.z
     let third = volume / 3.0
@@ -1138,9 +1229,11 @@ fn face_planes(loops: HullLoops, mut hull: SmallHull) noalloc {
         }
         i = stop + 1
         let normal = math.v3_normalize(n)
-        hull.planes[
-            f
-        ] = math.Plane(normal, offset: math.v3_dot(normal, math.v3_scale(1.0 / corners, c)))
+        set_plane(
+            mut hull.planes,
+            f,
+            math.Plane(normal, offset: math.v3_dot(normal, math.v3_scale(1.0 / corners, c))),
+        )
     }
 }
 
@@ -1454,7 +1547,7 @@ fn set_bulk(mut h: SmallHull, mut loops: HullLoops) noalloc {
     let mut radius: f32 = math.FLT_MAX
     let mut fi: u64 = 0
     while fi < fc {
-        radius = math.min_f32(radius, -math.plane_separation(h.planes[fi], center))
+        radius = math.min_f32(radius, -math.plane_separation(plane(h.planes, fi), center))
         fi += 1
     }
     let mut ext = math.VEC3_ZERO
@@ -1621,7 +1714,7 @@ const NO_HULL: SmallHull = SmallHull(
     max_extent: math.VEC3_ZERO,
     points: NO_POINTS,
     vertex_edges: [0xffu8; 16],
-    planes: [math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0); 28],
+    planes: NO_PLANES,
     faces: [HullFace(edge: 0u8, count: 0u8, pairs: 0u64); 28],
     edges: [HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8); 84],
 )
