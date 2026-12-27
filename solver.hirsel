@@ -477,6 +477,143 @@ fn active_or_last(bodies: body.BodyStore, k: u32) -> u32 noalloc {
     bodies.active[int.widen(bodies.active_count - 1u32)]
 }
 
+// Sweep body `i` from the start of the step, where its bounds were `start_aabb`, to where it is now.
+// If it hits something fixed on the way, leave it there and return true.
+fn stop_at_impact(
+    mut bodies: body.BodyStore,
+    i: u32,
+    start_aabb: math.Aabb,
+    spherical: List[joint.SphericalSlot],
+    filtered: List[bool],
+    mut broad: broadphase.Broadphase,
+    static_world: shape.StaticWorld,
+    cfg: SolverConfig,
+    ctx: StepContext,
+) -> bool noalloc {
+    let c0 = bodies.sims.center0[i]
+    let q0 = bodies.sims.rotation0[i]
+    let c1 = bodies.sims.center[i]
+    let q1 = bodies.sims.transform[i].q
+    let lc = bodies.sims.local_center[i]
+    let sweep = narrowphase.Sweep(local_center: lc, c0, c1, q0, q1)
+    let mut best_frac: f32 = 1.0
+    let mut world_normal: Option[math.Vec3] = None
+    let swept_aabb = math.aabb_union(start_aabb, bodies.metas.aabb[i])
+    let fixed = broadphase.find_fixed(mut broad, swept_aabb)
+    let mut end: u64 = int.widen(bodies.count)
+    if let Some(count) = fixed {
+        end = count
+    }
+    for at in 0u64 .. end {
+        let mut sj: u32 = int.truncate(at)
+        if let Some(_) = fixed {
+            sj = broadphase.hit_at(broad, at)
+        } else if body.is_dynamic(bodies, sj) || !body.is_enabled(bodies, sj) {
+            continue
+        }
+        if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
+            && joint.spherical_pair_collides(spherical, filtered, i, sj) {
+            // Always over the whole step, so the earliest hit does not depend on the
+            // order bodies are visited in.
+            let toi = narrowphase.time_of_impact(
+                bodies.metas.shape[sj].kind,
+                bodies.sims.transform[sj],
+                bodies.metas.shape[i].kind,
+                sweep,
+                1.0,
+            )
+            // Shapes that touch at the start are the contact solver's.
+            if toi.hit && float.gt(toi.fraction, 0.0) && float.lt(toi.fraction, best_frac) {
+                best_frac = toi.fraction
+            }
+        }
+    }
+    // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
+    let disp = math.v3_sub(c1, c0)
+    let disp_len = math.v3_len(disp)
+    if float.gt(disp_len, 1.0e-5) {
+        let dir = math.v3_scale(1.0 / disp_len, disp)
+        let ray = math3d.Ray(origin: c0, dir)
+        // No surface leads the centre by more than the bounds do, so a ray that misses
+        // from there needs no support point.
+        let corner = math3d.Vec3(
+            x: if float.ge(dir.x, 0.0) {
+                start_aabb.max.x
+            } else {
+                start_aabb.min.x
+            },
+            y: if float.ge(dir.y, 0.0) {
+                start_aabb.max.y
+            } else {
+                start_aabb.min.y
+            },
+            z: if float.ge(dir.z, 0.0) {
+                start_aabb.max.z
+            } else {
+                start_aabb.min.z
+            },
+        )
+        let most_lead = math.v3_dot(math.v3_sub(corner, c0), dir)
+        let mut hit = static_world.raycast(ray, disp_len + most_lead + math.VOXEL_REST_OFFSET)
+        let mut lead_dist: f32 = 0.0
+        if hit.hit {
+            // Offset ray start to leading surface of shape along travel direction
+            let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
+            let lead_pt = shape.shape_support(bodies.metas.shape[i].kind, xf0, dir)
+            lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
+            hit = static_world.raycast(ray, disp_len + lead_dist + math.VOXEL_REST_OFFSET)
+        }
+        if hit.hit {
+            let hit_dist = hit.fraction * (disp_len + lead_dist + math.VOXEL_REST_OFFSET)
+            let safe_dist = math.max_f32(
+                0.0,
+                hit_dist - lead_dist - math.VOXEL_REST_OFFSET - math.TOI_RIGID_SEPARATION,
+            )
+            let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
+            if float.lt(frac, best_frac) {
+                best_frac = frac
+                world_normal = Some(hit.normal)
+            }
+        }
+    }
+    if float.ge(best_frac, 1.0) {
+        return false
+    }
+    let q_toi = math.q_nlerp(q0, q1, best_frac)
+    let c_toi = math.v3_lerp(c0, c1, best_frac)
+    let p_toi = math.v3_sub(c_toi, math.q_rotate(q_toi, lc))
+    let xf = math.Transform(p: p_toi, q: q_toi)
+    bodies.sims.transform[i] = xf
+    bodies.sims.center[i] = c_toi
+    bodies.sims.center0[i] = c_toi
+    bodies.sims.rotation0[i] = q_toi
+    // Compensate lost gravity (Box3D solver.c:582-584)
+    let time_loss = (1.0 - best_frac) * ctx.dt
+    let mut v_toi = math.v3_mul_add(
+        bodies.states.linear_velocity[i],
+        -time_loss * bodies.sims.gravity_scale[i],
+        cfg.gravity,
+    )
+    // A body keeps its velocity for the contact it now touches to resolve next step.
+    // The static world was hit by a ray, which promises no contact, so stop it here.
+    if let Some(normal) = world_normal {
+        let vn = math.v3_dot(v_toi, normal)
+        if float.lt(vn, 0.0) {
+            let e = math.clamp(bodies.metas.shape[i].material.restitution, 0.0, 1.0)
+            v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
+        }
+    }
+    bodies.states.linear_velocity[i] = v_toi
+    bodies.sims.inv_inertia_world[i] = math.sym3_rotate(q_toi, bodies.sims.inv_inertia_local[i])
+    bodies.metas.aabb[
+        i
+    ] = math.aabb_inflate(
+        shape.shape_aabb(bodies.metas.shape[i].kind, xf),
+        math.SPECULATIVE_DISTANCE,
+    )
+    true
+}
+
 pkg fn finalize_bodies_with_joints(
     mut bodies: body.BodyStore,
     pool: contact.ContactPool,
@@ -495,6 +632,7 @@ pkg fn finalize_bodies_with_joints(
     let n = bodies.count
     let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt
+    let mut start_aabb = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
     for k in 0u32 .. bodies.active_count {
         let lane_bit = k & 3u32
         let lane: u64 = int.widen(lane_bit)
@@ -513,7 +651,6 @@ pkg fn finalize_bodies_with_joints(
         }
         let i = bodies.active[int.widen(k)]
         let flags = bodies.sims.flags[i]
-        let v = bodies.states.linear_velocity[i]
         let max_vel = moved.lanes[finalize.MAX_VELOCITY + lane]
         let max_dp = moved.lanes[finalize.MAX_MOTION + lane]
         let sleep_vel = moved.lanes[finalize.SLEEP_VELOCITY + lane]
@@ -530,163 +667,67 @@ pkg fn finalize_bodies_with_joints(
         bodies.metas.sleep_velocity[i] = sleep_vel
         let cleared_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
         let mut next_flags = cleared_flags
-        let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
-        if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
-            body.set_sleep_time(mut bodies, i, 0.0)
-            let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
-            let is_fast = cfg.enable_continuous
-                && (
-                    (flags & body.BODY_FLAG_IS_BULLET) != 0u32
-                        || float.gt(
-                            max_motion,
-                            bodies.metas.safety_factor[i] * bodies.sims.min_extent[i],
-                        )
-                )
-            if is_fast {
-                next_flags = next_flags | body.BODY_FLAG_IS_FAST
-                let c0 = bodies.sims.center0[i]
-                let q0 = bodies.sims.rotation0[i]
-                let lc = bodies.sims.local_center[i]
-                let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
-                let xf1 = bodies.sims.transform[i]
-                let sh = bodies.metas.shape[i]
-                let sweep = narrowphase.Sweep(local_center: lc, c0, c1: new_center, q0, q1: new_q)
-                let mut best_frac: f32 = 1.0
-                let mut world_normal: Option[math.Vec3] = None
-                let swept_aabb = math.aabb_inflate(
-                    math.aabb_union(shape.shape_aabb(sh.kind, xf0), shape.shape_aabb(sh.kind, xf1)),
-                    math.SPECULATIVE_DISTANCE,
-                )
-                let fixed = broadphase.find_fixed(mut broad, swept_aabb)
-                let mut end: u64 = int.widen(n)
-                if let Some(count) = fixed {
-                    end = count
-                }
-                for at in 0u64 .. end {
-                    let mut sj: u32 = int.truncate(at)
-                    if let Some(_) = fixed {
-                        sj = broadphase.hit_at(broad, at)
-                    } else if body.is_dynamic(bodies, sj) || !body.is_enabled(bodies, sj) {
-                        continue
-                    }
-                    if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
-                        && joint.spherical_pair_collides(spherical, filtered, i, sj) {
-                        // Always over the whole step, so the earliest hit does not depend on the
-                        // order bodies are visited in.
-                        let toi = narrowphase.time_of_impact(
-                            bodies.metas.shape[sj].kind,
-                            bodies.sims.transform[sj],
-                            sh.kind,
-                            sweep,
-                            1.0,
-                        )
-                        // Shapes that touch at the start are the contact solver's.
-                        if toi.hit
-                            && float.gt(toi.fraction, 0.0)
-                            && float.lt(toi.fraction, best_frac) {
-                            best_frac = toi.fraction
-                        }
-                    }
-                }
-                // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
-                let disp = math.v3_sub(new_center, c0)
-                let disp_len = math.v3_len(disp)
-                if float.gt(disp_len, 1.0e-5) {
-                    let dir = math.v3_scale(1.0 / disp_len, disp)
-                    // Offset ray start to leading surface of shape along travel direction
-                    let lead_pt = shape.shape_support(sh.kind, xf0, dir)
-                    let lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
-                    let ray = math3d.Ray(origin: c0, dir)
-                    let hit = static_world.raycast(
-                        ray,
-                        disp_len + lead_dist + math.VOXEL_REST_OFFSET,
+        let mut stopped = false
+        let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
+        let is_fast = cfg.enable_continuous
+            && (
+                (flags & body.BODY_FLAG_IS_BULLET) != 0u32
+                    || float.gt(
+                        max_motion,
+                        bodies.metas.safety_factor[i] * bodies.sims.min_extent[i],
                     )
-                    if hit.hit {
-                        let hit_dist = hit.fraction
-                            * (disp_len + lead_dist + math.VOXEL_REST_OFFSET)
-                        let safe_dist = math.max_f32(
-                            0.0,
-                            hit_dist -
-                                lead_dist -
-                                math.VOXEL_REST_OFFSET -
-                                math.TOI_RIGID_SEPARATION,
-                        )
-                        let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
-                        if float.lt(frac, best_frac) {
-                            best_frac = frac
-                            world_normal = Some(hit.normal)
-                        }
-                    }
-                }
-                if float.lt(best_frac, 1.0) {
-                    let q_toi = math.q_nlerp(q0, new_q, best_frac)
-                    let c_toi = math.v3_lerp(c0, new_center, best_frac)
-                    let p_toi = math.v3_sub(c_toi, math.q_rotate(q_toi, lc))
-                    bodies.sims.transform[i] = math.Transform(p: p_toi, q: q_toi)
-                    bodies.sims.center[i] = c_toi
-                    bodies.sims.center0[i] = c_toi
-                    bodies.sims.rotation0[i] = q_toi
-                    next_flags = next_flags | body.BODY_FLAG_HAD_TOI
-                    // Compensate lost gravity (Box3D solver.c:582-584)
-                    let time_loss = (1.0 - best_frac) * ctx.dt
-                    let mut v_toi = math.v3_mul_add(
-                        v,
-                        -time_loss * bodies.sims.gravity_scale[i],
-                        cfg.gravity,
-                    )
-                    // A body keeps its velocity for the contact it now touches to resolve next step.
-                    // The static world was hit by a ray, which promises no contact, so stop it here.
-                    if let Some(normal) = world_normal {
-                        let vn = math.v3_dot(v_toi, normal)
-                        if float.lt(vn, 0.0) {
-                            let e = math.clamp(sh.material.restitution, 0.0, 1.0)
-                            v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
-                        }
-                    }
-                    bodies.states.linear_velocity[i] = v_toi
-                } else {
-                    bodies.sims.center0[i] = new_center
-                    bodies.sims.rotation0[i] = new_q
-                }
-            } else {
-                bodies.sims.center0[i] = new_center
-                bodies.sims.rotation0[i] = new_q
-            }
-        } else {
-            bodies.sims.center0[i] = new_center
-            bodies.sims.rotation0[i] = new_q
-            body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
+            )
+        if is_fast {
+            start_aabb = bodies.metas.aabb[i]
         }
-        bodies.sims.flags[i] = next_flags
-        if (next_flags & body.BODY_FLAG_HAD_TOI) != 0u32 {
-            // Stopped part way, so the inertia and bounds of the whole step are not its own.
-            let xf = bodies.sims.transform[i]
-            bodies.sims.inv_inertia_world[
-                i
-            ] = math.sym3_rotate(xf.q, bodies.sims.inv_inertia_local[i])
+        bodies.sims.inv_inertia_world[i].xx = moved.lanes[finalize.INERTIA + lane]
+        bodies.sims.inv_inertia_world[i].xy = moved.lanes[finalize.INERTIA + 4 + lane]
+        bodies.sims.inv_inertia_world[i].xz = moved.lanes[finalize.INERTIA + 8 + lane]
+        bodies.sims.inv_inertia_world[i].yy = moved.lanes[finalize.INERTIA + 12 + lane]
+        bodies.sims.inv_inertia_world[i].yz = moved.lanes[finalize.INERTIA + 16 + lane]
+        bodies.sims.inv_inertia_world[i].zz = moved.lanes[finalize.INERTIA + 20 + lane]
+        if ((moved.hulls >> lane_bit) & 1u32) != 0u32 {
             bodies.metas.aabb[
                 i
             ] = math.aabb_inflate(
-                shape.shape_aabb(bodies.metas.shape[i].kind, xf),
+                shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
                 math.SPECULATIVE_DISTANCE,
             )
         } else {
-            bodies.sims.inv_inertia_world[i] = finalize.inertia_at(moved, lane)
-            if ((moved.hulls >> lane_bit) & 1u32) != 0u32 {
-                bodies.metas.aabb[
-                    i
-                ] = math.aabb_inflate(
-                    shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
-                    math.SPECULATIVE_DISTANCE,
+            bodies.metas.aabb[
+                i
+            ] = math3d.Aabb(
+                min: finalize.vec3_at(moved, finalize.LOW, lane),
+                max: finalize.vec3_at(moved, finalize.HIGH, lane),
+            )
+        }
+        let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
+        if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
+            body.set_sleep_time(mut bodies, i, 0.0)
+            if is_fast {
+                next_flags = next_flags | body.BODY_FLAG_IS_FAST
+                stopped = stop_at_impact(
+                    mut bodies,
+                    i,
+                    start_aabb,
+                    spherical,
+                    filtered,
+                    mut broad,
+                    static_world,
+                    cfg,
+                    ctx,
                 )
-            } else {
-                bodies.metas.aabb[
-                    i
-                ] = math3d.Aabb(
-                    min: finalize.vec3_at(moved, finalize.LOW, lane),
-                    max: finalize.vec3_at(moved, finalize.HIGH, lane),
-                )
+                if stopped {
+                    next_flags = next_flags | body.BODY_FLAG_HAD_TOI
+                }
             }
+        } else {
+            body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
+        }
+        bodies.sims.flags[i] = next_flags
+        if !stopped {
+            bodies.sims.center0[i] = new_center
+            bodies.sims.rotation0[i] = new_q
         }
     }
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and

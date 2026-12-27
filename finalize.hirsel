@@ -10,7 +10,7 @@ pkg const POSITION: u64 = 12
 
 pkg const ROTATION: u64 = 24
 
-const INERTIA: u64 = 40
+pkg const INERTIA: u64 = 40
 
 pkg const LOW: u64 = 64
 
@@ -40,18 +40,6 @@ pkg fn vec3_at(m: Moved, field: u64, lane: u64) -> math.Vec3 noalloc {
 pkg fn quat_at(m: Moved, field: u64, lane: u64) -> math.Quat noalloc {
     let at = field + lane
     math3d.Quat(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8], w: m.lanes[at + 12])
-}
-
-pkg fn inertia_at(m: Moved, lane: u64) -> math.SymMat3 noalloc {
-    let at = INERTIA + (lane & 3)
-    math.SymMat3(
-        xx: m.lanes[at],
-        xy: m.lanes[at + 4],
-        xz: m.lanes[at + 8],
-        yy: m.lanes[at + 12],
-        yz: m.lanes[at + 16],
-        zz: m.lanes[at + 20],
-    )
 }
 
 fn put_end(mut ends: Inline[f32, 28], at: u64, v: math.Vec3) noalloc {

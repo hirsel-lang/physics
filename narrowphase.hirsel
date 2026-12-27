@@ -2635,12 +2635,36 @@ pub type ToiOutput {
     // latter.
     hit: bool,
     fraction: f32,
-    // From the static shape to the moving one, at the last time the two were measured.
+    // From the static shape to the moving one, at the last time the two were measured; zero when
+    // they were plainly never near.
     normal: math.Vec3,
     point: math.Vec3,
 }
 
 const TOI_TOLERANCE: f32 = 0.25 * math.LINEAR_SLOP
+
+// Whether a plane keeps the ball about the centre of `b` that holds all its turns farther than
+// `target` from `a` for the whole sweep. Any plane proves it, so a poor one only costs the sweep.
+fn passes_clear(
+    a: PointProxy,
+    xf_a: math.Transform,
+    b: PointProxy,
+    sweep: Sweep,
+    target: f32,
+) -> bool noalloc {
+    let mut reach: f32 = 0.0
+    for i in 0u32 .. b.count {
+        reach = math.max_f32(reach, math.v3_len_sq(math.v3_sub(b.points[i], sweep.local_center)))
+    }
+    let mut path = PointProxy(points: [math.VEC3_ZERO; 16], count: 2u32, radius: 0.0)
+    path.points[0] = math.tf_inv_point(xf_a, sweep.c0)
+    path.points[1] = math.tf_inv_point(xf_a, sweep.c1)
+    let mut cache = SIMPLEX_CACHE_EMPTY
+    let n = proxy_distance(a, path, math.TRANSFORM_IDENTITY, mut cache).normal
+    let nearest = math.min_f32(math.v3_dot(path.points[0], n), math.v3_dot(path.points[1], n))
+    let gap = nearest - math.v3_dot(a.points[proxy_support(a, n)], n)
+    float.gt(gap, float.sqrt(reach) + target)
+}
 
 /// When a shape moving along `sweep` first touches a static one, in fractions of the sweep up to
 /// `max_fraction`. Shapes with a radius stop touching; polytopes stop a slop apart. b3TimeOfImpact.
@@ -2664,6 +2688,14 @@ pub fn time_of_impact(
     let a = point_proxy(static_kind)
     let b = point_proxy(moving_kind)
     let target = math.max_f32(math.LINEAR_SLOP, a.radius + b.radius)
+    if passes_clear(a, xf_a, b, motion, target + math.LINEAR_SLOP) {
+        return ToiOutput(
+            hit: false,
+            fraction: max_fraction,
+            normal: math.VEC3_ZERO,
+            point: math.VEC3_ZERO,
+        )
+    }
     let mut cache = SIMPLEX_CACHE_EMPTY
     let mut t1: f32 = 0.0
     let mut result = ToiOutput(
