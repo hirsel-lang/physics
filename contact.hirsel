@@ -2910,7 +2910,11 @@ fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
     let mut total: Lane = simd.splat(0.0f32)
     let mut turn_a = ZERO3
     let mut turn_b = ZERO3
-    for i in 0u32 .. row.point_count {
+    // The fixed bound spares each point its bounds check and lets the loop run two halves at a time.
+    for i in 0u32 .. 4u32 {
+        if i == row.point_count {
+            break
+        }
         let impulse = row.points[i].impulse
         total = simd.add(total, impulse)
         turn_a = Wide3(
@@ -2946,12 +2950,12 @@ fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
         let a1 = states.motion[row.body_a[1]]
         let a2 = states.motion[row.body_a[2]]
         let a3 = states.motion[row.body_a[3]]
-        let mut m = Motion(v: across(a0.v, a1.v, a2.v, a3.v), w: across(a0.w, a1.w, a2.w, a3.w))
-        m
-            .v = Wide3(
-            x: simd.sub(m.v.x, simd.mul(row.m_a, p.x)),
-            y: simd.sub(m.v.y, simd.mul(row.m_a, p.y)),
-            z: simd.sub(m.v.z, simd.mul(row.m_a, p.z)),
+        let old_v = across(a0.v, a1.v, a2.v, a3.v)
+        let old_w = across(a0.w, a1.w, a2.w, a3.w)
+        let v = Wide3(
+            x: simd.sub(old_v.x, simd.mul(row.m_a, p.x)),
+            y: simd.sub(old_v.y, simd.mul(row.m_a, p.y)),
+            z: simd.sub(old_v.z, simd.mul(row.m_a, p.z)),
         )
         let mut turn = Wide3(
             x: simd.add(
@@ -3011,22 +3015,21 @@ fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
             )
         }
         // One update, as in Box3D: adding the rolling part on its own would round the speed twice.
-        m
-            .w = Wide3(
-            x: simd.sub(m.w.x, turn.x),
-            y: simd.sub(m.w.y, turn.y),
-            z: simd.sub(m.w.z, turn.z),
+        let w = Wide3(
+            x: simd.sub(old_w.x, turn.x),
+            y: simd.sub(old_w.y, turn.y),
+            z: simd.sub(old_w.z, turn.z),
         )
         // A full batch writes its rows here: a call takes the speeds through memory.
-        let va = down(m.v, zero)
-        let wa = down(m.w, zero)
+        let va = down(v, zero)
+        let wa = down(w, zero)
         if row.write_a == 15u32 {
             states.motion[row.body_a[0]] = body.BodyMotion(v: va.a, w: wa.a)
             states.motion[row.body_a[1]] = body.BodyMotion(v: va.b, w: wa.b)
             states.motion[row.body_a[2]] = body.BodyMotion(v: va.c, w: wa.c)
             states.motion[row.body_a[3]] = body.BodyMotion(v: va.d, w: wa.d)
         } else {
-            scatter(mut states, row.body_a, row.write_a, m)
+            scatter(mut states, row.body_a, row.write_a, Motion(v, w))
         }
     }
     if row.write_b != 0u32 {
@@ -3035,12 +3038,12 @@ fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
         let b1 = states.motion[row.body_b[1]]
         let b2 = states.motion[row.body_b[2]]
         let b3 = states.motion[row.body_b[3]]
-        let mut m = Motion(v: across(b0.v, b1.v, b2.v, b3.v), w: across(b0.w, b1.w, b2.w, b3.w))
-        m
-            .v = Wide3(
-            x: simd.add(m.v.x, simd.mul(row.m_b, p.x)),
-            y: simd.add(m.v.y, simd.mul(row.m_b, p.y)),
-            z: simd.add(m.v.z, simd.mul(row.m_b, p.z)),
+        let old_v = across(b0.v, b1.v, b2.v, b3.v)
+        let old_w = across(b0.w, b1.w, b2.w, b3.w)
+        let v = Wide3(
+            x: simd.add(old_v.x, simd.mul(row.m_b, p.x)),
+            y: simd.add(old_v.y, simd.mul(row.m_b, p.y)),
+            z: simd.add(old_v.z, simd.mul(row.m_b, p.z)),
         )
         let mut turn = Wide3(
             x: simd.add(
@@ -3100,21 +3103,20 @@ fn warm(row: ContactWide4, mut states: Columns[body.BodyState]) noalloc {
             )
         }
         // One update, as in Box3D: adding the rolling part on its own would round the speed twice.
-        m
-            .w = Wide3(
-            x: simd.add(m.w.x, turn.x),
-            y: simd.add(m.w.y, turn.y),
-            z: simd.add(m.w.z, turn.z),
+        let w = Wide3(
+            x: simd.add(old_w.x, turn.x),
+            y: simd.add(old_w.y, turn.y),
+            z: simd.add(old_w.z, turn.z),
         )
-        let vb = down(m.v, zero)
-        let wb = down(m.w, zero)
+        let vb = down(v, zero)
+        let wb = down(w, zero)
         if row.write_b == 15u32 {
             states.motion[row.body_b[0]] = body.BodyMotion(v: vb.a, w: wb.a)
             states.motion[row.body_b[1]] = body.BodyMotion(v: vb.b, w: wb.b)
             states.motion[row.body_b[2]] = body.BodyMotion(v: vb.c, w: wb.c)
             states.motion[row.body_b[3]] = body.BodyMotion(v: vb.d, w: wb.d)
         } else {
-            scatter(mut states, row.body_b, row.write_b, m)
+            scatter(mut states, row.body_b, row.write_b, Motion(v, w))
         }
     }
 }
@@ -3248,7 +3250,13 @@ fn refresh_separation(mut row: ContactWide4, states: Columns[body.BodyState]) no
         y: simd.add(n.y, simd.mul(two, simd.sub(simd.mul(b.q.z, t_b.x), simd.mul(b.q.x, t_b.z)))),
         z: simd.add(n.z, simd.mul(two, simd.sub(simd.mul(b.q.x, t_b.y), simd.mul(b.q.y, t_b.x)))),
     )
-    for i in 0u32 .. row.point_count {
+    // The fixed bound spares each point its bounds check.
+    let count = if row.point_count < 4u32 {
+        row.point_count
+    } else {
+        4u32
+    }
+    for i in 0u32 .. count {
         row.points[i]
             .separation = simd.add(
             simd.add(
@@ -3416,8 +3424,17 @@ pkg fn push_batch(
     inv_h: Lane,
     min_bias: Lane,
 ) noalloc {
-    let a = motion(states, row.body_a)
-    let b = motion(states, row.body_b)
+    // `motion` written out: a call passes its result through memory.
+    let a0 = states.motion[row.body_a[0]]
+    let a1 = states.motion[row.body_a[1]]
+    let a2 = states.motion[row.body_a[2]]
+    let a3 = states.motion[row.body_a[3]]
+    let a = Motion(v: across(a0.v, a1.v, a2.v, a3.v), w: across(a0.w, a1.w, a2.w, a3.w))
+    let b0 = states.motion[row.body_b[0]]
+    let b1 = states.motion[row.body_b[1]]
+    let b2 = states.motion[row.body_b[2]]
+    let b3 = states.motion[row.body_b[3]]
+    let b = Motion(v: across(b0.v, b1.v, b2.v, b3.v), w: across(b0.w, b1.w, b2.w, b3.w))
     let zero: Lane = simd.splat(0.0f32)
     let one: Lane = simd.splat(1.0f32)
     let inv_mass = simd.add(row.m_a, row.m_b)
@@ -3430,7 +3447,12 @@ pkg fn push_batch(
     let mut bw = b.w
     let mut sum: Lane = simd.splat(0.0f32)
     let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-    for i in 0u32 .. row.point_count {
+    let count = if row.point_count < 4u32 {
+        row.point_count
+    } else {
+        4u32
+    }
+    for i in 0u32 .. count {
         let vn = simd.add(
             speed,
             simd.sub(
@@ -3489,42 +3511,38 @@ pkg fn push_batch(
     )
     // Only arithmetic reads the running values. Subtracting zero keeps every bit of a number, so a
     // NaN needs its one encoding here and not at each point.
-    let out_a = Motion(
-        v: Wide3(
-            x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
-            y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
-            z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
-        ),
-        w: Wide3(x: simd.sub(aw.x, zero), y: simd.sub(aw.y, zero), z: simd.sub(aw.z, zero)),
+    let v_a = Wide3(
+        x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
+        y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
+        z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
     )
+    let w_a = Wide3(x: simd.sub(aw.x, zero), y: simd.sub(aw.y, zero), z: simd.sub(aw.z, zero))
     // A full batch writes its rows here: a call takes the speeds through memory.
-    let va = down(out_a.v, zero)
-    let wa = down(out_a.w, zero)
+    let va = down(v_a, zero)
+    let wa = down(w_a, zero)
     if row.write_a == 15u32 {
         states.motion[row.body_a[0]] = body.BodyMotion(v: va.a, w: wa.a)
         states.motion[row.body_a[1]] = body.BodyMotion(v: va.b, w: wa.b)
         states.motion[row.body_a[2]] = body.BodyMotion(v: va.c, w: wa.c)
         states.motion[row.body_a[3]] = body.BodyMotion(v: va.d, w: wa.d)
     } else {
-        scatter(mut states, row.body_a, row.write_a, out_a)
+        scatter(mut states, row.body_a, row.write_a, Motion(v: v_a, w: w_a))
     }
-    let out_b = Motion(
-        v: Wide3(
-            x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
-            y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
-            z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
-        ),
-        w: Wide3(x: simd.sub(bw.x, zero), y: simd.sub(bw.y, zero), z: simd.sub(bw.z, zero)),
+    let v_b = Wide3(
+        x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
+        y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
+        z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
     )
-    let vb = down(out_b.v, zero)
-    let wb = down(out_b.w, zero)
+    let w_b = Wide3(x: simd.sub(bw.x, zero), y: simd.sub(bw.y, zero), z: simd.sub(bw.z, zero))
+    let vb = down(v_b, zero)
+    let wb = down(w_b, zero)
     if row.write_b == 15u32 {
         states.motion[row.body_b[0]] = body.BodyMotion(v: vb.a, w: wb.a)
         states.motion[row.body_b[1]] = body.BodyMotion(v: vb.b, w: wb.b)
         states.motion[row.body_b[2]] = body.BodyMotion(v: vb.c, w: wb.c)
         states.motion[row.body_b[3]] = body.BodyMotion(v: vb.d, w: wb.d)
     } else {
-        scatter(mut states, row.body_b, row.write_b, out_b)
+        scatter(mut states, row.body_b, row.write_b, Motion(v: v_b, w: w_b))
     }
 }
 
@@ -3553,7 +3571,12 @@ fn relax_batch(mut row: ContactWide4, mut states: Columns[body.BodyState], inv_h
     let mut sum: Lane = simd.splat(0.0f32)
     let mut total: Lane = simd.splat(0.0f32)
     let mut reach: Lane = simd.splat(0.0f32)
-    for i in 0u32 .. row.point_count {
+    let count = if row.point_count < 4u32 {
+        row.point_count
+    } else {
+        4u32
+    }
+    for i in 0u32 .. count {
         let vn = simd.add(
             speed,
             simd.sub(
@@ -3738,42 +3761,38 @@ fn relax_batch(mut row: ContactWide4, mut states: Columns[body.BodyState], inv_h
             simd.add(simd.mul(dx, row.grip_b.turn1.z), simd.mul(dy, row.grip_b.turn2.z)),
         ),
     )
-    let out_a = Motion(
-        v: Wide3(
-            x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
-            y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
-            z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
-        ),
-        w: aw,
+    let v_a = Wide3(
+        x: simd.sub(a.v.x, simd.mul(row.m_a, p.x)),
+        y: simd.sub(a.v.y, simd.mul(row.m_a, p.y)),
+        z: simd.sub(a.v.z, simd.mul(row.m_a, p.z)),
     )
+    let w_a = aw
     // A full batch writes its rows here: a call takes the speeds through memory.
-    let va = down(out_a.v, zero)
-    let wa = down(out_a.w, zero)
+    let va = down(v_a, zero)
+    let wa = down(w_a, zero)
     if row.write_a == 15u32 {
         states.motion[row.body_a[0]] = body.BodyMotion(v: va.a, w: wa.a)
         states.motion[row.body_a[1]] = body.BodyMotion(v: va.b, w: wa.b)
         states.motion[row.body_a[2]] = body.BodyMotion(v: va.c, w: wa.c)
         states.motion[row.body_a[3]] = body.BodyMotion(v: va.d, w: wa.d)
     } else {
-        scatter(mut states, row.body_a, row.write_a, out_a)
+        scatter(mut states, row.body_a, row.write_a, Motion(v: v_a, w: w_a))
     }
-    let out_b = Motion(
-        v: Wide3(
-            x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
-            y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
-            z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
-        ),
-        w: bw,
+    let v_b = Wide3(
+        x: simd.add(b.v.x, simd.mul(row.m_b, p.x)),
+        y: simd.add(b.v.y, simd.mul(row.m_b, p.y)),
+        z: simd.add(b.v.z, simd.mul(row.m_b, p.z)),
     )
-    let vb = down(out_b.v, zero)
-    let wb = down(out_b.w, zero)
+    let w_b = bw
+    let vb = down(v_b, zero)
+    let wb = down(w_b, zero)
     if row.write_b == 15u32 {
         states.motion[row.body_b[0]] = body.BodyMotion(v: vb.a, w: wb.a)
         states.motion[row.body_b[1]] = body.BodyMotion(v: vb.b, w: wb.b)
         states.motion[row.body_b[2]] = body.BodyMotion(v: vb.c, w: wb.c)
         states.motion[row.body_b[3]] = body.BodyMotion(v: vb.d, w: wb.d)
     } else {
-        scatter(mut states, row.body_b, row.write_b, out_b)
+        scatter(mut states, row.body_b, row.write_b, Motion(v: v_b, w: w_b))
     }
 }
 
@@ -3791,15 +3810,26 @@ pkg fn solve_contacts(
         && pool.batch_count != 0u32
         && pool.count >= (bodies.count + 1u32) / 2u32
         && at_step_origin(bodies)
+    let rate: Lane = simd.splat(inv_h)
+    let floor: Lane = simd.splat(-speed)
+    if push && !first {
+        for k in 0u64 .. int.widen(pool.batch_count) {
+            push_batch(mut pool.wide4[k], mut bodies.states, rate, floor)
+        }
+        return
+    }
+    if !push {
+        for k in 0u64 .. int.widen(pool.batch_count) {
+            refresh_separation(mut pool.wide4[k], bodies.states)
+            relax_batch(mut pool.wide4[k], mut bodies.states, rate)
+        }
+        return
+    }
     for k in 0u64 .. int.widen(pool.batch_count) {
-        if (first || !push) && (!initial || !initial_separation(mut pool.wide4[k])) {
+        if !initial || !initial_separation(mut pool.wide4[k]) {
             refresh_separation(mut pool.wide4[k], bodies.states)
         }
-        if push {
-            push_batch(mut pool.wide4[k], mut bodies.states, simd.splat(inv_h), simd.splat(-speed))
-        } else {
-            relax_batch(mut pool.wide4[k], mut bodies.states, simd.splat(inv_h))
-        }
+        push_batch(mut pool.wide4[k], mut bodies.states, rate, floor)
     }
 }
 

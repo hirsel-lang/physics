@@ -287,10 +287,17 @@ pkg fn integrate_positions(
     while first < bodies.awake_count {
         let left = bodies.awake_count - first
         let mut ids: Inline[u32, 4] = [bodies.integration[int.widen(first)].index; 4]
-        let mut lanes = 1u32
-        while lanes < 4u32 && lanes < left {
-            ids[lanes] = bodies.integration[int.widen(first + lanes)].index
-            lanes += 1u32
+        let mut lanes = 4u32
+        if left >= 4u32 {
+            ids[1] = bodies.integration[int.widen(first + 1u32)].index
+            ids[2] = bodies.integration[int.widen(first + 2u32)].index
+            ids[3] = bodies.integration[int.widen(first + 3u32)].index
+        } else {
+            lanes = 1u32
+            while lanes < left {
+                ids[lanes] = bodies.integration[int.widen(first + lanes)].index
+                lanes += 1u32
+            }
         }
         first += 4u32
         // Written out: a call passes its lanes through memory.
@@ -298,53 +305,43 @@ pkg fn integrate_positions(
         let m1 = bodies.states.motion[ids[1]]
         let m2 = bodies.states.motion[ids[2]]
         let m3 = bodies.states.motion[ids[3]]
-        let mut m = contact.Motion(
-            v: contact.across(m0.v, m1.v, m2.v, m3.v),
-            w: contact.across(m0.w, m1.w, m2.w, m3.w),
-        )
-        let speed = simd.add(
-            simd.add(simd.mul(m.v.x, m.v.x), simd.mul(m.v.y, m.v.y)),
-            simd.mul(m.v.z, m.v.z),
-        )
-        let spin = simd.add(
-            simd.add(simd.mul(m.w.x, m.w.x), simd.mul(m.w.y, m.w.y)),
-            simd.mul(m.w.z, m.w.z),
-        )
+        let mut v = contact.across(m0.v, m1.v, m2.v, m3.v)
+        let mut w = contact.across(m0.w, m1.w, m2.w, m3.w)
+        let speed = simd.add(simd.add(simd.mul(v.x, v.x), simd.mul(v.y, v.y)), simd.mul(v.z, v.z))
+        let spin = simd.add(simd.add(simd.mul(w.x, w.x), simd.mul(w.y, w.y)), simd.mul(w.z, w.z))
         if simd.any(simd.gt(speed, max_lin_sq) | simd.gt(spin, max_ang_sq)) {
             for lane in 0u32 .. lanes {
                 cap_speed(mut bodies, ids[lane], max_linear_speed, max_ang_speed)
             }
-            m = contact.motion(bodies.states, ids)
+            let m = contact.motion(bodies.states, ids)
+            v = m.v
+            w = m.w
         }
         let p0 = bodies.states.pose[ids[0]]
         let p1 = bodies.states.pose[ids[1]]
         let p2 = bodies.states.pose[ids[2]]
         let p3 = bodies.states.pose[ids[3]]
         let turned = contact.down(contact.Wide3(x: p0.q, y: p1.q, z: p2.q), p3.q)
-        let mut pose = contact.Pose(
-            p: contact.across(p0.p, p1.p, p2.p, p3.p),
-            q: contact.Wide3(x: turned.a, y: turned.b, z: turned.c),
-            qw: turned.d,
+        let old_p = contact.across(p0.p, p1.p, p2.p, p3.p)
+        let p = contact.Wide3(
+            x: simd.add(old_p.x, simd.mul(step, v.x)),
+            y: simd.add(old_p.y, simd.mul(step, v.y)),
+            z: simd.add(old_p.z, simd.mul(step, v.z)),
         )
-        pose
-            .p = contact.Wide3(
-            x: simd.add(pose.p.x, simd.mul(step, m.v.x)),
-            y: simd.add(pose.p.y, simd.mul(step, m.v.y)),
-            z: simd.add(pose.p.z, simd.mul(step, m.v.z)),
-        )
-        let turning = simd.to_bits(m.w.x)
-            | simd.to_bits(m.w.y)
-            | simd.to_bits(m.w.z)
-            | simd.to_bits(pose.q.x)
-            | simd.to_bits(pose.q.y)
-            | simd.to_bits(pose.q.z)
+        let mut q = contact.Wide3(x: turned.a, y: turned.b, z: turned.c)
+        let mut qw = turned.d
+        let turning = simd.to_bits(w.x)
+            | simd.to_bits(w.y)
+            | simd.to_bits(w.z)
+            | simd.to_bits(q.x)
+            | simd.to_bits(q.y)
+            | simd.to_bits(q.z)
         // A body that has no spin and has not turned keeps its rotation to the bit.
-        let still = simd.eq(turning, no_bits) & simd.eq(pose.qw, one)
+        let still = simd.eq(turning, no_bits) & simd.eq(qw, one)
         if simd.bitmask(still) != 15u64 {
-            let q = pose.q
-            let dx = simd.mul(half, simd.mul(step, m.w.x))
-            let dy = simd.mul(half, simd.mul(step, m.w.y))
-            let dz = simd.mul(half, simd.mul(step, m.w.z))
+            let dx = simd.mul(half, simd.mul(step, w.x))
+            let dy = simd.mul(half, simd.mul(step, w.y))
+            let dz = simd.mul(half, simd.mul(step, w.z))
             let cross_x = simd.sub(simd.mul(dy, q.z), simd.mul(dz, q.y))
             let cross_y = simd.sub(simd.mul(dz, q.x), simd.mul(dx, q.z))
             let cross_z = simd.sub(simd.mul(dx, q.y), simd.mul(dy, q.x))
@@ -352,40 +349,44 @@ pkg fn integrate_positions(
             // The turn has no scalar part. Its zero products still decide the sign of a zero.
             let x = simd.add(
                 q.x,
-                simd.add(simd.add(cross_x, simd.mul(zero, q.x)), simd.mul(pose.qw, dx)),
+                simd.add(simd.add(cross_x, simd.mul(zero, q.x)), simd.mul(qw, dx)),
             )
             let y = simd.add(
                 q.y,
-                simd.add(simd.add(cross_y, simd.mul(zero, q.y)), simd.mul(pose.qw, dy)),
+                simd.add(simd.add(cross_y, simd.mul(zero, q.y)), simd.mul(qw, dy)),
             )
             let z = simd.add(
                 q.z,
-                simd.add(simd.add(cross_z, simd.mul(zero, q.z)), simd.mul(pose.qw, dz)),
+                simd.add(simd.add(cross_z, simd.mul(zero, q.z)), simd.mul(qw, dz)),
             )
-            let w = simd.add(simd.sub(simd.mul(zero, pose.qw), dot), pose.qw)
+            let s = simd.add(simd.sub(simd.mul(zero, qw), dot), qw)
             let length = simd.add(
                 simd.add(simd.add(simd.mul(x, x), simd.mul(y, y)), simd.mul(z, z)),
-                simd.mul(w, w),
+                simd.mul(s, s),
             )
             let sound = simd.gt(length, tiny)
             let scale = simd.div(one, simd.sqrt(length))
-            pose
-                .q = contact.Wide3(
+            q = contact.Wide3(
                 x: simd.select(still, q.x, simd.select(sound, simd.mul(scale, x), zero)),
                 y: simd.select(still, q.y, simd.select(sound, simd.mul(scale, y), zero)),
                 z: simd.select(still, q.z, simd.select(sound, simd.mul(scale, z), zero)),
             )
-            pose.qw = simd.select(still, pose.qw, simd.select(sound, simd.mul(scale, w), one))
+            qw = simd.select(still, qw, simd.select(sound, simd.mul(scale, s), one))
         }
-        let ps = contact.down(pose.p, zero)
-        let qs = contact.down(pose.q, pose.qw)
+        let ps = contact.down(p, zero)
+        let qs = contact.down(q, qw)
         if lanes == 4u32 {
             bodies.states.pose[ids[0]] = body.BodyPose(p: ps.a, q: qs.a)
             bodies.states.pose[ids[1]] = body.BodyPose(p: ps.b, q: qs.b)
             bodies.states.pose[ids[2]] = body.BodyPose(p: ps.c, q: qs.c)
             bodies.states.pose[ids[3]] = body.BodyPose(p: ps.d, q: qs.d)
         } else {
-            contact.scatter_pose(mut bodies.states, ids, (1u32 << lanes) - 1u32, pose)
+            contact.scatter_pose(
+                mut bodies.states,
+                ids,
+                (1u32 << lanes) - 1u32,
+                contact.Pose(p, q, qw),
+            )
         }
     }
 }
