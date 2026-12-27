@@ -798,6 +798,24 @@ pub fn b3_solve_point_constraint(
     r_b: Vec3,
     rhs: Vec3,
 ) -> Vec3 noalloc {
+    solve_point_mass(point_mass(m_a, m_b, i_a, i_b, r_a, r_b), rhs)
+}
+
+// Keep the reciprocal separate. Scaling the matrix first would change rounding.
+pub type PointMass {
+    cofactor: SymMat3,
+    inv_det: f32,
+    valid: bool,
+}
+
+pkg fn point_mass(
+    m_a: f32,
+    m_b: f32,
+    i_a: Mat3,
+    i_b: Mat3,
+    r_a: Vec3,
+    r_b: Vec3,
+) -> PointMass noalloc {
     let axy = r_a.z * i_a.cy.y - r_a.y * i_a.cz.y
     let axz = r_a.z * i_a.cy.z - r_a.y * i_a.cz.z
     let ay = v3_sub(v3_scale(r_a.x, i_a.cz), v3_scale(r_a.z, i_a.cx))
@@ -820,15 +838,24 @@ pub fn b3_solve_point_constraint(
     let cxz = kxy * kyz - kyy * kxz
     let cyz = kxy * kxz - kxx * kyz
     let det = kxx * cxx + kxy * cxy + kxz * cxz
-    if float.gt(abs_f32(det), 1000.0 * FLT_MIN) {
-        let inv_det = 1.0 / det
-        return math3d.Vec3(
-            x: inv_det * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
-            y: inv_det * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
-            z: inv_det * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
-        )
+    let valid = float.gt(abs_f32(det), 1000.0 * FLT_MIN)
+    PointMass(
+        cofactor: SymMat3(xx: cxx, xy: cxy, xz: cxz, yy: cyy, yz: cyz, zz: czz),
+        inv_det: if valid {
+            1.0 / det
+        } else {
+            0.0
+        },
+        valid,
+    )
+}
+
+pkg fn solve_point_mass(m: PointMass, rhs: Vec3) -> Vec3 noalloc {
+    if m.valid {
+        v3_scale(m.inv_det, sym3_mul_v(m.cofactor, rhs))
+    } else {
+        VEC3_ZERO
     }
-    VEC3_ZERO
 }
 
 pub fn aabb_overlaps(a: Aabb, b: Aabb) -> bool noalloc {

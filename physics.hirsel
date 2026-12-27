@@ -377,8 +377,8 @@ fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
 
 fn warm_start_spherical_joints(mut w: World) noalloc {
     for i in w.spherical_order {
-        if let Some(j) = w.spherical_joints[i].joint {
-            joint.warm_start_spherical_joint(j, mut w.bodies)
+        if let Some(mut j) = w.spherical_joints[i].joint {
+            joint.warm_start_spherical_joint(mut j, mut w.bodies)
         }
     }
 }
