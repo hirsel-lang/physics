@@ -440,32 +440,51 @@ pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
 
 // A recycled manifold has the same feature order. Claim that prefix
 // directly, then search the unmatched suffix in the original order.
+fn match_features(
+    mut points: Inline[ContactPointState, 4],
+    point_count: u32,
+    count: u32,
+    ids: Inline[u32, 4],
+    impulses: Inline[f32, 4],
+) noalloc {
+    let mut matched = 0u32
+    while matched < point_count && matched < count && ids[matched] == points[matched].feature_id {
+        points[matched].normal_impulse = impulses[matched]
+        matched += 1u32
+    }
+    if matched < count && matched < point_count {
+        let mut used: Inline[bool, 4] = [false; 4]
+        for i in matched .. point_count {
+            let fid = points[i].feature_id
+            for j in matched .. count {
+                if !used[j] && ids[j] == fid {
+                    points[i].normal_impulse = impulses[j]
+                    used[j] = true
+                    break
+                }
+            }
+        }
+    }
+}
+
 pkg fn match_warm_start(
     mut rows: Columns[ActiveContact],
     row: u32,
     entries: Columns[WarmStartEntry],
     slot: u32,
 ) noalloc {
-    let count = entries.point_count[slot]
-    let mut matched = 0u32
-    while matched < rows.point_count[row]
-        && matched < count
-        && entries.feature_ids[slot][matched] == rows.points[row][matched].feature_id {
-        rows.points[row][matched].normal_impulse = entries.normal_impulses[slot][matched]
-        matched += 1u32
-    }
-    if matched < count && matched < rows.point_count[row] {
-        let mut used: Inline[bool, 4] = [false; 4]
-        for i in matched .. rows.point_count[row] {
-            let fid = rows.points[row][i].feature_id
-            for j in matched .. count {
-                if !used[j] && entries.feature_ids[slot][j] == fid {
-                    rows.points[row][i].normal_impulse = entries.normal_impulses[slot][j]
-                    used[j] = true
-                    break
-                }
-            }
+    if rows.point_count[row] == 1u32 && entries.point_count[slot] == 1u32 {
+        if rows.points[row][0].feature_id == entries.feature_ids[slot][0] {
+            rows.points[row][0].normal_impulse = entries.normal_impulses[slot][0]
         }
+    } else {
+        match_features(
+            mut rows.points[row],
+            rows.point_count[row],
+            entries.point_count[slot],
+            entries.feature_ids[slot],
+            entries.normal_impulses[slot],
+        )
     }
     let friction = entries.friction_impulse[slot]
     rows.friction_impulse[
