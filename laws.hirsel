@@ -165,23 +165,64 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     Ok(())
 }
 
+/// Every overlapping pair with a moving body is a candidate exactly once and in slot order, whatever
+/// moved, left, came back, changed kind or was restored since the candidates were last brought up to
+/// date.
 @test
-fn law_sweep_matches_ordered_all_pairs() -> Result[(), ()] {
-    let mut w = new_world(default_world_config(0.25))
-    let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
-    let mut free = body.BODY_ID_NULL
-    for i in 0u32 .. 96u32 {
-        let id = create_body(mut w, def)
-        if i == 29u32 {
-            free = id
+fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
+    let mut cfg = default_world_config(0.25)
+    cfg.body_capacity = 160u32
+    cfg.contact_capacity = 4096u32
+    let mut w = new_world(cfg)
+    let mut ids: List[body.BodyId] = list.new()
+    for i in 0u32 .. 160u32 {
+        let kind: body.BodyKind = if i % 3u32 == 0u32 {
+            Static
+        } else {
+            Dynamic
         }
-        if i % 11u32 == 0u32 {
-            disable_body(mut w, id)
-        }
+        let def = body.default_body_def(kind, shape.make_sphere(0.5, shape.default_material()))
+        list.push(mut ids, create_body(mut w, def))
     }
-    recycle_body(mut w, free)
-    for seed in 0u32 .. 16u32 {
+    let start = capture_world_snapshot(new_world(cfg))
+    let mut snap = capture_world_snapshot(w)
+    for seed in 0u32 .. 64u32 {
+        if seed == 40u32 {
+            restore_world_snapshot(mut w, start)
+        } else if seed == 41u32 {
+            restore_world_snapshot(mut w, snap)
+        }
         for i in 0u32 .. w.bodies.count {
+            // All move at first, then a few each round.
+            if seed % 16u32 != 0u32 && (i * 7u32 + seed) % 11u32 > 2u32 {
+                continue
+            }
+            let id = ids[i]
+            if body.is_current(w.bodies, id) {
+                if (i + seed) % 13u32 == 0u32 {
+                    if body.is_enabled(w.bodies, i) {
+                        disable_body(mut w, id)
+                    } else {
+                        enable_body(mut w, id)
+                    }
+                } else if (i + seed) % 17u32 == 0u32 {
+                    recycle_body(mut w, id)
+                    let kind: body.BodyKind = if seed % 2u32 == 0u32 {
+                        Static
+                    } else {
+                        Dynamic
+                    }
+                    ids[
+                        i
+                    ] = create_body(
+                        mut w,
+                        body.default_body_def(
+                            kind,
+                            shape.make_sphere(0.5, shape.default_material()),
+                        ),
+                    )
+                }
+            }
             let x: f32 = float.from_int((i * (seed + 13u32)) % 31u32)
             let y: f32 = float.from_int((i * 7u32 + seed) % 5u32)
             let z: f32 = float.from_int((i + seed) % 3u32)
@@ -193,23 +234,36 @@ fn law_sweep_matches_ordered_all_pairs() -> Result[(), ()] {
                 max: math3d.Vec3(x: x - 15.0 + width, y: y + 1.0, z: z + 1.0),
             )
         }
-        let Some(count) = sweep_pairs(mut w.broadphase, w.bodies) else {
-            fail("unexpected sweep overflow")
+        if seed == 20u32 {
+            snap = capture_world_snapshot(w)
+        }
+        let Some(count) = broadphase.update_pairs(mut w.broadphase, w.bodies) else {
+            fail("unexpected candidate overflow")
         }
         let mut at = 0u64
         for i in 0u32 .. w.bodies.count {
             for j in i + 1u32 .. w.bodies.count {
                 if body.is_enabled(w.bodies, i)
                     && body.is_enabled(w.bodies, j)
+                    && (body.is_dynamic(w.bodies, i) || body.is_dynamic(w.bodies, j))
                     && math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                    assert(at < count)
-                    let key = w.broadphase.pairs[at]
-                    assert(key >> 32u64 == int.widen(i) && int.truncate(key) == j)
-                    at += 1
+                    loop {
+                        assert(at < count)
+                        let (a, b) = broadphase.pair_at(w.broadphase, at)
+                        at += 1
+                        if a == i && b == j {
+                            break
+                        }
+                        assert(!math.aabb_overlaps(w.bodies.metas.aabb[a], w.bodies.metas.aabb[b]))
+                    }
                 }
             }
         }
-        assert(at == count)
+        while at < count {
+            let (a, b) = broadphase.pair_at(w.broadphase, at)
+            assert(!math.aabb_overlaps(w.bodies.metas.aabb[a], w.bodies.metas.aabb[b]))
+            at += 1
+        }
     }
     Ok(())
 }
@@ -240,7 +294,7 @@ fn law_spherical_filter_skips_only_pairs_with_collisions_disabled() -> Result[()
             if removed {
                 assert(remove_spherical_joint(mut w, first))
             }
-            joint.mark_filtered(mut w.broadphase.filtered, w.spherical_joints, capacity)
+            joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, capacity)
             for a in 0u32 .. capacity {
                 for b in 0u32 .. capacity {
                     let blocked = (a == 0u32 && (b == 1u32 || (!removed && b == 63u32)))
@@ -248,7 +302,7 @@ fn law_spherical_filter_skips_only_pairs_with_collisions_disabled() -> Result[()
                     assert(
                         joint.spherical_pair_collides(
                             w.spherical_joints,
-                            w.broadphase.filtered,
+                            w.spherical_filtered,
                             a,
                             b,
                         )
@@ -262,7 +316,7 @@ fn law_spherical_filter_skips_only_pairs_with_collisions_disabled() -> Result[()
 }
 
 @test
-fn law_sweep_replays_wakes_filters_and_contacts_after_restore() -> Result[(), ()] {
+fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Result[(), ()] {
     let cfg = default_world_config(0.25)
     let mut w = new_world(cfg)
     let mut ids: List[body.BodyId] = list.new()
@@ -301,13 +355,14 @@ fn law_sweep_replays_wakes_filters_and_contacts_after_restore() -> Result[(), ()
     restore_world_snapshot(mut w, snap)
     let mut oracle = new_world(cfg)
     restore_world_snapshot(mut oracle, snap)
-    let Some(candidates) = sweep_pairs(mut w.broadphase, w.bodies) else {
-        fail("expected the sweep to fit")
-    }
-    assert(candidates > 8)
-    list.truncate(mut oracle.broadphase.pairs, 8)
-    assert(sweep_pairs(mut oracle.broadphase, oracle.bodies) == None)
-    list.truncate(mut oracle.broadphase.pairs, 0)
+    // Put one static body out of reach of both. A bound that is not finite sends the oracle to the
+    // all-pairs loop.
+    let out = math3d.Vec3(x: 1000.0, y: 0.0, z: 0.0)
+    w.bodies.metas.aabb[45] = math3d.Aabb(min: out, max: out)
+    let never = math3d.Vec3(x: float.from_bits32(0x7f80_0000u32), y: 0.0, z: 0.0)
+    oracle.bodies.metas.aabb[45] = math3d.Aabb(min: never, max: never)
+    assert(option.is_some(broadphase.update_pairs(mut w.broadphase, w.bodies)))
+    assert(option.is_none(broadphase.update_pairs(mut oracle.broadphase, oracle.bodies)))
     for tick in 0u32 .. 20u32 {
         if tick == 6u32 {
             assert(remove_spherical_joint(mut w, id))

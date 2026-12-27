@@ -16,6 +16,7 @@ pkg_v1.Workspace(
             ("narrowphase.hirsel", "narrowphase"),
             ("voxel_collide.hirsel", "voxel_collide"),
             ("contact.hirsel", "contact"),
+            ("broadphase.hirsel", "broadphase"),
             ("joint.hirsel", "joint"),
             ("solver.hirsel", "solver"),
             ("character.hirsel", "character"),

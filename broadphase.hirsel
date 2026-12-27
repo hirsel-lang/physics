@@ -1,0 +1,685 @@
+//! Candidate body pairs kept between steps, over one box tree for moving bodies and one for fixed ones.
+
+// Ported from Box3D (c) 2026 Erin Catto, MIT License: enlarged bounds and a tree per body kind. The
+// tree itself is four boxes wide and packed, rebuilt by median splits when updates have loosened it.
+//
+// Everything here is derived. Each step checks every body's kind and tight bounds against the record
+// its candidates were found with, so a restored, recycled, teleported or directly written body is
+// found again. Callers keep only pairs whose tight bounds overlap, in slot order, so neither the
+// enlarged bounds nor the tree's shape can reach a result.
+const ABSENT: u32 = 0u32
+
+const FIXED: u32 = 1u32
+
+const MOVING: u32 = 2u32
+
+const MARGIN: f32 = 0.05
+
+const MARGIN_FRACTION: f32 = 0.125
+
+// Bounds reach this far ahead along the velocity, so a steady body is searched for once in a while.
+const LOOKAHEAD: f32 = 0.05
+
+const NODE_FLOATS: u64 = 24
+
+const INFINITY: f32 = float.from_bits32(0x7f80_0000u32)
+
+// Rebuild a tree after this many updates per box it holds.
+const STALE_LIMIT: u64 = 8
+
+type Record {
+    min: math.Vec3,
+    max: math.Vec3,
+    kind: u32,
+    slot: u32,
+}
+
+// Level 0 nodes hold body boxes; a node of level L holds the boxes of four nodes of level L - 1.
+// Each node is four lanes of min x, y, z and max x, y, z. An unused lane is an inverted box.
+type Tree {
+    boxes: List[f32],
+    slots: List[u32],
+    first: Inline[u64, 17],
+    top: u32,
+    count: u64,
+    // Updates since the tree was built, and since its inner boxes were last right.
+    stale: u64,
+    touched: u64,
+}
+
+pub opaque type Broadphase {
+    records: List[Record],
+    tracked: u32,
+    moving: Tree,
+    fixed: Tree,
+    pairs: List[u64],
+    pair_count: u64,
+    fresh: List[u64],
+    changed: List[u32],
+    dirty: List[bool],
+    keys: List[f32],
+    hits: List[u32],
+    valid: bool,
+}
+
+fn new_tree(cap: u64) -> Tree {
+    let mut first: Inline[u64, 17] = [0u64; 17]
+    let mut nodes = 0u64
+    let mut width = cap
+    let mut level = 0u64
+    loop {
+        width = (width + 3) / 4
+        first[level] = nodes
+        nodes += width
+        level += 1
+        if width <= 1 {
+            break
+        }
+    }
+    let mut boxes: List[f32] = list.with_capacity(nodes * NODE_FLOATS)
+    list.fill(mut boxes, nodes * NODE_FLOATS, 0.0f32)
+    let mut slots: List[u32] = list.with_capacity(cap)
+    list.fill(mut slots, cap, 0u32)
+    Tree(boxes, slots, first, top: 0u32, count: 0, stale: 0, touched: 0)
+}
+
+pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
+    let n: u64 = int.widen(body_capacity)
+    let cap: u64 = int.widen(pair_capacity)
+    let mut records: List[Record] = list.with_capacity(n)
+    list.fill(
+        mut records,
+        n,
+        Record(min: math.VEC3_ZERO, max: math.VEC3_ZERO, kind: ABSENT, slot: 0u32),
+    )
+    let mut pairs: List[u64] = list.with_capacity(cap)
+    list.fill(mut pairs, cap, 0u64)
+    let mut fresh: List[u64] = list.with_capacity(cap)
+    list.fill(mut fresh, cap, 0u64)
+    let mut changed: List[u32] = list.with_capacity(n)
+    list.fill(mut changed, n, 0u32)
+    let mut dirty: List[bool] = list.with_capacity(n)
+    list.fill(mut dirty, n, false)
+    let mut keys: List[f32] = list.with_capacity(n)
+    list.fill(mut keys, n, 0.0f32)
+    let mut hits: List[u32] = list.with_capacity(n)
+    list.fill(mut hits, n, 0u32)
+    Broadphase(
+        records,
+        tracked: 0u32,
+        moving: new_tree(n),
+        fixed: new_tree(n),
+        pairs,
+        pair_count: 0,
+        fresh,
+        changed,
+        dirty,
+        keys,
+        hits,
+        valid: false,
+    )
+}
+
+/// A broad phase that holds nothing and never will.
+pkg fn no_broadphase() -> Broadphase noalloc {
+    Broadphase(
+        records: list.new(),
+        tracked: 0u32,
+        moving: no_tree(),
+        fixed: no_tree(),
+        pairs: list.new(),
+        pair_count: 0,
+        fresh: list.new(),
+        changed: list.new(),
+        dirty: list.new(),
+        keys: list.new(),
+        hits: list.new(),
+        valid: false,
+    )
+}
+
+fn no_tree() -> Tree noalloc {
+    Tree(
+        boxes: list.new(),
+        slots: list.new(),
+        first: [0u64; 17],
+        top: 0u32,
+        count: 0,
+        stale: 0,
+        touched: 0,
+    )
+}
+
+fn clear_node(mut tree: Tree, node: u64) noalloc {
+    let at = node * NODE_FLOATS
+    for k in 0u64 .. 12u64 {
+        tree.boxes[at + k] = INFINITY
+        tree.boxes[at + 12 + k] = -INFINITY
+    }
+}
+
+fn set_box(mut tree: Tree, node: u64, lane: u64, lo: math.Vec3, hi: math.Vec3) noalloc {
+    let at = node * NODE_FLOATS + lane
+    tree.boxes[at] = lo.x
+    tree.boxes[at + 4] = lo.y
+    tree.boxes[at + 8] = lo.z
+    tree.boxes[at + 12] = hi.x
+    tree.boxes[at + 16] = hi.y
+    tree.boxes[at + 20] = hi.z
+}
+
+fn least(boxes: List[f32], at: u64) -> f32 noalloc {
+    let v: contact.Lane = list.lanes(boxes, at)
+    let w = simd.min(v, simd.shuffle(v, v, [2, 3, 0, 1]))
+    simd.extract(simd.min(w, simd.shuffle(w, w, [1, 0, 3, 2])), 0)
+}
+
+fn most(boxes: List[f32], at: u64) -> f32 noalloc {
+    let v: contact.Lane = list.lanes(boxes, at)
+    let w = simd.max(v, simd.shuffle(v, v, [2, 3, 0, 1]))
+    simd.extract(simd.max(w, simd.shuffle(w, w, [1, 0, 3, 2])), 0)
+}
+
+fn refit_node(mut tree: Tree, level: u64, k: u64) noalloc {
+    let at = (tree.first[level] + k) * NODE_FLOATS
+    let lo = math3d.Vec3(
+        x: least(tree.boxes, at),
+        y: least(tree.boxes, at + 4),
+        z: least(tree.boxes, at + 8),
+    )
+    let hi = math3d.Vec3(
+        x: most(tree.boxes, at + 12),
+        y: most(tree.boxes, at + 16),
+        z: most(tree.boxes, at + 20),
+    )
+    let parent = tree.first[level + 1] + k / 4
+    set_box(mut tree, parent, k % 4, lo, hi)
+}
+
+fn refit(mut tree: Tree) noalloc {
+    let mut nodes = (tree.count + 3) / 4
+    for level in 0u64 .. int.widen(tree.top) {
+        for k in 0u64 .. nodes {
+            refit_node(mut tree, level, k)
+        }
+        nodes = (nodes + 3) / 4
+    }
+}
+
+fn refit_path(mut tree: Tree, slot: u64) noalloc {
+    let mut k = slot / 4
+    for level in 0u64 .. int.widen(tree.top) {
+        refit_node(mut tree, level, k)
+        k /= 4
+    }
+}
+
+fn center_on(r: Record, axis: u32) -> f32 noalloc {
+    match axis {
+        0u32 => r.min.x + r.max.x,
+        1u32 => r.min.y + r.max.y,
+        _ => r.min.z + r.max.z,
+    }
+}
+
+// Move the lowest boxes along the longest axis of `slots[start .. end]` before `middle`.
+fn split(
+    mut slots: List[u32],
+    mut keys: List[f32],
+    records: List[Record],
+    start: u64,
+    end: u64,
+    middle: u64,
+) noalloc {
+    let first = records[slots[start]]
+    let mut lo = math.v3_add(first.min, first.max)
+    let mut hi = lo
+    for at in start + 1 .. end {
+        let r = records[slots[at]]
+        let c = math.v3_add(r.min, r.max)
+        lo = math.v3_min(lo, c)
+        hi = math.v3_max(hi, c)
+    }
+    let size = math.v3_sub(hi, lo)
+    let axis: u32 = if float.ge(size.x, size.y) && float.ge(size.x, size.z) {
+        0u32
+    } else if float.ge(size.y, size.z) {
+        1u32
+    } else {
+        2u32
+    }
+    for at in start .. end {
+        keys[at] = center_on(records[slots[at]], axis)
+    }
+    let mut from = start
+    let mut to = end
+    while from + 1 < to {
+        let pivot = keys[(from + to) / 2]
+        let mut i = from
+        let mut j = to
+        while i < j {
+            while float.lt(keys[i], pivot) {
+                i += 1
+            }
+            while float.lt(pivot, keys[j - 1]) {
+                j -= 1
+            }
+            if i < j {
+                j -= 1
+                let key = keys[i]
+                keys[i] = keys[j]
+                keys[j] = key
+                let slot = slots[i]
+                slots[i] = slots[j]
+                slots[j] = slot
+                i += 1
+            }
+        }
+        if middle < j {
+            to = j
+        } else if middle >= i {
+            from = i
+        } else {
+            break
+        }
+    }
+}
+
+fn build(
+    mut tree: Tree,
+    mut records: List[Record],
+    mut keys: List[f32],
+    kind: u32,
+    count: u32,
+) noalloc {
+    let mut n = 0u64
+    for i in 0u32 .. count {
+        if records[i].kind == kind {
+            tree.slots[n] = i
+            n += 1
+        }
+    }
+    tree.count = n
+    tree.stale = 0
+    tree.touched = 0
+    tree.top = 0u32
+    let mut width = 4u64
+    while width < n {
+        width *= 4
+        tree.top += 1u32
+    }
+    while width > 4 {
+        let q = width / 4
+        let mut start = 0u64
+        while start + q < n {
+            let mut end = start + width
+            if end > n {
+                end = n
+            }
+            if start + 2 * q < end {
+                split(mut tree.slots, mut keys, records, start, end, start + 2 * q)
+                split(mut tree.slots, mut keys, records, start, start + 2 * q, start + q)
+                if start + 3 * q < end {
+                    split(mut tree.slots, mut keys, records, start + 2 * q, end, start + 3 * q)
+                }
+            } else {
+                split(mut tree.slots, mut keys, records, start, end, start + q)
+            }
+            start += width
+        }
+        width = q
+    }
+    let mut nodes = (n + 3) / 4
+    for level in 0u64 .. int.widen(tree.top) + 1 {
+        for k in 0u64 .. nodes {
+            let node = tree.first[level] + k
+            clear_node(mut tree, node)
+        }
+        nodes = (nodes + 3) / 4
+    }
+    for slot in 0u64 .. n {
+        let i = tree.slots[slot]
+        records[i].slot = int.truncate(slot)
+        let r = records[i]
+        set_box(mut tree, slot / 4, slot % 4, r.min, r.max)
+    }
+    refit(mut tree)
+}
+
+// Give body `i` a new last slot, or answer false when the tree must be rebuilt to hold it.
+fn append(mut tree: Tree, mut records: List[Record], i: u32) -> bool noalloc {
+    let slot = tree.count
+    if slot == list.len(tree.slots) || slot >> int.widen(2u32 * (tree.top + 1u32)) != 0 {
+        return false
+    }
+    let mut k = slot
+    for level in 0u64 .. int.widen(tree.top) + 1 {
+        if k % 4 != 0 {
+            break
+        }
+        k /= 4
+        let node = tree.first[level] + k
+        clear_node(mut tree, node)
+    }
+    tree.slots[slot] = i
+    records[i].slot = int.truncate(slot)
+    tree.count += 1
+    tree.stale += STALE_LIMIT * 2
+    true
+}
+
+fn query(tree: Tree, lo: math.Vec3, hi: math.Vec3, mut hits: List[u32]) -> u64 noalloc {
+    if tree.count == 0 {
+        return 0
+    }
+    let lo_x: contact.Lane = simd.splat(lo.x)
+    let lo_y: contact.Lane = simd.splat(lo.y)
+    let lo_z: contact.Lane = simd.splat(lo.z)
+    let hi_x: contact.Lane = simd.splat(hi.x)
+    let hi_y: contact.Lane = simd.splat(hi.y)
+    let hi_z: contact.Lane = simd.splat(hi.z)
+    let mut found = 0u64
+    // The low bits are a node's place in its level, the high bits the level.
+    let mut stack: Inline[u32, 64] = [0u32; 64]
+    stack[0] = tree.top << 27u32
+    let mut depth = 1u64
+    while depth > 0 {
+        depth -= 1
+        let entry = stack[depth]
+        let level = entry >> 27u32
+        let k: u64 = int.widen(entry & 0x07ff_ffffu32)
+        let at = (tree.first[level] + k) * NODE_FLOATS
+        let min_x: contact.Lane = list.lanes(tree.boxes, at)
+        let min_y: contact.Lane = list.lanes(tree.boxes, at + 4)
+        let min_z: contact.Lane = list.lanes(tree.boxes, at + 8)
+        let max_x: contact.Lane = list.lanes(tree.boxes, at + 12)
+        let max_y: contact.Lane = list.lanes(tree.boxes, at + 16)
+        let max_z: contact.Lane = list.lanes(tree.boxes, at + 20)
+        let mut mask = simd.bitmask(
+            simd.le(min_x, hi_x)
+                & simd.ge(max_x, lo_x)
+                & simd.le(min_y, hi_y)
+                & simd.ge(max_y, lo_y)
+                & simd.le(min_z, hi_z)
+                & simd.ge(max_z, lo_z),
+        )
+        while mask != 0 {
+            let child = 4 * k + int.widen(int.trailing_zeros(mask))
+            mask = mask & (mask - 1)
+            if level == 0u32 {
+                hits[found] = tree.slots[child]
+                found += 1
+            } else {
+                stack[depth] = ((level - 1u32) << 27u32) | int.truncate::[u64, u32](child)
+                depth += 1
+            }
+        }
+    }
+    found
+}
+
+fn is_inside(a: math.Aabb, r: Record) -> bool noalloc {
+    float.le(r.min.x, a.min.x)
+        && float.le(r.min.y, a.min.y)
+        && float.le(r.min.z, a.min.z)
+        && float.ge(r.max.x, a.max.x)
+        && float.ge(r.max.y, a.max.y)
+        && float.ge(r.max.z, a.max.z)
+}
+
+fn reach_low(edge: f32, margin: f32, ahead: f32) -> f32 noalloc {
+    edge - margin + math.min_f32(ahead, 0.0)
+}
+
+fn reach_high(edge: f32, margin: f32, ahead: f32) -> f32 noalloc {
+    edge + margin + math.max_f32(ahead, 0.0)
+}
+
+fn kind_of(bodies: body.BodyStore, i: u32) -> u32 noalloc {
+    if i >= bodies.count || !body.is_enabled(bodies, i) {
+        ABSENT
+    } else if body.is_dynamic(bodies, i) {
+        MOVING
+    } else {
+        FIXED
+    }
+}
+
+fn leave(mut tree: Tree, slot: u32) noalloc {
+    let at: u64 = int.widen(slot)
+    set_box(
+        mut tree,
+        at / 4,
+        at % 4,
+        math3d.Vec3(x: INFINITY, y: INFINITY, z: INFINITY),
+        math3d.Vec3(x: -INFINITY, y: -INFINITY, z: -INFINITY),
+    )
+    tree.stale += 1
+    tree.touched += tree.count
+}
+
+fn settle(
+    mut tree: Tree,
+    mut records: List[Record],
+    mut keys: List[f32],
+    kind: u32,
+    end: u32,
+    changed: List[u32],
+    count: u64,
+    rebuild: bool,
+) noalloc {
+    if rebuild || tree.stale > STALE_LIMIT * tree.count {
+        build(mut tree, mut records, mut keys, kind, end)
+    } else if tree.touched * int.widen(tree.top) > tree.count / 3 {
+        refit(mut tree)
+    } else if tree.touched > 0 {
+        for c in 0u64 .. count {
+            let r = records[changed[c]]
+            if r.kind == kind {
+                refit_path(mut tree, int.widen(r.slot))
+            }
+        }
+    }
+    tree.touched = 0
+}
+
+// Bring the candidates up to date with every enabled body's bounds. They are in slot order and hold
+// every pair with a moving body whose bounds overlap. None when the scratch cannot hold them or a
+// bound is not finite; then nothing is kept.
+pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] noalloc {
+    let was_valid = b.valid
+    b.valid = false
+    if !was_valid {
+        b.pair_count = 0
+        b.moving.count = 0
+        b.fixed.count = 0
+        for i in 0u32 .. b.tracked {
+            b.records[i].kind = ABSENT
+        }
+    }
+    let mut end = bodies.count
+    if b.tracked > end {
+        end = b.tracked
+    }
+    b.tracked = bodies.count
+    let mut count = 0u64
+    let mut rebuild_moving = !was_valid
+    let mut rebuild_fixed = !was_valid
+    for i in 0u32 .. end {
+        let kind = kind_of(bodies, i)
+        let old = b.records[i]
+        if kind == old.kind && (kind == ABSENT || is_inside(bodies.metas.aabb[i], old)) {
+            continue
+        }
+        b.changed[count] = i
+        count += 1
+        if kind != old.kind {
+            if old.kind == MOVING {
+                leave(mut b.moving, old.slot)
+            } else if old.kind == FIXED {
+                leave(mut b.fixed, old.slot)
+            }
+        }
+        b.records[i].kind = kind
+        if kind == ABSENT {
+            continue
+        }
+        let box = bodies.metas.aabb[i]
+        if kind == MOVING {
+            let size = math.v3_sub(box.max, box.min)
+            let widest = math.max_f32(size.x, math.max_f32(size.y, size.z))
+            let margin = math.min_f32(MARGIN, 0.5 * MARGIN_FRACTION * widest)
+            let ahead = math.v3_scale(LOOKAHEAD, bodies.states.linear_velocity[i])
+            b.records[i]
+                .min = math3d.Vec3(
+                x: reach_low(box.min.x, margin, ahead.x),
+                y: reach_low(box.min.y, margin, ahead.y),
+                z: reach_low(box.min.z, margin, ahead.z),
+            )
+            b.records[i]
+                .max = math3d.Vec3(
+                x: reach_high(box.max.x, margin, ahead.x),
+                y: reach_high(box.max.y, margin, ahead.y),
+                z: reach_high(box.max.z, margin, ahead.z),
+            )
+        } else {
+            b.records[i].min = box.min
+            b.records[i].max = box.max
+        }
+        let r = b.records[i]
+        if !math.is_valid_vec3(r.min) || !math.is_valid_vec3(r.max) {
+            b.tracked = end
+            return None
+        }
+        if kind == MOVING {
+            if kind != old.kind && !rebuild_moving {
+                rebuild_moving = !append(mut b.moving, mut b.records, i)
+            }
+            if !rebuild_moving {
+                let slot: u64 = int.widen(b.records[i].slot)
+                set_box(mut b.moving, slot / 4, slot % 4, r.min, r.max)
+                b.moving.stale += 1
+                b.moving.touched += 1
+            }
+        } else {
+            if kind != old.kind && !rebuild_fixed {
+                rebuild_fixed = !append(mut b.fixed, mut b.records, i)
+            }
+            if !rebuild_fixed {
+                let slot: u64 = int.widen(b.records[i].slot)
+                set_box(mut b.fixed, slot / 4, slot % 4, r.min, r.max)
+                b.fixed.stale += 1
+                b.fixed.touched += 1
+            }
+        }
+    }
+    if count == 0 {
+        b.valid = true
+        return Some(b.pair_count)
+    }
+    settle(mut b.moving, mut b.records, mut b.keys, MOVING, end, b.changed, count, rebuild_moving)
+    settle(mut b.fixed, mut b.records, mut b.keys, FIXED, end, b.changed, count, rebuild_fixed)
+    for c in 0u64 .. count {
+        b.dirty[b.changed[c]] = true
+    }
+    let mut kept = 0u64
+    for at in 0u64 .. b.pair_count {
+        let key = b.pairs[at]
+        let first: u32 = int.truncate(key >> 32u64)
+        let second: u32 = int.truncate(key)
+        if !b.dirty[first] && !b.dirty[second] {
+            b.pairs[kept] = key
+            kept += 1
+        }
+    }
+    let mut fresh = 0u64
+    let mut full = false
+    for c in 0u64 .. count {
+        let i = b.changed[c]
+        let r = b.records[i]
+        if r.kind == ABSENT || full {
+            continue
+        }
+        for search_fixed in [false, true] {
+            if search_fixed && r.kind == FIXED {
+                break
+            }
+            let found = if search_fixed {
+                query(b.fixed, r.min, r.max, mut b.hits)
+            } else {
+                query(b.moving, r.min, r.max, mut b.hits)
+            }
+            for h in 0u64 .. found {
+                let j = b.hits[h]
+                // Two changed bodies find each other; the lower one keeps the pair.
+                if j == i || (b.dirty[j] && j < i) {
+                    continue
+                }
+                if fresh == list.len(b.fresh) {
+                    full = true
+                    break
+                }
+                b.fresh[fresh] = pair_key(i, j)
+                fresh += 1
+            }
+        }
+    }
+    for c in 0u64 .. count {
+        b.dirty[b.changed[c]] = false
+    }
+    let total = kept + fresh
+    if full || total > list.len(b.pairs) {
+        b.tracked = end
+        return None
+    }
+    contact.shell_sort(
+        mut b.fresh,
+        fresh,
+        fn(x: u64, y: u64) -> bool noalloc {
+            x < y
+        },
+    )
+    let mut out = total
+    while fresh > 0 {
+        out -= 1
+        if kept > 0 && b.pairs[kept - 1] > b.fresh[fresh - 1] {
+            kept -= 1
+            b.pairs[out] = b.pairs[kept]
+        } else {
+            fresh -= 1
+            b.pairs[out] = b.fresh[fresh]
+        }
+    }
+    b.pair_count = total
+    b.valid = true
+    Some(total)
+}
+
+pkg fn pair_key(i: u32, j: u32) -> u64 noalloc {
+    let a: u64 = int.widen(i)
+    let b: u64 = int.widen(j)
+    if a < b {
+        (a << 32u64) | b
+    } else {
+        (b << 32u64) | a
+    }
+}
+
+/// Candidate `at` as its lower slot and its higher one.
+pkg fn pair_at(b: Broadphase, at: u64) -> (u32, u32) noalloc {
+    let key = b.pairs[at]
+    (int.truncate(key >> 32u64), int.truncate(key))
+}
+
+pkg fn hit_at(b: Broadphase, at: u64) -> u32 noalloc {
+    b.hits[at]
+}
+
+// Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order.
+// None when the last update kept nothing.
+pkg fn find_fixed(mut b: Broadphase, box: math.Aabb) -> Option[u64] noalloc {
+    if !b.valid {
+        return None
+    }
+    Some(query(b.fixed, box.min, box.max, mut b.hits))
+}
