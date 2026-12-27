@@ -588,12 +588,15 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
 
 fn can_recycle(
     pair: contact.CachedPair,
+    key: u64,
     bodies: body.BodyStore,
     i: u32,
     j: u32,
-    relative: math.Transform,
 ) -> bool noalloc {
-    if ((bodies.sims.flags[i] | bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) != 0u32 {
+    if pair.key != key
+        || pair.revision_a != body.contact_revision(bodies, i)
+        || pair.revision_b != body.contact_revision(bodies, j)
+        || ((bodies.sims.flags[i] | bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) != 0u32 {
         return false
     }
     let distance = 10.0f32 * math.LINEAR_SLOP
@@ -604,36 +607,36 @@ fn can_recycle(
     }
     let da = math.q_dot(bodies.sims.transform[i].q, pair.rotation_a)
     let db = math.q_dot(bodies.sims.transform[j].q, pair.rotation_b)
+    if !float.gt(da * da, 0.99240388) || !float.gt(db * db, 0.99240388) {
+        return false
+    }
+    let relative = math.tf_inv_mul(bodies.sims.transform[i], bodies.sims.transform[j])
     let d2 = math.v3_dist_sq(relative.p, pair.relative.p)
-    if !float.gt(math.min_f32(da * da, db * db), 0.99240388)
-        || !float.lt(d2, tolerance * tolerance) {
+    if !float.lt(d2, tolerance * tolerance) {
         return false
     }
     let slack = tolerance - float.sqrt(d2)
-    let extent_a = match bodies.metas.kind[i] {
-        Static => math.VEC3_ZERO,
-        _ => bodies.sims.max_extent[i],
-    }
-    let extent_b = match bodies.metas.kind[j] {
-        Static => math.VEC3_ZERO,
-        _ => bodies.sims.max_extent[j],
-    }
-    let extent = math.v3_max(extent_a, extent_b)
     let rotation = math.q_inv_mul(pair.relative.q, relative.q)
-    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), extent)
+    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), pair.extent)
     float.lt(4.0 * math.v3_len_sq(arc), slack * slack)
 }
 
-// Keep the full collision in its cache row. A hit returns true when
-// the solver must update separations from the saved reference pose.
-fn pair_manifold(
+fn moving_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
+    match bodies.metas.kind[i] {
+        Static => math.VEC3_ZERO,
+        _ => bodies.sims.max_extent[i],
+    }
+}
+
+// Collide the pair in full and keep the result in its cache row.
+fn refill_pair(
     mut pair: contact.CachedPair,
     warm: contact.WarmStartTable,
     key: u64,
     bodies: body.BodyStore,
     i: u32,
     j: u32,
-) -> bool noalloc {
+) noalloc {
     let a = bodies.sims.transform[i]
     let b = bodies.sims.transform[j]
     let relative = math.tf_inv_mul(a, b)
@@ -641,9 +644,6 @@ fn pair_manifold(
     let revision_b = body.contact_revision(bodies, j)
     let mut axis = narrowphase.EMPTY_AXIS
     if pair.key == key && pair.revision_a == revision_a && pair.revision_b == revision_b {
-        if can_recycle(pair, bodies, i, j, relative) {
-            return true
-        }
         axis = pair.axis
     }
     let known = pair.key == key
@@ -669,6 +669,7 @@ fn pair_manifold(
     pair.rotation_a = a.q
     pair.rotation_b = b.q
     pair.relative = relative
+    pair.extent = math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j))
     pair.axis = axis
     pair
         .friction = mix_friction(
@@ -701,7 +702,6 @@ fn pair_manifold(
             )
         }
     }
-    false
 }
 
 fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) {
@@ -714,14 +714,11 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
     }
     let key = broadphase.pair_key(i, j)
     let at = contact.pair_slot(mut w.contacts.pairs, key)
-    let recycled = pair_manifold(
-        mut w.contacts.pairs.rows[at],
-        w.contacts.warm_start,
-        key,
-        w.bodies,
-        i,
-        j,
-    )
+    // The solver updates the separations of a kept manifold from its saved pose.
+    let recycled = can_recycle(w.contacts.pairs.rows[at], key, w.bodies, i, j)
+    if !recycled {
+        refill_pair(mut w.contacts.pairs.rows[at], w.contacts.warm_start, key, w.bodies, i, j)
+    }
     if w.contacts.pairs.rows[at].manifold.point_count > 0u32 {
         // Wake sleeping dynamic partner on awake impact
         if dyn_i && sleep_i {

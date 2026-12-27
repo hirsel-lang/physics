@@ -490,6 +490,8 @@ pub type CachedPair {
     rotation_a: math.Quat,
     rotation_b: math.Quat,
     relative: math.Transform,
+    // The larger extent of the two shapes on each axis, zero for a static body.
+    extent: math.Vec3,
     manifold: narrowphase.WorldManifold,
     friction: f32,
     restitution: f32,
@@ -505,6 +507,7 @@ pub const EMPTY_PAIR: CachedPair = CachedPair(
     rotation_a: math.QUAT_IDENTITY,
     rotation_b: math.QUAT_IDENTITY,
     relative: math.TRANSFORM_IDENTITY,
+    extent: math.VEC3_ZERO,
     manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
     friction: 0.6,
     restitution: 0.0,
