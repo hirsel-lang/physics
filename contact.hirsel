@@ -3092,8 +3092,57 @@ fn initial_separation(mut row: ContactWide4) -> bool noalloc {
 
 // Turn the normal into each body's frame once, instead of turning every anchor out of it.
 fn refresh_separation(mut row: ContactWide4, states: Columns[body.BodyState]) noalloc {
-    let a = pose(states, row.body_a)
-    let b = pose(states, row.body_b)
+    // `pose` written out: a call passes its result through memory.
+    let a0 = states.pose[row.body_a[0]]
+    let a1 = states.pose[row.body_a[1]]
+    let a2 = states.pose[row.body_a[2]]
+    let a3 = states.pose[row.body_a[3]]
+    let ap_low = simd.shuffle(a0.p, a1.p, [0u8, 4, 1, 5])
+    let ap_low2 = simd.shuffle(a2.p, a3.p, [0u8, 4, 1, 5])
+    let ap_high = simd.shuffle(a0.p, a1.p, [2u8, 6, 3, 7])
+    let ap_high2 = simd.shuffle(a2.p, a3.p, [2u8, 6, 3, 7])
+    let aq_low = simd.shuffle(a0.q, a1.q, [0u8, 4, 1, 5])
+    let aq_low2 = simd.shuffle(a2.q, a3.q, [0u8, 4, 1, 5])
+    let aq_high = simd.shuffle(a0.q, a1.q, [2u8, 6, 3, 7])
+    let aq_high2 = simd.shuffle(a2.q, a3.q, [2u8, 6, 3, 7])
+    let a = Pose(
+        p: Wide3(
+            x: simd.shuffle(ap_low, ap_low2, [0u8, 1, 4, 5]),
+            y: simd.shuffle(ap_low, ap_low2, [2u8, 3, 6, 7]),
+            z: simd.shuffle(ap_high, ap_high2, [0u8, 1, 4, 5]),
+        ),
+        q: Wide3(
+            x: simd.shuffle(aq_low, aq_low2, [0u8, 1, 4, 5]),
+            y: simd.shuffle(aq_low, aq_low2, [2u8, 3, 6, 7]),
+            z: simd.shuffle(aq_high, aq_high2, [0u8, 1, 4, 5]),
+        ),
+        qw: simd.shuffle(aq_high, aq_high2, [2u8, 3, 6, 7]),
+    )
+    let b0 = states.pose[row.body_b[0]]
+    let b1 = states.pose[row.body_b[1]]
+    let b2 = states.pose[row.body_b[2]]
+    let b3 = states.pose[row.body_b[3]]
+    let bp_low = simd.shuffle(b0.p, b1.p, [0u8, 4, 1, 5])
+    let bp_low2 = simd.shuffle(b2.p, b3.p, [0u8, 4, 1, 5])
+    let bp_high = simd.shuffle(b0.p, b1.p, [2u8, 6, 3, 7])
+    let bp_high2 = simd.shuffle(b2.p, b3.p, [2u8, 6, 3, 7])
+    let bq_low = simd.shuffle(b0.q, b1.q, [0u8, 4, 1, 5])
+    let bq_low2 = simd.shuffle(b2.q, b3.q, [0u8, 4, 1, 5])
+    let bq_high = simd.shuffle(b0.q, b1.q, [2u8, 6, 3, 7])
+    let bq_high2 = simd.shuffle(b2.q, b3.q, [2u8, 6, 3, 7])
+    let b = Pose(
+        p: Wide3(
+            x: simd.shuffle(bp_low, bp_low2, [0u8, 1, 4, 5]),
+            y: simd.shuffle(bp_low, bp_low2, [2u8, 3, 6, 7]),
+            z: simd.shuffle(bp_high, bp_high2, [0u8, 1, 4, 5]),
+        ),
+        q: Wide3(
+            x: simd.shuffle(bq_low, bq_low2, [0u8, 1, 4, 5]),
+            y: simd.shuffle(bq_low, bq_low2, [2u8, 3, 6, 7]),
+            z: simd.shuffle(bq_high, bq_high2, [0u8, 1, 4, 5]),
+        ),
+        qw: simd.shuffle(bq_high, bq_high2, [2u8, 3, 6, 7]),
+    )
     let n = row.normal
     let dp = Wide3(x: simd.sub(b.p.x, a.p.x), y: simd.sub(b.p.y, a.p.y), z: simd.sub(b.p.z, a.p.z))
     let two: Lane = simd.splat(2.0f32)
