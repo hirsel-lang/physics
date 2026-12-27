@@ -617,6 +617,220 @@ pub type Resting {
     touched: u32,
 }
 
+// One vector of four cache rows, turned into lanes.
+pub type Quad {
+    x: Lane,
+    y: Lane,
+    z: Lane,
+    w: Lane,
+}
+
+const QUAD_ZERO: Quad = Quad(
+    x: simd.splat(0.0f32),
+    y: simd.splat(0.0f32),
+    z: simd.splat(0.0f32),
+    w: simd.splat(0.0f32),
+)
+
+// Four pairs of the last pair walk, with what their cache rows give the reuse test.
+pub type PairFour {
+    body_a: Inline[u32, 4],
+    body_b: Inline[u32, 4],
+    at: Inline[u32, 4],
+    // The pair's place among the contacts, when it touches.
+    row: Inline[u32, 4],
+    point_count: Inline[u32, 4],
+    // All ones when the manifold is from an earlier step.
+    recycled: Inline[u32, 4],
+    // How many lanes hold a pair. The others repeat the first.
+    used: u32,
+    // A bit for each pair with only one dynamic body, that touches, and that touches with restitution.
+    is_static: u32,
+    touches: u32,
+    bounces: u32,
+    all_recycled: bool,
+    // Whether a cache row changed after `load_four` read it.
+    outdated: bool,
+    rotation_a: Quad,
+    rotation_b: Quad,
+    relative_q: Quad,
+    relative_p: Quad,
+    extent: Quad,
+}
+
+const NO_FOUR: PairFour = PairFour(
+    body_a: [0u32; 4],
+    body_b: [0u32; 4],
+    at: [0u32; 4],
+    row: [0u32; 4],
+    point_count: [0u32; 4],
+    recycled: [0u32; 4],
+    used: 0u32,
+    is_static: 0u32,
+    touches: 0u32,
+    bounces: 0u32,
+    all_recycled: false,
+    outdated: false,
+    rotation_a: QUAD_ZERO,
+    rotation_b: QUAD_ZERO,
+    relative_q: QUAD_ZERO,
+    relative_p: QUAD_ZERO,
+    extent: QUAD_ZERO,
+)
+
+// The pairs of the last walk over the candidates. While the candidates, the bodies and every overlap
+// stay the same, a step takes its pairs from here. Not simulation state: a new walk finds the same.
+pub type PairWalk {
+    fours: List[PairFour],
+    count: u64,
+    // The candidates that did not overlap, or that a joint keeps apart.
+    misses: List[u64],
+    miss_count: u64,
+    // The bodies of the pairs, once each, and the sum of their contact revisions.
+    bodies: List[u32],
+    body_count: u64,
+    revisions: u64,
+    // The candidates and the body revision of the walk, while `valid`.
+    valid: bool,
+    version: u64,
+    revision: u32,
+    // How many contacts the pairs made, and whether one of them bounces.
+    listed: u32,
+    any_restitution: bool,
+    // Whether a body moves fast this step.
+    any_fast: bool,
+}
+
+fn new_pair_walk(cap: u64) -> PairWalk {
+    let mut fours: List[PairFour] = list.with_capacity(cap / 4u64 + 1u64)
+    list.fill(mut fours, cap / 4u64 + 1u64, NO_FOUR)
+    PairWalk(
+        fours,
+        count: 0u64,
+        misses: list.new(),
+        miss_count: 0u64,
+        bodies: list.new(),
+        body_count: 0u64,
+        revisions: 0u64,
+        valid: false,
+        version: 0u64,
+        revision: 0u32,
+        listed: 0u32,
+        any_restitution: false,
+        any_fast: false,
+    )
+}
+
+// Start a walk over at most `candidates` pairs of at most `bodies` bodies.
+pkg fn start_walk(mut walk: PairWalk, candidates: u64, bodies: u64) {
+    if candidates > list.len(walk.misses) {
+        list.fill(mut walk.misses, candidates - list.len(walk.misses), 0u64)
+    }
+    if bodies > list.len(walk.bodies) {
+        list.fill(mut walk.bodies, bodies - list.len(walk.bodies), 0u32)
+    }
+    walk.count = 0u64
+    walk.miss_count = 0u64
+    walk.body_count = 0u64
+    walk.revisions = 0u64
+    walk.valid = false
+}
+
+// Note a candidate that is no pair. A walk without candidates is not kept, so it may run out of room.
+pkg fn add_miss(mut walk: PairWalk, key: u64) noalloc {
+    if walk.miss_count == list.len(walk.misses) {
+        return
+    }
+    walk.misses[walk.miss_count] = key
+    walk.miss_count += 1u64
+}
+
+pkg fn add_walk_body(mut walk: PairWalk, idx: u32, revision: u64) noalloc {
+    walk.bodies[walk.body_count] = idx
+    walk.body_count += 1u64
+    walk.revisions = int.wrapping_add(walk.revisions, revision)
+}
+
+// Add a pair to the open group, which has `open_lanes` pairs so far.
+pkg fn add_pair(
+    mut walk: PairWalk,
+    open_lanes: u32,
+    body_a: u32,
+    body_b: u32,
+    at: u64,
+    is_static: bool,
+) {
+    let f = walk.count
+    let k = open_lanes
+    if k == 0u32 {
+        let n = list.len(walk.fours)
+        if f == n {
+            list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
+        }
+        walk.fours[f].body_a = [body_a; 4]
+        walk.fours[f].body_b = [body_b; 4]
+        walk.fours[f].at = [int.truncate(at); 4]
+        walk.fours[f].is_static = 0u32
+    } else {
+        walk.fours[f].body_a[k] = body_a
+        walk.fours[f].body_b[k] = body_b
+        walk.fours[f].at[k] = int.truncate(at)
+    }
+    if is_static {
+        walk.fours[f].is_static |= 1u32 << k
+    }
+    walk.fours[f].used = k + 1u32
+}
+
+// Load what the reuse test needs from the cache rows of a group. The shuffles are written out: through
+// a helper, each vector would pass through memory.
+pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
+    let a: u64 = int.widen(four.at[0])
+    let b: u64 = int.widen(four.at[1])
+    let c: u64 = int.widen(four.at[2])
+    let d: u64 = int.widen(four.at[3])
+    let qa_ac = simd.shuffle(rows[a].rotation_a, rows[c].rotation_a, [0u8, 4, 1, 5])
+    let qa_bd = simd.shuffle(rows[b].rotation_a, rows[d].rotation_a, [0u8, 4, 1, 5])
+    let qa_ac_hi = simd.shuffle(rows[a].rotation_a, rows[c].rotation_a, [2u8, 6, 3, 7])
+    let qa_bd_hi = simd.shuffle(rows[b].rotation_a, rows[d].rotation_a, [2u8, 6, 3, 7])
+    four.rotation_a.x = simd.shuffle(qa_ac, qa_bd, [0u8, 4, 1, 5])
+    four.rotation_a.y = simd.shuffle(qa_ac, qa_bd, [2u8, 6, 3, 7])
+    four.rotation_a.z = simd.shuffle(qa_ac_hi, qa_bd_hi, [0u8, 4, 1, 5])
+    four.rotation_a.w = simd.shuffle(qa_ac_hi, qa_bd_hi, [2u8, 6, 3, 7])
+    let qb_ac = simd.shuffle(rows[a].rotation_b, rows[c].rotation_b, [0u8, 4, 1, 5])
+    let qb_bd = simd.shuffle(rows[b].rotation_b, rows[d].rotation_b, [0u8, 4, 1, 5])
+    let qb_ac_hi = simd.shuffle(rows[a].rotation_b, rows[c].rotation_b, [2u8, 6, 3, 7])
+    let qb_bd_hi = simd.shuffle(rows[b].rotation_b, rows[d].rotation_b, [2u8, 6, 3, 7])
+    four.rotation_b.x = simd.shuffle(qb_ac, qb_bd, [0u8, 4, 1, 5])
+    four.rotation_b.y = simd.shuffle(qb_ac, qb_bd, [2u8, 6, 3, 7])
+    four.rotation_b.z = simd.shuffle(qb_ac_hi, qb_bd_hi, [0u8, 4, 1, 5])
+    four.rotation_b.w = simd.shuffle(qb_ac_hi, qb_bd_hi, [2u8, 6, 3, 7])
+    let rq_ac = simd.shuffle(rows[a].relative_q, rows[c].relative_q, [0u8, 4, 1, 5])
+    let rq_bd = simd.shuffle(rows[b].relative_q, rows[d].relative_q, [0u8, 4, 1, 5])
+    let rq_ac_hi = simd.shuffle(rows[a].relative_q, rows[c].relative_q, [2u8, 6, 3, 7])
+    let rq_bd_hi = simd.shuffle(rows[b].relative_q, rows[d].relative_q, [2u8, 6, 3, 7])
+    four.relative_q.x = simd.shuffle(rq_ac, rq_bd, [0u8, 4, 1, 5])
+    four.relative_q.y = simd.shuffle(rq_ac, rq_bd, [2u8, 6, 3, 7])
+    four.relative_q.z = simd.shuffle(rq_ac_hi, rq_bd_hi, [0u8, 4, 1, 5])
+    four.relative_q.w = simd.shuffle(rq_ac_hi, rq_bd_hi, [2u8, 6, 3, 7])
+    let rp_ac = simd.shuffle(rows[a].relative_p, rows[c].relative_p, [0u8, 4, 1, 5])
+    let rp_bd = simd.shuffle(rows[b].relative_p, rows[d].relative_p, [0u8, 4, 1, 5])
+    let rp_ac_hi = simd.shuffle(rows[a].relative_p, rows[c].relative_p, [2u8, 6, 3, 7])
+    let rp_bd_hi = simd.shuffle(rows[b].relative_p, rows[d].relative_p, [2u8, 6, 3, 7])
+    four.relative_p.x = simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5])
+    four.relative_p.y = simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7])
+    four.relative_p.z = simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5])
+    let e_ac = simd.shuffle(rows[a].extent, rows[c].extent, [0u8, 4, 1, 5])
+    let e_bd = simd.shuffle(rows[b].extent, rows[d].extent, [0u8, 4, 1, 5])
+    let e_ac_hi = simd.shuffle(rows[a].extent, rows[c].extent, [2u8, 6, 3, 7])
+    let e_bd_hi = simd.shuffle(rows[b].extent, rows[d].extent, [2u8, 6, 3, 7])
+    four.extent.x = simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5])
+    four.extent.y = simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7])
+    four.extent.z = simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5])
+    four.extent.w = simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7])
+    four.outdated = false
+}
+
 fn new_pair_cache(cap: u64) -> PairCache {
     let mut rows: List[CachedPair] = list.with_capacity(cap)
     list.fill(mut rows, cap, EMPTY_PAIR)
@@ -807,20 +1021,15 @@ pkg fn larger(cap: u64) -> u64 noalloc {
 // list here, and no result depends on their length.
 pub type ContactPool {
     pairs: PairCache,
+    walk: PairWalk,
+    // Whether the rows are the contacts of the walk, each where the walk says.
+    in_place: bool,
     contacts: Columns[ActiveContact],
     wide4: List[ContactWide4],
     kept: List[KeptBatch],
     batch_count: u32,
     independent: bool,
     order: List[u32],
-    // Where the last sort put each contact, in the order they were listed, and how many there were.
-    // A step that lists the same contacts keeps the sorted rows. Zero when the rows were edited.
-    place: List[u32],
-    placed: u32,
-    // Every contact listed since the reset is the one listed there the step before.
-    repeating: bool,
-    // The last two steps had the same contacts, so the next one may keep the sorted rows.
-    steady: bool,
     schedule: Schedule,
     count: u32,
     capacity: u32,
@@ -847,20 +1056,16 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut kept, cap64, NOTHING_KEPT)
     let mut order: List[u32] = list.with_capacity(cap64)
     list.fill(mut order, cap64, 0u32)
-    let mut place: List[u32] = list.with_capacity(cap64)
-    list.fill(mut place, cap64, 0u32)
     ContactPool(
         pairs: new_pair_cache(cap64),
+        walk: new_pair_walk(cap64),
+        in_place: false,
         contacts,
         wide4,
         kept,
         batch_count: 0u32,
         independent: false,
         order,
-        place,
-        placed: 0u32,
-        repeating: false,
-        steady: false,
         schedule: new_schedule(cap64),
         count: 0u32,
         capacity: cap,
@@ -878,7 +1083,6 @@ pkg fn reserve_contacts(mut pool: ContactPool, cap: u32) {
     list.fill(mut pool.wide4, more, CONTACT_WIDE4_ZERO)
     list.fill(mut pool.kept, more, NOTHING_KEPT)
     list.fill(mut pool.order, more, 0u32)
-    list.fill(mut pool.place, more, 0u32)
     list.fill(mut pool.schedule.body_a, more, 0u32)
     list.fill(mut pool.schedule.body_b, more, 0u32)
     list.fill(mut pool.schedule.point_count, more, 0u32)
@@ -936,7 +1140,6 @@ fn forget_resting(mut cache: PairCache, idx: u32) noalloc {
 }
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
-    pool.repeating = pool.placed != 0u32
     pool.count = 0u32
     release_loose(mut pool.pairs)
 }
@@ -1041,22 +1244,10 @@ pkg fn forget_body_and_wake(
     forget_warm_start(mut pool.warm_start, body_index)
 }
 
-// The rows no longer are what the last sort left.
+// The rows changed: neither the walk nor the schedule knows them.
 pkg fn edited(mut pool: ContactPool) noalloc {
-    pool.placed = 0u32
-    pool.repeating = false
+    pool.in_place = false
     pool.schedule.current = false
-}
-
-// Put the rows back in the order they were listed in, to list other ones from here on.
-fn stop_repeating(mut pool: ContactPool) noalloc {
-    let n = pool.placed
-    for i in 0u32 .. n {
-        pool.order[int.widen(i)] = pool.place[int.widen(i)]
-    }
-    permute(mut pool.contacts, mut pool.order, n)
-    edited(mut pool)
-    pool.steady = false
 }
 
 // List the touching pair in row `at`.
@@ -1070,22 +1261,6 @@ pkg fn list_contact(
     recycled: bool,
 ) {
     let idx = pool.count
-    if pool.repeating {
-        if idx < pool.placed {
-            let to = pool.place[int.widen(idx)]
-            if pool.contacts.sort_key[to] == sort_key
-                && pool.contacts.pair[to] == int.truncate(at)
-                && pool.contacts.point_count[to] == pool.pairs.rows[at].point_count
-                && pool.contacts.body_a[to] == body_a
-                && pool.contacts.body_b[to] == body_b
-                && pool.contacts.is_static[to] == is_static {
-                pool.contacts.recycled[to] = recycled
-                pool.count = idx + 1u32
-                return
-            }
-        }
-        stop_repeating(mut pool)
-    }
     reserve_row(mut pool)
     edited(mut pool)
     pool.contacts.sort_key[idx] = sort_key
@@ -1096,6 +1271,63 @@ pkg fn list_contact(
     pool.contacts.point_count[idx] = pool.pairs.rows[at].point_count
     pool.contacts.pair[idx] = int.truncate(at)
     pool.count = idx + 1u32
+}
+
+// List the touching pairs of the walk: first those of two dynamic bodies, then the others. Each kind
+// is in the order of the walk.
+pkg fn list_pairs(mut pool: ContactPool) {
+    let mut both = 0u32
+    let mut touches = 0u32
+    let mut bounces = 0u32
+    for f in 0u64 .. pool.walk.count {
+        let bits = pool.walk.fours[f].touches
+        touches += int.count_ones(bits)
+        both += int.count_ones(bits & ~pool.walk.fours[f].is_static)
+        bounces |= pool.walk.fours[f].bounces
+    }
+    while touches > pool.capacity {
+        reserve_contacts(mut pool, int.narrow(larger(int.widen(pool.capacity))))
+    }
+    let mut next = 0u32
+    for f in 0u64 .. pool.walk.count {
+        list_four(mut pool.walk.fours[f], mut pool.contacts, mut next, mut both)
+    }
+    edited(mut pool)
+    pool.in_place = true
+    pool.count = touches
+    pool.walk.listed = touches
+    pool.walk.any_restitution = bounces != 0u32
+}
+
+fn list_four(
+    mut four: PairFour,
+    mut contacts: Columns[ActiveContact],
+    mut next: u32,
+    mut next_static: u32,
+) noalloc {
+    let mut left = four.touches
+    while left != 0u32 {
+        let k = int.trailing_zeros(left)
+        left &= left - 1u32
+        let is_static = (four.is_static >> k & 1u32) != 0u32
+        let mut row = next
+        if is_static {
+            row = next_static
+            next_static += 1u32
+        } else {
+            next += 1u32
+        }
+        let a = four.body_a[k]
+        let b = four.body_b[k]
+        four.row[k] = row
+        contacts.sort_key[row] = make_contact_key(a, b, 0u32, is_static)
+        contacts.body_a[row] = a
+        contacts.body_b[row] = b
+        contacts.is_static[row] = is_static
+        contacts.recycled[row] = four.recycled[k] != 0u32
+        contacts.point_count[row] = four.point_count[k]
+        contacts.pair[row] = four.at[k]
+    }
 }
 
 /// Add a contact for one step, with `pair` as its manifold, materials and impulses.
@@ -1214,33 +1446,19 @@ fn permute(mut rows: Columns[ActiveContact], mut order: List[u32], n: u32) noall
 
 fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     let n = pool.count
-    if pool.repeating {
-        if n == pool.placed {
-            return
-        }
-        stop_repeating(mut pool)
-    }
-    if pool.steady {
-        pool.placed = n
-    }
     let mut first = 1u32
     while first < n && pool.contacts.sort_key[first - 1u32] <= pool.contacts.sort_key[first] {
         first += 1u32
     }
     if first >= n {
-        for i in 0u32 .. pool.placed {
-            pool.place[int.widen(i)] = i
-        }
         return
     }
+    edited(mut pool)
     if !partition_pairs(mut pool.order, pool.contacts, n) {
         for i in 0u32 .. n {
             pool.order[int.widen(i)] = i
         }
         sort_indices(mut pool.order, pool.contacts, int.widen(n))
-    }
-    for dst in 0u32 .. pool.placed {
-        pool.place[int.widen(pool.order[int.widen(dst)])] = dst
     }
     permute(mut pool.contacts, mut pool.order, n)
 }
@@ -2347,7 +2565,6 @@ pkg fn pack_wide4_bundles(
         schedule_wide4(mut pool, mut bodies)
     }
     pool.schedule.current = true
-    pool.steady = scheduled
     let n = pool.batch_count
     for k in 0u64 .. int.widen(n) {
         pack_batch(

@@ -890,6 +890,108 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
     Ok(())
 }
 
+// Two weightless spheres that touch and a box at rest on a fixed one keep their pairs from step to
+// step. Each edit changes what those pairs give without a new body revision.
+// Oracle: the same world, told every step that its bodies changed, so it looks for its pairs anew.
+@test
+fn law_edits_between_steps_reach_kept_pairs() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
+    let mut bouncy = shape.default_material()
+    bouncy.restitution = 0.5
+    let ground = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 1u8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    for edit in 0u32 .. 5u32 {
+        let mut worlds = [
+            new_world(default_world_config(0.25)),
+            new_world(default_world_config(0.25)),
+        ]
+        let mut ids: List[body.BodyId] = list.new()
+        for side in 0u64 .. 2u64 {
+            list.clear(mut ids)
+            for i in 0u32 .. 4u32 {
+                let x = [0.0f32, 0.99f32, 6.0f32, 6.0f32][i]
+                let y = [0.49f32, 0.49f32, 0.5f32, 1.5f32][i]
+                let kind: body.BodyKind = if i == 2u32 {
+                    Static
+                } else {
+                    Dynamic
+                }
+                let form = if i < 2u32 {
+                    shape.make_sphere(0.5, bouncy)
+                } else {
+                    shape.make_box(v3(0.5, 0.5, 0.5), bouncy)
+                }
+                let mut def = body.default_body_def(kind, form)
+                def.position = v3(x, y, 0.0)
+                def.time_to_sleep = 100.0
+                def.gravity_scale = if i < 2u32 {
+                    0.0
+                } else {
+                    1.0
+                }
+                list.push(mut ids, create_body(mut worlds[side], def))
+            }
+        }
+        for tick in 0u32 .. 40u32 {
+            for side in 0u64 .. 2u64 {
+                if tick == 30u32 {
+                    if edit == 0u32 {
+                        // A smaller sphere, written straight into the row.
+                        let mut meta = capture_world_snapshot(worlds[side]).bodies[1].meta
+                        meta.shape = shape.make_sphere(0.48, bouncy)
+                        body.set_body_meta(mut worlds[side].bodies.metas, ids[1].index, meta)
+                    }
+                    if edit == 1u32 {
+                        let _ = add_spherical_joint(
+                            mut worlds[side],
+                            ids[0],
+                            ids[1],
+                            joint.SphericalJointDef(
+                                local_frame_a: math.TRANSFORM_IDENTITY,
+                                local_frame_b: math.TRANSFORM_IDENTITY,
+                                swing_limit: None,
+                                twist_limits: None,
+                                collide_connected: false,
+                            ),
+                        )
+                    }
+                    if edit == 2u32 {
+                        // Both move fast together, so their relative pose stays.
+                        for i in 0u64 .. 2u64 {
+                            body.set_velocity(
+                                mut worlds[side].bodies,
+                                ids[i],
+                                v3(0.0, 60.0, 0.0),
+                                math.VEC3_ZERO,
+                            )
+                        }
+                    }
+                    if edit == 3u32 {
+                        body.set_velocity(
+                            mut worlds[side].bodies,
+                            ids[3],
+                            v3(0.0, -4.0, 0.0),
+                            math.VEC3_ZERO,
+                        )
+                    }
+                }
+                if side == 1u64 {
+                    body.touch(mut worlds[side].bodies)
+                }
+                if edit == 4u32 && tick >= 30u32 && tick % 3u32 == 0u32 {
+                    // Terrain under the spheres comes and goes. Its contacts sort before the box's.
+                    step_world_with_voxels(mut worlds[side], ground, no_chars, no_vehicles, dt)
+                } else {
+                    step_world(mut worlds[side], dt)
+                }
+            }
+            assert(hash_world_sha256(worlds[0]) == hash_world_sha256(worlds[1]))
+        }
+    }
+    Ok(())
+}
+
 @test
 fn law_a_hit_wakes_the_pairs_after_it() -> Result[(), ()] {
     let mut w = new_world(default_world_config(0.25))

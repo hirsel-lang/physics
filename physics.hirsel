@@ -86,11 +86,17 @@ pub fn new_world(cfg: WorldConfig) -> World {
     list.fill(mut spherical_filtered, int.widen(cfg.body_capacity), false)
     let mut spherical_colors: List[u32] = list.with_capacity(int.widen(cfg.body_capacity))
     list.fill(mut spherical_colors, int.widen(cfg.body_capacity), 0u32)
+    let mut contacts = contact.new_contact_pool(cfg.contact_capacity)
+    contact.start_walk(
+        mut contacts.walk,
+        int.widen(cfg.contact_capacity),
+        int.widen(cfg.body_capacity),
+    )
     World(
         tick: 0u32,
         config: cfg,
         bodies: body.new_body_store(cfg.body_capacity),
-        contacts: contact.new_contact_pool(cfg.contact_capacity),
+        contacts,
         broadphase: broadphase.new_broadphase(cfg.body_capacity, cfg.contact_capacity),
         spherical_filtered,
         characters,
@@ -586,49 +592,19 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
-// Up to four pairs whose manifolds are tested together. Their contacts are listed in the order
-// the pairs came.
-type Held {
-    count: u32,
-    body_a: Inline[u32, 4],
-    body_b: Inline[u32, 4],
-    at: Inline[u64, 4],
-    // One when only one body is dynamic.
-    is_static: Inline[u32, 4],
-    // All ones when the row holds this pair and neither body changed shape or moves fast.
-    fits: Inline[u32, 4],
-}
-
-const NONE_HELD: Held = Held(
-    count: 0u32,
-    body_a: [0u32; 4],
-    body_b: [0u32; 4],
-    at: [0u64; 4],
-    is_static: [0u32; 4],
-    fits: [0u32; 4],
-)
-
 // Whether each kept manifold still holds, for four pairs at a time. Box3D's test: neither body
 // turned far since the full collision, and the bodies drifted less than the tolerance.
-fn still_hold(
-    held: Held,
-    pairs: List[contact.CachedPair],
-    poses: List[body.PoseRow],
-) -> Inline[u32, 4] noalloc {
-    let a0 = held.body_a[0]
-    let a1 = held.body_a[1]
-    let a2 = held.body_a[2]
-    let a3 = held.body_a[3]
-    let b0 = held.body_b[0]
-    let b1 = held.body_b[1]
-    let b2 = held.body_b[2]
-    let b3 = held.body_b[3]
-    let pa = held.at[0]
-    let pb = held.at[1]
-    let pc = held.at[2]
-    let pd = held.at[3]
+fn still_hold(four: contact.PairFour, poses: List[body.PoseRow]) -> Simd[u32, 4] noalloc {
+    let a0 = four.body_a[0]
+    let a1 = four.body_a[1]
+    let a2 = four.body_a[2]
+    let a3 = four.body_a[3]
+    let b0 = four.body_b[0]
+    let b1 = four.body_b[1]
+    let b2 = four.body_b[2]
+    let b3 = four.body_b[3]
     let two: contact.Lane = simd.splat(2.0)
-    let four: contact.Lane = simd.splat(4.0)
+    let quarter_turns: contact.Lane = simd.splat(4.0)
     let least: contact.Lane = simd.splat(0.99240388)
     let qa_0 = poses[a0].rotation
     let qa_1 = poses[a1].rotation
@@ -654,37 +630,19 @@ fn still_hold(
     let qb_13_hi = simd.shuffle(qb_1, qb_3, [2u8, 6, 3, 7])
     let qbz = simd.shuffle(qb_02_hi, qb_13_hi, [0u8, 4, 1, 5])
     let qbw = simd.shuffle(qb_02_hi, qb_13_hi, [2u8, 6, 3, 7])
-    let sa_a = pairs[pa].rotation_a
-    let sa_b = pairs[pb].rotation_a
-    let sa_c = pairs[pc].rotation_a
-    let sa_d = pairs[pd].rotation_a
-    let sa_ac = simd.shuffle(sa_a, sa_c, [0u8, 4, 1, 5])
-    let sa_bd = simd.shuffle(sa_b, sa_d, [0u8, 4, 1, 5])
-    let sax = simd.shuffle(sa_ac, sa_bd, [0u8, 4, 1, 5])
-    let say = simd.shuffle(sa_ac, sa_bd, [2u8, 6, 3, 7])
-    let sa_ac_hi = simd.shuffle(sa_a, sa_c, [2u8, 6, 3, 7])
-    let sa_bd_hi = simd.shuffle(sa_b, sa_d, [2u8, 6, 3, 7])
-    let saz = simd.shuffle(sa_ac_hi, sa_bd_hi, [0u8, 4, 1, 5])
-    let saw = simd.shuffle(sa_ac_hi, sa_bd_hi, [2u8, 6, 3, 7])
-    let sb_a = pairs[pa].rotation_b
-    let sb_b = pairs[pb].rotation_b
-    let sb_c = pairs[pc].rotation_b
-    let sb_d = pairs[pd].rotation_b
-    let sb_ac = simd.shuffle(sb_a, sb_c, [0u8, 4, 1, 5])
-    let sb_bd = simd.shuffle(sb_b, sb_d, [0u8, 4, 1, 5])
-    let sbx = simd.shuffle(sb_ac, sb_bd, [0u8, 4, 1, 5])
-    let sby = simd.shuffle(sb_ac, sb_bd, [2u8, 6, 3, 7])
-    let sb_ac_hi = simd.shuffle(sb_a, sb_c, [2u8, 6, 3, 7])
-    let sb_bd_hi = simd.shuffle(sb_b, sb_d, [2u8, 6, 3, 7])
-    let sbz = simd.shuffle(sb_ac_hi, sb_bd_hi, [0u8, 4, 1, 5])
-    let sbw = simd.shuffle(sb_ac_hi, sb_bd_hi, [2u8, 6, 3, 7])
     let da = simd.add(
-        simd.add(simd.add(simd.mul(qax, sax), simd.mul(qay, say)), simd.mul(qaz, saz)),
-        simd.mul(qaw, saw),
+        simd.add(
+            simd.add(simd.mul(qax, four.rotation_a.x), simd.mul(qay, four.rotation_a.y)),
+            simd.mul(qaz, four.rotation_a.z),
+        ),
+        simd.mul(qaw, four.rotation_a.w),
     )
     let db = simd.add(
-        simd.add(simd.add(simd.mul(qbx, sbx), simd.mul(qby, sby)), simd.mul(qbz, sbz)),
-        simd.mul(qbw, sbw),
+        simd.add(
+            simd.add(simd.mul(qbx, four.rotation_b.x), simd.mul(qby, four.rotation_b.y)),
+            simd.mul(qbz, four.rotation_b.z),
+        ),
+        simd.mul(qbw, four.rotation_b.w),
     )
     let level = simd.gt(simd.mul(da, da), least) & simd.gt(simd.mul(db, db), least)
     // The pose of the second body in the frame of the first.
@@ -722,33 +680,17 @@ fn still_hold(
     let cx = simd.sub(simd.mul(qay, uz), simd.mul(qaz, uy))
     let cy = simd.sub(simd.mul(qaz, ux), simd.mul(qax, uz))
     let cz = simd.sub(simd.mul(qax, uy), simd.mul(qay, ux))
-    let rp_a = pairs[pa].relative_p
-    let rp_b = pairs[pb].relative_p
-    let rp_c = pairs[pc].relative_p
-    let rp_d = pairs[pd].relative_p
-    let rp_ac = simd.shuffle(rp_a, rp_c, [0u8, 4, 1, 5])
-    let rp_bd = simd.shuffle(rp_b, rp_d, [0u8, 4, 1, 5])
-    let rpx = simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5])
-    let rpy = simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7])
-    let rp_ac_hi = simd.shuffle(rp_a, rp_c, [2u8, 6, 3, 7])
-    let rp_bd_hi = simd.shuffle(rp_b, rp_d, [2u8, 6, 3, 7])
-    let rpz = simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5])
+    let rpx = four.relative_p.x
+    let rpy = four.relative_p.y
+    let rpz = four.relative_p.z
     let gx = simd.sub(rpx, simd.add(vx, simd.mul(two, cx)))
     let gy = simd.sub(rpy, simd.add(vy, simd.mul(two, cy)))
     let gz = simd.sub(rpz, simd.add(vz, simd.mul(two, cz)))
     let gap = simd.add(simd.add(simd.mul(gx, gx), simd.mul(gy, gy)), simd.mul(gz, gz))
-    let e_a = pairs[pa].extent
-    let e_b = pairs[pb].extent
-    let e_c = pairs[pc].extent
-    let e_d = pairs[pd].extent
-    let e_ac = simd.shuffle(e_a, e_c, [0u8, 4, 1, 5])
-    let e_bd = simd.shuffle(e_b, e_d, [0u8, 4, 1, 5])
-    let ex = simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5])
-    let ey = simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7])
-    let e_ac_hi = simd.shuffle(e_a, e_c, [2u8, 6, 3, 7])
-    let e_bd_hi = simd.shuffle(e_b, e_d, [2u8, 6, 3, 7])
-    let ez = simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5])
-    let tolerance = simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7])
+    let ex = four.extent.x
+    let ey = four.extent.y
+    let ez = four.extent.z
+    let tolerance = four.extent.w
     let near = simd.lt(gap, simd.mul(tolerance, tolerance))
     let slack = simd.sub(tolerance, simd.sqrt(gap))
     let mx = simd.sub(simd.mul(qby, qaz), simd.mul(qbz, qay))
@@ -761,18 +703,10 @@ fn still_hold(
         simd.mul(qaw, qbw),
         simd.add(simd.add(simd.mul(qax, qbx), simd.mul(qay, qby)), simd.mul(qaz, qbz)),
     )
-    let rq_a = pairs[pa].relative_q
-    let rq_b = pairs[pb].relative_q
-    let rq_c = pairs[pc].relative_q
-    let rq_d = pairs[pd].relative_q
-    let rq_ac = simd.shuffle(rq_a, rq_c, [0u8, 4, 1, 5])
-    let rq_bd = simd.shuffle(rq_b, rq_d, [0u8, 4, 1, 5])
-    let ox = simd.shuffle(rq_ac, rq_bd, [0u8, 4, 1, 5])
-    let oy = simd.shuffle(rq_ac, rq_bd, [2u8, 6, 3, 7])
-    let rq_ac_hi = simd.shuffle(rq_a, rq_c, [2u8, 6, 3, 7])
-    let rq_bd_hi = simd.shuffle(rq_b, rq_d, [2u8, 6, 3, 7])
-    let oz = simd.shuffle(rq_ac_hi, rq_bd_hi, [0u8, 4, 1, 5])
-    let ow = simd.shuffle(rq_ac_hi, rq_bd_hi, [2u8, 6, 3, 7])
+    let ox = four.relative_q.x
+    let oy = four.relative_q.y
+    let oz = four.relative_q.z
+    let ow = four.relative_q.w
     let nx = simd.sub(simd.mul(ry, oz), simd.mul(rz, oy))
     let ny = simd.sub(simd.mul(rz, ox), simd.mul(rx, oz))
     let nz = simd.sub(simd.mul(rx, oy), simd.mul(ry, ox))
@@ -783,14 +717,11 @@ fn still_hold(
     let arcy = simd.add(simd.mul(wz, ex), simd.mul(wx, ez))
     let arcz = simd.add(simd.mul(wx, ey), simd.mul(wy, ex))
     let arc = simd.mul(
-        four,
+        quarter_turns,
         simd.add(simd.add(simd.mul(arcx, arcx), simd.mul(arcy, arcy)), simd.mul(arcz, arcz)),
     )
     let small = simd.lt(arc, simd.mul(slack, slack))
-    let fits: Simd[u32, 4] = inline.lanes(held.fits, 0u64)
-    let mut out: Inline[u32, 4] = [0u32; 4]
-    inline.set_lanes(mut out, 0u64, fits & level & near & small)
-    out
+    level & near & small
 }
 
 fn moving_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
@@ -883,50 +814,50 @@ fn refill_pair(
     contact.keep_impulses(mut pair, impulses)
 }
 
-fn collide_pair(
-    mut w: World,
-    mut ctx: solver.StepContext,
-    mut held: Held,
-    i: u32,
-    j: u32,
-    sleep_i: bool,
-) {
+// Pack the pose of a body the step has not met yet, and note the body.
+fn meet_body(mut w: World, i: u32) noalloc {
+    if w.bodies.poses[i].step != w.bodies.pose_step {
+        body.pack_pose(mut w.bodies, i)
+        let revision = body.contact_revision(w.bodies, i)
+        contact.add_walk_body(mut w.contacts.walk, i, revision)
+        w.bodies.poses[i].revision = if (w.bodies.sims.flags[i] & body.BODY_FLAG_IS_FAST) == 0u32 {
+            revision
+        } else {
+            body.NO_REVISION
+        }
+    }
+}
+
+fn collide_pair(mut w: World, mut open: OpenFour, i: u32, j: u32, sleep_i: bool) {
     let dyn_i = body.is_dynamic(w.bodies, i)
     let dyn_j = body.is_dynamic(w.bodies, j)
     let sleep_j = body.is_sleeping(w.bodies, j)
-    if !((dyn_i && !sleep_i) || (dyn_j && !sleep_j))
-        || !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+    if !((dyn_i && !sleep_i) || (dyn_j && !sleep_j)) {
         return
     }
     let key = broadphase.pair_key(i, j)
+    if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+        contact.add_miss(mut w.contacts.walk, key)
+        return
+    }
     let at = contact.pair_slot(mut w.contacts.pairs, key)
-    let k = held.count
-    held.body_a[k] = i
-    held.body_b[k] = j
-    held.at[k] = at
-    held.is_static[k] = if dyn_i && dyn_j {
-        0u32
-    } else {
-        1u32
-    }
-    held.fits[k] = 0u32
+    let k = open.lanes
+    contact.add_pair(mut w.contacts.walk, k, i, j, at, !(dyn_i && dyn_j))
+    meet_body(mut w, i)
+    meet_body(mut w, j)
     if w.contacts.pairs.rows[at].key == key
-        && w.contacts.pairs.rows[at].revision_a == body.contact_revision(w.bodies, i)
-        && w.contacts.pairs.rows[at].revision_b == body.contact_revision(w.bodies, j)
-        && ((w.bodies.sims.flags[i] | w.bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) == 0u32 {
-        held.fits[k] = 0xffff_ffffu32
-        if w.bodies.poses[i].step != w.bodies.pose_step {
-            body.pack_pose(mut w.bodies, i)
-        }
-        if w.bodies.poses[j].step != w.bodies.pose_step {
-            body.pack_pose(mut w.bodies, j)
-        }
+        && w.contacts.pairs.rows[at].revision_a == w.bodies.poses[i].revision
+        && w.contacts.pairs.rows[at].revision_b == w.bodies.poses[j].revision {
+        open.fits[k] = 0xffff_ffffu32
     }
-    held.count = k + 1u32
+    open.lanes = k + 1u32
     // A hit wakes a sleeping partner, which the pairs after it must see.
     let wakes = (dyn_i && sleep_i) || (dyn_j && sleep_j)
-    if held.count == 4u32 || wakes {
-        collide_held(mut w, mut ctx, mut held)
+    if wakes {
+        open.met_sleeper = true
+    }
+    if open.lanes == 4u32 || wakes {
+        close_four(mut w, mut open)
         if wakes && w.contacts.pairs.rows[at].point_count > 0u32 {
             if dyn_i && sleep_i {
                 body.wake_index(mut w.bodies, i)
@@ -938,55 +869,214 @@ fn collide_pair(
     }
 }
 
-// Collide the held pairs, reusing the manifolds that still hold, and list the ones that touch.
-fn collide_held(mut w: World, mut ctx: solver.StepContext, mut held: Held) {
-    let count = held.count
-    if count == 0u32 {
+// The last group of the walk, while it has room.
+type OpenFour {
+    lanes: u32,
+    // All ones when the row holds this pair and neither body changed shape or moves fast.
+    fits: Inline[u32, 4],
+    // Whether a pair of the walk has a sleeping body that a hit would wake.
+    met_sleeper: bool,
+}
+
+// Collide the pairs of the open group and start the next one.
+fn close_four(mut w: World, mut open: OpenFour) {
+    if open.lanes == 0u32 {
         return
     }
+    let f = w.contacts.walk.count
     let mut kept: Inline[u32, 4] = [0u32; 4]
-    if (held.fits[0] | held.fits[1] | held.fits[2] | held.fits[3]) != 0u32 {
-        kept = still_hold(held, w.contacts.pairs.rows, w.bodies.poses)
+    if (open.fits[0] | open.fits[1] | open.fits[2] | open.fits[3]) != 0u32 {
+        contact.load_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
+        let fits: Simd[u32, 4] = inline.lanes(open.fits, 0u64)
+        inline.set_lanes(
+            mut kept,
+            0u64,
+            fits & still_hold(w.contacts.walk.fours[f], w.bodies.poses),
+        )
     }
-    for k in 0u32 .. count {
-        let i = held.body_a[k]
-        let j = held.body_b[k]
-        let at = held.at[k]
-        // The solver updates the separations of a kept manifold from its saved pose.
-        let recycled = kept[k] != 0u32
-        if !recycled {
-            refill_pair(
-                mut w.contacts.pairs.rows[at],
-                w.contacts.warm_start,
-                broadphase.pair_key(i, j),
-                w.bodies,
-                i,
-                j,
-            )
+    let _ = collide_four(
+        mut w.contacts.walk.fours[f],
+        mut w.contacts.pairs.rows,
+        w.contacts.warm_start,
+        w.bodies,
+        kept,
+    )
+    w.contacts.walk.count = f + 1u64
+    open.lanes = 0u32
+    open.fits = [0u32; 4]
+}
+
+// Collide the pairs of a group whose manifolds no longer hold. Whether a pair now has another number
+// of points. The solver updates the separations of a kept manifold from its pose.
+fn collide_four(
+    mut four: contact.PairFour,
+    mut rows: List[contact.CachedPair],
+    warm: contact.WarmStartTable,
+    bodies: body.BodyStore,
+    kept: Inline[u32, 4],
+) -> bool noalloc {
+    let mut touches = 0u32
+    let mut bounces = 0u32
+    let mut changed = false
+    let mut all_recycled = true
+    for k in 0u32 .. four.used {
+        let at: u64 = int.widen(four.at[k])
+        if kept[k] == 0u32 {
+            all_recycled = false
+            let i = four.body_a[k]
+            let j = four.body_b[k]
+            refill_pair(mut rows[at], warm, broadphase.pair_key(i, j), bodies, i, j)
         }
-        if w.contacts.pairs.rows[at].point_count > 0u32 {
-            let is_stat = held.is_static[k] != 0u32
-            if float.gt(simd.extract(w.contacts.pairs.rows[at].materials, 1), 0.0) {
-                ctx.any_restitution = true
+        let point_count = rows[at].point_count
+        if point_count != four.point_count[k] {
+            changed = true
+            four.point_count[k] = point_count
+        }
+        if point_count > 0u32 {
+            touches |= 1u32 << k
+            if float.gt(simd.extract(rows[at].materials, 1), 0.0) {
+                bounces |= 1u32 << k
             }
-            contact.list_contact(
-                mut w.contacts,
-                at,
-                contact.make_contact_key(i, j, 0u32, is_stat),
-                i,
-                j,
-                is_stat,
-                recycled,
-            )
         }
     }
-    held = NONE_HELD
+    four.touches = touches
+    four.bounces = bounces
+    four.recycled = kept
+    four.all_recycled = all_recycled
+    four.outdated = !all_recycled
+    changed
+}
+
+// Whether a pair of the walk no longer overlaps.
+fn any_apart(walk: contact.PairWalk, bounds: List[body.BoundsRow]) -> bool noalloc {
+    let mut apart: Simd[u32, 4] = simd.splat(0u32)
+    for f in 0u64 .. walk.count {
+        for k in 0u32 .. 4u32 {
+            let i = walk.fours[f].body_a[k]
+            let j = walk.fours[f].body_b[k]
+            apart = apart
+                | simd.lt(bounds[i].max, bounds[j].min)
+                | simd.gt(bounds[i].min, bounds[j].max)
+        }
+    }
+    simd.bitmask(apart) != 0u64
+}
+
+// Whether the pairs of the last walk are the pairs of this step. Packs their bodies.
+fn same_pairs(mut w: World) -> bool noalloc {
+    if !w.contacts.walk.valid
+        || w.contacts.walk.version != broadphase.pairs_version(w.broadphase)
+        || w.contacts.walk.revision != w.bodies.revision {
+        return false
+    }
+    let mut revisions = 0u64
+    let mut flags = 0u32
+    for b in 0u64 .. w.contacts.walk.body_count {
+        let i = w.contacts.walk.bodies[b]
+        body.pack_pose(mut w.bodies, i)
+        body.pack_bounds(mut w.bodies, i)
+        revisions = int.wrapping_add(revisions, body.contact_revision(w.bodies, i))
+        flags |= w.bodies.sims.flags[i]
+    }
+    if revisions != w.contacts.walk.revisions {
+        return false
+    }
+    w.contacts.walk.any_fast = (flags & body.BODY_FLAG_IS_FAST) != 0u32
+    if any_apart(w.contacts.walk, w.bodies.bounds) {
+        return false
+    }
+    if list.len(w.spherical_joints) > 0 {
+        for f in 0u64 .. w.contacts.walk.count {
+            for k in 0u32 .. 4u32 {
+                let i = w.contacts.walk.fours[f].body_a[k]
+                let j = w.contacts.walk.fours[f].body_b[k]
+                if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+                    return false
+                }
+            }
+        }
+    }
+    for m in 0u64 .. w.contacts.walk.miss_count {
+        let key = w.contacts.walk.misses[m]
+        let i: u32 = int.truncate(key >> 32u64)
+        let j: u32 = int.truncate(key)
+        if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j])
+            && joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+            return false
+        }
+    }
+    true
+}
+
+// Collide the pairs of the last walk again. False when they make the same contacts, with as many
+// points each.
+fn collide_same_pairs(mut w: World) -> bool {
+    let any_fast = w.contacts.walk.any_fast
+    let mut changed = false
+    for f in 0u64 .. w.contacts.walk.count {
+        if w.contacts.walk.fours[f].outdated {
+            contact.load_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
+        }
+        let holds = still_hold(w.contacts.walk.fours[f], w.bodies.poses)
+        if !any_fast && w.contacts.walk.fours[f].all_recycled && simd.bitmask(holds) == 15u64 {
+            continue
+        }
+        let mut kept: Inline[u32, 4] = [0u32; 4]
+        inline.set_lanes(mut kept, 0u64, holds)
+        for k in 0u32 .. w.contacts.walk.fours[f].used {
+            let i = w.contacts.walk.fours[f].body_a[k]
+            let j = w.contacts.walk.fours[f].body_b[k]
+            if ((w.bodies.sims.flags[i] | w.bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST)
+                != 0u32 {
+                kept[k] = 0u32
+            }
+        }
+        if collide_four(
+            mut w.contacts.walk.fours[f],
+            mut w.contacts.pairs.rows,
+            w.contacts.warm_start,
+            w.bodies,
+            kept,
+        ) {
+            changed = true
+        }
+        if changed {
+            continue
+        }
+        for k in 0u32 .. w.contacts.walk.fours[f].used {
+            if w.contacts.walk.fours[f].point_count[k] > 0u32 {
+                let row = w.contacts.walk.fours[f].row[k]
+                w.contacts.contacts.recycled[row] = kept[k] != 0u32
+            }
+        }
+    }
+    changed
+}
+
+// Collide the pairs of bodies whose bounds overlap. False when they make the same contacts as in the
+// last step, with as many points each.
+fn collide_bodies(mut w: World) -> bool {
+    let candidates = broadphase.update_pairs(mut w.broadphase, w.bodies)
+    if option.is_some(candidates) && same_pairs(mut w) {
+        return collide_same_pairs(mut w)
+    }
+    // The walk packs the bodies again as it meets them.
+    w.bodies.pose_step += 1u64
+    contact.begin_pairs(mut w.contacts.pairs)
+    contact.start_walk(
+        mut w.contacts.walk,
+        broadphase.pair_room(w.broadphase),
+        int.widen(w.bodies.count),
+    )
+    walk_pairs(mut w, candidates)
+    contact.end_pairs(mut w.contacts.pairs)
+    true
 }
 
 // Replay in slot order: a contact can wake a later body.
-fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
-    let mut held = NONE_HELD
-    if let Some(end) = broadphase.update_pairs(mut w.broadphase, w.bodies) {
+fn walk_pairs(mut w: World, candidates: Option[u64]) {
+    let mut open = OpenFour(lanes: 0u32, fits: [0u32; 4], met_sleeper: false)
+    if let Some(end) = candidates {
         let revision = w.bodies.revision
         let mut count = end
         let mut listed = false
@@ -1024,19 +1114,24 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
                 broadphase.add_live(mut w.broadphase, at)
             }
             if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                collide_pair(mut w, mut ctx, mut held, i, j, sleep_i)
+                collide_pair(mut w, mut open, i, j, sleep_i)
                 if listed && w.bodies.revision != revision {
                     // The hit woke a body, so any later candidate may have an awake one now.
                     listed = false
                     next = at + 1
                     count = end
                 }
+            } else {
+                contact.add_miss(mut w.contacts.walk, key)
             }
         }
-        collide_held(mut w, mut ctx, mut held)
+        close_four(mut w, mut open)
         if listing {
             broadphase.finish_live(mut w.broadphase, revision)
         }
+        w.contacts.walk.valid = !open.met_sleeper
+        w.contacts.walk.version = broadphase.pairs_version(w.broadphase)
+        w.contacts.walk.revision = revision
         return
     }
     let n = w.bodies.count
@@ -1048,11 +1143,11 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
         let aabb_i = w.bodies.metas.aabb[i]
         for j in i + 1u32 .. n {
             if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
-                collide_pair(mut w, mut ctx, mut held, i, j, sleep_i)
+                collide_pair(mut w, mut open, i, j, sleep_i)
             }
         }
     }
-    collide_held(mut w, mut ctx, mut held)
+    close_four(mut w, mut open)
 }
 
 // Broadphase + narrowphase contact generation (body-body + body-voxel). The one stage of a tick that
@@ -1070,9 +1165,14 @@ fn generate_contacts(
     let n = w.bodies.count
     w.bodies.pose_step += 1u64
     joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
-    contact.begin_pairs(mut w.contacts.pairs)
-    generate_body_contacts(mut w, mut ctx)
-    contact.end_pairs(mut w.contacts.pairs)
+    if collide_bodies(mut w) || !w.contacts.in_place {
+        contact.list_pairs(mut w.contacts)
+    } else {
+        w.contacts.count = w.contacts.walk.listed
+    }
+    if w.contacts.walk.any_restitution {
+        ctx.any_restitution = true
+    }
     // Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
         let mut scratch = voxel_collide.new_voxel_scratch()

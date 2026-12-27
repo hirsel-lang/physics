@@ -58,6 +58,8 @@ pub opaque type Broadphase {
     fixed_version: u64,
     pairs: List[u64],
     pair_count: u64,
+    // Changes with `pairs`.
+    version: u64,
     fresh: List[u64],
     changed: List[u32],
     dirty: List[bool],
@@ -126,6 +128,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         fixed_version: 1,
         pairs,
         pair_count: 0,
+        version: 0,
         fresh,
         changed,
         dirty,
@@ -151,6 +154,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         fixed_version: 1,
         pairs: list.new(),
         pair_count: 0,
+        version: 0,
         fresh: list.new(),
         changed: list.new(),
         dirty: list.new(),
@@ -545,6 +549,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     if !was_valid {
         b.fixed_version += 1
         b.live_valid = false
+        b.version += 1
         b.pair_count = 0
         b.moving.count = 0
         b.fixed.count = 0
@@ -702,6 +707,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         return Some(b.pair_count)
     }
     b.live_valid = false
+    b.version += 1
     let mut kept = 0u64
     for at in 0u64 .. b.pair_count {
         let key = b.pairs[at]
@@ -754,6 +760,16 @@ pkg fn pair_key(i: u32, j: u32) -> u64 noalloc {
 /// Candidate `at` as its `pair_key`: the lower slot in the high half and the higher one in the low.
 pkg fn pair_at(b: Broadphase, at: u64) -> u64 noalloc {
     b.pairs[at]
+}
+
+/// The same number as in an earlier step means the same candidates in the same places.
+pkg fn pairs_version(b: Broadphase) -> u64 noalloc {
+    b.version
+}
+
+/// How many candidates there is room for.
+pkg fn pair_room(b: Broadphase) -> u64 noalloc {
+    list.len(b.pairs)
 }
 
 /// How many candidates `live_at` lists: those with a body awake at `revision`. None when not known.

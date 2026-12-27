@@ -158,17 +158,29 @@ pub type Mover {
     spheres: u32,
 }
 
+// No body's contact revision: both halves would need 2^32 - 1 edits.
+pkg const NO_REVISION: u64 = 0xffff_ffff_ffff_ffffu64
+
 // The pose of a body at the start of contact generation, as rows that load four at a time.
 pub type PoseRow {
     // The step that packed this row.
     step: u64,
+    // The contact revision, or NO_REVISION for a body that moves fast. Only the pair walk sets it.
+    revision: u64,
     rotation: Simd[f32, 4],
     position: Simd[f32, 4],
     center: Simd[f32, 4],
 }
 
+// A body's bounds, for the pair walk. The last lanes are zero.
+pub type BoundsRow {
+    min: Simd[f32, 4],
+    max: Simd[f32, 4],
+}
+
 const NO_POSE_ROW: PoseRow = PoseRow(
     step: 0u64,
+    revision: 0u64,
     rotation: simd.splat(0.0f32),
     position: simd.splat(0.0f32),
     center: simd.splat(0.0f32),
@@ -184,6 +196,8 @@ pub type BodyStore {
     // Scratch of contact generation: a row is current when its step is `pose_step`.
     poses: List[PoseRow],
     pose_step: u64,
+    // Packed with the poses while the pair walk of an earlier step is tried again.
+    bounds: List[BoundsRow],
     contact_depth: List[u32],
     // The colours of the contacts of each awake dynamic body, kept with the contact schedule.
     contact_colors: List[u32],
@@ -348,6 +362,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     // The last row stands for the world, like the last rows of `sims` and `states`.
     let mut poses: List[PoseRow] = list.with_capacity(cap64 + 1u64)
     list.fill(mut poses, cap64 + 1u64, NO_POSE_ROW)
+    let mut bounds: List[BoundsRow] = list.with_capacity(cap64)
+    list.fill(mut bounds, cap64, BoundsRow(min: simd.splat(0.0f32), max: simd.splat(0.0f32)))
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
     let mut contact_colors: List[u32] = list.with_capacity(cap64)
@@ -369,6 +385,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         life,
         integration,
         poses,
+        bounds,
         pose_step: 0u64,
         contact_depth,
         contact_colors,
@@ -692,6 +709,12 @@ pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
     store.poses[idx].rotation = inline.lanes([xf.q.x, xf.q.y, xf.q.z, xf.q.w], 0u64)
     store.poses[idx].position = inline.lanes([xf.p.x, xf.p.y, xf.p.z, 0.0f32], 0u64)
     store.poses[idx].center = inline.lanes([c.x, c.y, c.z, 0.0f32], 0u64)
+}
+
+pkg fn pack_bounds(mut store: BodyStore, idx: u32) noalloc {
+    let box = store.metas.aabb[idx]
+    store.bounds[idx].min = inline.lanes([box.min.x, box.min.y, box.min.z, 0.0f32], 0u64)
+    store.bounds[idx].max = inline.lanes([box.max.x, box.max.y, box.max.z, 0.0f32], 0u64)
 }
 
 // List this step's awake dynamic bodies, in slot order.
