@@ -2199,17 +2199,136 @@ fn apply_end(
             z: simd.add(m.w.z, w.z),
         )
     }
-    contact.scatter(mut states, end.ids, end.writes, m)
+    if end.writes == 15u32 {
+        scatter_full(mut states, end.ids, m)
+    } else {
+        contact.scatter(mut states, end.ids, end.writes, m)
+    }
+}
+
+fn apply_end_full(
+    end: JointEnd,
+    mut states: Columns[body.BodyState],
+    mut m: contact.Motion,
+    p: contact.Wide3,
+    subtract: bool,
+    warm: bool,
+) noalloc {
+    let mut torque = contact.Wide3(
+        x: simd.sub(simd.mul(end.anchor.y, p.z), simd.mul(end.anchor.z, p.y)),
+        y: simd.sub(simd.mul(end.anchor.z, p.x), simd.mul(end.anchor.x, p.z)),
+        z: simd.sub(simd.mul(end.anchor.x, p.y), simd.mul(end.anchor.y, p.x)),
+    )
+    if warm {
+        // The scalar warm start adds the angular impulse even when it is
+        // positive zero. Preserve the sign of a zero cross product.
+        let z: contact.Lane = simd.splat(0.0)
+        torque = contact.Wide3(
+            x: simd.add(torque.x, z),
+            y: simd.add(torque.y, z),
+            z: simd.add(torque.z, z),
+        )
+    }
+    let w = contact.Wide3(
+        x: simd.add(
+            simd.add(simd.mul(end.inertia.xx, torque.x), simd.mul(end.inertia.xy, torque.y)),
+            simd.mul(end.inertia.xz, torque.z),
+        ),
+        y: simd.add(
+            simd.add(simd.mul(end.inertia.xy, torque.x), simd.mul(end.inertia.yy, torque.y)),
+            simd.mul(end.inertia.yz, torque.z),
+        ),
+        z: simd.add(
+            simd.add(simd.mul(end.inertia.xz, torque.x), simd.mul(end.inertia.yz, torque.y)),
+            simd.mul(end.inertia.zz, torque.z),
+        ),
+    )
+    if subtract {
+        m
+            .v = contact.Wide3(
+            x: simd.sub(m.v.x, simd.mul(end.mass, p.x)),
+            y: simd.sub(m.v.y, simd.mul(end.mass, p.y)),
+            z: simd.sub(m.v.z, simd.mul(end.mass, p.z)),
+        )
+        m
+            .w = contact.Wide3(
+            x: simd.sub(m.w.x, w.x),
+            y: simd.sub(m.w.y, w.y),
+            z: simd.sub(m.w.z, w.z),
+        )
+    } else {
+        m
+            .v = contact.Wide3(
+            x: simd.add(m.v.x, simd.mul(end.mass, p.x)),
+            y: simd.add(m.v.y, simd.mul(end.mass, p.y)),
+            z: simd.add(m.v.z, simd.mul(end.mass, p.z)),
+        )
+        m
+            .w = contact.Wide3(
+            x: simd.add(m.w.x, w.x),
+            y: simd.add(m.w.y, w.y),
+            z: simd.add(m.w.z, w.z),
+        )
+    }
+    scatter_full(mut states, end.ids, m)
+}
+
+fn scatter_full(
+    mut states: Columns[body.BodyState],
+    ids: Inline[u32, 4],
+    m: contact.Motion,
+) noalloc {
+    let zero: contact.Lane = simd.splat(0.0)
+    let v_low = simd.shuffle(m.v.x, m.v.y, [0u8, 4, 1, 5])
+    let v_low2 = simd.shuffle(m.v.z, zero, [0u8, 4, 1, 5])
+    let v_high = simd.shuffle(m.v.x, m.v.y, [2u8, 6, 3, 7])
+    let v_high2 = simd.shuffle(m.v.z, zero, [2u8, 6, 3, 7])
+    let w_low = simd.shuffle(m.w.x, m.w.y, [0u8, 4, 1, 5])
+    let w_low2 = simd.shuffle(m.w.z, zero, [0u8, 4, 1, 5])
+    let w_high = simd.shuffle(m.w.x, m.w.y, [2u8, 6, 3, 7])
+    let w_high2 = simd.shuffle(m.w.z, zero, [2u8, 6, 3, 7])
+    states.motion[
+        ids[0]
+    ] = body.BodyMotion(
+        v: simd.shuffle(v_low, v_low2, [0u8, 1, 4, 5]),
+        w: simd.shuffle(w_low, w_low2, [0u8, 1, 4, 5]),
+    )
+    states.motion[
+        ids[1]
+    ] = body.BodyMotion(
+        v: simd.shuffle(v_low, v_low2, [2u8, 3, 6, 7]),
+        w: simd.shuffle(w_low, w_low2, [2u8, 3, 6, 7]),
+    )
+    states.motion[
+        ids[2]
+    ] = body.BodyMotion(
+        v: simd.shuffle(v_high, v_high2, [0u8, 1, 4, 5]),
+        w: simd.shuffle(w_high, w_high2, [0u8, 1, 4, 5]),
+    )
+    states.motion[
+        ids[3]
+    ] = body.BodyMotion(
+        v: simd.shuffle(v_high, v_high2, [2u8, 3, 6, 7]),
+        w: simd.shuffle(w_high, w_high2, [2u8, 3, 6, 7]),
+    )
 }
 
 pkg fn warm_spherical_batch(row: SphericalBatch, mut states: Columns[body.BodyState]) noalloc {
     if row.a.writes != 0u32 {
         let mut a = contact.motion(states, row.a.ids)
-        apply_end(row.a, mut states, mut a, row.point, true, true)
+        if row.a.writes == 15u32 {
+            apply_end_full(row.a, mut states, mut a, row.point, true, true)
+        } else {
+            apply_end(row.a, mut states, mut a, row.point, true, true)
+        }
     }
     if row.b.writes != 0u32 {
         let mut b = contact.motion(states, row.b.ids)
-        apply_end(row.b, mut states, mut b, row.point, false, true)
+        if row.b.writes == 15u32 {
+            apply_end_full(row.b, mut states, mut b, row.point, false, true)
+        } else {
+            apply_end(row.b, mut states, mut b, row.point, false, true)
+        }
     }
 }
 
@@ -2293,8 +2412,16 @@ pkg fn solve_spherical_batch(
         y: simd.add(row.point.y, p.y),
         z: simd.add(row.point.z, p.z),
     )
-    apply_end(row.a, mut states, mut a, p, true, false)
-    apply_end(row.b, mut states, mut b, p, false, false)
+    if row.a.writes == 15u32 {
+        apply_end_full(row.a, mut states, mut a, p, true, false)
+    } else {
+        apply_end(row.a, mut states, mut a, p, true, false)
+    }
+    if row.b.writes == 15u32 {
+        apply_end_full(row.b, mut states, mut b, p, false, false)
+    } else {
+        apply_end(row.b, mut states, mut b, p, false, false)
+    }
 }
 
 pkg fn store_spherical_batch(
