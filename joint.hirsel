@@ -1969,11 +1969,12 @@ pub type SphericalPlan {
     // Some joint holds a sleeping body.
     asleep: bool,
     softness: math.Softness,
-    work_a: Inline[EndWork, 8],
-    work_b: Inline[EndWork, 8],
-    push: Inline[contact.Wide8, 8],
-    turn_a: Inline[Inline[f32, 56], 8],
-    turn_b: Inline[Inline[f32, 56], 8],
+    // Scratch of the span being solved. Each list has one row, which keeps the arrays out of `World`.
+    work_a: List[Inline[EndWork, 8]],
+    work_b: List[Inline[EndWork, 8]],
+    push: List[Inline[contact.Wide8, 8]],
+    turn_a: List[Inline[Inline[f32, 56], 8]],
+    turn_b: List[Inline[Inline[f32, 56], 8]],
 }
 
 const EMPTY_END: JointEnd = JointEnd(
@@ -2026,11 +2027,11 @@ pkg fn new_plan() -> SphericalPlan {
         current: false,
         asleep: false,
         softness: math.SOFTNESS_ZERO,
-        work_a: [NO_END_WORK; 8],
-        work_b: [NO_END_WORK; 8],
-        push: [contact.ZERO8; 8],
-        turn_a: [[0.0f32; 56]; 8],
-        turn_b: [[0.0f32; 56]; 8],
+        work_a: [[NO_END_WORK; 8]],
+        work_b: [[NO_END_WORK; 8]],
+        push: [[contact.ZERO8; 8]],
+        turn_a: [[[0.0f32; 56]; 8]],
+        turn_b: [[[0.0f32; 56]; 8]],
     )
 }
 
@@ -2309,8 +2310,8 @@ pkg fn prepare_spherical(
         let span = plan.spans[s]
         for k in span.at .. span.end {
             let used: u64 = int.widen(rows[k].used)
-            load_end(mut plan.a[k], mut plan.turn_a[k - span.at], bodies.sims, used)
-            load_end(mut plan.b[k], mut plan.turn_b[k - span.at], bodies.sims, used)
+            load_end(mut plan.a[k], mut plan.turn_a[0][k - span.at], bodies.sims, used)
+            load_end(mut plan.b[k], mut plan.turn_b[0][k - span.at], bodies.sims, used)
             let mut point: Inline[f32, 24] = [0.0f32; 24]
             if enable_warm_start {
                 for lane in 0u64 .. used {
@@ -2323,9 +2324,9 @@ pkg fn prepare_spherical(
             }
             rows[k].point = wide_at(point)
         }
-        part_centers(mut rows, plan.turn_a, plan.turn_b, span.at, span.end)
-        frame_ends(mut plan.a, plan.turn_a, span.at, span.end)
-        frame_ends(mut plan.b, plan.turn_b, span.at, span.end)
+        part_centers(mut rows, plan.turn_a[0], plan.turn_b[0], span.at, span.end)
+        frame_ends(mut plan.a, plan.turn_a[0], span.at, span.end)
+        frame_ends(mut plan.b, plan.turn_b[0], span.at, span.end)
         // The anchors that will not turn again are turned here once.
         refresh_span(mut plan, mut rows, bodies.states, span)
         plan.spans[s].still_a = still_a
@@ -2446,23 +2447,23 @@ fn refresh_span(
         return
     }
     if span.still_a {
-        clear_speeds(mut plan.work_a)
+        clear_speeds(mut plan.work_a[0])
     } else {
-        turn_ends(mut plan.a, states, mut plan.work_a, span.at, span.end)
+        turn_ends(mut plan.a, states, mut plan.work_a[0], span.at, span.end)
     }
     if span.still_b {
-        clear_speeds(mut plan.work_b)
+        clear_speeds(mut plan.work_b[0])
     } else {
-        turn_ends(mut plan.b, states, mut plan.work_b, span.at, span.end)
+        turn_ends(mut plan.b, states, mut plan.work_b[0], span.at, span.end)
     }
-    weigh_ends(plan.a, mut plan.work_a, span.at, span.end)
-    weigh_ends(plan.b, mut plan.work_b, span.at, span.end)
+    weigh_ends(plan.a, mut plan.work_a[0], span.at, span.end)
+    weigh_ends(plan.b, mut plan.work_b[0], span.at, span.end)
     weigh_span(
         mut rows,
         plan.a,
         plan.b,
-        plan.work_a,
-        plan.work_b,
+        plan.work_a[0],
+        plan.work_b[0],
         plan.softness.bias_rate,
         span.at,
         span.end,
@@ -2661,15 +2662,15 @@ pkg fn warm_start_spherical(
     for s in 0u64 .. plan.span_count {
         let span = plan.spans[s]
         for k in span.at .. span.end {
-            plan.push[k - span.at] = rows[k].point
+            plan.push[0][k - span.at] = rows[k].point
         }
         if span.moves_a {
-            load_speeds(plan.a, bodies.states, mut plan.work_a, span.at, span.end)
+            load_speeds(plan.a, bodies.states, mut plan.work_a[0], span.at, span.end)
             push_ends(
                 plan.a,
                 mut bodies.states,
-                mut plan.work_a,
-                plan.push,
+                mut plan.work_a[0],
+                plan.push[0],
                 span.at,
                 span.end,
                 true,
@@ -2677,12 +2678,12 @@ pkg fn warm_start_spherical(
             )
         }
         if span.moves_b {
-            load_speeds(plan.b, bodies.states, mut plan.work_b, span.at, span.end)
+            load_speeds(plan.b, bodies.states, mut plan.work_b[0], span.at, span.end)
             push_ends(
                 plan.b,
                 mut bodies.states,
-                mut plan.work_b,
-                plan.push,
+                mut plan.work_b[0],
+                plan.push[0],
                 span.at,
                 span.end,
                 false,
@@ -2776,20 +2777,20 @@ pkg fn solve_spherical(
                 refresh_span(mut plan, mut rows, bodies.states, span)
             }
             if span.still_a {
-                clear_speeds(mut plan.work_a)
+                clear_speeds(mut plan.work_a[0])
             } else {
-                load_speeds(plan.a, bodies.states, mut plan.work_a, span.at, span.end)
+                load_speeds(plan.a, bodies.states, mut plan.work_a[0], span.at, span.end)
             }
             if span.still_b {
-                clear_speeds(mut plan.work_b)
+                clear_speeds(mut plan.work_b[0])
             } else {
-                load_speeds(plan.b, bodies.states, mut plan.work_b, span.at, span.end)
+                load_speeds(plan.b, bodies.states, mut plan.work_b[0], span.at, span.end)
             }
             hold_points(
                 mut rows,
-                plan.work_a,
-                plan.work_b,
-                mut plan.push,
+                plan.work_a[0],
+                plan.work_b[0],
+                mut plan.push[0],
                 plan.softness,
                 span.at,
                 span.end,
@@ -2799,8 +2800,8 @@ pkg fn solve_spherical(
                 push_ends(
                     plan.a,
                     mut bodies.states,
-                    mut plan.work_a,
-                    plan.push,
+                    mut plan.work_a[0],
+                    plan.push[0],
                     span.at,
                     span.end,
                     true,
@@ -2811,8 +2812,8 @@ pkg fn solve_spherical(
                 push_ends(
                     plan.b,
                     mut bodies.states,
-                    mut plan.work_b,
-                    plan.push,
+                    mut plan.work_b[0],
+                    plan.push[0],
                     span.at,
                     span.end,
                     false,
