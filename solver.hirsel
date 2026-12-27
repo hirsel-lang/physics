@@ -698,104 +698,96 @@ pkg fn finalize_bodies_with_joints(
     let n = bodies.count
     let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt
-    let mut start_aabb = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
     finalize.list_movers(mut bodies)
-    for k in 0u32 .. bodies.active_count {
-        let lane_bit = k & 3u32
-        let lane: u64 = int.widen(lane_bit)
-        if lane_bit == 0u32 {
-            // The last body is repeated to fill the lanes, and read once.
-            let ids: Inline[
-                u32,
-                4,
-            ] = [
-                bodies.active[int.widen(k)],
-                finalize.active_or_last(bodies, k + 1u32),
-                finalize.active_or_last(bodies, k + 2u32),
-                finalize.active_or_last(bodies, k + 3u32),
-            ]
-            finalize.move_four(mut bodies, int.widen(k / 4u32), ids, half_inv_dt, mut moved)
+    let mut sweep_count = 0u64
+    let mut first = 0u32
+    while first < bodies.active_count {
+        // The last body is repeated to fill the lanes, and read once.
+        let ids: Inline[
+            u32,
+            4,
+        ] = [
+            bodies.active[int.widen(first)],
+            finalize.active_or_last(bodies, first + 1u32),
+            finalize.active_or_last(bodies, first + 2u32),
+            finalize.active_or_last(bodies, first + 3u32),
+        ]
+        finalize.move_four(mut bodies, int.widen(first / 4u32), ids, ctx.dt, half_inv_dt, mut moved)
+        let mut lanes = bodies.active_count - first
+        if lanes > 4u32 {
+            lanes = 4u32
         }
-        let i = bodies.active[int.widen(k)]
-        let flags = bodies.sims.flags[i]
-        let max_vel = moved.lanes[finalize.MAX_VELOCITY + lane]
-        let max_dp = moved.lanes[finalize.MAX_MOTION + lane]
-        let sleep_vel = moved.lanes[finalize.SLEEP_VELOCITY + lane]
-        let new_center = finalize.vec3_at(moved, finalize.CENTER, lane)
-        let new_q = finalize.quat_at(moved, finalize.ROTATION, lane)
-        bodies.states.delta_position[i] = math.VEC3_ZERO
-        bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
-        bodies.sims.center[i] = new_center
-        bodies.sims.transform[
-            i
-        ] = math.Transform(p: finalize.vec3_at(moved, finalize.POSITION, lane), q: new_q)
-        bodies.sims.force[i] = math.VEC3_ZERO
-        bodies.sims.torque[i] = math.VEC3_ZERO
-        bodies.metas.sleep_velocity[i] = sleep_vel
-        let cleared_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
-        let mut next_flags = cleared_flags
-        let mut stopped = false
-        let max_motion = math.max_f32(max_dp, max_vel * ctx.dt)
-        let is_fast = cfg.enable_continuous
-            && (
-                (flags & body.BODY_FLAG_IS_BULLET) != 0u32
-                    || float.gt(
-                        max_motion,
-                        bodies.metas.safety_factor[i] * bodies.sims.min_extent[i],
-                    )
-            )
-        if is_fast {
-            start_aabb = bodies.metas.aabb[i]
-        }
-        bodies.sims.inv_inertia_world[i].xx = moved.lanes[finalize.INERTIA + lane]
-        bodies.sims.inv_inertia_world[i].xy = moved.lanes[finalize.INERTIA + 4 + lane]
-        bodies.sims.inv_inertia_world[i].xz = moved.lanes[finalize.INERTIA + 8 + lane]
-        bodies.sims.inv_inertia_world[i].yy = moved.lanes[finalize.INERTIA + 12 + lane]
-        bodies.sims.inv_inertia_world[i].yz = moved.lanes[finalize.INERTIA + 16 + lane]
-        bodies.sims.inv_inertia_world[i].zz = moved.lanes[finalize.INERTIA + 20 + lane]
-        if ((moved.hulls >> lane_bit) & 1u32) != 0u32 {
-            bodies.metas.aabb[
-                i
-            ] = math.aabb_inflate(
-                shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
-                math.SPECULATIVE_DISTANCE,
-            )
-        } else {
-            bodies.metas.aabb[
-                i
-            ] = math3d.Aabb(
-                min: finalize.vec3_at(moved, finalize.LOW, lane),
-                max: finalize.vec3_at(moved, finalize.HIGH, lane),
-            )
-        }
-        let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
-        if !enable_sleep || float.gt(sleep_vel, bodies.metas.sleep_threshold[i]) {
-            body.set_sleep_time(mut bodies, i, 0.0)
+        for lane in 0u32 .. lanes {
+            let i = ids[int.widen(lane)]
+            bodies.states.delta_position[i] = math.VEC3_ZERO
+            bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
+            bodies.sims.force[i] = math.VEC3_ZERO
+            bodies.sims.torque[i] = math.VEC3_ZERO
+            let flags = bodies.sims.flags[i]
+            let mut next_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
+            let mut is_fast = cfg.enable_continuous
+                && (
+                    (flags & body.BODY_FLAG_IS_BULLET) != 0u32
+                        || ((moved.fast >> lane) & 1u32) != 0u32
+                )
+            let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
+            if !enable_sleep
+                || float.gt(bodies.metas.sleep_velocity[i], bodies.metas.sleep_threshold[i]) {
+                body.set_sleep_time(mut bodies, i, 0.0)
+            } else {
+                is_fast = false
+                body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
+            }
             if is_fast {
                 next_flags = next_flags | body.BODY_FLAG_IS_FAST
-                stopped = stop_at_impact(
-                    mut bodies,
-                    i,
-                    start_aabb,
-                    spherical,
-                    filtered,
-                    mut broad,
-                    static_world,
-                    cfg,
-                    ctx,
-                )
-                if stopped {
-                    finalize.stop_mover(mut bodies, k)
-                    next_flags = next_flags | body.BODY_FLAG_HAD_TOI
+                bodies.sweeps[
+                    sweep_count
+                ] = body.Sweep(k: first + lane, start: bodies.metas.aabb[i])
+                sweep_count += 1
+            } else {
+                bodies.sims.center0[i] = bodies.sims.center[i]
+                bodies.sims.rotation0[i] = bodies.sims.transform[i].q
+            }
+            bodies.sims.flags[i] = next_flags
+        }
+        if moved.hulls != 15u32 {
+            finalize.place_bounds(mut bodies, ids, moved)
+        }
+        if moved.hulls != 0u32 {
+            for lane in 0u32 .. lanes {
+                if ((moved.hulls >> lane) & 1u32) != 0u32 {
+                    let i = ids[int.widen(lane)]
+                    bodies.metas.aabb[
+                        i
+                    ] = math.aabb_inflate(
+                        shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
+                        math.SPECULATIVE_DISTANCE,
+                    )
                 }
             }
-        } else {
-            body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
         }
-        bodies.sims.flags[i] = next_flags
-        if !stopped {
-            bodies.sims.center0[i] = new_center
-            bodies.sims.rotation0[i] = new_q
+        first += 4u32
+    }
+    // A sweep moves only its own body and reads only bodies that are not in `active`.
+    for at in 0u64 .. sweep_count {
+        let k = bodies.sweeps[at].k
+        let i = bodies.active[int.widen(k)]
+        if stop_at_impact(
+            mut bodies,
+            i,
+            bodies.sweeps[at].start,
+            spherical,
+            filtered,
+            mut broad,
+            static_world,
+            cfg,
+            ctx,
+        ) {
+            finalize.stop_mover(mut bodies, k)
+            bodies.sims.flags[i] = bodies.sims.flags[i] | body.BODY_FLAG_HAD_TOI
+        } else {
+            bodies.sims.center0[i] = bodies.sims.center[i]
+            bodies.sims.rotation0[i] = bodies.sims.transform[i].q
         }
     }
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and

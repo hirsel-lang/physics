@@ -3,43 +3,20 @@
 // Ported from Box3D (c) 2026 Erin Catto, MIT License (solver.c b3FinalizeBodies). Every lane does the
 // operations of `math.hirsel` in their order, so a body's result does not depend on its neighbours.
 
-// Results by field, four lanes to a component.
-pkg const CENTER: u64 = 0
-
-pkg const POSITION: u64 = 12
-
-pkg const ROTATION: u64 = 24
-
-pkg const INERTIA: u64 = 40
-
-pkg const LOW: u64 = 64
-
-pkg const HIGH: u64 = 76
-
-pkg const MAX_VELOCITY: u64 = 88
-
-pkg const MAX_MOTION: u64 = 92
-
-pkg const SLEEP_VELOCITY: u64 = 96
-
+// What the end of the step still needs of the four bodies `move_four` moved.
 pkg type Moved {
-    lanes: Inline[f32, 100],
+    low: contact.Wide3,
+    high: contact.Wide3,
     // Lanes whose bounds are left to `shape.shape_aabb`.
     hulls: u32,
+    // Lanes that moved far enough to be swept.
+    fast: u32,
 }
 
 pkg fn new_moved() -> Moved noalloc {
-    Moved(lanes: [0.0f32; 100], hulls: 0u32)
-}
-
-pkg fn vec3_at(m: Moved, field: u64, lane: u64) -> math.Vec3 noalloc {
-    let at = field + lane
-    math3d.Vec3(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8])
-}
-
-pkg fn quat_at(m: Moved, field: u64, lane: u64) -> math.Quat noalloc {
-    let at = field + lane
-    math3d.Quat(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8], w: m.lanes[at + 12])
+    let zero: contact.Lane = simd.splat(0.0)
+    let zero3 = contact.Wide3(x: zero, y: zero, z: zero)
+    Moved(low: zero3, high: zero3, hulls: 0u32, fast: 0u32)
 }
 
 // The fields of a `body.Mover` while its lanes are gathered.
@@ -59,13 +36,15 @@ const OLD_ROTATION: u64 = 76
 
 const OLD_CENTER: u64 = 92
 
-fn put3(mut to: Inline[f32, 104], at: u64, v: math.Vec3) noalloc {
+const FAST_MOTION: u64 = 104
+
+fn put3(mut to: Inline[f32, 108], at: u64, v: math.Vec3) noalloc {
     to[at] = v.x
     to[at + 4] = v.y
     to[at + 8] = v.z
 }
 
-fn wide3(from: Inline[f32, 104], at: u64) -> contact.Wide3 noalloc {
+fn wide3(from: Inline[f32, 108], at: u64) -> contact.Wide3 noalloc {
     contact.Wide3(
         x: inline.lanes(from, at),
         y: inline.lanes(from, at + 4),
@@ -92,7 +71,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
     let mut k = 0u32
     while k < bodies.active_count {
         // The last body is repeated to fill the lanes.
-        let mut v: Inline[f32, 104] = [0.0f32; 104]
+        let mut v: Inline[f32, 108] = [0.0f32; 108]
         let mut hulls = 0u32
         let mut boxes = 0u32
         let mut spheres = 0u32
@@ -119,6 +98,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
                     hulls = hulls | (1u32 << int.truncate(lane))
                 },
             }
+            v[FAST_MOTION + lane] = bodies.metas.safety_factor[i] * bodies.sims.min_extent[i]
             put3(mut v, EXTENT + lane, bodies.sims.max_extent[i])
             put3(mut v, LOCAL_CENTER + lane, bodies.sims.local_center[i])
             put3(mut v, OLD_CENTER + lane, bodies.sims.center[i])
@@ -156,6 +136,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
             q_z: inline.lanes(v, OLD_ROTATION + 8),
             q_w: inline.lanes(v, OLD_ROTATION + 12),
             center: wide3(v, OLD_CENTER),
+            fast_motion: inline.lanes(v, FAST_MOTION),
             hulls,
             boxes,
             spheres,
@@ -187,13 +168,14 @@ pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
     bodies.movers[g].center.z = with_lane(bodies.movers[g].center.z, lane, c.z)
 }
 
-// Integrate the poses of four bodies of the awake list and find their new inertia and bounds. Only
-// their row of `movers` is written.
+// Integrate the poses of four bodies of the awake list and find their new inertia and bounds. The
+// rows are written, except the bounds and the start pose, which a sweep still needs.
 // The vector math is written out: calls would pass every lane through memory.
 pkg fn move_four(
     mut bodies: body.BodyStore,
     g: u64,
     ids: Inline[u32, 4],
+    dt: f32,
     half_inv_dt: f32,
     mut m: Moved,
 ) noalloc {
@@ -330,13 +312,10 @@ pkg fn move_four(
     )
     let half_inv: contact.Lane = simd.splat(half_inv_dt)
     let half_rate = simd.mul(half_inv, motion)
-    inline.set_lanes(mut m.lanes, MAX_VELOCITY, speed)
-    inline.set_lanes(mut m.lanes, MAX_MOTION, motion)
-    inline.set_lanes(
-        mut m.lanes,
-        SLEEP_VELOCITY,
-        simd.select(simd.gt(speed, half_rate), speed, half_rate),
-    )
+    let ahead = simd.mul(speed, simd.splat(dt))
+    let farthest = simd.select(simd.gt(motion, ahead), motion, ahead)
+    m.fast = int.truncate(simd.bitmask(simd.gt(farthest, bodies.movers[g].fast_motion)))
+    let sleep = simd.select(simd.gt(speed, half_rate), speed, half_rate)
     // `math.q_mul(dq, old_q)`, normalized.
     let raw_x = simd.add(
         simd.add(simd.sub(simd.mul(dq_y, old_z), simd.mul(dq_z, old_y)), simd.mul(dq_w, old_x)),
@@ -364,13 +343,9 @@ pkg fn move_four(
     let q_y = simd.select(whole, simd.mul(scale, raw_y), zero)
     let q_z = simd.select(whole, simd.mul(scale, raw_z), zero)
     let q_w = simd.select(whole, simd.mul(scale, raw_w), one)
-    inline.set_lanes(mut m.lanes, ROTATION, q_x)
     bodies.movers[g].q_x = q_x
-    inline.set_lanes(mut m.lanes, ROTATION + 4, q_y)
     bodies.movers[g].q_y = q_y
-    inline.set_lanes(mut m.lanes, ROTATION + 8, q_z)
     bodies.movers[g].q_z = q_z
-    inline.set_lanes(mut m.lanes, ROTATION + 12, q_w)
     bodies.movers[g].q_w = q_w
     let center_x = bodies.movers[g].center.x
     let center_y = bodies.movers[g].center.y
@@ -381,11 +356,8 @@ pkg fn move_four(
     let new_x = simd.add(center_x, dp_x)
     let new_y = simd.add(center_y, dp_y)
     let new_z = simd.add(center_z, dp_z)
-    inline.set_lanes(mut m.lanes, CENTER, new_x)
     bodies.movers[g].center.x = new_x
-    inline.set_lanes(mut m.lanes, CENTER + 4, new_y)
     bodies.movers[g].center.y = new_y
-    inline.set_lanes(mut m.lanes, CENTER + 8, new_z)
     bodies.movers[g].center.z = new_z
     let arm_t_x = simd.add(
         simd.sub(simd.mul(q_y, local_z), simd.mul(q_z, local_y)),
@@ -414,9 +386,6 @@ pkg fn move_four(
     let p_x = simd.sub(new_x, arm_x)
     let p_y = simd.sub(new_y, arm_y)
     let p_z = simd.sub(new_z, arm_z)
-    inline.set_lanes(mut m.lanes, POSITION, p_x)
-    inline.set_lanes(mut m.lanes, POSITION + 4, p_y)
-    inline.set_lanes(mut m.lanes, POSITION + 8, p_z)
     // The columns of the rotation matrix.
     let xx = simd.mul(q_x, q_x)
     let yy = simd.mul(q_y, q_y)
@@ -452,37 +421,139 @@ pkg fn move_four(
     let tz_x = simd.add(simd.add(simd.mul(rx_z, i_xx), simd.mul(ry_z, i_xy)), simd.mul(rz_z, i_xz))
     let tz_y = simd.add(simd.add(simd.mul(rx_z, i_xy), simd.mul(ry_z, i_yy)), simd.mul(rz_z, i_yz))
     let tz_z = simd.add(simd.add(simd.mul(rx_z, i_xz), simd.mul(ry_z, i_yz)), simd.mul(rz_z, i_zz))
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA,
-        simd.add(simd.add(simd.mul(tx_x, rx_x), simd.mul(tx_y, ry_x)), simd.mul(tx_z, rz_x)),
+    let inv_xx = simd.add(
+        simd.add(simd.mul(tx_x, rx_x), simd.mul(tx_y, ry_x)),
+        simd.mul(tx_z, rz_x),
     )
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA + 4,
-        simd.add(simd.add(simd.mul(tx_x, rx_y), simd.mul(tx_y, ry_y)), simd.mul(tx_z, rz_y)),
+    let inv_xy = simd.add(
+        simd.add(simd.mul(tx_x, rx_y), simd.mul(tx_y, ry_y)),
+        simd.mul(tx_z, rz_y),
     )
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA + 8,
-        simd.add(simd.add(simd.mul(tx_x, rx_z), simd.mul(tx_y, ry_z)), simd.mul(tx_z, rz_z)),
+    let inv_xz = simd.add(
+        simd.add(simd.mul(tx_x, rx_z), simd.mul(tx_y, ry_z)),
+        simd.mul(tx_z, rz_z),
     )
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA + 12,
-        simd.add(simd.add(simd.mul(ty_x, rx_y), simd.mul(ty_y, ry_y)), simd.mul(ty_z, rz_y)),
+    let inv_yy = simd.add(
+        simd.add(simd.mul(ty_x, rx_y), simd.mul(ty_y, ry_y)),
+        simd.mul(ty_z, rz_y),
     )
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA + 16,
-        simd.add(simd.add(simd.mul(ty_x, rx_z), simd.mul(ty_y, ry_z)), simd.mul(ty_z, rz_z)),
+    let inv_yz = simd.add(
+        simd.add(simd.mul(ty_x, rx_z), simd.mul(ty_y, ry_z)),
+        simd.mul(ty_z, rz_z),
     )
-    inline.set_lanes(
-        mut m.lanes,
-        INERTIA + 20,
-        simd.add(simd.add(simd.mul(tz_x, rx_z), simd.mul(tz_y, ry_z)), simd.mul(tz_z, rz_z)),
+    let inv_zz = simd.add(
+        simd.add(simd.mul(tz_x, rx_z), simd.mul(tz_y, ry_z)),
+        simd.mul(tz_z, rz_z),
     )
-    if hulls == 15u32 && hull_bounds(bodies, ids, mut m) {
+    // Each body's results are written out: a call would pass every lane through memory.
+    bodies.sims.center[
+        a
+    ] = math3d.Vec3(x: simd.extract(new_x, 0), y: simd.extract(new_y, 0), z: simd.extract(new_z, 0))
+    bodies.sims.transform[
+        a
+    ] = math.Transform(
+        p: math3d.Vec3(x: simd.extract(p_x, 0), y: simd.extract(p_y, 0), z: simd.extract(p_z, 0)),
+        q: math3d.Quat(
+            x: simd.extract(q_x, 0),
+            y: simd.extract(q_y, 0),
+            z: simd.extract(q_z, 0),
+            w: simd.extract(q_w, 0),
+        ),
+    )
+    bodies.sims.inv_inertia_world[
+        a
+    ] = math.SymMat3(
+        xx: simd.extract(inv_xx, 0),
+        xy: simd.extract(inv_xy, 0),
+        xz: simd.extract(inv_xz, 0),
+        yy: simd.extract(inv_yy, 0),
+        yz: simd.extract(inv_yz, 0),
+        zz: simd.extract(inv_zz, 0),
+    )
+    bodies.metas.sleep_velocity[a] = simd.extract(sleep, 0)
+    bodies.sims.center[
+        b
+    ] = math3d.Vec3(x: simd.extract(new_x, 1), y: simd.extract(new_y, 1), z: simd.extract(new_z, 1))
+    bodies.sims.transform[
+        b
+    ] = math.Transform(
+        p: math3d.Vec3(x: simd.extract(p_x, 1), y: simd.extract(p_y, 1), z: simd.extract(p_z, 1)),
+        q: math3d.Quat(
+            x: simd.extract(q_x, 1),
+            y: simd.extract(q_y, 1),
+            z: simd.extract(q_z, 1),
+            w: simd.extract(q_w, 1),
+        ),
+    )
+    bodies.sims.inv_inertia_world[
+        b
+    ] = math.SymMat3(
+        xx: simd.extract(inv_xx, 1),
+        xy: simd.extract(inv_xy, 1),
+        xz: simd.extract(inv_xz, 1),
+        yy: simd.extract(inv_yy, 1),
+        yz: simd.extract(inv_yz, 1),
+        zz: simd.extract(inv_zz, 1),
+    )
+    bodies.metas.sleep_velocity[b] = simd.extract(sleep, 1)
+    bodies.sims.center[
+        c
+    ] = math3d.Vec3(x: simd.extract(new_x, 2), y: simd.extract(new_y, 2), z: simd.extract(new_z, 2))
+    bodies.sims.transform[
+        c
+    ] = math.Transform(
+        p: math3d.Vec3(x: simd.extract(p_x, 2), y: simd.extract(p_y, 2), z: simd.extract(p_z, 2)),
+        q: math3d.Quat(
+            x: simd.extract(q_x, 2),
+            y: simd.extract(q_y, 2),
+            z: simd.extract(q_z, 2),
+            w: simd.extract(q_w, 2),
+        ),
+    )
+    bodies.sims.inv_inertia_world[
+        c
+    ] = math.SymMat3(
+        xx: simd.extract(inv_xx, 2),
+        xy: simd.extract(inv_xy, 2),
+        xz: simd.extract(inv_xz, 2),
+        yy: simd.extract(inv_yy, 2),
+        yz: simd.extract(inv_yz, 2),
+        zz: simd.extract(inv_zz, 2),
+    )
+    bodies.metas.sleep_velocity[c] = simd.extract(sleep, 2)
+    bodies.sims.center[
+        d
+    ] = math3d.Vec3(x: simd.extract(new_x, 3), y: simd.extract(new_y, 3), z: simd.extract(new_z, 3))
+    bodies.sims.transform[
+        d
+    ] = math.Transform(
+        p: math3d.Vec3(x: simd.extract(p_x, 3), y: simd.extract(p_y, 3), z: simd.extract(p_z, 3)),
+        q: math3d.Quat(
+            x: simd.extract(q_x, 3),
+            y: simd.extract(q_y, 3),
+            z: simd.extract(q_z, 3),
+            w: simd.extract(q_w, 3),
+        ),
+    )
+    bodies.sims.inv_inertia_world[
+        d
+    ] = math.SymMat3(
+        xx: simd.extract(inv_xx, 3),
+        xy: simd.extract(inv_xy, 3),
+        xz: simd.extract(inv_xz, 3),
+        yy: simd.extract(inv_yy, 3),
+        yz: simd.extract(inv_yz, 3),
+        zz: simd.extract(inv_zz, 3),
+    )
+    bodies.metas.sleep_velocity[d] = simd.extract(sleep, 3)
+    if hulls == 15u32
+        && hull_bounds(
+            bodies,
+            ids,
+            contact.Wide3(x: p_x, y: p_y, z: p_z),
+            WideQuat(x: q_x, y: q_y, z: q_z, w: q_w),
+            mut m,
+        ) {
         m.hulls = 0u32
         return
     }
@@ -520,12 +591,12 @@ pkg fn move_four(
         let start_x = simd.add(start_r_x, p_x)
         let start_y = simd.add(start_r_y, p_y)
         let start_z = simd.add(start_r_z, p_z)
-        inline.set_lanes(mut m.lanes, LOW, simd.sub(simd.sub(start_x, reach), margin))
-        inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(simd.sub(start_y, reach), margin))
-        inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(simd.sub(start_z, reach), margin))
-        inline.set_lanes(mut m.lanes, HIGH, simd.add(simd.add(start_x, reach), margin))
-        inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(simd.add(start_y, reach), margin))
-        inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(simd.add(start_z, reach), margin))
+        m.low.x = simd.sub(simd.sub(start_x, reach), margin)
+        m.low.y = simd.sub(simd.sub(start_y, reach), margin)
+        m.low.z = simd.sub(simd.sub(start_z, reach), margin)
+        m.high.x = simd.add(simd.add(start_x, reach), margin)
+        m.high.y = simd.add(simd.add(start_y, reach), margin)
+        m.high.z = simd.add(simd.add(start_z, reach), margin)
         return
     }
     let mut low_x = p_x
@@ -644,17 +715,30 @@ pkg fn move_four(
             simd.add(simd.select(simd.gt(start_z, end_z), start_z, end_z), reach),
         )
     }
-    inline.set_lanes(mut m.lanes, LOW, simd.sub(low_x, margin))
-    inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(low_y, margin))
-    inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(low_z, margin))
-    inline.set_lanes(mut m.lanes, HIGH, simd.add(high_x, margin))
-    inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(high_y, margin))
-    inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(high_z, margin))
+    m.low.x = simd.sub(low_x, margin)
+    m.low.y = simd.sub(low_y, margin)
+    m.low.z = simd.sub(low_z, margin)
+    m.high.x = simd.add(high_x, margin)
+    m.high.y = simd.add(high_y, margin)
+    m.high.z = simd.add(high_z, margin)
+}
+
+type WideQuat {
+    x: contact.Lane,
+    y: contact.Lane,
+    z: contact.Lane,
+    w: contact.Lane,
 }
 
 // For a full group of hulls with the same vertex count, rotate one vertex per
 // body at a time. Mixed groups keep the scalar bounds path in the solver.
-fn hull_bounds(bodies: body.BodyStore, ids: Inline[u32, 4], mut m: Moved) -> bool noalloc {
+fn hull_bounds(
+    bodies: body.BodyStore,
+    ids: Inline[u32, 4],
+    p: contact.Wide3,
+    q: WideQuat,
+    mut m: Moved,
+) -> bool noalloc {
     let Hull(a) = bodies.metas.shape[ids[0]].kind else {
         return false
     }
@@ -674,17 +758,17 @@ fn hull_bounds(bodies: body.BodyStore, ids: Inline[u32, 4], mut m: Moved) -> boo
     let two: contact.Lane = simd.splat(2.0)
     let infinity: contact.Lane = simd.splat(float.from_bits32(0x7f80_0000u32))
     let negative: contact.Lane = simd.splat(float.from_bits32(0xff80_0000u32))
-    let q_x: contact.Lane = inline.lanes(m.lanes, ROTATION)
-    let q_y: contact.Lane = inline.lanes(m.lanes, ROTATION + 4)
-    let q_z: contact.Lane = inline.lanes(m.lanes, ROTATION + 8)
-    let q_w: contact.Lane = inline.lanes(m.lanes, ROTATION + 12)
-    let p_x: contact.Lane = inline.lanes(m.lanes, POSITION)
+    let q_x = q.x
+    let q_y = q.y
+    let q_z = q.z
+    let q_w = q.w
+    let p_x = p.x
     let mut low_x = infinity
     let mut high_x = negative
-    let p_y: contact.Lane = inline.lanes(m.lanes, POSITION + 4)
+    let p_y = p.y
     let mut low_y = infinity
     let mut high_y = negative
-    let p_z: contact.Lane = inline.lanes(m.lanes, POSITION + 8)
+    let p_z = p.z
     let mut low_z = infinity
     let mut high_z = negative
     for k in 0u64 .. int.widen::[u8, u64](n) {
@@ -713,11 +797,71 @@ fn hull_bounds(bodies: body.BodyStore, ids: Inline[u32, 4], mut m: Moved) -> boo
         high_z = simd.select(simd.gt(high_z, z), high_z, z)
     }
     let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
-    inline.set_lanes(mut m.lanes, LOW, simd.sub(low_x, margin))
-    inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(low_y, margin))
-    inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(low_z, margin))
-    inline.set_lanes(mut m.lanes, HIGH, simd.add(high_x, margin))
-    inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(high_y, margin))
-    inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(high_z, margin))
+    m.low.x = simd.sub(low_x, margin)
+    m.low.y = simd.sub(low_y, margin)
+    m.low.z = simd.sub(low_z, margin)
+    m.high.x = simd.add(high_x, margin)
+    m.high.y = simd.add(high_y, margin)
+    m.high.z = simd.add(high_z, margin)
     true
+}
+
+// Give the four bodies the bounds `move_four` found.
+pkg fn place_bounds(mut bodies: body.BodyStore, ids: Inline[u32, 4], m: Moved) noalloc {
+    bodies.metas.aabb[
+        ids[0]
+    ] = math3d.Aabb(
+        min: math3d.Vec3(
+            x: simd.extract(m.low.x, 0),
+            y: simd.extract(m.low.y, 0),
+            z: simd.extract(m.low.z, 0),
+        ),
+        max: math3d.Vec3(
+            x: simd.extract(m.high.x, 0),
+            y: simd.extract(m.high.y, 0),
+            z: simd.extract(m.high.z, 0),
+        ),
+    )
+    bodies.metas.aabb[
+        ids[1]
+    ] = math3d.Aabb(
+        min: math3d.Vec3(
+            x: simd.extract(m.low.x, 1),
+            y: simd.extract(m.low.y, 1),
+            z: simd.extract(m.low.z, 1),
+        ),
+        max: math3d.Vec3(
+            x: simd.extract(m.high.x, 1),
+            y: simd.extract(m.high.y, 1),
+            z: simd.extract(m.high.z, 1),
+        ),
+    )
+    bodies.metas.aabb[
+        ids[2]
+    ] = math3d.Aabb(
+        min: math3d.Vec3(
+            x: simd.extract(m.low.x, 2),
+            y: simd.extract(m.low.y, 2),
+            z: simd.extract(m.low.z, 2),
+        ),
+        max: math3d.Vec3(
+            x: simd.extract(m.high.x, 2),
+            y: simd.extract(m.high.y, 2),
+            z: simd.extract(m.high.z, 2),
+        ),
+    )
+    bodies.metas.aabb[
+        ids[3]
+    ] = math3d.Aabb(
+        min: math3d.Vec3(
+            x: simd.extract(m.low.x, 3),
+            y: simd.extract(m.low.y, 3),
+            z: simd.extract(m.low.z, 3),
+        ),
+        max: math3d.Vec3(
+            x: simd.extract(m.high.x, 3),
+            y: simd.extract(m.high.y, 3),
+            z: simd.extract(m.high.z, 3),
+        ),
+    )
 }
