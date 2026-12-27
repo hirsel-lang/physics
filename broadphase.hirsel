@@ -576,7 +576,12 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         } else {
             s
         }
-        let kind = kind_of(bodies, i)
+        // A kind cannot change while the revision holds.
+        let kind = if only_active {
+            b.records[i].kind
+        } else {
+            kind_of(bodies, i)
+        }
         if kind == b.records[i].kind
             && (kind == ABSENT || is_inside(bodies.metas.aabb[i], b.records[i])) {
             continue

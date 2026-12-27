@@ -721,32 +721,70 @@ pkg fn finalize_bodies_with_joints(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
-    let rest = body.REST_POSE
+    let rest: contact.Lane8 = inline.lanes(body.REST_POSE.row, 0u64)
     let n = bodies.count
-    let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt
     finalize.list_movers(mut bodies)
     let mut sweep_count = 0u64
-    let mut first = 0u32
-    while first < bodies.active_count {
-        // The last body is repeated to fill the lanes, and read once.
-        let ids: Inline[
-            u32,
-            4,
-        ] = [
-            bodies.active[int.widen(first)],
-            finalize.active_or_last(bodies, first + 1u32),
-            finalize.active_or_last(bodies, first + 2u32),
-            finalize.active_or_last(bodies, first + 3u32),
-        ]
-        finalize.move_four(mut bodies, int.widen(first / 4u32), ids, ctx.dt, half_inv_dt, mut moved)
-        let mut lanes = bodies.active_count - first
-        if lanes > 4u32 {
-            lanes = 4u32
+    let count: u64 = int.widen(bodies.active_count)
+    let rows = (count + 7) / 8
+    let mut at = 0u64
+    while at < rows {
+        let mut end = at + finalize.SPAN
+        let mut last = end * 8
+        if end >= rows {
+            end = rows
+            last = count
         }
-        for lane in 0u32 .. lanes {
-            let i = ids[int.widen(lane)]
-            bodies.states.pose[i] = rest
+        finalize.move_rows(
+            mut bodies.movers,
+            bodies.states,
+            mut bodies.moves,
+            at,
+            end,
+            ctx.dt,
+            half_inv_dt,
+        )
+        for k in at * 8 .. last {
+            let lane = k % 8
+            let move = view bodies.moves[k / 8 - at]
+            let row = view move.rows[lane]
+            let i = bodies.active[k]
+            bodies.sims.center[
+                i
+            ] = math3d.Vec3(
+                x: row[finalize.CENTER_X],
+                y: row[finalize.CENTER_Y],
+                z: row[finalize.CENTER_Z],
+            )
+            bodies.sims.transform[
+                i
+            ] = math.Transform(
+                p: math3d.Vec3(
+                    x: row[finalize.POSITION],
+                    y: row[finalize.POSITION + 1],
+                    z: row[finalize.POSITION + 2],
+                ),
+                q: math3d.Quat(
+                    x: row[finalize.ROTATION],
+                    y: row[finalize.ROTATION + 1],
+                    z: row[finalize.ROTATION + 2],
+                    w: row[finalize.ROTATION + 3],
+                ),
+            )
+            bodies.sims.inv_inertia_world[
+                i
+            ] = math.SymMat3(
+                xx: row[finalize.UPPER],
+                xy: row[finalize.UPPER + 1],
+                xz: row[finalize.UPPER + 2],
+                yy: row[finalize.LOWER],
+                yz: row[finalize.LOWER + 1],
+                zz: row[finalize.LOWER + 2],
+            )
+            let sleep_velocity = row[finalize.SLEEP]
+            bodies.metas.sleep_velocity[i] = sleep_velocity
+            inline.set_lanes(mut bodies.states.pose[i].row, 0u64, rest)
             bodies.sims.force[i] = math.VEC3_ZERO
             bodies.sims.torque[i] = math.VEC3_ZERO
             let flags = bodies.sims.flags[i]
@@ -754,11 +792,10 @@ pkg fn finalize_bodies_with_joints(
             let mut is_fast = cfg.enable_continuous
                 && (
                     (flags & body.BODY_FLAG_IS_BULLET) != 0u32
-                        || ((moved.fast >> lane) & 1u32) != 0u32
+                        || ((move.fast >> lane) & 1u64) != 0u64
                 )
             let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
-            if !enable_sleep
-                || float.gt(bodies.metas.sleep_velocity[i], bodies.metas.sleep_threshold[i]) {
+            if !enable_sleep || float.gt(sleep_velocity, bodies.metas.sleep_threshold[i]) {
                 body.set_sleep_time(mut bodies, i, 0.0)
             } else {
                 is_fast = false
@@ -768,16 +805,42 @@ pkg fn finalize_bodies_with_joints(
                 next_flags = next_flags | body.BODY_FLAG_IS_FAST
                 bodies.sweeps[
                     sweep_count
-                ] = body.Sweep(k: first + lane, start: bodies.metas.aabb[i])
+                ] = body.Sweep(k: int.truncate(k), start: bodies.metas.aabb[i])
                 sweep_count += 1
             } else {
-                bodies.sims.center0[i] = bodies.sims.center[i]
-                bodies.sims.rotation0[i] = bodies.sims.transform[i].q
+                bodies.sims.center0[
+                    i
+                ] = math3d.Vec3(
+                    x: row[finalize.CENTER_X],
+                    y: row[finalize.CENTER_Y],
+                    z: row[finalize.CENTER_Z],
+                )
+                bodies.sims.rotation0[
+                    i
+                ] = math3d.Quat(
+                    x: row[finalize.ROTATION],
+                    y: row[finalize.ROTATION + 1],
+                    z: row[finalize.ROTATION + 2],
+                    w: row[finalize.ROTATION + 3],
+                )
             }
             bodies.sims.flags[i] = next_flags
+            bodies.metas.aabb[
+                i
+            ] = math3d.Aabb(
+                min: math3d.Vec3(
+                    x: row[finalize.LOW],
+                    y: row[finalize.LOW + 1],
+                    z: row[finalize.LOW + 2],
+                ),
+                max: math3d.Vec3(
+                    x: row[finalize.HIGH],
+                    y: row[finalize.HIGH + 1],
+                    z: row[finalize.HIGH + 2],
+                ),
+            )
         }
-        finalize.place_bounds(mut bodies, ids, moved)
-        first += 4u32
+        at = end
     }
     // A sweep moves only its own body and reads only bodies that are not in `active`.
     for at in 0u64 .. sweep_count {

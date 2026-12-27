@@ -130,28 +130,52 @@ pub type Sweep {
     start: math.Aabb,
 }
 
-// What finalize needs of four awake bodies and only `touch` can change, by lanes, with the pose it
+// What finalize needs of eight awake bodies and only `touch` can change, by lanes, with the pose it
 // left them in.
 pub type Mover {
+    ids: Inline[u32, 8],
     // Both ends of a sphere or capsule and its radius, or the half extents of a box or of the box
     // around a hull, its centre and `IS_BOX`.
-    a: contact.Wide3,
-    b: contact.Wide3,
-    reach: contact.Lane,
-    extent: contact.Wide3,
-    local_center: contact.Wide3,
-    inv_inertia: contact.WideInertia,
-    q_x: contact.Lane,
-    q_y: contact.Lane,
-    q_z: contact.Lane,
-    q_w: contact.Lane,
-    center: contact.Wide3,
+    a: contact.Wide8,
+    b: contact.Wide8,
+    reach: contact.Lane8,
+    extent: contact.Wide8,
+    local_center: contact.Wide8,
+    inv_inertia: contact.Inertia8,
+    // The rotation and the centre, one field of eight lanes after another.
+    pose: Inline[f32, 56],
     // A body that moves farther than this in a step is swept.
-    fast_motion: contact.Lane,
+    fast_motion: contact.Lane8,
     // How many lanes hold a hull, a box or hull, and a sphere.
     hulls: u32,
     boxes: u32,
     spheres: u32,
+}
+
+// What the passes over one row of bodies hand on.
+pub type Move {
+    v: contact.Wide8,
+    w: contact.Wide8,
+    // How far the bodies moved and turned in the step.
+    shift: contact.Wide8,
+    turn: contact.Wide8,
+    turn_w: contact.Lane8,
+    speed: contact.Lane8,
+    p: contact.Wide8,
+    // The columns of the rotation matrix.
+    rx: contact.Wide8,
+    ry: contact.Wide8,
+    rz: contact.Wide8,
+    sleep: contact.Lane8,
+    // The new inverse inertia: its xx, xy and xz, and its yy, yz and zz.
+    upper: contact.Wide8,
+    lower: contact.Wide8,
+    low: contact.Wide8,
+    high: contact.Wide8,
+    // The results of each body, in the order `finalize` gives.
+    rows: Inline[Inline[f32, 24], 8],
+    // Lanes that moved far enough to be swept.
+    fast: u64,
 }
 
 // No body's contact revision: both halves would need 2^32 - 1 edits.
@@ -213,10 +237,11 @@ pub type BodyStore {
     active: List[u32],
     active_count: u32,
     listed: u32,
-    // A row for every four bodies of `active`, as of `movers_listed`.
+    // A row for every eight bodies of `active`, as of `movers_listed`.
     movers: List[Mover],
     movers_listed: u32,
     // Scratch of finalize.
+    moves: List[Move],
     sweeps: List[Sweep],
     // Scratch of the contact solver.
     hold: List[contact.Hold],
@@ -307,34 +332,40 @@ fn empty_shape() -> shape.Shape noalloc {
     shape.make_sphere(0.5, shape.default_material())
 }
 
-fn empty_mover() -> Mover noalloc {
-    let zero: contact.Lane = simd.splat(0.0)
-    let zero3 = contact.Wide3(x: zero, y: zero, z: zero)
-    Mover(
-        a: zero3,
-        b: zero3,
-        reach: zero,
-        extent: zero3,
-        local_center: zero3,
-        inv_inertia: contact.WideInertia(
-            xx: zero,
-            xy: zero,
-            xz: zero,
-            yy: zero,
-            yz: zero,
-            zz: zero,
-        ),
-        q_x: zero,
-        q_y: zero,
-        q_z: zero,
-        q_w: zero,
-        center: zero3,
-        fast_motion: zero,
-        hulls: 0u32,
-        boxes: 0u32,
-        spheres: 0u32,
-    )
-}
+const NO_MOVER: Mover = Mover(
+    ids: [0u32; 8],
+    a: contact.ZERO8,
+    b: contact.ZERO8,
+    reach: simd.splat(0.0f32),
+    extent: contact.ZERO8,
+    local_center: contact.ZERO8,
+    inv_inertia: contact.NO_INERTIA8,
+    pose: [0.0f32; 56],
+    fast_motion: simd.splat(0.0f32),
+    hulls: 0u32,
+    boxes: 0u32,
+    spheres: 0u32,
+)
+
+const NO_MOVE: Move = Move(
+    v: contact.ZERO8,
+    w: contact.ZERO8,
+    shift: contact.ZERO8,
+    turn: contact.ZERO8,
+    turn_w: simd.splat(0.0f32),
+    speed: simd.splat(0.0f32),
+    p: contact.ZERO8,
+    rx: contact.ZERO8,
+    ry: contact.ZERO8,
+    rz: contact.ZERO8,
+    sleep: simd.splat(0.0f32),
+    upper: contact.ZERO8,
+    lower: contact.ZERO8,
+    low: contact.ZERO8,
+    high: contact.ZERO8,
+    rows: [[0.0f32; 24]; 8],
+    fast: 0u64,
+)
 
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
@@ -381,8 +412,10 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut contact_colors, cap64, 0u32)
     let mut active: List[u32] = list.with_capacity(cap64)
     list.fill(mut active, cap64, 0u32)
-    let mut movers: List[Mover] = list.with_capacity(cap64 / 4 + 1)
-    list.fill(mut movers, cap64 / 4 + 1, empty_mover())
+    let mut movers: List[Mover] = list.with_capacity(cap64 / 8 + 1)
+    list.fill(mut movers, cap64 / 8 + 1, NO_MOVER)
+    let mut moves: List[Move] = list.with_capacity(4)
+    list.fill(mut moves, 4, NO_MOVE)
     let mut sweeps: List[Sweep] = list.with_capacity(cap64)
     list.fill(
         mut sweeps,
@@ -411,6 +444,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         listed: 0u32,
         movers,
         movers_listed: 0u32,
+        moves,
         sweeps,
         hold,
         revision: 1u32,
