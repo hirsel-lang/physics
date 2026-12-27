@@ -37,9 +37,11 @@ jobs:
         hirsel.ai/physics@1/physics/bits_stacks_sleep_and_are_struck
         hirsel.ai/physics@1/physics/bits_vehicles_over_bumps_and_crates
         hirsel.ai/physics@1/physics/bits_voxel_queries
+        hirsel.ai/physics@1/physics/law_a_hit_wakes_the_pairs_after_it
         hirsel.ai/physics@1/physics/law_a_hung_pair_sleeps_and_wakes_together
         hirsel.ai/physics@1/physics/law_a_moving_support_wakes_its_vehicle
         hirsel.ai/physics@1/physics/law_a_sleeping_vehicle_does_not_step
+        hirsel.ai/physics@1/physics/law_a_support_replaced_by_a_movable_body_is_pushed
         hirsel.ai/physics@1/physics/law_after_character_step_without_spherical_joints
         hirsel.ai/physics@1/physics/law_body_sunk_in_voxels_is_pushed_out
         hirsel.ai/physics@1/physics/law_box_on_thin_deck_by_a_rail_rests_on_the_deck
@@ -47,23 +49,30 @@ jobs:
         hirsel.ai/physics@1/physics/law_box_rests_on_voxel_patch_as_on_plane
         hirsel.ai/physics@1/physics/law_carving_under_a_sleeping_jeep_drops_it
         hirsel.ai/physics@1/physics/law_client_wheel_support_matches_the_server_step
+        hirsel.ai/physics@1/physics/law_contact_capacity_never_changes_a_result
+        hirsel.ai/physics@1/physics/law_contact_permutation_preserves_rows_and_shell_ties
         hirsel.ai/physics@1/physics/law_convex_hull_box_behaves_like_box
         hirsel.ai/physics@1/physics/law_convex_hull_mass_matches_closed_form
         hirsel.ai/physics@1/physics/law_each_body_sleeps_after_its_own_time
+        hirsel.ai/physics@1/physics/law_every_contact_can_warm_start
         hirsel.ai/physics@1/physics/law_fractional_history_refuses_unavailable_brackets
         hirsel.ai/physics@1/physics/law_fractional_history_samples_capsules_and_hulls
         hirsel.ai/physics@1/physics/law_fractional_rewind_shortens_only_the_first_step
         hirsel.ai/physics@1/physics/law_fractional_rewind_world_wins_contact_ties
         hirsel.ai/physics@1/physics/law_heli_hover_collective_balances_weight
         hirsel.ai/physics@1/physics/law_heli_sinks_at_minimum_collective
+        hirsel.ai/physics@1/physics/law_high_body_slots_do_not_share_impulses_or_terrain_keys
         hirsel.ai/physics@1/physics/law_historical_hit_reports_shape_row_and_lerped_pose
         hirsel.ai/physics@1/physics/law_historical_sample_ready_matches_segment_refusal
         hirsel.ai/physics@1/physics/law_hull_hitbox_answers_rays
+        hirsel.ai/physics@1/physics/law_kept_candidates_match_ordered_all_pairs
+        hirsel.ai/physics@1/physics/law_kept_candidates_replay_wakes_filters_and_contacts_after_restore
         hirsel.ai/physics@1/physics/law_plank_rolled_across_a_step_edge_touches_the_edge
         hirsel.ai/physics@1/physics/law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel
         hirsel.ai/physics@1/physics/law_removing_a_support_body_wakes_sleeping_stack
         hirsel.ai/physics@1/physics/law_removing_a_support_body_wakes_sleeping_vehicle
         hirsel.ai/physics@1/physics/law_resting_hull_voxel_tests_do_not_grow_with_the_patch
+        hirsel.ai/physics@1/physics/law_restitution_keeps_unarmed_corrections_in_color_order
         hirsel.ai/physics@1/physics/law_rewind_uses_ricochet_legs_and_retains_wall_contact
         hirsel.ai/physics@1/physics/law_singular_contact_does_not_zero_its_neighbours_friction
         hirsel.ai/physics@1/physics/law_speed_caps_apply_each_substep_and_only_to_their_own_body
@@ -71,8 +80,11 @@ jobs:
         hirsel.ai/physics@1/physics/law_spherical_batches_restore_the_same_impulses_as_single_joints
         hirsel.ai/physics@1/physics/law_spherical_collision_filter_applies_to_continuous_sweeps
         hirsel.ai/physics@1/physics/law_spherical_collision_filter_tracks_joint_removal
+        hirsel.ai/physics@1/physics/law_spherical_colors_follow_restore_and_slot_reuse
+        hirsel.ai/physics@1/physics/law_spherical_filter_skips_only_pairs_with_collisions_disabled
         hirsel.ai/physics@1/physics/law_tank_stands_on_a_crate
         hirsel.ai/physics@1/physics/law_voxel_overlap_query_matches_contacts_and_stops_early
+        hirsel.ai/physics@1/physics/law_waking_backwards_through_joints_stops_at_a_fixed_support
         hirsel.ai/physics@1/physics/law_wheel_reaction_reaches_the_crate
         hirsel.ai/physics@1/physics/law_wheel_stands_on_a_steep_face_and_droops_to_its_limit
         hirsel.ai/physics@1/physics/law_wide_impulses_keep_body_order_across_lanes_and_static_partners
