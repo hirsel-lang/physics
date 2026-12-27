@@ -36,44 +36,61 @@ fn build_flat_voxel_floor(x0: i32, x1: i32, z0: i32, z1: i32, mat: u8) -> voxel_
 }
 
 fn solve_test_point(
-    mut row: contact.ContactWide4,
-    mut states: Columns[body.BodyState],
+    mut pool: contact.ContactPool,
+    mut bodies: body.BodyStore,
+    mut row: contact.ContactWide8,
+    point: contact.Point8,
     speed: Inline[f32, 4],
     inv_h: f32,
-) -> contact.Lane noalloc {
+) -> contact.Lane8 noalloc {
     // The first endpoint stays still. Give each second endpoint the
     // requested speed along the normal, without any angular velocity.
     row.normal.x = simd.splat(1.0f32)
     row.point_count = 1u32
-    row.body_a = [4u32; 4]
-    row.body_b = [0u32, 1, 2, 3]
+    row.body_a = [4u32; 8]
+    row.out_a = [5u32; 8]
+    row.body_b = [0u32, 1, 2, 3, 4, 4, 4, 4]
+    row.out_b = [0u32, 1, 2, 3, 5, 5, 5, 5]
     for i in 0u32 .. 4u32 {
-        body.set_linear_velocity(mut states, i, v3(speed[i], 0.0, 0.0))
+        body.set_linear_velocity(mut bodies.states, i, v3(speed[i], 0.0, 0.0))
     }
-    contact.push_batch(mut row, mut states, simd.splat(inv_h), simd.splat(-3.0f32))
-    row.points[0].impulse
+    pool.wide8[0] = row
+    pool.points[0][0] = point
+    let mut span = contact.NO_SPAN
+    span.end = 1u64
+    span.points = 1u32
+    span.moves_b = true
+    pool.spans[0] = span
+    pool.batch_count = 1u32
+    pool.span_count = 1u32
+    contact.solve_contacts(mut pool, mut bodies, inv_h, 3.0, true, true)
+    pool.points[0][0].impulse
 }
 
 @test
-fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
+fn p0_wide8_contact_impulse_words() -> Result[(), ()] {
     let mut bodies = body.new_body_store(4u32)
+    let mut pool = contact.new_contact_pool(1u32)
     let output = result.unwrap(
         bound bytes 0 {
-            let mut bundle = contact.CONTACT_WIDE4_ZERO
+            let mut bundle = contact.CONTACT_WIDE8_ZERO
             bundle.lane_count = 4
-            bundle.points[0].neg_mass = simd.from([-2.0f32, -3.0, -4.0, -5.0])
-            bundle.points[0].impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
-            bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
+            let mut point = contact.NO_POINT
+            point.neg_mass = simd.from([-2.0f32, -3.0, -4.0, -5.0, 0.0, 0.0, 0.0, 0.0])
+            point.impulse = simd.from([1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0])
+            bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0])
             bundle.mass_scale = simd.splat(0.5f32)
             bundle.impulse_scale = simd.splat(0.25f32)
-            bundle.points[0].separation = simd.from([1.0f32, -1.0, 0.0, 2.0])
+            point.base = simd.from([1.0f32, -1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0])
             let impulses = solve_test_point(
+                mut pool,
+                mut bodies,
                 mut bundle,
-                mut bodies.states,
+                point,
                 [-3.0f32, -4.0, 1.0, -1.0],
                 2.0,
             )
-            let mut values = [0.0f32; 4]
+            let mut values = [0.0f32; 8]
             inline.set_lanes(mut values, 0u64, impulses)
             values
         },
@@ -84,13 +101,21 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     }
     // The scalar comparisons choose the right operand on both a tie and NaN.
     let nan = float.from_bits32(0x7fc0_0000u32)
-    let mut row = contact.CONTACT_WIDE4_ZERO
-    row.points[0].neg_mass = simd.splat(-1.0f32)
-    row.points[0].impulse = simd.from([0.0f32, 1.0, -0.0, nan])
-    row.points[0].separation = simd.from([nan, 0.0, -0.0, 0.0])
+    let mut row = contact.CONTACT_WIDE8_ZERO
+    let mut point = contact.NO_POINT
+    point.neg_mass = simd.splat(-1.0f32)
+    point.impulse = simd.from([0.0f32, 1.0, -0.0, nan, 0.0, 0.0, 0.0, 0.0])
+    point.base = simd.from([nan, 0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     row.bias_rate = simd.splat(1.0f32)
     row.mass_scale = simd.splat(1.0f32)
-    let clamped = solve_test_point(mut row, mut bodies.states, [0.0f32, nan, 0.0, 0.0], 1.0)
+    let clamped = solve_test_point(
+        mut pool,
+        mut bodies,
+        mut row,
+        point,
+        [0.0f32, nan, 0.0, 0.0],
+        1.0,
+    )
     assert(float.eq(simd.extract(clamped, 0), 3.0))
     assert(bits_eq(simd.extract(clamped, 1), 0u32))
     assert(bits_eq(simd.extract(clamped, 2), 0u32))
@@ -366,14 +391,14 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     }
     result.unwrap(
         bound bytes 0 {
-            contact.pack_wide4_bundles(
+            contact.pack_wide8_bundles(
                 mut pool,
                 mut bodies,
                 math.SOFTNESS_ZERO,
                 math.SOFTNESS_ZERO,
                 true,
             )
-            contact.warm_start_contacts(pool, mut bodies)
+            contact.warm_start_contacts(mut pool, mut bodies)
         },
     )
     for i in 0u32 .. 6u32 {
@@ -402,7 +427,7 @@ fn law_restitution_keeps_unarmed_corrections_in_color_order() -> Result[(), ()] 
         pair.materials = contact.vec3_row(math3d.Vec3(x: 0.6, y: 0.5, z: 0.0), 0.0)
         contact.push_contact(mut pool, i, i + 1u32, 0u64, false, pair)
     }
-    let _ = contact.pack_wide4_bundles(
+    let _ = contact.pack_wide8_bundles(
         mut pool,
         mut bodies,
         math.SOFTNESS_ZERO,
@@ -442,24 +467,24 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
         contact.push_contact(mut pool, i, contact.BODY_INDEX_STATIC, 0u64, false, pair)
     }
     body.touch(mut bodies)
-    let _ = contact.pack_wide4_bundles(
+    let _ = contact.pack_wide8_bundles(
         mut pool,
         mut bodies,
         math.SOFTNESS_ZERO,
         math.SOFTNESS_ZERO,
         true,
     )
-    let batch = pool.wide4[0]
+    let batch = pool.wide8[0]
     // The tangents are -y and z. Unit mass and inertia at (0,1,-1) give the tangent matrix [[2,-1],[-1,2]].
     assert(float.eq(simd.extract(batch.tangent_xx, 0), 2.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_xy, 0), 1.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_yy, 0), 2.0 / 3.0))
-    assert(float.eq(simd.extract(batch.points[0].neg_mass, 0), -1.0 / 3.0))
+    assert(float.eq(simd.extract(pool.points[0][0].neg_mass, 0), -1.0 / 3.0))
     assert(float.eq(simd.extract(batch.neg_twist_mass, 0), -1.0))
     assert(bits_eq(simd.extract(batch.tangent_xx, 1), 0u32))
     assert(bits_eq(simd.extract(batch.tangent_xy, 1), 0u32))
     assert(bits_eq(simd.extract(batch.tangent_yy, 1), 0u32))
-    assert(bits_eq(simd.extract(batch.points[0].neg_mass, 1), 0x8000_0000u32))
+    assert(bits_eq(simd.extract(pool.points[0][0].neg_mass, 1), 0x8000_0000u32))
     assert(bits_eq(simd.extract(batch.neg_twist_mass, 1), 0x8000_0000u32))
     Ok(())
 }
@@ -565,16 +590,16 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
         assert(pool.contacts.body_a[i] == expected[i])
     }
     assert(
-        contact.pack_wide4_bundles(
+        contact.pack_wide8_bundles(
             mut pool,
             mut bodies,
             math.SOFTNESS_ZERO,
             math.SOFTNESS_ZERO,
             true,
         )
-            == 2u32,
+            == 1u32,
     )
-    assert(pool.wide4[0].lane_count == 4u32 && pool.wide4[1].lane_count == 1u32)
+    assert(pool.wide8[0].lane_count == 5u32)
     Ok(())
 }
 
@@ -2367,7 +2392,7 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     step_world(mut restored, dt)
     assert(restored.contacts.count == 1u32)
-    assert(near_f32(simd.extract(restored.contacts.wide4[0].points[0].base, 0), 1.03, 1.0e-6))
+    assert(near_f32(simd.extract(restored.contacts.points[0][0].base, 0), 1.03, 1.0e-6))
     assert(hash_world_sha256(restored) == hash_world_sha256(w))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)

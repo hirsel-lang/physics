@@ -75,17 +75,15 @@ pub type BodySim {
     flags: u32,
 }
 
-// A body's linear and angular velocity. The last lane of each is unused. The solver loads four of
-// these rows and transposes them, so a row is two whole vectors.
+// A body's linear velocity in lanes 0 to 2 and its angular velocity in lanes 4 to 6. The solver
+// loads the row as one vector and transposes it with others.
 pub type BodyMotion {
-    v: contact.Lane,
-    w: contact.Lane,
+    row: Inline[f32, 8],
 }
 
-// How far a body has moved and turned since the step began.
+// How far a body has moved since the step began in lanes 0 to 2, and turned in lanes 4 to 7.
 pub type BodyPose {
-    p: contact.Lane,
-    q: contact.Lane,
+    row: Inline[f32, 8],
 }
 
 pub type BodyState {
@@ -121,10 +119,9 @@ pub opaque type BodyLife {
 pub type Integration {
     index: u32,
     gyro: bool,
-    linear_damping: contact.Lane,
-    angular_damping: contact.Lane,
-    dv: contact.Lane,
-    dw: contact.Lane,
+    // For the linear speed in lanes 0 to 3 and the angular one in the others, as in the body's row.
+    damping: Inline[f32, 8],
+    gain: Inline[f32, 8],
 }
 
 // A body to sweep at the end of the step: its place in `active` and the bounds it started from.
@@ -166,9 +163,9 @@ pub type PoseRow {
     stamp: u64,
     // The contact revision, or NO_REVISION for a body that moves fast. Only the pair walk sets it.
     revision: u64,
-    rotation: Simd[f32, 4],
+    // The rotation, then the centre of mass and a zero.
+    turned: Inline[f32, 8],
     position: Simd[f32, 4],
-    center: Simd[f32, 4],
     min: Simd[f32, 4],
     max: Simd[f32, 4],
     // The centre and the radius of a sphere, or a radius below zero. Only the pair walk sets it.
@@ -186,9 +183,8 @@ pkg const POSE_STEP: u64 = 4u64
 const NO_POSE_ROW: PoseRow = PoseRow(
     stamp: 0u64,
     revision: 0u64,
-    rotation: simd.splat(0.0f32),
+    turned: [0.0f32; 8],
     position: simd.splat(0.0f32),
-    center: simd.splat(0.0f32),
     min: simd.splat(0.0f32),
     max: simd.splat(0.0f32),
     ball: simd.splat(-1.0f32),
@@ -204,6 +200,8 @@ pub type BodyStore {
     shapes: List[shape.Shape],
     life: BodyLife,
     integration: List[Integration],
+    // Whether any of them turns with a gyroscopic torque.
+    gyros: bool,
     // Scratch of contact generation: a row is current when its step is `pose_step`.
     poses: List[PoseRow],
     pose_step: u64,
@@ -220,6 +218,8 @@ pub type BodyStore {
     movers_listed: u32,
     // Scratch of finalize.
     sweeps: List[Sweep],
+    // Scratch of the contact solver.
+    hold: List[contact.Hold],
     // Changes whenever a body is added, removed, moved by hand, or starts or stops being awake. While
     // it holds, only the bodies in `active` move. Direct writes to a row must call `touch`.
     revision: u32,
@@ -274,14 +274,23 @@ const EMPTY_SIM: BodySim = BodySim(
     flags: 0u32,
 )
 
-pkg fn rest_pose() -> BodyPose noalloc {
-    BodyPose(p: vector(math.VEC3_ZERO), q: simd.from([0.0f32, 0.0, 0.0, 1.0]))
+fn two_lanes(first: contact.Lane, second: contact.Lane) -> Inline[f32, 8] noalloc {
+    let mut row: Inline[f32, 8] = [0.0f32; 8]
+    inline.set_lanes(mut row, 0u64, first)
+    inline.set_lanes(mut row, 4u64, second)
+    row
 }
+
+pkg fn motion_row(v: contact.Lane, w: contact.Lane) -> BodyMotion noalloc {
+    BodyMotion(row: two_lanes(v, w))
+}
+
+pkg const REST_POSE: BodyPose = BodyPose(row: [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 
 fn empty_state() -> BodyState noalloc {
     BodyState(
-        motion: BodyMotion(v: vector(math.VEC3_ZERO), w: vector(math.VEC3_ZERO)),
-        pose: rest_pose(),
+        motion: motion_row(vector(math.VEC3_ZERO), vector(math.VEC3_ZERO)),
+        pose: REST_POSE,
         flags: 0u32,
     )
 }
@@ -334,11 +343,12 @@ fn empty_mover() -> Mover noalloc {
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64 + 1u64)
-    let mut states: Columns[BodyState] = columns.with_capacity(cap64 + 1u64)
+    let mut states: Columns[BodyState] = columns.with_capacity(cap64 + 2u64)
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
-    // The last rows supply zero inverse mass, inertia and motion for terrain.
+    // The row at `cap` supplies zero inverse mass, inertia and motion for terrain. The contact solver
+    // writes the speeds nobody needs to the row after it.
     columns.fill(mut sims, cap64 + 1u64, EMPTY_SIM)
-    columns.fill(mut states, cap64 + 1u64, empty_state())
+    columns.fill(mut states, cap64 + 2u64, empty_state())
     columns.fill(mut metas, cap64, empty_meta())
     let mut shapes: List[shape.Shape] = list.with_capacity(cap64)
     list.fill(mut shapes, cap64, empty_shape())
@@ -364,14 +374,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(
         mut integration,
         cap64,
-        Integration(
-            index: 0u32,
-            gyro: false,
-            linear_damping: simd.splat(0.0f32),
-            angular_damping: simd.splat(0.0f32),
-            dv: simd.splat(0.0f32),
-            dw: simd.splat(0.0f32),
-        ),
+        Integration(index: 0u32, gyro: false, damping: [0.0f32; 8], gain: [0.0f32; 8]),
     )
     // The last row stands for the world, like the last rows of `sims` and `states`.
     let mut poses: List[PoseRow] = list.with_capacity(cap64 + 1u64)
@@ -390,6 +393,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         cap64,
         Sweep(k: 0u32, start: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)),
     )
+    let mut hold: List[contact.Hold] = list.with_capacity(1u64)
+    list.push(mut hold, contact.NO_HOLD)
     BodyStore(
         sims,
         states,
@@ -397,6 +402,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         shapes,
         life,
         integration,
+        gyros: false,
         poses,
         pose_step: 0u64,
         contact_depth,
@@ -408,6 +414,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         movers,
         movers_listed: 0u32,
         sweeps,
+        hold,
         revision: 1u32,
         settled: false,
         slept: false,
@@ -507,8 +514,8 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         flags,
     )
     let state = BodyState(
-        motion: BodyMotion(v: vector(def.linear_velocity), w: vector(def.angular_velocity)),
-        pose: rest_pose(),
+        motion: motion_row(vector(def.linear_velocity), vector(def.angular_velocity)),
+        pose: REST_POSE,
         flags: if is_dyn {
             BODY_FLAG_DYNAMIC
         } else {
@@ -570,43 +577,45 @@ pkg fn vector(v: math.Vec3) -> contact.Lane noalloc {
 // Whether a pose is exactly the one the step began with, without a negative zero.
 pkg fn at_rest_pose(pose: BodyPose) -> bool noalloc {
     let zero: Simd[u32, 4] = simd.splat(0u32)
-    (simd.bitmask(simd.eq(simd.to_bits(pose.p), zero)) & 7u64) == 7u64 && is_unturned(pose)
+    let moved: contact.Lane = inline.lanes(pose.row, 0u64)
+    (simd.bitmask(simd.eq(simd.to_bits(moved), zero)) & 7u64) == 7u64 && is_unturned(pose)
 }
 
 pkg fn is_unturned(pose: BodyPose) -> bool noalloc {
     let identity: Simd[u32, 4] = simd.from([0u32, 0, 0, 0x3f80_0000])
-    simd.bitmask(simd.eq(simd.to_bits(pose.q), identity)) == 15u64
+    let turned: contact.Lane = inline.lanes(pose.row, 4u64)
+    simd.bitmask(simd.eq(simd.to_bits(turned), identity)) == 15u64
 }
 
 pub fn linear_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v = states.motion[idx].v
+    let v: contact.Lane = inline.lanes(states.motion[idx].row, 0u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
 pub fn set_linear_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    states.motion[idx].v = vector(v)
+    inline.set_lanes(mut states.motion[idx].row, 0u64, vector(v))
 }
 
 pub fn angular_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v = states.motion[idx].w
+    let v: contact.Lane = inline.lanes(states.motion[idx].row, 4u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
 pub fn set_angular_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    states.motion[idx].w = vector(v)
+    inline.set_lanes(mut states.motion[idx].row, 4u64, vector(v))
 }
 
 pub fn delta_position(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v = states.pose[idx].p
+    let v: contact.Lane = inline.lanes(states.pose[idx].row, 0u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
 pub fn set_delta_position(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    states.pose[idx].p = vector(v)
+    inline.set_lanes(mut states.pose[idx].row, 0u64, vector(v))
 }
 
 pub fn delta_rotation(states: Columns[BodyState], idx: u32) -> math.Quat noalloc {
-    let q = states.pose[idx].q
+    let q: contact.Lane = inline.lanes(states.pose[idx].row, 4u64)
     math3d.Quat(
         x: simd.extract(q, 0),
         y: simd.extract(q, 1),
@@ -616,7 +625,7 @@ pub fn delta_rotation(states: Columns[BodyState], idx: u32) -> math.Quat noalloc
 }
 
 pub fn set_delta_rotation(mut states: Columns[BodyState], idx: u32, q: math.Quat) noalloc {
-    states.pose[idx].q = simd.from([q.x, q.y, q.z, q.w])
+    inline.set_lanes(mut states.pose[idx].row, 4u64, simd.from([q.x, q.y, q.z, q.w]))
 }
 
 pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) noalloc {
@@ -724,9 +733,8 @@ pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
     let xf = store.sims.transform[idx]
     let c = store.sims.center[idx]
     let box = store.metas.aabb[idx]
-    store.poses[idx].rotation = inline.lanes([xf.q.x, xf.q.y, xf.q.z, xf.q.w], 0u64)
+    store.poses[idx].turned = [xf.q.x, xf.q.y, xf.q.z, xf.q.w, c.x, c.y, c.z, 0.0f32]
     store.poses[idx].position = inline.lanes([xf.p.x, xf.p.y, xf.p.z, 0.0f32], 0u64)
-    store.poses[idx].center = inline.lanes([c.x, c.y, c.z, 0.0f32], 0u64)
     store.poses[idx].min = inline.lanes([box.min.x, box.min.y, box.min.z, 0.0f32], 0u64)
     store.poses[idx].max = inline.lanes([box.max.x, box.max.y, box.max.z, 0.0f32], 0u64)
 }

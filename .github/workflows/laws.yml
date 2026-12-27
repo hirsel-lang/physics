@@ -107,7 +107,7 @@ jobs:
         hirsel.ai/physics@1/physics/p0_nonfinite_body_pose_refused
         hirsel.ai/physics@1/physics/p0_upstream_gjk_witnesses
         hirsel.ai/physics@1/physics/p0_upstream_sphere_penetration
-        hirsel.ai/physics@1/physics/p0_wide4_contact_impulse_words
+        hirsel.ai/physics@1/physics/p0_wide8_contact_impulse_words
         hirsel.ai/physics@1/physics/p1_resting_stack_energy_and_sleep
         hirsel.ai/physics@1/physics/p1_voxel_edit_wakes_supported_bodies
         hirsel.ai/physics@1/physics/p2_zero_tunneling_120ms_thin_wall

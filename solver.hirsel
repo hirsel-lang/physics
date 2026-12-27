@@ -101,8 +101,11 @@ pkg fn prepare_integration(
     let gravity = body.vector(cfg.gravity)
     let zero: contact.Lane = simd.splat(0.0f32)
     let no_bits: Simd[u32, 4] = simd.splat(0u32)
-    let unturned = simd.to_bits(body.rest_pose().q)
+    let rest = body.REST_POSE
+    let identity: contact.Lane = inline.lanes(rest.row, 4u64)
+    let unturned = simd.to_bits(identity)
     let mut count = 0u32
+    let mut gyros = false
     body.list_awake(mut bodies)
     for k in 0u32 .. bodies.active_count {
         let i = bodies.active[int.widen(k)]
@@ -116,6 +119,7 @@ pkg fn prepare_integration(
             0.0
         }
         let linear_damping: contact.Lane = simd.splat(lin_damp)
+        let angular_damping: contact.Lane = simd.splat(ang_damp)
         let force = bodies.sims.force[i]
         let push: contact.Lane = simd.splat(h * inv_mass)
         let fall: contact.Lane = simd.splat(h * g_scale)
@@ -130,13 +134,15 @@ pkg fn prepare_integration(
         // registers across substeps. Caps and rounding still apply at each step.
         if no_joints && !gyro && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
             let start = bodies.states.motion[i]
-            let spin = simd.eq(simd.to_bits(start.w) | simd.to_bits(dw), no_bits)
-            let mut pose = bodies.states.pose[i]
+            let start_w: contact.Lane = inline.lanes(start.row, 4u64)
+            let spin = simd.eq(simd.to_bits(start_w) | simd.to_bits(dw), no_bits)
+            let pose = bodies.states.pose[i]
+            let turned: contact.Lane = inline.lanes(pose.row, 4u64)
             if (simd.bitmask(spin) & 7u64) == 7u64
-                && simd.bitmask(simd.eq(simd.to_bits(pose.q), unturned)) == 15u64
+                && simd.bitmask(simd.eq(simd.to_bits(turned), unturned)) == 15u64
                 && math.is_finite(ang_damp) {
-                let mut v = start.v
-                let mut p = pose.p
+                let mut v: contact.Lane = inline.lanes(start.row, 0u64)
+                let mut p: contact.Lane = inline.lanes(pose.row, 0u64)
                 let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
                 let square = simd.mul(v, v)
                 if cfg.substep_count != 0u32
@@ -167,37 +173,53 @@ pkg fn prepare_integration(
                         p = simd.add(p, simd.mul(step, v))
                     }
                 }
-                bodies.states.motion[i].v = v
-                pose.p = p
-                bodies.states.pose[i] = pose
+                inline.set_lanes(mut bodies.states.motion[i].row, 0u64, v)
+                inline.set_lanes(mut bodies.states.pose[i].row, 0u64, p)
                 continue
             }
         }
-        let row = body.Integration(
-            index: i,
-            gyro,
-            linear_damping,
-            angular_damping: simd.splat(ang_damp),
-            dv,
-            dw,
-        )
-        bodies.integration[int.widen(count)] = row
+        let at: u64 = int.widen(count)
+        bodies.integration[at].index = i
+        bodies.integration[at].gyro = gyro
+        inline.set_lanes(mut bodies.integration[at].damping, 0u64, linear_damping)
+        inline.set_lanes(mut bodies.integration[at].damping, 4u64, angular_damping)
+        inline.set_lanes(mut bodies.integration[at].gain, 0u64, dv)
+        inline.set_lanes(mut bodies.integration[at].gain, 4u64, dw)
+        gyros = gyros || gyro
         count += 1u32
     }
     bodies.awake_count = count
+    bodies.gyros = gyros
+}
+
+// Apply the forces and the damping to every moving body. A loop without a branch runs at full width.
+fn gain_speed(
+    mut states: Columns[body.BodyState],
+    rows: List[body.Integration],
+    count: u32,
+) noalloc {
+    for k in 0u64 .. int.widen(count) {
+        let row = view rows[k]
+        let old = view states.motion[row.index]
+        let speed: contact.Lane8 = inline.lanes(old.row, 0u64)
+        let damping: contact.Lane8 = inline.lanes(row.damping, 0u64)
+        let gain: contact.Lane8 = inline.lanes(row.gain, 0u64)
+        let faster = simd.add(gain, simd.mul(damping, speed))
+        inline.set_lanes(mut states.motion[row.index].row, 0u64, faster)
+    }
 }
 
 pkg fn integrate_velocities(mut bodies: body.BodyStore, h: f32) noalloc {
+    gain_speed(mut bodies.states, bodies.integration, bodies.awake_count)
+    if bodies.gyros {
+        turn_gyros(mut bodies, h)
+    }
+}
+
+fn turn_gyros(mut bodies: body.BodyStore, h: f32) noalloc {
     for k in 0u32 .. bodies.awake_count {
-        let row = bodies.integration[int.widen(k)]
+        let row = view bodies.integration[int.widen(k)]
         let i = row.index
-        let old = bodies.states.motion[i]
-        bodies.states.motion[
-            i
-        ] = body.BodyMotion(
-            v: simd.add(row.dv, simd.mul(row.linear_damping, old.v)),
-            w: simd.add(row.dw, simd.mul(row.angular_damping, old.w)),
-        )
         if row.gyro {
             let w = body.angular_velocity(bodies.states, i)
             let q0 = bodies.sims.transform[i].q
@@ -286,30 +308,50 @@ pkg fn integrate_positions(
     let mut first = 0u32
     while first < bodies.awake_count {
         let left = bodies.awake_count - first
-        let mut ids: Inline[u32, 4] = [bodies.integration[int.widen(first)].index; 4]
+        let i0 = bodies.integration[int.widen(first)].index
         let mut lanes = 4u32
+        let mut i1 = i0
+        let mut i2 = i0
+        let mut i3 = i0
         if left >= 4u32 {
-            ids[1] = bodies.integration[int.widen(first + 1u32)].index
-            ids[2] = bodies.integration[int.widen(first + 2u32)].index
-            ids[3] = bodies.integration[int.widen(first + 3u32)].index
+            i1 = bodies.integration[int.widen(first + 1u32)].index
+            i2 = bodies.integration[int.widen(first + 2u32)].index
+            i3 = bodies.integration[int.widen(first + 3u32)].index
         } else {
-            lanes = 1u32
-            while lanes < left {
-                ids[lanes] = bodies.integration[int.widen(first + lanes)].index
-                lanes += 1u32
+            lanes = left
+            if left > 1u32 {
+                i1 = bodies.integration[int.widen(first + 1u32)].index
+            }
+            if left > 2u32 {
+                i2 = bodies.integration[int.widen(first + 2u32)].index
             }
         }
         first += 4u32
         // Written out: a call passes its lanes through memory.
-        let m0 = bodies.states.motion[ids[0]]
-        let m1 = bodies.states.motion[ids[1]]
-        let m2 = bodies.states.motion[ids[2]]
-        let m3 = bodies.states.motion[ids[3]]
-        let mut v = contact.across(m0.v, m1.v, m2.v, m3.v)
-        let mut w = contact.across(m0.w, m1.w, m2.w, m3.w)
+        let m0 = bodies.states.motion[i0]
+        let p0 = bodies.states.pose[i0]
+        let m1 = bodies.states.motion[i1]
+        let p1 = bodies.states.pose[i1]
+        let m2 = bodies.states.motion[i2]
+        let p2 = bodies.states.pose[i2]
+        let m3 = bodies.states.motion[i3]
+        let p3 = bodies.states.pose[i3]
+        let mut v = contact.across(
+            inline.lanes(m0.row, 0u64),
+            inline.lanes(m1.row, 0u64),
+            inline.lanes(m2.row, 0u64),
+            inline.lanes(m3.row, 0u64),
+        )
+        let mut w = contact.across(
+            inline.lanes(m0.row, 4u64),
+            inline.lanes(m1.row, 4u64),
+            inline.lanes(m2.row, 4u64),
+            inline.lanes(m3.row, 4u64),
+        )
         let speed = simd.add(simd.add(simd.mul(v.x, v.x), simd.mul(v.y, v.y)), simd.mul(v.z, v.z))
         let spin = simd.add(simd.add(simd.mul(w.x, w.x), simd.mul(w.y, w.y)), simd.mul(w.z, w.z))
         if simd.any(simd.gt(speed, max_lin_sq) | simd.gt(spin, max_ang_sq)) {
+            let ids = [i0, i1, i2, i3]
             for lane in 0u32 .. lanes {
                 cap_speed(mut bodies, ids[lane], max_linear_speed, max_ang_speed)
             }
@@ -317,12 +359,20 @@ pkg fn integrate_positions(
             v = m.v
             w = m.w
         }
-        let p0 = bodies.states.pose[ids[0]]
-        let p1 = bodies.states.pose[ids[1]]
-        let p2 = bodies.states.pose[ids[2]]
-        let p3 = bodies.states.pose[ids[3]]
-        let turned = contact.down(contact.Wide3(x: p0.q, y: p1.q, z: p2.q), p3.q)
-        let old_p = contact.across(p0.p, p1.p, p2.p, p3.p)
+        let turned = contact.down(
+            contact.Wide3(
+                x: inline.lanes(p0.row, 4u64),
+                y: inline.lanes(p1.row, 4u64),
+                z: inline.lanes(p2.row, 4u64),
+            ),
+            inline.lanes(p3.row, 4u64),
+        )
+        let old_p = contact.across(
+            inline.lanes(p0.row, 0u64),
+            inline.lanes(p1.row, 0u64),
+            inline.lanes(p2.row, 0u64),
+            inline.lanes(p3.row, 0u64),
+        )
         let p = contact.Wide3(
             x: simd.add(old_p.x, simd.mul(step, v.x)),
             y: simd.add(old_p.y, simd.mul(step, v.y)),
@@ -376,14 +426,18 @@ pkg fn integrate_positions(
         let ps = contact.down(p, zero)
         let qs = contact.down(q, qw)
         if lanes == 4u32 {
-            bodies.states.pose[ids[0]] = body.BodyPose(p: ps.a, q: qs.a)
-            bodies.states.pose[ids[1]] = body.BodyPose(p: ps.b, q: qs.b)
-            bodies.states.pose[ids[2]] = body.BodyPose(p: ps.c, q: qs.c)
-            bodies.states.pose[ids[3]] = body.BodyPose(p: ps.d, q: qs.d)
+            inline.set_lanes(mut bodies.states.pose[i0].row, 0u64, ps.a)
+            inline.set_lanes(mut bodies.states.pose[i0].row, 4u64, qs.a)
+            inline.set_lanes(mut bodies.states.pose[i1].row, 0u64, ps.b)
+            inline.set_lanes(mut bodies.states.pose[i1].row, 4u64, qs.b)
+            inline.set_lanes(mut bodies.states.pose[i2].row, 0u64, ps.c)
+            inline.set_lanes(mut bodies.states.pose[i2].row, 4u64, qs.c)
+            inline.set_lanes(mut bodies.states.pose[i3].row, 0u64, ps.d)
+            inline.set_lanes(mut bodies.states.pose[i3].row, 4u64, qs.d)
         } else {
             contact.scatter_pose(
                 mut bodies.states,
-                ids,
+                [i0, i1, i2, i3],
                 (1u32 << lanes) - 1u32,
                 contact.Pose(p, q, qw),
             )
@@ -667,7 +721,7 @@ pkg fn finalize_bodies_with_joints(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
-    let rest = body.rest_pose()
+    let rest = body.REST_POSE
     let n = bodies.count
     let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt

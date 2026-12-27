@@ -606,10 +606,10 @@ fn still_hold(four: contact.PairFour, poses: List[body.PoseRow]) -> Simd[u32, 4]
     let two: contact.Lane = simd.splat(2.0)
     let quarter_turns: contact.Lane = simd.splat(4.0)
     let least: contact.Lane = simd.splat(0.99240388)
-    let qa_0 = poses[a0].rotation
-    let qa_1 = poses[a1].rotation
-    let qa_2 = poses[a2].rotation
-    let qa_3 = poses[a3].rotation
+    let qa_0: contact.Lane = inline.lanes(poses[a0].turned, 0u64)
+    let qa_1: contact.Lane = inline.lanes(poses[a1].turned, 0u64)
+    let qa_2: contact.Lane = inline.lanes(poses[a2].turned, 0u64)
+    let qa_3: contact.Lane = inline.lanes(poses[a3].turned, 0u64)
     let qa_02 = simd.shuffle(qa_0, qa_2, [0u8, 4, 1, 5])
     let qa_13 = simd.shuffle(qa_1, qa_3, [0u8, 4, 1, 5])
     let qax = simd.shuffle(qa_02, qa_13, [0u8, 4, 1, 5])
@@ -618,10 +618,10 @@ fn still_hold(four: contact.PairFour, poses: List[body.PoseRow]) -> Simd[u32, 4]
     let qa_13_hi = simd.shuffle(qa_1, qa_3, [2u8, 6, 3, 7])
     let qaz = simd.shuffle(qa_02_hi, qa_13_hi, [0u8, 4, 1, 5])
     let qaw = simd.shuffle(qa_02_hi, qa_13_hi, [2u8, 6, 3, 7])
-    let qb_0 = poses[b0].rotation
-    let qb_1 = poses[b1].rotation
-    let qb_2 = poses[b2].rotation
-    let qb_3 = poses[b3].rotation
+    let qb_0: contact.Lane = inline.lanes(poses[b0].turned, 0u64)
+    let qb_1: contact.Lane = inline.lanes(poses[b1].turned, 0u64)
+    let qb_2: contact.Lane = inline.lanes(poses[b2].turned, 0u64)
+    let qb_3: contact.Lane = inline.lanes(poses[b3].turned, 0u64)
     let qb_02 = simd.shuffle(qb_0, qb_2, [0u8, 4, 1, 5])
     let qb_13 = simd.shuffle(qb_1, qb_3, [0u8, 4, 1, 5])
     let qbx = simd.shuffle(qb_02, qb_13, [0u8, 4, 1, 5])
@@ -768,8 +768,8 @@ fn refill_pair(
     pair.key = key
     pair.revision_a = revision_a
     pair.revision_b = revision_b
-    pair.rotation_a = bodies.poses[i].rotation
-    pair.rotation_b = bodies.poses[j].rotation
+    pair.rotation_a = inline.lanes(bodies.poses[i].turned, 0u64)
+    pair.rotation_b = inline.lanes(bodies.poses[j].turned, 0u64)
     pair.relative_q = contact.quat_row(relative.q)
     pair.relative_p = contact.vec3_row(relative.p, 0.0)
     if !same_shapes {
@@ -1547,6 +1547,7 @@ fn step_after_characters(
     )
     let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
+    contact.plan_batches(mut w.contacts, mut w.bodies)
     voxel_collide.with_static_world(
         grid,
         voxel_size_m,
@@ -1663,7 +1664,7 @@ fn solve_step(
     }
     w.spherical_batch_count = 0u64
     prepare_spherical(mut w, ctx.contact_softness)
-    contact.pack_wide4_bundles(
+    contact.pack_wide8_bundles(
         mut w.contacts,
         mut w.bodies,
         ctx.contact_softness,
@@ -1677,101 +1678,121 @@ fn solve_step(
         && nrj == 0u64
         && list.len(w.spherical_order) == 0u64
     solver.prepare_integration(mut w.bodies, cfg, ctx, no_joints, w.contacts.count != 0u32)
+    // Nothing runs between the warm start and the push of a contact, so one walk does both.
+    let together = no_joints && w.contacts.independent
     // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
         solver.integrate_velocities(mut w.bodies, ctx.h)
         // With warm starting off each tick starts from zero, and its substeps still carry impulses.
-        if cfg.enable_warm_starting || sub != 0u32 {
-            contact.warm_start_contacts(w.contacts, mut w.bodies)
-            vi = 0u32
-            while vi < w.veh_count {
-                vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
-                vi += 1u32
+        let warm = cfg.enable_warm_starting || sub != 0u32
+        if warm {
+            if !together {
+                contact.warm_start_contacts(mut w.contacts, mut w.bodies)
             }
-            tji = 0u64
-            while tji < ntj {
-                joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
-                tji += 1u64
+            if !no_joints {
+                vi = 0u32
+                while vi < w.veh_count {
+                    vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
+                    vi += 1u32
+                }
+                tji = 0u64
+                while tji < ntj {
+                    joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
+                    tji += 1u64
+                }
+                for dj in w.distance_joints {
+                    joint.warm_start_distance_joint(dj, mut w.bodies)
+                }
+                for wj in w.weld_joints {
+                    joint.warm_start_weld_joint(wj, mut w.bodies)
+                }
+                for rj in w.revolute_joints {
+                    joint.warm_start_revolute_joint(rj, mut w.bodies)
+                }
+                warm_start_spherical(mut w)
             }
-            for dj in w.distance_joints {
-                joint.warm_start_distance_joint(dj, mut w.bodies)
-            }
-            for wj in w.weld_joints {
-                joint.warm_start_weld_joint(wj, mut w.bodies)
-            }
-            for rj in w.revolute_joints {
-                joint.warm_start_revolute_joint(rj, mut w.bodies)
-            }
-            warm_start_spherical(mut w)
         }
         // Push with bias, integrate positions, then relax the same constraints.
         let mut use_bias = true
         loop {
-            contact.solve_contacts(
-                mut w.contacts,
-                mut w.bodies,
-                ctx.inv_h,
-                cfg.contact_speed,
-                use_bias,
-                sub == 0u32,
-            )
-            vi = 0u32
-            while vi < w.veh_count {
-                vehicle.solve_tires(
-                    mut w.vehicles,
-                    vi,
+            if use_bias {
+                contact.push_contacts(
+                    mut w.contacts,
                     mut w.bodies,
-                    ctx.h,
                     ctx.inv_h,
-                    ctx.static_softness,
-                    ctx.contact_softness,
                     cfg.contact_speed,
-                    use_bias,
+                    sub == 0u32,
+                    warm && together,
                 )
-                vi += 1u32
-            }
-            tji = 0u64
-            while tji < ntj {
-                joint.solve_tire_joint_in_place(
-                    mut w.tire_joints[tji],
+            } else {
+                contact.solve_contacts(
+                    mut w.contacts,
                     mut w.bodies,
-                    ctx.h,
                     ctx.inv_h,
-                    ctx.static_softness,
-                    ctx.contact_softness,
                     cfg.contact_speed,
-                    use_bias,
+                    false,
+                    false,
                 )
-                tji += 1u64
             }
-            dji = 0u64
-            while dji < ndj {
-                joint.solve_distance_joint_in_place(
-                    mut w.distance_joints[dji],
-                    mut w.bodies,
-                    ctx.inv_h,
-                    use_bias,
-                )
-                dji += 1u64
+            if !no_joints {
+                vi = 0u32
+                while vi < w.veh_count {
+                    vehicle.solve_tires(
+                        mut w.vehicles,
+                        vi,
+                        mut w.bodies,
+                        ctx.h,
+                        ctx.inv_h,
+                        ctx.static_softness,
+                        ctx.contact_softness,
+                        cfg.contact_speed,
+                        use_bias,
+                    )
+                    vi += 1u32
+                }
+                tji = 0u64
+                while tji < ntj {
+                    joint.solve_tire_joint_in_place(
+                        mut w.tire_joints[tji],
+                        mut w.bodies,
+                        ctx.h,
+                        ctx.inv_h,
+                        ctx.static_softness,
+                        ctx.contact_softness,
+                        cfg.contact_speed,
+                        use_bias,
+                    )
+                    tji += 1u64
+                }
+                dji = 0u64
+                while dji < ndj {
+                    joint.solve_distance_joint_in_place(
+                        mut w.distance_joints[dji],
+                        mut w.bodies,
+                        ctx.inv_h,
+                        use_bias,
+                    )
+                    dji += 1u64
+                }
+                wji = 0u64
+                while wji < nwj {
+                    joint.solve_weld_joint_in_place(mut w.weld_joints[wji], mut w.bodies, use_bias)
+                    wji += 1u64
+                }
+                rji = 0u64
+                while rji < nrj {
+                    joint.solve_revolute_joint_in_place(
+                        mut w.revolute_joints[rji],
+                        mut w.bodies,
+                        ctx.h,
+                        ctx.inv_h,
+                        use_bias,
+                    )
+                    rji += 1u64
+                }
+                solve_spherical(mut w, ctx.inv_h, use_bias)
             }
-            wji = 0u64
-            while wji < nwj {
-                joint.solve_weld_joint_in_place(mut w.weld_joints[wji], mut w.bodies, use_bias)
-                wji += 1u64
-            }
-            rji = 0u64
-            while rji < nrj {
-                joint.solve_revolute_joint_in_place(
-                    mut w.revolute_joints[rji],
-                    mut w.bodies,
-                    ctx.h,
-                    ctx.inv_h,
-                    use_bias,
-                )
-                rji += 1u64
-            }
-            solve_spherical(mut w, ctx.inv_h, use_bias)
             if !use_bias {
                 break
             }

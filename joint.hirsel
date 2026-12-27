@@ -2207,7 +2207,7 @@ fn apply_end(
 fn apply_end_full(
     end: JointEnd,
     mut states: Columns[body.BodyState],
-    mut m: contact.Motion,
+    m: contact.Motion,
     p: contact.Wide3,
     subtract: bool,
     warm: bool,
@@ -2241,41 +2241,43 @@ fn apply_end_full(
             simd.mul(end.inertia.zz, torque.z),
         ),
     )
-    if subtract {
-        m
-            .v = contact.Wide3(
+    let v = if subtract {
+        contact.Wide3(
             x: simd.sub(m.v.x, simd.mul(end.mass, p.x)),
             y: simd.sub(m.v.y, simd.mul(end.mass, p.y)),
             z: simd.sub(m.v.z, simd.mul(end.mass, p.z)),
         )
-        m
-            .w = contact.Wide3(
-            x: simd.sub(m.w.x, w.x),
-            y: simd.sub(m.w.y, w.y),
-            z: simd.sub(m.w.z, w.z),
-        )
     } else {
-        m
-            .v = contact.Wide3(
+        contact.Wide3(
             x: simd.add(m.v.x, simd.mul(end.mass, p.x)),
             y: simd.add(m.v.y, simd.mul(end.mass, p.y)),
             z: simd.add(m.v.z, simd.mul(end.mass, p.z)),
         )
-        m
-            .w = contact.Wide3(
-            x: simd.add(m.w.x, w.x),
-            y: simd.add(m.w.y, w.y),
-            z: simd.add(m.w.z, w.z),
-        )
     }
-    contact.scatter_full(mut states, end.ids, m)
+    let spin = if subtract {
+        contact.Wide3(x: simd.sub(m.w.x, w.x), y: simd.sub(m.w.y, w.y), z: simd.sub(m.w.z, w.z))
+    } else {
+        contact.Wide3(x: simd.add(m.w.x, w.x), y: simd.add(m.w.y, w.y), z: simd.add(m.w.z, w.z))
+    }
+    // The rows are written here and not through `contact.scatter`: the speeds then stay in registers.
+    let zero: contact.Lane = simd.splat(0.0)
+    let vs = contact.down(v, zero)
+    let ws = contact.down(spin, zero)
+    inline.set_lanes(mut states.motion[end.ids[0]].row, 0u64, vs.a)
+    inline.set_lanes(mut states.motion[end.ids[0]].row, 4u64, ws.a)
+    inline.set_lanes(mut states.motion[end.ids[1]].row, 0u64, vs.b)
+    inline.set_lanes(mut states.motion[end.ids[1]].row, 4u64, ws.b)
+    inline.set_lanes(mut states.motion[end.ids[2]].row, 0u64, vs.c)
+    inline.set_lanes(mut states.motion[end.ids[2]].row, 4u64, ws.c)
+    inline.set_lanes(mut states.motion[end.ids[3]].row, 0u64, vs.d)
+    inline.set_lanes(mut states.motion[end.ids[3]].row, 4u64, ws.d)
 }
 
 pkg fn warm_spherical_batch(row: SphericalBatch, mut states: Columns[body.BodyState]) noalloc {
     if row.a.writes != 0u32 {
         let mut a = contact.motion(states, row.a.ids)
         if row.a.writes == 15u32 {
-            apply_end_full(row.a, mut states, mut a, row.point, true, true)
+            apply_end_full(row.a, mut states, a, row.point, true, true)
         } else {
             apply_end(row.a, mut states, mut a, row.point, true, true)
         }
@@ -2283,7 +2285,7 @@ pkg fn warm_spherical_batch(row: SphericalBatch, mut states: Columns[body.BodySt
     if row.b.writes != 0u32 {
         let mut b = contact.motion(states, row.b.ids)
         if row.b.writes == 15u32 {
-            apply_end_full(row.b, mut states, mut b, row.point, false, true)
+            apply_end_full(row.b, mut states, b, row.point, false, true)
         } else {
             apply_end(row.b, mut states, mut b, row.point, false, true)
         }
@@ -2371,12 +2373,12 @@ pkg fn solve_spherical_batch(
         z: simd.add(row.point.z, p.z),
     )
     if row.a.writes == 15u32 {
-        apply_end_full(row.a, mut states, mut a, p, true, false)
+        apply_end_full(row.a, mut states, a, p, true, false)
     } else {
         apply_end(row.a, mut states, mut a, p, true, false)
     }
     if row.b.writes == 15u32 {
-        apply_end_full(row.b, mut states, mut b, p, false, false)
+        apply_end_full(row.b, mut states, b, p, false, false)
     } else {
         apply_end(row.b, mut states, mut b, p, false, false)
     }
