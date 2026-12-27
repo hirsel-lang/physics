@@ -755,9 +755,11 @@ pub fn step_projectiles(
 ) -> u32 noalloc {
     assert(list.len(hits) >= int.widen(pool.capacity))
     let mut hit_count: u32 = 0u32
+    let mut left = pool.active_count
     let mut i: u32 = 0u32
-    while i < pool.capacity {
+    while left > 0u32 && i < pool.capacity {
         if (pool.items.flags[i] & PROJ_FLAG_ACTIVE) != 0u8 {
+            left -= 1u32
             let pos = pool.items.pos[i]
             let vel = pool.items.vel[i]
             let drag_k = pool.items.drag_k[i]

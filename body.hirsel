@@ -126,6 +126,12 @@ pub type BodyStore {
     integration: List[Integration],
     contact_depth: List[u32],
     awake_count: u32,
+    // This step's awake dynamic bodies, in slot order.
+    active: List[u32],
+    active_count: u32,
+    // Every sleeping body links straight to a sleeping root, and no other body that is not awake and
+    // dynamic links away from itself. Then sleeping bodies need no island work. False is always safe.
+    settled: bool,
     count: u32,
     capacity: u32,
 }
@@ -235,6 +241,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     )
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
+    let mut active: List[u32] = list.with_capacity(cap64)
+    list.fill(mut active, cap64, 0u32)
     BodyStore(
         sims,
         states,
@@ -243,6 +251,9 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         integration,
         contact_depth,
         awake_count: 0u32,
+        active,
+        active_count: 0u32,
+        settled: false,
         count: 0u32,
         capacity: cap,
     )
@@ -469,6 +480,23 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
         }
 }
 
+// List this step's awake dynamic bodies, in slot order.
+pkg fn list_awake(mut store: BodyStore) noalloc {
+    let mut count = 0u64
+    for i in 0u32 .. store.count {
+        match store.life.state[int.widen(i)] {
+            Awake => {
+                if (store.sims.flags[i] & BODY_FLAG_DYNAMIC) != 0u32 {
+                    store.active[count] = i
+                    count += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    store.active_count = int.truncate(count)
+}
+
 // Whether a body moves this tick: an awake dynamic body, or a kinematic body with a velocity.
 pkg fn is_moving(store: BodyStore, idx: u32) -> bool noalloc {
     if is_dynamic(store, idx) {
@@ -512,6 +540,7 @@ pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
     let i64: u64 = int.widen(idx)
     match store.life.state[i64] {
         Awake => {
+            store.settled = false
             store.life.state[i64] = Sleeping
             store.states.linear_velocity[idx] = math.VEC3_ZERO
             store.states.angular_velocity[idx] = math.VEC3_ZERO
@@ -528,6 +557,7 @@ pkg fn wake_index(mut store: BodyStore, idx: u32) noalloc {
     let i64: u64 = int.widen(idx)
     match store.life.state[i64] {
         Sleeping => {
+            store.settled = false
             store.life.state[i64] = Awake
             store.life.sleep_time[i64] = 0.0
         },
@@ -554,6 +584,7 @@ pkg fn sleep_island(mut store: BodyStore, idx: u32) noalloc {
 // bounds overlap it lose it as a support, so they wake, and every member becomes its own island
 // until the next step links them again.
 fn leave_island(mut store: BodyStore, idx: u32) noalloc {
+    store.settled = false
     let r = island_of(store, idx)
     let aabb = store.metas.aabb[idx]
     let mut j: u32 = 0u32
@@ -649,6 +680,7 @@ pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
         i += 1u64
     }
     store.life.free_count = life.free_count
+    store.settled = false
 }
 
 pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {

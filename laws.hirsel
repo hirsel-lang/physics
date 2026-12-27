@@ -438,6 +438,9 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
         let mut def = body.default_body_def(kind, shape.make_sphere(0.5, shape.default_material()))
         let x: f32 = float.from_int((i * 5u32) % 8u32)
         let y: f32 = float.from_int(i / 8u32)
+        // Fall asleep on the move, at different times, so islands sleep, wake and mix.
+        def.sleep_threshold = 3.0
+        def.time_to_sleep = 0.05 * float.from_int(i % 4u32)
         def.position = math3d.Vec3(x: x * 0.96, y: y * 0.96, z: 0.0)
         let id = create_body(mut w, def)
         list.push(mut ids, id)
@@ -472,7 +475,20 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
     oracle.bodies.metas.aabb[45] = math3d.Aabb(min: never, max: never)
     assert(option.is_some(broadphase.update_pairs(mut w.broadphase, w.bodies)))
     assert(option.is_none(broadphase.update_pairs(mut oracle.broadphase, oracle.bodies)))
-    for tick in 0u32 .. 20u32 {
+    for tick in 0u32 .. 60u32 {
+        oracle.bodies.settled = false
+        if tick % 7u32 == 3u32 {
+            let some = ids[int.widen((tick * 5u32) % 48u32)]
+            if body.is_enabled(w.bodies, some.index) {
+                wake_body(mut w, some)
+                wake_body(mut oracle, some)
+            }
+        }
+        if tick % 16u32 == 9u32 {
+            let some = ids[int.widen((tick * 3u32) % 48u32)]
+            disable_body(mut w, some)
+            disable_body(mut oracle, some)
+        }
         if tick == 6u32 {
             assert(remove_spherical_joint(mut w, id))
             assert(remove_spherical_joint(mut oracle, id))
@@ -485,6 +501,9 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
         )
         assert(hash_world_sha256(w) == hash_world_sha256(oracle))
         assert(w.contacts.count == oracle.contacts.count)
+        for i in 0u32 .. 48u32 {
+            assert(body.island_of(w.bodies, i) == body.island_of(oracle.bodies, i))
+        }
         for i in 0u32 .. w.contacts.count {
             if tick == 0u32 {
                 assert(

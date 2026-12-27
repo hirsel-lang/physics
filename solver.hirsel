@@ -238,10 +238,9 @@ pkg fn prepare_integration(
     let h = ctx.h
     let gravity = cfg.gravity
     let mut count = 0u32
-    for i in 0u32 .. bodies.count {
-        if !body.is_awake_dynamic(bodies, i) {
-            continue
-        }
+    body.list_awake(mut bodies)
+    for k in 0u32 .. bodies.active_count {
+        let i = bodies.active[int.widen(k)]
         let gyro = (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32
         let lin_damp = 1.0 / (1.0 + h * bodies.sims.linear_damping[i])
         let ang_damp = 1.0 / (1.0 + h * bodies.sims.angular_damping[i])
@@ -425,6 +424,7 @@ pub fn finalize_bodies(
     ctx: StepContext,
 ) noalloc {
     let mut broad = broadphase.no_broadphase()
+    body.list_awake(mut bodies)
     finalize_bodies_with_joints(
         mut bodies,
         pool,
@@ -452,6 +452,9 @@ fn union_islands(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
     }
     let ra = body.island_of(bodies, a)
     let rb = body.island_of(bodies, b)
+    if ra != rb && (body.is_sleeping(bodies, a) || body.is_sleeping(bodies, b)) {
+        bodies.settled = false
+    }
     if ra < rb {
         body.set_island_link(mut bodies, rb, ra)
     } else if rb < ra {
@@ -481,12 +484,8 @@ pkg fn finalize_bodies_with_joints(
     ctx: StepContext,
 ) noalloc {
     let n = bodies.count
-    let mut i: u32 = 0u32
-    while i < n {
-        if !body.is_awake_dynamic(bodies, i) {
-            i += 1u32
-            continue
-        }
+    for k in 0u32 .. bodies.active_count {
+        let i = bodies.active[int.widen(k)]
         let flags = bodies.sims.flags[i]
         let v = bodies.states.linear_velocity[i]
         let w = bodies.states.angular_velocity[i]
@@ -655,33 +654,35 @@ pkg fn finalize_bodies_with_joints(
             shape.shape_aabb(bodies.metas.shape[i].kind, final_xf),
             math.SPECULATIVE_DISTANCE,
         )
-        i += 1u32
     }
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and
     // grounded vehicle tires.
     if cfg.enable_sleep && n > 0u32 {
-        // Preserve islands of sleeping bodies (broadphase skips sleeping-sleeping pairs): re-root
-        // any sleeping group whose prior root is no longer sleeping, then reset non-sleeping
-        // bodies to their own roots before unioning this tick's active edges.
-        let mut bi: u32 = 0u32
-        while bi < n {
-            if body.is_sleeping(bodies, bi) {
-                let r = body.island_of(bodies, bi)
-                if body.is_sleeping(bodies, r) {
-                    body.set_island_link(mut bodies, bi, r)
-                } else {
-                    body.set_island_link(mut bodies, bi, bi)
-                    body.set_island_link(mut bodies, r, bi)
+        if !bodies.settled {
+            // Preserve islands of sleeping bodies (broadphase skips sleeping-sleeping pairs): re-root
+            // any sleeping group whose prior root is no longer sleeping.
+            for i in 0u32 .. n {
+                if body.is_sleeping(bodies, i) {
+                    let r = body.island_of(bodies, i)
+                    if body.is_sleeping(bodies, r) {
+                        body.set_island_link(mut bodies, i, r)
+                    } else {
+                        body.set_island_link(mut bodies, i, i)
+                        body.set_island_link(mut bodies, r, i)
+                    }
                 }
             }
-            bi += 1u32
-        }
-        bi = 0u32
-        while bi < n {
-            if !body.is_sleeping(bodies, bi) {
-                body.set_island_link(mut bodies, bi, bi)
+            for i in 0u32 .. n {
+                if !body.is_sleeping(bodies, i) {
+                    body.set_island_link(mut bodies, i, i)
+                }
             }
-            bi += 1u32
+            bodies.settled = true
+        }
+        // Reset awake bodies to their own roots before unioning this tick's active edges.
+        for k in 0u32 .. bodies.active_count {
+            let i = bodies.active[int.widen(k)]
+            body.set_island_link(mut bodies, i, i)
         }
         let cc = pool.count
         let mut ci: u32 = 0u32
@@ -728,36 +729,47 @@ pkg fn finalize_bodies_with_joints(
         // Each island's least rest margin: the minimum over its bodies of sleep time minus the
         // body's own time to sleep, without mutating per-body sleep_time.
         let mut island_min_slack: Inline[f32, 512] = [math.FLT_MAX; 512]
-        bi = 0u32
-        while bi < n {
-            if body.is_dynamic(bodies, bi) {
-                let r = body.island_of(bodies, bi)
-                body.set_island_link(mut bodies, bi, r)
+        // An edge to a sleeping body can join islands no awake body is listed under.
+        let listed = bodies.settled
+        let end = if listed {
+            bodies.active_count
+        } else {
+            n
+        }
+        for k in 0u32 .. end {
+            let mut i = k
+            if listed {
+                i = bodies.active[int.widen(k)]
+            }
+            if body.is_dynamic(bodies, i) {
+                let r = body.island_of(bodies, i)
+                body.set_island_link(mut bodies, i, r)
                 if r < 512u32 {
-                    let slack = body.sleep_time(bodies, bi) - bodies.metas.time_to_sleep[bi]
+                    let slack = body.sleep_time(bodies, i) - bodies.metas.time_to_sleep[i]
                     if float.lt(slack, island_min_slack[r]) {
                         island_min_slack[r] = slack
                     }
                 }
             }
-            bi += 1u32
         }
         // Put islands every body of which has rested for its own time to sleep.
-        bi = 0u32
-        while bi < n {
-            if body.is_dynamic(bodies, bi)
-                && (bodies.sims.flags[bi] & body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
-                let r = body.island_link(bodies, bi)
+        for k in 0u32 .. end {
+            let mut i = k
+            if listed {
+                i = bodies.active[int.widen(k)]
+            }
+            if body.is_dynamic(bodies, i)
+                && (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
+                let r = body.island_link(bodies, i)
                 let min_slack: f32 = if r < 512u32 {
                     island_min_slack[r]
                 } else {
-                    body.sleep_time(bodies, bi) - bodies.metas.time_to_sleep[bi]
+                    body.sleep_time(bodies, i) - bodies.metas.time_to_sleep[i]
                 }
                 if float.ge(min_slack, 0.0) {
-                    body.put_to_sleep(mut bodies, bi)
+                    body.put_to_sleep(mut bodies, i)
                 }
             }
-            bi += 1u32
         }
     }
 }

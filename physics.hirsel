@@ -639,6 +639,9 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
                 sleep_i = body.is_sleeping(w.bodies, i)
                 awake_i = !sleep_i && body.is_dynamic(w.bodies, i)
             }
+            if !awake_i && body.is_sleeping(w.bodies, j) {
+                continue
+            }
             if (awake_i || body.is_awake_dynamic(w.bodies, j))
                 && math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
                 collide_pair(mut w, mut ctx, i, j, sleep_i)

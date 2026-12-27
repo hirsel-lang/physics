@@ -438,7 +438,7 @@ fn reach_high(edge: f32, margin: f32, ahead: f32) -> f32 noalloc {
 fn kind_of(bodies: body.BodyStore, i: u32) -> u32 noalloc {
     if i >= bodies.count || !body.is_enabled(bodies, i) {
         ABSENT
-    } else if body.is_dynamic(bodies, i) {
+    } else if (bodies.sims.flags[i] & body.BODY_FLAG_DYNAMIC) != 0u32 {
         MOVING
     } else {
         FIXED
@@ -507,10 +507,11 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
     let mut rebuild_fixed = !was_valid
     for i in 0u32 .. end {
         let kind = kind_of(bodies, i)
-        let old = b.records[i]
-        if kind == old.kind && (kind == ABSENT || is_inside(bodies.metas.aabb[i], old)) {
+        if kind == b.records[i].kind
+            && (kind == ABSENT || is_inside(bodies.metas.aabb[i], b.records[i])) {
             continue
         }
+        let old = b.records[i]
         b.changed[count] = i
         count += 1
         if kind != old.kind {
