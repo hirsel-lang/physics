@@ -34,6 +34,7 @@ jobs:
         hirsel.ai/physics@1/physics/bits_projectiles_through_materials_and_bodies
         hirsel.ai/physics@1/physics/bits_shape_pair_queries
         hirsel.ai/physics@1/physics/bits_spherical_chains_and_tire_joints
+        hirsel.ai/physics@1/physics/bits_spherical_net_around_a_hub
         hirsel.ai/physics@1/physics/bits_stacks_sleep_and_are_struck
         hirsel.ai/physics@1/physics/bits_vehicles_over_bumps_and_crates
         hirsel.ai/physics@1/physics/bits_voxel_queries
