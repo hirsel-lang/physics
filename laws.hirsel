@@ -141,6 +141,29 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
     contact.forget_body_and_wake(mut w.contacts, mut w.bodies, 1u32)
     let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, last))
     assert(float.eq(entry.impulses.normal[0], 33.0))
+    // A point keeps its push whichever points beside it come or go, and a new point has none.
+    // Each case is the old points, the new ones and the pushes the new ones start with.
+    let cases: Inline[
+        (u32, Inline[u32, 4], u32, Inline[u32, 4], Inline[f32, 2]),
+        6,
+    ] = [
+        (1u32, [7u32, 0, 0, 0], 1u32, [7u32, 0, 0, 0], [2.0f32, 0.0f32]),
+        (1u32, [7u32, 0, 0, 0], 1u32, [9u32, 0, 0, 0], [0.0f32, 0.0f32]),
+        (2u32, [7u32, 9, 0, 0], 1u32, [9u32, 0, 0, 0], [3.0f32, 0.0f32]),
+        (2u32, [7u32, 9, 0, 0], 1u32, [7u32, 0, 0, 0], [2.0f32, 0.0f32]),
+        (1u32, [7u32, 0, 0, 0], 2u32, [9u32, 7, 0, 0], [0.0f32, 2.0f32]),
+        (2u32, [7u32, 9, 0, 0], 2u32, [9u32, 7, 0, 0], [3.0f32, 2.0f32]),
+    ]
+    for (old_count, old_ids, count, ids, expected) in cases {
+        let mut kept = contact.EMPTY_PAIR
+        kept.feature_ids = ids
+        kept.point_count = count
+        let second = [0.0f32, 3.0f32][old_count - 1u32]
+        kept.impulses.push = contact.vec3_row(math3d.Vec3(x: 2.0, y: second, z: 0.0), 0.0)
+        contact.match_pushes(mut kept, old_count, old_ids)
+        assert(float.eq(simd.extract(kept.impulses.push, 0), expected[0]))
+        assert(float.eq(simd.extract(kept.impulses.push, 1), expected[1]))
+    }
     Ok(())
 }
 
@@ -585,6 +608,39 @@ fn law_a_support_replaced_by_a_movable_body_is_pushed() -> Result[(), ()] {
     Ok(())
 }
 
+// A body can touch more bodies than there are colors. The contacts past the last color are solved one
+// after another, so no push on the shared body is lost and the total momentum stays.
+@test
+fn law_a_body_with_more_contacts_than_colors_keeps_momentum() -> Result[(), ()] {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(cfg)
+    let hub_def = body.default_body_def(Dynamic, shape.make_sphere(3.0, shape.default_material()))
+    let hub = create_body(mut w, hub_def)
+    let small = shape.make_sphere(0.3, shape.default_material())
+    let mut expected = 0.0f32
+    for i in 0u32 .. 40u32 {
+        let height = [-0.6f32, -0.2f32, 0.2f32, 0.6f32][i / 10u32]
+        let turn = math.b3_compute_cos_sin(0.62831853 * float.from_int(i % 10u32) - 3.0)
+        let ring = float.sqrt(1.0 - height * height)
+        let out = v3(ring * turn.cosine, height, ring * turn.sine)
+        let mut def = body.default_body_def(Dynamic, small)
+        def.position = math.v3_scale(3.3, out)
+        def.linear_velocity = math.v3_add(math.v3_scale(-1.0, out), v3(-0.5, 0.0, 0.0))
+        let ball = create_body(mut w, def)
+        expected += w.bodies.sims.mass[ball.index] * def.linear_velocity.x
+    }
+    step_world(mut w, 1.0 / 60.0)
+    assert(w.contacts.count == 40u32)
+    let mut total = 0.0f32
+    for i in 0u32 .. 41u32 {
+        total += w.bodies.sims.mass[i] * body.linear_velocity(w.bodies.states, i).x
+    }
+    assert(!float.eq(body.linear_velocity(w.bodies.states, hub.index).x, 0.0))
+    assert(float.lt(math.abs_f32(total - expected), 1e-3 * math.abs_f32(expected)))
+    Ok(())
+}
+
 /// Every overlapping pair with a moving body is a candidate exactly once and in slot order, whatever
 /// moved, left, came back, changed kind or was restored since the candidates were last brought up to
 /// date.
@@ -994,6 +1050,34 @@ fn law_edits_between_steps_reach_kept_pairs() -> Result[(), ()] {
             assert(hash_world_sha256(worlds[0]) == hash_world_sha256(worlds[1]))
         }
     }
+    // A box slides without friction until it gets a rough shape. The mixed friction is then
+    // sqrt(0.25 * 1) and Coulomb's law takes 0.5 g off its speed each second.
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = v3(0.0, -10.0, 0.0)
+    let mut w = new_world(cfg)
+    let mut rough = shape.default_material()
+    rough.friction = 0.25
+    let slab = shape.make_box(v3(20.0, 0.5, 20.0), rough)
+    let _ = create_body(mut w, body.default_body_def(Static, slab))
+    let mut slick = shape.default_material()
+    slick.friction = 0.0
+    let half = v3(0.5, 0.25, 0.5)
+    let mut def = body.default_body_def(Dynamic, shape.make_box(half, slick))
+    def.position = v3(0.0, 0.75, 0.0)
+    let slider = create_body(mut w, def)
+    body.set_velocity(mut w.bodies, slider, v3(3.0, 0.0, 0.0), math.VEC3_ZERO)
+    for _ in 0u32 .. 30u32 {
+        step_world(mut w, dt)
+    }
+    let before = body.linear_velocity(w.bodies.states, slider.index).x
+    assert(float.lt(math.abs_f32(before - 3.0), 1e-3))
+    slick.friction = 1.0
+    body.set_shape(mut w.bodies, slider.index, shape.make_box(half, slick))
+    for _ in 0u32 .. 18u32 {
+        step_world(mut w, dt)
+    }
+    let after = body.linear_velocity(w.bodies.states, slider.index).x
+    assert(float.lt(math.abs_f32(before - after - 1.5), 0.05))
     Ok(())
 }
 

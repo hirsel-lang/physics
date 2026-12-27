@@ -37,6 +37,7 @@ jobs:
         hirsel.ai/physics@1/physics/bits_stacks_sleep_and_are_struck
         hirsel.ai/physics@1/physics/bits_vehicles_over_bumps_and_crates
         hirsel.ai/physics@1/physics/bits_voxel_queries
+        hirsel.ai/physics@1/physics/law_a_body_with_more_contacts_than_colors_keeps_momentum
         hirsel.ai/physics@1/physics/law_a_hit_wakes_the_pairs_after_it
         hirsel.ai/physics@1/physics/law_a_hung_pair_sleeps_and_wakes_together
         hirsel.ai/physics@1/physics/law_a_moving_support_wakes_its_vehicle
