@@ -568,8 +568,8 @@ fn pair_manifold(
         }
         axis = pair.axis
     }
-    pair
-        .manifold = narrowphase.collide_relative(
+    narrowphase.collide_relative(
+        mut pair.manifold,
         bodies.metas.shape[i].kind,
         a,
         bodies.sims.center[i],

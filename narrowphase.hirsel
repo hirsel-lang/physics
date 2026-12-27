@@ -241,13 +241,26 @@ pub fn collide_spheres(
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
     let mut out = LOCAL_MANIFOLD_EMPTY
+    spheres_into(mut out, center_a, radius_a, center_b, radius_b, xf_b_to_a)
+    out
+}
+
+// The caller starts with an empty manifold. A miss leaves it empty.
+fn spheres_into(
+    mut out: LocalManifold,
+    center_a: math.Vec3,
+    radius_a: f32,
+    center_b: math.Vec3,
+    radius_b: f32,
+    xf_b_to_a: math.Transform,
+) noalloc {
     let c2 = math.tf_point(xf_b_to_a, center_b)
     let total_r = radius_a + radius_b
     let max_dist = total_r + math.SPECULATIVE_DISTANCE
     let offset = math.v3_sub(c2, center_a)
     let dist_sq = math.v3_len_sq(offset)
     if float.gt(dist_sq, max_dist * max_dist) {
-        return out
+        return
     }
     let dist = float.sqrt(dist_sq)
     let normal: math.Vec3 = if float.gt(dist * dist, 1000.0 * math.FLT_MIN) {
@@ -266,7 +279,6 @@ pub fn collide_spheres(
     out.normal = normal
     out.point_count = 1u32
     out.points[0] = LocalManifoldPoint(point, separation: dist - total_r, feature_id: 0u32)
-    out
 }
 
 // Capsule A vs Sphere B in frame A (exact Box3D convex_manifold.c:253-301).
@@ -1864,11 +1876,28 @@ pub fn to_world_manifold(
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
     let mut out = WORLD_MANIFOLD_EMPTY
+    write_world_manifold(mut out, local, xf_a, center_a, center_b)
+    out
+}
+
+// Write directly into the retained row. Keep unused points in the same
+// state as an empty manifold when a feature or a pair slot changes.
+fn write_world_manifold(
+    mut out: WorldManifold,
+    local: LocalManifold,
+    xf_a: math.Transform,
+    center_a: math.Vec3,
+    center_b: math.Vec3,
+) noalloc {
+    for k in local.point_count .. out.point_count {
+        out.points[k] = WORLD_MANIFOLD_POINT_ZERO
+    }
+    out.point_count = local.point_count
     if local.point_count == 0u32 {
-        return out
+        out.normal = math.VEC3_AXIS_Y
+        return
     }
     out.normal = math.q_rotate(xf_a.q, local.normal)
-    out.point_count = local.point_count
     let mut i: u32 = 0u32
     while i < local.point_count {
         let lp = local.points[i]
@@ -1884,7 +1913,6 @@ pub fn to_world_manifold(
         )
         i += 1u32
     }
-    out
 }
 
 // General convex-convex dispatcher returning a WorldManifold with normal A -> B.
@@ -1897,7 +1925,9 @@ pub fn collide_shapes(
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
     let mut cache = EMPTY_AXIS
+    let mut out = WORLD_MANIFOLD_EMPTY
     collide_relative(
+        mut out,
         kind_a,
         xf_a,
         center_a,
@@ -1906,9 +1936,11 @@ pub fn collide_shapes(
         center_b,
         mut cache,
     )
+    out
 }
 
 pkg fn collide_relative(
+    mut out: WorldManifold,
     kind_a: shape.ShapeKind,
     xf_a: math.Transform,
     center_a: math.Vec3,
@@ -1916,70 +1948,87 @@ pkg fn collide_relative(
     xf_b_to_a: math.Transform,
     center_b: math.Vec3,
     mut cache: SatCache,
-) -> WorldManifold noalloc {
-    let local: LocalManifold = match kind_a {
+) noalloc {
+    let mut local = LOCAL_MANIFOLD_EMPTY
+    match kind_a {
         Sphere(center: ca, radius: ra) => match kind_b {
-            Sphere(center: cb, radius: rb) => collide_spheres(ca, ra, cb, rb, xf_b_to_a),
-            Capsule(
-                cap_b,
-            ) => flip_local_manifold(
-                collide_capsule_sphere(cap_b, ca, ra, math.tf_invert(xf_b_to_a)),
-                xf_b_to_a,
-            ),
-            Box(
-                half_extents: hb,
-            ) => flip_local_manifold(
-                collide_box_sphere(hb, ca, ra, math.tf_invert(xf_b_to_a)),
-                xf_b_to_a,
-            ),
-            Hull(
-                hull_b,
-            ) => flip_local_manifold(
-                collide_hull_sphere(hull_b, ca, ra, math.tf_invert(xf_b_to_a)),
-                xf_b_to_a,
-            ),
+            Sphere(center: cb, radius: rb) => {
+                spheres_into(mut local, ca, ra, cb, rb, xf_b_to_a)
+            },
+            Capsule(cap_b) => {
+                local = flip_local_manifold(
+                    collide_capsule_sphere(cap_b, ca, ra, math.tf_invert(xf_b_to_a)),
+                    xf_b_to_a,
+                )
+            },
+            Box(half_extents: hb) => {
+                local = flip_local_manifold(
+                    collide_box_sphere(hb, ca, ra, math.tf_invert(xf_b_to_a)),
+                    xf_b_to_a,
+                )
+            },
+            Hull(hull_b) => {
+                local = flip_local_manifold(
+                    collide_hull_sphere(hull_b, ca, ra, math.tf_invert(xf_b_to_a)),
+                    xf_b_to_a,
+                )
+            },
         },
         Capsule(cap_a) => match kind_b {
-            Sphere(center: cb, radius: rb) => collide_capsule_sphere(cap_a, cb, rb, xf_b_to_a),
-            Capsule(cap_b) => collide_capsules(cap_a, cap_b, xf_b_to_a),
-            Box(
-                half_extents: hb,
-            ) => flip_local_manifold(
-                collide_box_capsule(hb, cap_a, math.tf_invert(xf_b_to_a)),
-                xf_b_to_a,
-            ),
-            Hull(
-                hull_b,
-            ) => flip_local_manifold(
-                collide_hull_capsule(hull_b, cap_a, math.tf_invert(xf_b_to_a)),
-                xf_b_to_a,
-            ),
+            Sphere(center: cb, radius: rb) => {
+                local = collide_capsule_sphere(cap_a, cb, rb, xf_b_to_a)
+            },
+            Capsule(cap_b) => {
+                local = collide_capsules(cap_a, cap_b, xf_b_to_a)
+            },
+            Box(half_extents: hb) => {
+                local = flip_local_manifold(
+                    collide_box_capsule(hb, cap_a, math.tf_invert(xf_b_to_a)),
+                    xf_b_to_a,
+                )
+            },
+            Hull(hull_b) => {
+                local = flip_local_manifold(
+                    collide_hull_capsule(hull_b, cap_a, math.tf_invert(xf_b_to_a)),
+                    xf_b_to_a,
+                )
+            },
         },
         Box(half_extents: ha) => match kind_b {
-            Sphere(center: cb, radius: rb) => collide_box_sphere(ha, cb, rb, xf_b_to_a),
-            Capsule(cap_b) => collide_box_capsule(ha, cap_b, xf_b_to_a),
-            Box(
-                half_extents: hb,
-            ) => collide_hulls_cached(
-                shape.make_box_hull(ha),
-                shape.make_box_hull(hb),
-                xf_b_to_a,
-                mut cache,
-            ),
-            Hull(
-                hull_b,
-            ) => collide_hulls_cached(shape.make_box_hull(ha), hull_b, xf_b_to_a, mut cache),
+            Sphere(center: cb, radius: rb) => {
+                local = collide_box_sphere(ha, cb, rb, xf_b_to_a)
+            },
+            Capsule(cap_b) => {
+                local = collide_box_capsule(ha, cap_b, xf_b_to_a)
+            },
+            Box(half_extents: hb) => {
+                local = collide_hulls_cached(
+                    shape.make_box_hull(ha),
+                    shape.make_box_hull(hb),
+                    xf_b_to_a,
+                    mut cache,
+                )
+            },
+            Hull(hull_b) => {
+                local = collide_hulls_cached(shape.make_box_hull(ha), hull_b, xf_b_to_a, mut cache)
+            },
         },
         Hull(hull_a) => match kind_b {
-            Sphere(center: cb, radius: rb) => collide_hull_sphere(hull_a, cb, rb, xf_b_to_a),
-            Capsule(cap_b) => collide_hull_capsule(hull_a, cap_b, xf_b_to_a),
-            Box(
-                half_extents: hb,
-            ) => collide_hulls_cached(hull_a, shape.make_box_hull(hb), xf_b_to_a, mut cache),
-            Hull(hull_b) => collide_hulls_cached(hull_a, hull_b, xf_b_to_a, mut cache),
+            Sphere(center: cb, radius: rb) => {
+                local = collide_hull_sphere(hull_a, cb, rb, xf_b_to_a)
+            },
+            Capsule(cap_b) => {
+                local = collide_hull_capsule(hull_a, cap_b, xf_b_to_a)
+            },
+            Box(half_extents: hb) => {
+                local = collide_hulls_cached(hull_a, shape.make_box_hull(hb), xf_b_to_a, mut cache)
+            },
+            Hull(hull_b) => {
+                local = collide_hulls_cached(hull_a, hull_b, xf_b_to_a, mut cache)
+            },
         },
     }
-    to_world_manifold(local, xf_a, center_a, center_b)
+    write_world_manifold(mut out, local, xf_a, center_a, center_b)
 }
 
 // The points whose hull, grown by `radius`, is a convex shape in its body frame. Distance queries run
