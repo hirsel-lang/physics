@@ -566,6 +566,52 @@ static void add_revolute( JointScene* s, bool pair, float motor_speed, float mot
 	b3CreateRevoluteJoint( s->world, &def );
 }
 
+static void add_spherical( JointScene* s, bool pair, b3Vec3 arm, bool limit )
+{
+	b3SphericalJointDef def = b3DefaultSphericalJointDef();
+	joint_bodies( s, &def.base, pair, (b3Vec3){ arm.x, 10.0f, arm.z }, (b3Vec3){ 0.0f, 0.0f, 0.0f }, (b3Vec3){ -arm.x, 0.0f, -arm.z } );
+	def.enableConeLimit = limit;
+	def.coneAngle = 0.5f;
+	def.enableTwistLimit = limit;
+	def.lowerTwistAngle = -0.6f;
+	def.upperTwistAngle = 0.4f;
+	b3CreateSphericalJoint( s->world, &def );
+}
+
+// Four boxes joined in a square that hangs from one corner. The joints are added so that their
+// graph colors solve them in another order.
+static void add_spherical_loop( JointScene* s )
+{
+	const b3Vec3 zero = { 0.0f, 0.0f, 0.0f };
+	b3BodyDef anchor = b3DefaultBodyDef();
+	anchor.position = (b3Pos){ 0.0f, 10.0f, 20.0f };
+	b3BodyId b[5] = { b3CreateBody( s->world, &anchor ) };
+	for ( int i = 0; i < 4; ++i )
+	{
+		b[i + 1] = joint_box( s, (b3Vec3){ (float)( i % 2 ), 9.0f - (float)( i / 2 ), 20.0f - 5.0f * (float)s->count }, false, zero, zero );
+		s->b[s->count++] = b[i + 1];
+	}
+	const struct
+	{
+		int a, b;
+		b3Vec3 half;
+	} links[] = {
+		{ 1, 2, { 0.5f, 0.0f, 0.0f } },	 { 2, 4, { 0.0f, -0.5f, 0.0f } }, { 3, 4, { 0.5f, 0.0f, 0.0f } },
+		{ 1, 3, { 0.0f, -0.5f, 0.0f } }, { 0, 1, { 0.0f, -0.5f, 0.0f } },
+	};
+	for ( int i = 0; i < 5; ++i )
+	{
+		b3SphericalJointDef def = b3DefaultSphericalJointDef();
+		def.base.bodyIdA = b[links[i].a];
+		def.base.bodyIdB = b[links[i].b];
+		def.base.localFrameA.p = links[i].half;
+		def.base.localFrameB.p = b3Neg( links[i].half );
+		def.base.constraintHertz = 30.0f;
+		def.base.constraintDampingRatio = 10.0f;
+		b3CreateSphericalJoint( s->world, &def );
+	}
+}
+
 static void emit_joint_scenes( FILE* f )
 {
 	const b3Vec3 zero = { 0.0f, 0.0f, 0.0f };
@@ -597,6 +643,15 @@ static void emit_joint_scenes( FILE* f )
 	add_revolute( &r, false, 1.5f, 5.0f, true );
 	add_revolute( &r, true, 2.0f, 0.01f, false );
 	emit_joint_scene( f, &r, "REVOLUTE" );
+
+	// A free pendulum, one that twists and one that swings onto its limit, a tumbling pair and a loop.
+	JointScene b = joint_scene();
+	add_spherical( &b, false, (b3Vec3){ 1.0f, 0.0f, 0.0f }, false );
+	add_spherical( &b, false, (b3Vec3){ 1.0f, 0.0f, 0.0f }, true );
+	add_spherical( &b, false, (b3Vec3){ 0.0f, 0.0f, 1.0f }, true );
+	add_spherical( &b, true, (b3Vec3){ 1.0f, 0.0f, 0.0f }, true );
+	add_spherical_loop( &b );
+	emit_joint_scene( f, &b, "SPHERICAL" );
 }
 
 // The random draws of `eq_rand` in laws.hirsel, so both sides build the same shapes and motions.

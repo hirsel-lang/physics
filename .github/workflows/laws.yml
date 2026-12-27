@@ -79,6 +79,7 @@ jobs:
         hirsel.ai/physics@1/physics/p0_box3d_ramp_scene
         hirsel.ai/physics@1/physics/p0_box3d_revolute_joint_scene
         hirsel.ai/physics@1/physics/p0_box3d_rolling_sphere_scene
+        hirsel.ai/physics@1/physics/p0_box3d_spherical_joint_scene
         hirsel.ai/physics@1/physics/p0_box3d_sweeps
         hirsel.ai/physics@1/physics/p0_box3d_tire_scene
         hirsel.ai/physics@1/physics/p0_box3d_tower_scene

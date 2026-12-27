@@ -30,6 +30,7 @@ pub type PhysicsSnapshot {
     revolute_joints: List[joint.RevoluteJoint],
     tire_joints: List[joint.TireJoint],
     spherical_joints: List[joint.SphericalSlot],
+    spherical_order: List[u32],
 }
 
 fn copy_first[T: plain](xs: List[T], n: u64) -> List[T] {
@@ -98,6 +99,7 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         revolute_joints: copy_first(w.revolute_joints, list.len(w.revolute_joints)),
         tire_joints: copy_first(w.tire_joints, list.len(w.tire_joints)),
         spherical_joints: copy_first(w.spherical_joints, list.len(w.spherical_joints)),
+        spherical_order: copy_first(w.spherical_order, list.len(w.spherical_order)),
     )
 }
 
@@ -175,6 +177,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     copy_over(mut w.revolute_joints, snap.revolute_joints)
     copy_over(mut w.tire_joints, snap.tire_joints)
     copy_over(mut w.spherical_joints, snap.spherical_joints)
+    copy_over(mut w.spherical_order, snap.spherical_order)
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {
@@ -210,6 +213,7 @@ pub fn hash_state_sha256(
     vehs: Columns[vehicle.Vehicle],
     veh_count: u32,
     projs: ballistics.ProjectilePool,
+    spherical_joints: List[joint.SphericalSlot],
 ) -> Inline[u8, 32] noalloc {
     let mut h = std.sha256.start()
     sha_add_u32(mut h, bodies.count)
@@ -261,6 +265,14 @@ pub fn hash_state_sha256(
             sha_add_f32(mut h, projs.items.energy_j[pi])
         }
         pi += 1u32
+    }
+    for slot in spherical_joints {
+        if let Some(j) = slot.joint {
+            sha_add_v3(mut h, j.point_impulse)
+            sha_add_f32(mut h, j.lower_impulse)
+            sha_add_f32(mut h, j.upper_impulse)
+            sha_add_f32(mut h, j.swing_impulse)
+        }
     }
     std.sha256.finish(h)
 }

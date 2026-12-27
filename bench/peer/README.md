@@ -18,12 +18,12 @@ The C build uses the pinned tree's sources directly with validation and assertio
 
 - `pyramid` scales Box3D's CreateLargePyramid to a base of 12. `convex` uses CreateConvexPile's grid with two layers and 12-vertex hexagonal prisms within the 16-vertex hull limit.
 - `drop` drops five layers of spheres into a box enclosure. `sparse` moves 512 separated spheres. `flyby` sweeps fast spheres past staggered static obstacles, and `sweep` drops small spheres onto a wide floor at 60 m/s.
-- `pendulums` suspends independent spheres on spherical joints with warm starting off. `mixed` combines pendulums, resting boxes and bouncing spheres with warm starting on. Hirsel does not warm start spherical joints across ticks.
+- `pendulums` suspends independent spheres on spherical joints with warm starting off. `mixed` combines pendulums, resting boxes and bouncing spheres with warm starting on. `joint_grid` is a reduced CreateJointGrid that omits static-to-static joints and leaves unconnected collisions enabled.
 - `sleep` lets 225 spheres settle while four roll. Touching and point counts compare active constraints. Box3D also retains dormant manifolds, reported separately. Hirsel discards them.
 
 The replay and every timed round must repeat each engine's own FNV-1a digests over counts and body mass, pose, velocities and wake state at the end of warm-up, halfway and at the end. Body and joint counts, active touching contacts and points, and individual wake states must match at those checkpoints. Compare mass to 0.001% and Euclidean position to 1 cm. The active contact sum over all timed steps may differ by 1%. A divergent `drop` uses aggregate checks in place of individual positions and exact contacts. Contacts, points and the contact sum must agree within 10%, pile top within 15 cm and translational kinetic energy within 500 J plus 30% of the larger value. All centers must stay inside ±2.75 m horizontally and 0.4–6 m vertically. Nonfinite body state fails.
 
-Set `SCENE=name` for a single scene. Two additional differential cases exercise a reduced CreateJointGrid (`joint_grid`, omitting static-to-static joints and leaving unconnected collisions enabled) and the mixed scene with upright capsules (`capsules`). They use the same strict checks. Any failed comparison returns nonzero and suppresses all ratios for that scene.
+Set `SCENE=name` for a single scene. One additional differential case exercises the mixed scene with upright capsules (`capsules`) under the same strict checks. Any failed comparison returns nonzero and suppresses all ratios for that scene.
 
 ## JSON schema 1
 

@@ -60,6 +60,8 @@ pub type World {
     revolute_joints: List[joint.RevoluteJoint],
     tire_joints: List[joint.TireJoint],
     spherical_joints: List[joint.SphericalSlot],
+    // The live slots of `spherical_joints` in the order they are solved.
+    spherical_order: List[u32],
 }
 
 pub fn new_world(cfg: WorldConfig) -> World {
@@ -92,6 +94,7 @@ pub fn new_world(cfg: WorldConfig) -> World {
         revolute_joints: list.new(),
         tire_joints: list.new(),
         spherical_joints: list.new(),
+        spherical_order: list.new(),
     )
 }
 
@@ -126,9 +129,12 @@ pub fn disable_body(mut w: World, id: body.BodyId) noalloc {
                 wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
             }
         }
-        for slot in w.spherical_joints {
-            if let Some(j) = slot.joint {
+        for i in 0u64 .. list.len(w.spherical_joints) {
+            if let Some(mut j) = w.spherical_joints[i].joint {
                 wake_partner(mut w.bodies, idx, j.body_a, j.body_b)
+                if j.body_a == idx || j.body_b == idx {
+                    joint.forget_spherical_impulses(mut j)
+                }
             }
         }
     }
@@ -291,17 +297,20 @@ pub fn add_spherical_joint(
 ) -> joint.SphericalJointId {
     assert(a.index != b.index && body.is_current(w.bodies, a) && body.is_current(w.bodies, b))
     let j = joint.spherical_joint(a.index, b.index, def)
-    for i in 0u64 .. list.len(w.spherical_joints) {
-        let slot = w.spherical_joints[i]
-        if let None = slot.joint {
-            let generation = slot.generation + 1
-            w.spherical_joints[i] = joint.SphericalSlot(generation, joint: Some(j))
-            return joint.SphericalJointId(index: int.narrow(i), generation)
+    let n: u32 = int.narrow(list.len(w.spherical_joints))
+    let mut i = 0u32
+    while i < n {
+        if let None = w.spherical_joints[i].joint {
+            break
         }
+        i += 1u32
     }
-    let i: u32 = int.narrow(list.len(w.spherical_joints))
-    list.push(mut w.spherical_joints, joint.SphericalSlot(generation: 1, joint: Some(j)))
-    joint.SphericalJointId(index: i, generation: 1)
+    if i == n {
+        list.push(mut w.spherical_joints, joint.SphericalSlot(generation: 0, joint: None))
+    }
+    w.spherical_joints[i].generation += 1
+    joint.attach_spherical(mut w.spherical_joints, mut w.spherical_order, w.bodies, i, j)
+    joint.SphericalJointId(index: i, generation: w.spherical_joints[i].generation)
 }
 
 pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool noalloc {
@@ -312,7 +321,7 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
     let Some(j) = w.spherical_joints[i].joint else {
         return false
     }
-    w.spherical_joints[i].joint = None
+    joint.detach_spherical(mut w.spherical_joints, mut w.spherical_order, id.index)
     body.wake_index(mut w.bodies, j.body_a)
     body.wake_index(mut w.bodies, j.body_b)
     true
@@ -353,15 +362,24 @@ fn wake_across_spherical_joints(mut w: World) -> bool noalloc {
 }
 
 fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
+    let warm = w.config.solver.enable_warm_starting
     for i in 0u64 .. list.len(w.spherical_joints) {
         if let Some(mut j) = w.spherical_joints[i].joint {
-            joint.prepare_spherical_joint(mut j, w.bodies, softness)
+            joint.prepare_spherical_joint(mut j, w.bodies, softness, warm)
+        }
+    }
+}
+
+fn warm_start_spherical_joints(mut w: World) noalloc {
+    for i in w.spherical_order {
+        if let Some(j) = w.spherical_joints[i].joint {
+            joint.warm_start_spherical_joint(j, mut w.bodies)
         }
     }
 }
 
 fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
-    for i in 0u64 .. list.len(w.spherical_joints) {
+    for i in w.spherical_order {
         if let Some(mut j) = w.spherical_joints[i].joint {
             joint.solve_spherical_joint(mut j, mut w.bodies, inv_h, use_bias)
         }
@@ -535,8 +553,14 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             body.wake_index(mut w.bodies, j)
         }
         let is_stat = !dyn_i || !dyn_j
-        let fric = mix_friction(w.bodies.metas.shape[i].material.friction, w.bodies.metas.shape[j].material.friction)
-        let rest = mix_restitution(w.bodies.metas.shape[i].material.restitution, w.bodies.metas.shape[j].material.restitution)
+        let fric = mix_friction(
+            w.bodies.metas.shape[i].material.friction,
+            w.bodies.metas.shape[j].material.friction,
+        )
+        let rest = mix_restitution(
+            w.bodies.metas.shape[i].material.restitution,
+            w.bodies.metas.shape[j].material.restitution,
+        )
         let roll = mix_rolling(
             w.bodies.metas.shape[i].material.rolling_resistance,
             w.bodies.metas.shape[j].material.rolling_resistance,
@@ -765,6 +789,7 @@ pub fn step_world_after_characters(
                 dt,
                 wake_across_spherical_joints,
                 prepare_spherical_joints,
+                warm_start_spherical_joints,
                 solve_spherical_joints,
             )
         },
@@ -799,6 +824,7 @@ pub fn step_world_after_characters_without_spherical_joints(
                     false
                 },
                 fn(mut _world: World, _softness: math.Softness) noalloc {},
+                fn(mut _world: World) noalloc {},
                 fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
             )
         },
@@ -813,6 +839,7 @@ fn step_after_characters(
     dt: f32,
     wake_spherical: scoped fn(mut World) -> bool noalloc,
     prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
+    warm_start_spherical: scoped fn(mut World) -> () noalloc,
     solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
 ) noalloc {
     let cfg = w.config.solver
@@ -900,28 +927,28 @@ fn step_after_characters(
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
         solver.integrate_velocities(mut w.bodies, ctx.h)
-        if cfg.enable_warm_starting {
-            solver.warm_start_contacts(w.contacts, mut w.bodies)
-            vi = 0u32
-            while vi < w.veh_count {
-                vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
-                vi += 1u32
-            }
-            tji = 0u64
-            while tji < ntj {
-                joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
-                tji += 1u64
-            }
-            for dj in w.distance_joints {
-                joint.warm_start_distance_joint(dj, mut w.bodies)
-            }
-            for wj in w.weld_joints {
-                joint.warm_start_weld_joint(wj, mut w.bodies)
-            }
-            for rj in w.revolute_joints {
-                joint.warm_start_revolute_joint(rj, mut w.bodies)
-            }
+        // With warm starting off each tick starts from zero, and its substeps still carry impulses.
+        solver.warm_start_contacts(w.contacts, mut w.bodies)
+        vi = 0u32
+        while vi < w.veh_count {
+            vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
+            vi += 1u32
         }
+        tji = 0u64
+        while tji < ntj {
+            joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
+            tji += 1u64
+        }
+        for dj in w.distance_joints {
+            joint.warm_start_distance_joint(dj, mut w.bodies)
+        }
+        for wj in w.weld_joints {
+            joint.warm_start_weld_joint(wj, mut w.bodies)
+        }
+        for rj in w.revolute_joints {
+            joint.warm_start_revolute_joint(rj, mut w.bodies)
+        }
+        warm_start_spherical(mut w)
         // Push with bias, integrate positions, then relax the same constraints.
         let mut use_bias = true
         loop {
@@ -1070,6 +1097,7 @@ pub fn step_world_with_voxels(
                 dt,
                 wake_across_spherical_joints,
                 prepare_spherical_joints,
+                warm_start_spherical_joints,
                 solve_spherical_joints,
             )
         },
@@ -1110,5 +1138,6 @@ pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
         w.vehicles,
         w.veh_count,
         w.projectiles,
+        w.spherical_joints,
     )
 }

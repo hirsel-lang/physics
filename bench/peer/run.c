@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
             "\"tolerance\":{\"position_m\":0.01,\"mass_fraction\":0.00001,\"contact_sum_fraction\":0.01,"
             "\"drop\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
             "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":6,\"max_abs_xz\":2.75}},\"scenes\":[");
-    const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep"};
+    const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep","joint_grid"};
     int ok=1;
     for (unsigned i=0;i<(argc==5?1:LEN(scenes));i++) {
         const char *name=argc==5 ? argv[4] : scenes[i];

@@ -1109,6 +1109,98 @@ fn p0_box3d_revolute_joint_scene() -> Result[(), ()] {
     Ok(())
 }
 
+fn spherical_def(a: math.Vec3, b: math.Vec3, limit: bool) -> joint.SphericalJointDef noalloc {
+    joint.SphericalJointDef(
+        local_frame_a: math.Transform(p: a, q: math.QUAT_IDENTITY),
+        local_frame_b: math.Transform(p: b, q: math.QUAT_IDENTITY),
+        swing_limit: if limit {
+            Some(0.5f32)
+        } else {
+            None
+        },
+        twist_limits: if limit {
+            Some((-0.6f32, 0.4f32))
+        } else {
+            None
+        },
+        collide_connected: false,
+    )
+}
+
+/// P0 scene — spherical joints: a free pendulum, one that twists and one that swings onto its limit,
+/// a tumbling pair and a square of four boxes hung from a corner, whose joints are solved in the
+/// order of Box3D's constraint colors and not in the order they were added.
+@test
+fn p0_box3d_spherical_joint_scene() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let zero = math.VEC3_ZERO
+    for (
+        pair,
+        x,
+        z,
+        limit,
+    ) in [
+        (false, 1.0f32, 0.0f32, false),
+        (false, 1.0f32, 0.0f32, true),
+        (false, 0.0f32, 1.0f32, true),
+        (true, 1.0f32, 0.0f32, true),
+    ] {
+        let (top, _) = rig_bodies(mut rig, pair, v3(x, 10.0, z))
+        let hung = rig.b[list.len(rig.b) - 1]
+        let _ = add_spherical_joint(
+            mut rig.world,
+            body.BodyId(index: top, generation: hung.generation),
+            hung,
+            spherical_def(zero, v3(-x, 0.0, -z), limit),
+        )
+    }
+    let mut b: List[body.BodyId] = list.new()
+    list.push(mut b, rig_box(mut rig, Static, false, v3(0.0, 10.0, 0.0), zero, zero))
+    for i in 0u32 .. 4u32 {
+        let at = v3(
+            float.from_int(i % 2u32),
+            9.0 - float.from_int(i / 2u32),
+            20.0 - 5.0 * float.from_int(list.len(rig.b)),
+        )
+        let id = rig_box(mut rig, Dynamic, false, at, zero, zero)
+        list.push(mut b, id)
+        list.push(mut rig.b, id)
+    }
+    let across = v3(0.5, 0.0, 0.0)
+    let down = v3(0.0, -0.5, 0.0)
+    for (
+        i,
+        j,
+        half,
+    ) in [
+        (1u64, 2u64, across),
+        (2u64, 4u64, down),
+        (3u64, 4u64, across),
+        (1u64, 3u64, down),
+        (0u64, 1u64, down),
+    ] {
+        let _ = add_spherical_joint(
+            mut rig.world,
+            b[i],
+            b[j],
+            spherical_def(half, math.v3_neg(half), false),
+        )
+    }
+    assert_rig_follows(
+        mut rig,
+        fn(i) noalloc {
+            ORACLE_SPHERICAL_AT_60[i]
+        },
+        fn(i) noalloc {
+            ORACLE_SPHERICAL_AT_300[i]
+        },
+        fn(i) noalloc {
+            ORACLE_SPHERICAL_SLEEP_STEP[i]
+        },
+    )
+    Ok(())
+}
+
 fn hang(mut w: World, joint_kind: u32, a: body.BodyId, b: body.BodyId) {
     let _ = match joint_kind {
         0u32 => add_distance_joint(mut w, distance_joint(a.index, b.index)),
@@ -4853,15 +4945,6 @@ fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
         let asleep = hash_world_sha256(w)
         step_world(mut w, dt)
         assert(asleep == hash_world_sha256(w))
-        let Some(j) = w.spherical_joints[int.widen(id.index)].joint else {
-            return Error(())
-        }
-        assert(
-            float.eq(j.swing_impulse, 0.0f32)
-                && float.eq(j.lower_impulse, 0.0f32)
-                && float.eq(j.upper_impulse, 0.0f32)
-                && float.eq(math.v3_len_sq(j.point_impulse), 0.0f32),
-        )
         disable_body(mut w, b)
         step_world(mut w, dt)
         let Some(disabled) = w.spherical_joints[int.widen(id.index)].joint else {
@@ -4874,7 +4957,7 @@ fn law_spherical_anchors_swing_twist_and_lifecycle() -> Result[(), ()] {
                 && float.eq(math.v3_len_sq(disabled.point_impulse), 0.0f32),
         )
         assert(remove_spherical_joint(mut w, id))
-        let next = add_spherical_joint(mut w, a, b, j.def)
+        let next = add_spherical_joint(mut w, a, b, disabled.def)
         assert(next.index == id.index && next.generation != id.generation)
         assert(!remove_spherical_joint(mut w, id) && remove_spherical_joint(mut w, next))
         recycle_body(mut w, b)
