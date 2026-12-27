@@ -3075,7 +3075,18 @@ pkg fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noallo
     )
 }
 
-// Write back the lanes set in `writes`. The rows are made before the first branch: made inside one,
+/// Write four speeds back to four distinct bodies.
+pkg fn scatter_full(mut states: Columns[body.BodyState], ids: Inline[u32, 4], m: Motion) noalloc {
+    let zero: Lane = simd.splat(0.0f32)
+    let v = down(m.v, zero)
+    let w = down(m.w, zero)
+    states.motion[ids[0]] = body.BodyMotion(v: v.a, w: w.a)
+    states.motion[ids[1]] = body.BodyMotion(v: v.b, w: w.b)
+    states.motion[ids[2]] = body.BodyMotion(v: v.c, w: w.c)
+    states.motion[ids[3]] = body.BodyMotion(v: v.d, w: w.d)
+}
+
+// Write back the lanes set in `writes`. The rows are made before the first lane's branch: made inside one,
 // each pair of vectors became a separate wide operation with its own processor check.
 pkg fn scatter(
     mut states: Columns[body.BodyState],
@@ -3086,16 +3097,13 @@ pkg fn scatter(
     if writes == 0u32 {
         return
     }
+    if writes == 15u32 {
+        scatter_full(mut states, ids, m)
+        return
+    }
     let zero: Lane = simd.splat(0.0f32)
     let v = down(m.v, zero)
     let w = down(m.w, zero)
-    if writes == 15u32 {
-        states.motion[ids[0]] = body.BodyMotion(v: v.a, w: w.a)
-        states.motion[ids[1]] = body.BodyMotion(v: v.b, w: w.b)
-        states.motion[ids[2]] = body.BodyMotion(v: v.c, w: w.c)
-        states.motion[ids[3]] = body.BodyMotion(v: v.d, w: w.d)
-        return
-    }
     if (writes & 1u32) != 0u32 {
         states.motion[ids[0]] = body.BodyMotion(v: v.a, w: w.a)
     }

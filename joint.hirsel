@@ -2199,13 +2199,11 @@ fn apply_end(
             z: simd.add(m.w.z, w.z),
         )
     }
-    if end.writes == 15u32 {
-        scatter_full(mut states, end.ids, m)
-    } else {
-        contact.scatter(mut states, end.ids, end.writes, m)
-    }
+    contact.scatter(mut states, end.ids, end.writes, m)
 }
 
+// `apply_end` for four moving bodies. Kept apart: with the arithmetic in one shared function the
+// compiler runs 0.5 to 4% more instructions per step on the joint scenes.
 fn apply_end_full(
     end: JointEnd,
     mut states: Columns[body.BodyState],
@@ -2270,47 +2268,7 @@ fn apply_end_full(
             z: simd.add(m.w.z, w.z),
         )
     }
-    scatter_full(mut states, end.ids, m)
-}
-
-fn scatter_full(
-    mut states: Columns[body.BodyState],
-    ids: Inline[u32, 4],
-    m: contact.Motion,
-) noalloc {
-    let zero: contact.Lane = simd.splat(0.0)
-    let v_low = simd.shuffle(m.v.x, m.v.y, [0u8, 4, 1, 5])
-    let v_low2 = simd.shuffle(m.v.z, zero, [0u8, 4, 1, 5])
-    let v_high = simd.shuffle(m.v.x, m.v.y, [2u8, 6, 3, 7])
-    let v_high2 = simd.shuffle(m.v.z, zero, [2u8, 6, 3, 7])
-    let w_low = simd.shuffle(m.w.x, m.w.y, [0u8, 4, 1, 5])
-    let w_low2 = simd.shuffle(m.w.z, zero, [0u8, 4, 1, 5])
-    let w_high = simd.shuffle(m.w.x, m.w.y, [2u8, 6, 3, 7])
-    let w_high2 = simd.shuffle(m.w.z, zero, [2u8, 6, 3, 7])
-    states.motion[
-        ids[0]
-    ] = body.BodyMotion(
-        v: simd.shuffle(v_low, v_low2, [0u8, 1, 4, 5]),
-        w: simd.shuffle(w_low, w_low2, [0u8, 1, 4, 5]),
-    )
-    states.motion[
-        ids[1]
-    ] = body.BodyMotion(
-        v: simd.shuffle(v_low, v_low2, [2u8, 3, 6, 7]),
-        w: simd.shuffle(w_low, w_low2, [2u8, 3, 6, 7]),
-    )
-    states.motion[
-        ids[2]
-    ] = body.BodyMotion(
-        v: simd.shuffle(v_high, v_high2, [0u8, 1, 4, 5]),
-        w: simd.shuffle(w_high, w_high2, [0u8, 1, 4, 5]),
-    )
-    states.motion[
-        ids[3]
-    ] = body.BodyMotion(
-        v: simd.shuffle(v_high, v_high2, [2u8, 3, 6, 7]),
-        w: simd.shuffle(w_high, w_high2, [2u8, 3, 6, 7]),
-    )
+    contact.scatter_full(mut states, end.ids, m)
 }
 
 pkg fn warm_spherical_batch(row: SphericalBatch, mut states: Columns[body.BodyState]) noalloc {
