@@ -110,8 +110,11 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     let mut row = contact.ACTIVE_CONTACT_ZERO
     row.normal = math.VEC3_AXIS_X
     row.point_count = 1u32
-    row.inv_mass_a = 1.0
-    row.inv_mass_b = 1.0
+    for i in 0u32 .. 6u32 {
+        bodies.sims.inv_mass[i] = 1.0
+        bodies.sims.inv_inertia_world[i] = math.SYM_MAT3_ZERO
+    }
+    body.touch(mut bodies)
     // At 2^24 adding one rounds back down. The subtraction must happen first.
     row.points[0].normal_impulse = 16777216.0
     row.body_a = 0u32
@@ -159,11 +162,17 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
         row.points[0].r_a = math3d.Vec3(x: 0.0, y: 1.0, z: 1.0)
         row.points[0].friction_weight = 1.0
         if i == 0u32 {
-            row.inv_mass_a = 1.0
-            row.inv_i_a = math.SymMat3(xx: 1.0, xy: 0.0, xz: 0.0, yy: 1.0, yz: 0.0, zz: 1.0)
+            bodies.sims.inv_mass[i] = 1.0
+            bodies.sims.inv_inertia_world[
+                i
+            ] = math.SymMat3(xx: 1.0, xy: 0.0, xz: 0.0, yy: 1.0, yz: 0.0, zz: 1.0)
+        } else {
+            bodies.sims.inv_mass[i] = 0.0
+            bodies.sims.inv_inertia_world[i] = math.SYM_MAT3_ZERO
         }
         contact.push_contact(mut pool, row)
     }
+    body.touch(mut bodies)
     let _ = contact.pack_wide4_bundles(mut pool, mut bodies)
     let batch = pool.wide4[0]
     // Unit mass and inertia at (0,1,1) give the tangent matrix [[2,-1],[-1,2]].

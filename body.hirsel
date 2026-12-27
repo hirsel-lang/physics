@@ -205,11 +205,11 @@ fn empty_meta() -> BodyMeta noalloc {
 
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
-    let mut sims: Columns[BodySim] = columns.with_capacity(cap64)
+    let mut sims: Columns[BodySim] = columns.with_capacity(cap64 + 1u64)
     let mut states: Columns[BodyState] = columns.with_capacity(cap64 + 1u64)
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
-    columns.fill(mut sims, cap64, EMPTY_SIM)
-    // The last row supplies the zero motion and identity rotation of terrain.
+    // The last rows supply zero inverse mass, inertia and motion for terrain.
+    columns.fill(mut sims, cap64 + 1u64, EMPTY_SIM)
     columns.fill(mut states, cap64 + 1u64, EMPTY_STATE)
     columns.fill(mut metas, cap64, empty_meta())
     let mut state: List[LifeState] = list.with_capacity(cap64)

@@ -42,11 +42,6 @@ pub type ActiveContact {
     normal: math.Vec3,
     tangent1: math.Vec3,
     tangent2: math.Vec3,
-
-    inv_mass_a: f32,
-    inv_mass_b: f32,
-    inv_i_a: math.SymMat3,
-    inv_i_b: math.SymMat3,
     friction_impulse: math.Vec2,
     twist_impulse: f32,
     rolling_impulse: math.Vec3,
@@ -66,11 +61,6 @@ pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
     normal: math.VEC3_AXIS_Y,
     tangent1: math.VEC3_AXIS_X,
     tangent2: math.VEC3_AXIS_Z,
-
-    inv_mass_a: 0.0,
-    inv_mass_b: 0.0,
-    inv_i_a: math.SYM_MAT3_ZERO,
-    inv_i_b: math.SYM_MAT3_ZERO,
     friction_impulse: math.VEC2_ZERO,
     twist_impulse: 0.0,
     rolling_impulse: math.VEC3_ZERO,
@@ -342,10 +332,6 @@ pub fn get_contact(contacts: Columns[ActiveContact], idx: u32) -> ActiveContact 
         tangent1: contacts.tangent1[idx],
         tangent2: contacts.tangent2[idx],
 
-        inv_mass_a: contacts.inv_mass_a[idx],
-        inv_mass_b: contacts.inv_mass_b[idx],
-        inv_i_a: contacts.inv_i_a[idx],
-        inv_i_b: contacts.inv_i_b[idx],
         friction_impulse: contacts.friction_impulse[idx],
         twist_impulse: contacts.twist_impulse[idx],
         rolling_impulse: contacts.rolling_impulse[idx],
@@ -367,10 +353,6 @@ pub fn set_contact(mut contacts: Columns[ActiveContact], idx: u32, c: ActiveCont
     contacts.tangent1[idx] = c.tangent1
     contacts.tangent2[idx] = c.tangent2
 
-    contacts.inv_mass_a[idx] = c.inv_mass_a
-    contacts.inv_mass_b[idx] = c.inv_mass_b
-    contacts.inv_i_a[idx] = c.inv_i_a
-    contacts.inv_i_b[idx] = c.inv_i_b
     contacts.friction_impulse[idx] = c.friction_impulse
     contacts.twist_impulse[idx] = c.twist_impulse
     contacts.rolling_impulse[idx] = c.rolling_impulse
@@ -770,10 +752,6 @@ fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {
     rows.tangent1[dst] = rows.tangent1[src]
     rows.tangent2[dst] = rows.tangent2[src]
 
-    rows.inv_mass_a[dst] = rows.inv_mass_a[src]
-    rows.inv_mass_b[dst] = rows.inv_mass_b[src]
-    rows.inv_i_a[dst] = rows.inv_i_a[src]
-    rows.inv_i_b[dst] = rows.inv_i_b[src]
     rows.friction_impulse[dst] = rows.friction_impulse[src]
     rows.twist_impulse[dst] = rows.twist_impulse[src]
     rows.rolling_impulse[dst] = rows.rolling_impulse[src]
@@ -916,8 +894,9 @@ pkg fn pack_inertia(
     )
 }
 
-fn rolling_mass(rows: Columns[ActiveContact], i: u32) -> math.Mat3 noalloc {
-    math.b3_invert3(math.sym3_to_mat3(math.sym3_add(rows.inv_i_a[i], rows.inv_i_b[i])))
+fn rolling_mass(sims: Columns[body.BodySim], a: u32, b: u32) -> math.Mat3 noalloc {
+    let inertia = math.sym3_add(sims.inv_inertia_world[a], sims.inv_inertia_world[b])
+    math.b3_invert3(math.sym3_to_mat3(inertia))
 }
 
 fn angular_term(i: WideInertia, anchor: Wide3, n: Wide3) -> Lane noalloc {
@@ -1027,7 +1006,12 @@ fn prepare_masses(mut batch: ContactWide4) noalloc {
     batch.neg_twist_mass = simd.select(simd.gt(twist, zero), simd.div(minus, twist), neg_zero)
 }
 
-fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u32) noalloc {
+fn pack_batch(
+    mut batch: ContactWide4,
+    rows: Columns[ActiveContact],
+    sims: Columns[body.BodySim],
+    terrain: u32,
+) noalloc {
     let ids = batch.rows
     for lane in 0u32 .. 4u32 {
         let i = ids[lane]
@@ -1060,14 +1044,39 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
         rows.rolling_impulse[c],
         rows.rolling_impulse[d],
     )
-    batch.i_a = pack_inertia(rows.inv_i_a[a], rows.inv_i_a[b], rows.inv_i_a[c], rows.inv_i_a[d])
-    batch.i_b = pack_inertia(rows.inv_i_b[a], rows.inv_i_b[b], rows.inv_i_b[c], rows.inv_i_b[d])
+    // Mass and world inertia remain constant from collision through packing.
+    let ia = batch.body_a
+    let ib = batch.body_b
+    batch
+        .i_a = pack_inertia(
+        sims.inv_inertia_world[ia[0]],
+        sims.inv_inertia_world[ia[1]],
+        sims.inv_inertia_world[ia[2]],
+        sims.inv_inertia_world[ia[3]],
+    )
+    batch
+        .i_b = pack_inertia(
+        sims.inv_inertia_world[ib[0]],
+        sims.inv_inertia_world[ib[1]],
+        sims.inv_inertia_world[ib[2]],
+        sims.inv_inertia_world[ib[3]],
+    )
     batch
         .m_a = simd
-        .from([rows.inv_mass_a[a], rows.inv_mass_a[b], rows.inv_mass_a[c], rows.inv_mass_a[d]])
+        .from([
+        sims.inv_mass[ia[0]],
+        sims.inv_mass[ia[1]],
+        sims.inv_mass[ia[2]],
+        sims.inv_mass[ia[3]],
+    ])
     batch
         .m_b = simd
-        .from([rows.inv_mass_b[a], rows.inv_mass_b[b], rows.inv_mass_b[c], rows.inv_mass_b[d]])
+        .from([
+        sims.inv_mass[ib[0]],
+        sims.inv_mass[ib[1]],
+        sims.inv_mass[ib[2]],
+        sims.inv_mass[ib[3]],
+    ])
     batch
         .bias_rate = simd
         .from([
@@ -1131,10 +1140,10 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
         rows.twist_impulse[d],
     ])
     if simd.any(simd.gt(batch.rolling, simd.splat(0.0f32))) {
-        let ra = rolling_mass(rows, a)
-        let rb = rolling_mass(rows, b)
-        let rc = rolling_mass(rows, c)
-        let rd = rolling_mass(rows, d)
+        let ra = rolling_mass(sims, ia[0], ib[0])
+        let rb = rolling_mass(sims, ia[1], ib[1])
+        let rc = rolling_mass(sims, ia[2], ib[2])
+        let rd = rolling_mass(sims, ia[3], ib[3])
         batch.rolling_x = pack3(ra.cx, rb.cx, rc.cx, rd.cx)
         batch.rolling_y = pack3(ra.cy, rb.cy, rc.cy, rd.cy)
         batch.rolling_z = pack3(ra.cz, rb.cz, rc.cz, rd.cz)
@@ -1269,7 +1278,7 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
         }
     }
     for k in 0u64 .. int.widen(n) {
-        pack_batch(mut pool.wide4[k], pool.contacts, bodies.capacity)
+        pack_batch(mut pool.wide4[k], pool.contacts, bodies.sims, bodies.capacity)
     }
     pool.batch_count = n
     n

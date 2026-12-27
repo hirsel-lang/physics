@@ -121,25 +121,17 @@ pkg fn prepare_manifold(
     c.friction = friction
     c.restitution = restitution
     c.rolling_resistance = rolling_resistance
-    let mut m_a: f32 = 0.0
-    let mut i_a = math.SYM_MAT3_ZERO
     let mut v_a = math.VEC3_ZERO
     let mut w_a = math.VEC3_ZERO
     let mut sim_flags: u32 = 0u32
     if body_a != contact.BODY_INDEX_STATIC {
-        m_a = bodies.sims.inv_mass[body_a]
-        i_a = bodies.sims.inv_inertia_world[body_a]
         v_a = bodies.states.linear_velocity[body_a]
         w_a = bodies.states.angular_velocity[body_a]
         sim_flags = sim_flags | bodies.sims.flags[body_a]
     }
-    let mut m_b: f32 = 0.0
-    let mut i_b = math.SYM_MAT3_ZERO
     let mut v_b = math.VEC3_ZERO
     let mut w_b = math.VEC3_ZERO
     if body_b != contact.BODY_INDEX_STATIC {
-        m_b = bodies.sims.inv_mass[body_b]
-        i_b = bodies.sims.inv_inertia_world[body_b]
         v_b = bodies.states.linear_velocity[body_b]
         w_b = bodies.states.angular_velocity[body_b]
         sim_flags = sim_flags | bodies.sims.flags[body_b]
@@ -154,10 +146,6 @@ pkg fn prepare_manifold(
     } else {
         -math.FLT_MAX
     }
-    c.inv_mass_a = m_a
-    c.inv_mass_b = m_b
-    c.inv_i_a = i_a
-    c.inv_i_b = i_b
     c.softness = if is_static {
         ctx.static_softness
     } else {
