@@ -932,11 +932,13 @@ pub fn sort_contacts(mut pool: ContactPool) noalloc {
     shell_sort_by_key(mut pool)
 }
 
+// Load each group of four scalars as lanes. The motion and pose gathers
+// below use the same path to avoid assembling vectors in integer registers.
 pkg fn pack3(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Wide3 noalloc {
     Wide3(
-        x: simd.from([a.x, b.x, c.x, d.x]),
-        y: simd.from([a.y, b.y, c.y, d.y]),
-        z: simd.from([a.z, b.z, c.z, d.z]),
+        x: inline.lanes([a.x, b.x, c.x, d.x], 0u64),
+        y: inline.lanes([a.y, b.y, c.y, d.y], 0u64),
+        z: inline.lanes([a.z, b.z, c.z, d.z], 0u64),
     )
 }
 
@@ -947,12 +949,12 @@ pkg fn pack_inertia(
     d: math.SymMat3,
 ) -> WideInertia noalloc {
     WideInertia(
-        xx: simd.from([a.xx, b.xx, c.xx, d.xx]),
-        xy: simd.from([a.xy, b.xy, c.xy, d.xy]),
-        xz: simd.from([a.xz, b.xz, c.xz, d.xz]),
-        yy: simd.from([a.yy, b.yy, c.yy, d.yy]),
-        yz: simd.from([a.yz, b.yz, c.yz, d.yz]),
-        zz: simd.from([a.zz, b.zz, c.zz, d.zz]),
+        xx: inline.lanes([a.xx, b.xx, c.xx, d.xx], 0u64),
+        xy: inline.lanes([a.xy, b.xy, c.xy, d.xy], 0u64),
+        xz: inline.lanes([a.xz, b.xz, c.xz, d.xz], 0u64),
+        yy: inline.lanes([a.yy, b.yy, c.yy, d.yy], 0u64),
+        yz: inline.lanes([a.yz, b.yz, c.yz, d.yz], 0u64),
+        zz: inline.lanes([a.zz, b.zz, c.zz, d.zz], 0u64),
     )
 }
 
@@ -1422,50 +1424,62 @@ pkg fn motion(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Motion no
     }
     Motion(
         v: Wide3(
-            x: simd
-                .from([
-                states.linear_velocity[ids[0]].x,
-                states.linear_velocity[ids[1]].x,
-                states.linear_velocity[ids[2]].x,
-                states.linear_velocity[ids[3]].x,
-            ]),
-            y: simd
-                .from([
-                states.linear_velocity[ids[0]].y,
-                states.linear_velocity[ids[1]].y,
-                states.linear_velocity[ids[2]].y,
-                states.linear_velocity[ids[3]].y,
-            ]),
-            z: simd
-                .from([
-                states.linear_velocity[ids[0]].z,
-                states.linear_velocity[ids[1]].z,
-                states.linear_velocity[ids[2]].z,
-                states.linear_velocity[ids[3]].z,
-            ]),
+            x: inline.lanes(
+                [
+                    states.linear_velocity[ids[0]].x,
+                    states.linear_velocity[ids[1]].x,
+                    states.linear_velocity[ids[2]].x,
+                    states.linear_velocity[ids[3]].x,
+                ],
+                0u64,
+            ),
+            y: inline.lanes(
+                [
+                    states.linear_velocity[ids[0]].y,
+                    states.linear_velocity[ids[1]].y,
+                    states.linear_velocity[ids[2]].y,
+                    states.linear_velocity[ids[3]].y,
+                ],
+                0u64,
+            ),
+            z: inline.lanes(
+                [
+                    states.linear_velocity[ids[0]].z,
+                    states.linear_velocity[ids[1]].z,
+                    states.linear_velocity[ids[2]].z,
+                    states.linear_velocity[ids[3]].z,
+                ],
+                0u64,
+            ),
         ),
         w: Wide3(
-            x: simd
-                .from([
-                states.angular_velocity[ids[0]].x,
-                states.angular_velocity[ids[1]].x,
-                states.angular_velocity[ids[2]].x,
-                states.angular_velocity[ids[3]].x,
-            ]),
-            y: simd
-                .from([
-                states.angular_velocity[ids[0]].y,
-                states.angular_velocity[ids[1]].y,
-                states.angular_velocity[ids[2]].y,
-                states.angular_velocity[ids[3]].y,
-            ]),
-            z: simd
-                .from([
-                states.angular_velocity[ids[0]].z,
-                states.angular_velocity[ids[1]].z,
-                states.angular_velocity[ids[2]].z,
-                states.angular_velocity[ids[3]].z,
-            ]),
+            x: inline.lanes(
+                [
+                    states.angular_velocity[ids[0]].x,
+                    states.angular_velocity[ids[1]].x,
+                    states.angular_velocity[ids[2]].x,
+                    states.angular_velocity[ids[3]].x,
+                ],
+                0u64,
+            ),
+            y: inline.lanes(
+                [
+                    states.angular_velocity[ids[0]].y,
+                    states.angular_velocity[ids[1]].y,
+                    states.angular_velocity[ids[2]].y,
+                    states.angular_velocity[ids[3]].y,
+                ],
+                0u64,
+            ),
+            z: inline.lanes(
+                [
+                    states.angular_velocity[ids[0]].z,
+                    states.angular_velocity[ids[1]].z,
+                    states.angular_velocity[ids[2]].z,
+                    states.angular_velocity[ids[3]].z,
+                ],
+                0u64,
+            ),
         ),
     )
 }
@@ -1483,58 +1497,72 @@ pkg fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noallo
     }
     Pose(
         p: Wide3(
-            x: simd
-                .from([
-                states.delta_position[ids[0]].x,
-                states.delta_position[ids[1]].x,
-                states.delta_position[ids[2]].x,
-                states.delta_position[ids[3]].x,
-            ]),
-            y: simd
-                .from([
-                states.delta_position[ids[0]].y,
-                states.delta_position[ids[1]].y,
-                states.delta_position[ids[2]].y,
-                states.delta_position[ids[3]].y,
-            ]),
-            z: simd
-                .from([
-                states.delta_position[ids[0]].z,
-                states.delta_position[ids[1]].z,
-                states.delta_position[ids[2]].z,
-                states.delta_position[ids[3]].z,
-            ]),
+            x: inline.lanes(
+                [
+                    states.delta_position[ids[0]].x,
+                    states.delta_position[ids[1]].x,
+                    states.delta_position[ids[2]].x,
+                    states.delta_position[ids[3]].x,
+                ],
+                0u64,
+            ),
+            y: inline.lanes(
+                [
+                    states.delta_position[ids[0]].y,
+                    states.delta_position[ids[1]].y,
+                    states.delta_position[ids[2]].y,
+                    states.delta_position[ids[3]].y,
+                ],
+                0u64,
+            ),
+            z: inline.lanes(
+                [
+                    states.delta_position[ids[0]].z,
+                    states.delta_position[ids[1]].z,
+                    states.delta_position[ids[2]].z,
+                    states.delta_position[ids[3]].z,
+                ],
+                0u64,
+            ),
         ),
         q: Wide3(
-            x: simd
-                .from([
-                states.delta_rotation[ids[0]].x,
-                states.delta_rotation[ids[1]].x,
-                states.delta_rotation[ids[2]].x,
-                states.delta_rotation[ids[3]].x,
-            ]),
-            y: simd
-                .from([
-                states.delta_rotation[ids[0]].y,
-                states.delta_rotation[ids[1]].y,
-                states.delta_rotation[ids[2]].y,
-                states.delta_rotation[ids[3]].y,
-            ]),
-            z: simd
-                .from([
-                states.delta_rotation[ids[0]].z,
-                states.delta_rotation[ids[1]].z,
-                states.delta_rotation[ids[2]].z,
-                states.delta_rotation[ids[3]].z,
-            ]),
+            x: inline.lanes(
+                [
+                    states.delta_rotation[ids[0]].x,
+                    states.delta_rotation[ids[1]].x,
+                    states.delta_rotation[ids[2]].x,
+                    states.delta_rotation[ids[3]].x,
+                ],
+                0u64,
+            ),
+            y: inline.lanes(
+                [
+                    states.delta_rotation[ids[0]].y,
+                    states.delta_rotation[ids[1]].y,
+                    states.delta_rotation[ids[2]].y,
+                    states.delta_rotation[ids[3]].y,
+                ],
+                0u64,
+            ),
+            z: inline.lanes(
+                [
+                    states.delta_rotation[ids[0]].z,
+                    states.delta_rotation[ids[1]].z,
+                    states.delta_rotation[ids[2]].z,
+                    states.delta_rotation[ids[3]].z,
+                ],
+                0u64,
+            ),
         ),
-        qw: simd
-            .from([
-            states.delta_rotation[ids[0]].w,
-            states.delta_rotation[ids[1]].w,
-            states.delta_rotation[ids[2]].w,
-            states.delta_rotation[ids[3]].w,
-        ]),
+        qw: inline.lanes(
+            [
+                states.delta_rotation[ids[0]].w,
+                states.delta_rotation[ids[1]].w,
+                states.delta_rotation[ids[2]].w,
+                states.delta_rotation[ids[3]].w,
+            ],
+            0u64,
+        ),
     )
 }
 

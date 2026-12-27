@@ -1967,7 +1967,7 @@ pkg fn pack_spherical(
     row.point = contact.pack3(a.point_impulse, b.point_impulse, c.point_impulse, d.point_impulse)
     row.a.ids = [a.body_a, b.body_a, c.body_a, d.body_a]
     row.a.writes = write_mask(a.moves_a, b.moves_a, c.moves_a, d.moves_a)
-    row.a.mass = simd.from([a.inv_mass_a, b.inv_mass_a, c.inv_mass_a, d.inv_mass_a])
+    row.a.mass = inline.lanes([a.inv_mass_a, b.inv_mass_a, c.inv_mass_a, d.inv_mass_a], 0u64)
     row
         .a
         .inertia = contact.pack_inertia(
@@ -1979,7 +1979,7 @@ pkg fn pack_spherical(
     row.a.frame = contact.pack3(a.frame_a.p, b.frame_a.p, c.frame_a.p, d.frame_a.p)
     row.b.ids = [a.body_b, b.body_b, c.body_b, d.body_b]
     row.b.writes = write_mask(a.moves_b, b.moves_b, c.moves_b, d.moves_b)
-    row.b.mass = simd.from([a.inv_mass_b, b.inv_mass_b, c.inv_mass_b, d.inv_mass_b])
+    row.b.mass = inline.lanes([a.inv_mass_b, b.inv_mass_b, c.inv_mass_b, d.inv_mass_b], 0u64)
     row
         .b
         .inertia = contact.pack_inertia(
