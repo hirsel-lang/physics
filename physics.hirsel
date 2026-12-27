@@ -745,46 +745,68 @@ fn refill_pair(
     let relative = math.tf_inv_mul(a, b)
     let revision_a = body.contact_revision(bodies, i)
     let revision_b = body.contact_revision(bodies, j)
+    let known = pair.key == key
+    let same_shapes = known && pair.revision_a == revision_a && pair.revision_b == revision_b
     let mut axis = narrowphase.EMPTY_AXIS
-    if pair.key == key && pair.revision_a == revision_a && pair.revision_b == revision_b {
+    if same_shapes {
         axis = pair.axis
     }
-    let known = pair.key == key
     let old_count = if known {
         pair.point_count
     } else {
         0u32
     }
-    let old_ids = contact.feature_ids(pair)
-    let mut manifold = narrowphase.WORLD_MANIFOLD_EMPTY
+    let old_ids = pair.feature_ids
+    let mut manifold = narrowphase.LOCAL_MANIFOLD_EMPTY
     narrowphase.collide_relative(
         mut manifold,
         bodies.shapes[int.widen(i)].kind,
-        a,
-        bodies.sims.center[i],
         bodies.shapes[int.widen(j)].kind,
         relative,
-        bodies.sims.center[j],
         mut axis,
     )
     pair.key = key
     pair.revision_a = revision_a
     pair.revision_b = revision_b
-    pair.rotation_a = contact.quat_row(a.q)
-    pair.rotation_b = contact.quat_row(b.q)
+    pair.rotation_a = bodies.poses[i].rotation
+    pair.rotation_b = bodies.poses[j].rotation
     pair.relative_q = contact.quat_row(relative.q)
     pair.relative_p = contact.vec3_row(relative.p, 0.0)
-    pair
-        .extent = contact.vec3_row(
-        math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j)),
+    if !same_shapes {
+        mix_shapes(mut pair, bodies, i, j)
+    }
+    let drift: contact.Lane = simd.splat(
         if manifold.point_count > 0u32 {
             10.0f32 * math.LINEAR_SLOP
         } else {
             math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
         },
     )
-    contact.keep_manifold(mut pair, manifold)
+    pair.extent = simd.shuffle(pair.extent, drift, [0u8, 1, 2, 4])
+    contact.keep_local_manifold(mut pair, manifold, a, bodies.sims.center[i], bodies.sims.center[j])
     pair.axis = axis
+    if manifold.point_count == 0u32 {
+        return
+    }
+    if old_count > 0u32 {
+        contact.match_pushes(mut pair, old_count, old_ids)
+    } else if known {
+        contact.keep_impulses(mut pair, contact.NO_IMPULSES)
+    } else {
+        // The pair may have found the cache full in the last step.
+        let key = contact.make_contact_key(i, j, 0u32, false)
+        let impulses = contact.stored_impulses(warm, key, pair)
+        contact.keep_impulses(mut pair, impulses)
+    }
+}
+
+// What a pair keeps of its two shapes until one of them changes.
+fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u32) noalloc {
+    pair
+        .extent = contact.vec3_row(
+        math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j)),
+        0.0,
+    )
     let friction = mix_friction(
         bodies.shapes[int.widen(i)].material.friction,
         bodies.shapes[int.widen(j)].material.friction,
@@ -800,51 +822,46 @@ fn refill_pair(
         bodies.shapes[int.widen(j)].kind,
     )
     pair.materials = inline.lanes([friction, restitution, rolling, 0.0f32], 0u64)
-    if manifold.point_count == 0u32 {
-        return
-    }
-    let impulses = if old_count > 0u32 {
-        contact.match_impulses(manifold, old_count, old_ids, contact.kept_impulses(pair))
-    } else if known {
-        contact.NO_IMPULSES
-    } else {
-        // The pair may have found the cache full in the last step.
-        contact.stored_impulses(warm, contact.make_contact_key(i, j, 0u32, false), manifold)
-    }
-    contact.keep_impulses(mut pair, impulses)
 }
 
-// Pack the pose of a body the step has not met yet, and note the body.
+// Pack the pose of a body the walk meets for the first time, and note the body.
 fn meet_body(mut w: World, i: u32) noalloc {
-    if w.bodies.poses[i].step != w.bodies.pose_step {
-        body.pack_pose(mut w.bodies, i)
-        let revision = body.contact_revision(w.bodies, i)
-        contact.add_walk_body(mut w.contacts.walk, i, revision)
-        w.bodies.poses[i].revision = if (w.bodies.sims.flags[i] & body.BODY_FLAG_IS_FAST) == 0u32 {
-            revision
-        } else {
-            body.NO_REVISION
-        }
+    body.pack_pose(mut w.bodies, i)
+    let revision = body.contact_revision(w.bodies, i)
+    contact.add_walk_body(mut w.contacts.walk, i, revision)
+    w.bodies.poses[i].revision = if (w.bodies.sims.flags[i] & body.BODY_FLAG_IS_FAST) == 0u32 {
+        revision
+    } else {
+        body.NO_REVISION
     }
 }
 
-fn collide_pair(mut w: World, mut open: OpenFour, i: u32, j: u32, sleep_i: bool) {
-    let dyn_i = body.is_dynamic(w.bodies, i)
-    let dyn_j = body.is_dynamic(w.bodies, j)
+fn collide_pair(mut w: World, mut open: OpenFour, key: u64, i: u32, j: u32, sleep_i: bool) {
+    let dyn_i = (w.bodies.sims.flags[i] & body.BODY_FLAG_DYNAMIC) != 0u32
+    let dyn_j = (w.bodies.sims.flags[j] & body.BODY_FLAG_DYNAMIC) != 0u32
     let sleep_j = body.is_sleeping(w.bodies, j)
     if !((dyn_i && !sleep_i) || (dyn_j && !sleep_j)) {
         return
     }
-    let key = broadphase.pair_key(i, j)
-    if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+    if list.len(w.spherical_joints) > 0
+        && !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
         contact.add_miss(mut w.contacts.walk, key)
         return
     }
     let at = contact.pair_slot(mut w.contacts.pairs, key)
     let k = open.lanes
-    contact.add_pair(mut w.contacts.walk, k, i, j, at, !(dyn_i && dyn_j))
-    meet_body(mut w, i)
-    meet_body(mut w, j)
+    open.body_a[k] = i
+    open.body_b[k] = j
+    open.at[k] = int.truncate(at)
+    if !(dyn_i && dyn_j) {
+        open.is_static |= 1u32 << k
+    }
+    if w.bodies.poses[i].step != w.bodies.pose_step {
+        meet_body(mut w, i)
+    }
+    if w.bodies.poses[j].step != w.bodies.pose_step {
+        meet_body(mut w, j)
+    }
     if w.contacts.pairs.rows[at].key == key
         && w.contacts.pairs.rows[at].revision_a == w.bodies.poses[i].revision
         && w.contacts.pairs.rows[at].revision_b == w.bodies.poses[j].revision {
@@ -872,6 +889,11 @@ fn collide_pair(mut w: World, mut open: OpenFour, i: u32, j: u32, sleep_i: bool)
 // The last group of the walk, while it has room.
 type OpenFour {
     lanes: u32,
+    body_a: Inline[u32, 4],
+    body_b: Inline[u32, 4],
+    at: Inline[u32, 4],
+    // A bit for each pair with only one dynamic body.
+    is_static: u32,
     // All ones when the row holds this pair and neither body changed shape or moves fast.
     fits: Inline[u32, 4],
     // Whether a pair of the walk has a sleeping body that a hit would wake.
@@ -884,6 +906,19 @@ fn close_four(mut w: World, mut open: OpenFour) {
         return
     }
     let f = w.contacts.walk.count
+    for k in open.lanes .. 4u32 {
+        open.body_a[k] = open.body_a[0]
+        open.body_b[k] = open.body_b[0]
+        open.at[k] = open.at[0]
+    }
+    contact.add_four(
+        mut w.contacts.walk,
+        open.lanes,
+        open.body_a,
+        open.body_b,
+        open.at,
+        open.is_static,
+    )
     let mut kept: Inline[u32, 4] = [0u32; 4]
     if (open.fits[0] | open.fits[1] | open.fits[2] | open.fits[3]) != 0u32 {
         contact.load_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
@@ -903,6 +938,7 @@ fn close_four(mut w: World, mut open: OpenFour) {
     )
     w.contacts.walk.count = f + 1u64
     open.lanes = 0u32
+    open.is_static = 0u32
     open.fits = [0u32; 4]
 }
 
@@ -1075,7 +1111,15 @@ fn collide_bodies(mut w: World) -> bool {
 
 // Replay in slot order: a contact can wake a later body.
 fn walk_pairs(mut w: World, candidates: Option[u64]) {
-    let mut open = OpenFour(lanes: 0u32, fits: [0u32; 4], met_sleeper: false)
+    let mut open = OpenFour(
+        lanes: 0u32,
+        body_a: [0u32; 4],
+        body_b: [0u32; 4],
+        at: [0u32; 4],
+        is_static: 0u32,
+        fits: [0u32; 4],
+        met_sleeper: false,
+    )
     if let Some(end) = candidates {
         let revision = w.bodies.revision
         let mut count = end
@@ -1114,7 +1158,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
                 broadphase.add_live(mut w.broadphase, at)
             }
             if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                collide_pair(mut w, mut open, i, j, sleep_i)
+                collide_pair(mut w, mut open, key, i, j, sleep_i)
                 if listed && w.bodies.revision != revision {
                     // The hit woke a body, so any later candidate may have an awake one now.
                     listed = false
@@ -1143,7 +1187,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         let aabb_i = w.bodies.metas.aabb[i]
         for j in i + 1u32 .. n {
             if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
-                collide_pair(mut w, mut open, i, j, sleep_i)
+                collide_pair(mut w, mut open, broadphase.pair_key(i, j), i, j, sleep_i)
             }
         }
     }

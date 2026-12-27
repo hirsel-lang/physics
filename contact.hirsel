@@ -428,8 +428,9 @@ pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
 
 // Carry solved impulses to the points that kept their features. The points usually
 // keep their order, so take the common prefix before searching.
-pkg fn match_impulses(
-    manifold: narrowphase.WorldManifold,
+fn match_impulses(
+    new_count: u32,
+    new_ids: Inline[u32, 4],
     count: u32,
     ids: Inline[u32, 4],
     old: ContactImpulses,
@@ -437,16 +438,14 @@ pkg fn match_impulses(
     let mut out = old
     out.normal = [0.0; 4]
     let mut matched = 0u32
-    while matched < manifold.point_count
-        && matched < count
-        && ids[matched] == manifold.points[matched].feature_id {
+    while matched < new_count && matched < count && ids[matched] == new_ids[matched] {
         out.normal[matched] = old.normal[matched]
         matched += 1u32
     }
-    if matched < count && matched < manifold.point_count {
+    if matched < count && matched < new_count {
         let mut used: Inline[bool, 4] = [false; 4]
-        for i in matched .. manifold.point_count {
-            let fid = manifold.points[i].feature_id
+        for i in matched .. new_count {
+            let fid = new_ids[i]
             for j in matched .. count {
                 if !used[j] && ids[j] == fid {
                     out.normal[i] = old.normal[j]
@@ -459,6 +458,27 @@ pkg fn match_impulses(
     out
 }
 
+// Carry the solved pushes of a pair to the points of its new manifold. Its other impulses stay.
+pkg fn match_pushes(mut pair: CachedPair, count: u32, ids: Inline[u32, 4]) noalloc {
+    if count == 1u32 && pair.point_count == 1u32 {
+        let none: Lane = simd.splat(0.0f32)
+        pair.impulses.push = if ids[0] == pair.feature_ids[0] {
+            simd.shuffle(pair.impulses.push, none, [0u8, 4, 5, 6])
+        } else {
+            none
+        }
+        return
+    }
+    let mut old = NO_IMPULSES
+    old.normal = lanes(pair.impulses.push)
+    pair
+        .impulses
+        .push = inline.lanes(
+        match_impulses(pair.point_count, pair.feature_ids, count, ids, old).normal,
+        0u64,
+    )
+}
+
 pkg fn feature_ids(pair: CachedPair) -> Inline[u32, 4] noalloc {
     let mut ids: Inline[u32, 4] = [0xffff_ffffu32; 4]
     for k in 0u32 .. pair.point_count {
@@ -467,14 +487,11 @@ pkg fn feature_ids(pair: CachedPair) -> Inline[u32, 4] noalloc {
     ids
 }
 
-pkg fn stored_impulses(
-    tbl: WarmStartTable,
-    key: u64,
-    manifold: narrowphase.WorldManifold,
-) -> ContactImpulses noalloc {
+pkg fn stored_impulses(tbl: WarmStartTable, key: u64, pair: CachedPair) -> ContactImpulses noalloc {
     if let Some(slot) = warm_start_slot(tbl, key) {
         return match_impulses(
-            manifold,
+            pair.point_count,
+            pair.feature_ids,
             tbl.entries.point_count[slot],
             tbl.entries.feature_ids[slot],
             tbl.entries.impulses[slot],
@@ -571,6 +588,41 @@ pkg fn keep_manifold(mut pair: CachedPair, m: narrowphase.WorldManifold) noalloc
         pair.points[k].anchor_a = vec3_row(m.points[k].anchor_a, m.points[k].separation)
         pair.points[k].anchor_b = vec3_row(m.points[k].anchor_b, 0.0)
         pair.points[k].point = vec3_row(m.points[k].point, 0.0)
+        pair.feature_ids[k] = m.points[k].feature_id
+    }
+}
+
+// The same for a manifold in the frame of shape A, whose pose is `xf`.
+pkg fn keep_local_manifold(
+    mut pair: CachedPair,
+    m: narrowphase.LocalManifold,
+    xf: math.Transform,
+    center_a: math.Vec3,
+    center_b: math.Vec3,
+) noalloc {
+    for k in m.point_count .. pair.point_count {
+        pair.points[k] = NO_KEPT_POINT
+        pair.feature_ids[k] = 0u32
+    }
+    pair.point_count = m.point_count
+    if m.point_count == 0u32 {
+        pair.normal = vec3_row(math.VEC3_AXIS_Y, 0.0)
+        return
+    }
+    pair.normal = vec3_row(math.q_rotate(xf.q, m.normal), 0.0)
+    let from_a = vec3_row(center_a, 0.0)
+    let from_b = vec3_row(center_b, 0.0)
+    let none: Lane = simd.splat(0.0f32)
+    for k in 0u32 .. m.point_count {
+        let at = vec3_row(math.tf_point(xf, m.points[k].point), m.points[k].separation)
+        let point = simd.shuffle(at, none, [0u8, 1, 2, 4])
+        pair.points[
+            k
+        ] = KeptPoint(
+            anchor_a: simd.sub(at, from_a),
+            anchor_b: simd.sub(point, from_b),
+            point: point,
+        )
         pair.feature_ids[k] = m.points[k].feature_id
     }
 }
@@ -751,35 +803,25 @@ pkg fn add_walk_body(mut walk: PairWalk, idx: u32, revision: u64) noalloc {
     walk.revisions = int.wrapping_add(walk.revisions, revision)
 }
 
-// Add a pair to the open group, which has `open_lanes` pairs so far.
-pkg fn add_pair(
+// Add a group of `used` pairs. The lanes after them repeat the first.
+pkg fn add_four(
     mut walk: PairWalk,
-    open_lanes: u32,
-    body_a: u32,
-    body_b: u32,
-    at: u64,
-    is_static: bool,
+    used: u32,
+    body_a: Inline[u32, 4],
+    body_b: Inline[u32, 4],
+    at: Inline[u32, 4],
+    is_static: u32,
 ) {
     let f = walk.count
-    let k = open_lanes
-    if k == 0u32 {
-        let n = list.len(walk.fours)
-        if f == n {
-            list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
-        }
-        walk.fours[f].body_a = [body_a; 4]
-        walk.fours[f].body_b = [body_b; 4]
-        walk.fours[f].at = [int.truncate(at); 4]
-        walk.fours[f].is_static = 0u32
-    } else {
-        walk.fours[f].body_a[k] = body_a
-        walk.fours[f].body_b[k] = body_b
-        walk.fours[f].at[k] = int.truncate(at)
+    let n = list.len(walk.fours)
+    if f == n {
+        list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
     }
-    if is_static {
-        walk.fours[f].is_static |= 1u32 << k
-    }
-    walk.fours[f].used = k + 1u32
+    walk.fours[f].body_a = body_a
+    walk.fours[f].body_b = body_b
+    walk.fours[f].at = at
+    walk.fours[f].is_static = is_static
+    walk.fours[f].used = used
 }
 
 // Load what the reuse test needs from the cache rows of a group. The shuffles are written out: through
@@ -1031,6 +1073,17 @@ pkg fn larger(cap: u64) -> u64 noalloc {
     }
 }
 
+// The rows of a batch while the colors are chosen, and the next batch of its color.
+type Draft {
+    rows: Inline[u32, 4],
+    used: u32,
+    write_a: u32,
+    write_b: u32,
+    next: u32,
+}
+
+const NO_DRAFT: Draft = Draft(rows: [0u32; 4], used: 0u32, write_a: 0u32, write_b: 0u32, next: 0u32)
+
 // The configured capacity is a reservation, as in Box3D: a tick that needs more rows extends every
 // list here, and no result depends on their length.
 pub type ContactPool {
@@ -1044,6 +1097,7 @@ pub type ContactPool {
     batch_count: u32,
     independent: bool,
     order: List[u32],
+    drafts: List[Draft],
     schedule: Schedule,
     count: u32,
     capacity: u32,
@@ -1070,6 +1124,8 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut kept, cap64, NOTHING_KEPT)
     let mut order: List[u32] = list.with_capacity(cap64)
     list.fill(mut order, cap64, 0u32)
+    let mut drafts: List[Draft] = list.with_capacity(cap64)
+    list.fill(mut drafts, cap64, NO_DRAFT)
     ContactPool(
         pairs: new_pair_cache(cap64),
         walk: new_pair_walk(cap64),
@@ -1080,6 +1136,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         batch_count: 0u32,
         independent: false,
         order,
+        drafts,
         schedule: new_schedule(cap64),
         count: 0u32,
         capacity: cap,
@@ -1097,6 +1154,7 @@ pkg fn reserve_contacts(mut pool: ContactPool, cap: u32) {
     list.fill(mut pool.wide4, more, CONTACT_WIDE4_ZERO)
     list.fill(mut pool.kept, more, NOTHING_KEPT)
     list.fill(mut pool.order, more, 0u32)
+    list.fill(mut pool.drafts, more, NO_DRAFT)
     list.fill(mut pool.schedule.body_a, more, 0u32)
     list.fill(mut pool.schedule.body_b, more, 0u32)
     list.fill(mut pool.schedule.point_count, more, 0u32)
@@ -2517,8 +2575,11 @@ fn schedule_wide4(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
             bodies.contact_colors[int.widen(i)] = 0u32
         }
     }
+    // The first and last batch of each color, and the batch with room for each number of points.
     let mut first: Inline[u32, 32] = [end; 32]
     let mut last: Inline[u32, 32] = [end; 32]
+    let mut open: Inline[u32, 128] = [end; 128]
+    let mut drafts = 0u32
     let mut colors = 0u32
     for i in 0u32 .. end {
         let a = pool.contacts.body_a[i]
@@ -2527,8 +2588,10 @@ fn schedule_wide4(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
         pool.schedule.body_a[at] = a
         pool.schedule.body_b[at] = b
         pool.schedule.point_count[at] = pool.contacts.point_count[i]
-        let dyn_a = a != BODY_INDEX_STATIC && body.is_dynamic(bodies, a)
-        let dyn_b = b != BODY_INDEX_STATIC && body.is_dynamic(bodies, b)
+        let dyn_a = a != BODY_INDEX_STATIC
+            && (bodies.sims.flags[a] & body.BODY_FLAG_DYNAMIC) != 0u32
+        let dyn_b = b != BODY_INDEX_STATIC
+            && (bodies.sims.flags[b] & body.BODY_FLAG_DYNAMIC) != 0u32
         let mut used = 0u32
         if dyn_a {
             used = bodies.contact_colors[int.widen(a)]
@@ -2549,51 +2612,51 @@ fn schedule_wide4(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
         if dyn_b {
             bodies.contact_colors[int.widen(b)] |= bit
         }
-        if (colors & bit) == 0u32 {
-            first[color] = i
-            colors |= bit
+        let slot = 4u32 * color + pool.contacts.point_count[i] - 1u32
+        let mut k = open[slot]
+        let mut lane = 0u32
+        if k == end {
+            k = drafts
+            drafts += 1u32
+            pool.drafts[
+                int.widen(k)
+            ] = Draft(rows: [i; 4], used: 0u32, write_a: 0u32, write_b: 0u32, next: end)
+            if (colors & bit) == 0u32 {
+                first[color] = k
+                colors |= bit
+            } else {
+                pool.drafts[int.widen(last[color])].next = k
+            }
+            last[color] = k
+            open[slot] = k
         } else {
-            pool.order[int.widen(last[color])] = i
+            lane = pool.drafts[int.widen(k)].used
+            pool.drafts[int.widen(k)].rows[lane] = i
         }
-        last[color] = i
+        pool.drafts[int.widen(k)].used = lane + 1u32
+        if dyn_a {
+            pool.drafts[int.widen(k)].write_a |= 1u32 << lane
+        }
+        if dyn_b {
+            pool.drafts[int.widen(k)].write_b |= 1u32 << lane
+        }
+        if lane == 3u32 || color == 31u32 {
+            open[slot] = end
+        }
     }
     let mut n = 0u32
     pool.independent = colors < 0x8000_0000u32 && (colors & (colors - 1u32)) == 0u32
     while colors != 0u32 {
-        let color = int.trailing_zeros(colors)
+        let mut k = first[int.trailing_zeros(colors)]
         colors &= colors - 1u32
-        let mut open: Inline[u32, 4] = [end; 4]
-        let mut i = first[color]
-        loop {
-            let kind = pool.contacts.point_count[i] - 1u32
-            let mut k = open[kind]
-            if k == end {
-                k = n
-                n += 1u32
-                open[kind] = k
-                pool.wide4[k].rows = [i; 4]
-                pool.wide4[k].lane_count = 0u32
-                pool.wide4[k].write_a = 0u32
-                pool.wide4[k].write_b = 0u32
-            }
-            let lane = pool.wide4[k].lane_count
-            pool.wide4[k].rows[lane] = i
-            pool.wide4[k].lane_count = lane + 1u32
-            if lane == 3u32 || color == 31u32 {
-                open[kind] = end
-            }
-            let a = pool.contacts.body_a[i]
-            let b = pool.contacts.body_b[i]
-            if a != BODY_INDEX_STATIC && body.is_dynamic(bodies, a) {
-                pool.wide4[k].write_a |= 1u32 << lane
-            }
-            if b != BODY_INDEX_STATIC && body.is_dynamic(bodies, b) {
-                pool.wide4[k].write_b |= 1u32 << lane
-            }
-            if i == last[color] {
-                break
-            }
-            i = pool.order[int.widen(i)]
+        while k != end {
+            let draft = pool.drafts[int.widen(k)]
+            pool.wide4[n].rows = draft.rows
+            pool.wide4[n].lane_count = draft.used
+            pool.wide4[n].write_a = draft.write_a
+            pool.wide4[n].write_b = draft.write_b
+            n += 1u32
+            k = draft.next
         }
     }
     pool.batch_count = n

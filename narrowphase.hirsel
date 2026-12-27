@@ -1860,30 +1860,12 @@ pub fn to_world_manifold(
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
     let mut out = WORLD_MANIFOLD_EMPTY
-    write_world_manifold(mut out, local, xf_a, center_a, center_b)
-    out
-}
-
-// Write directly into the retained row. Keep unused points in the same
-// state as an empty manifold when a feature or a pair slot changes.
-fn write_world_manifold(
-    mut out: WorldManifold,
-    local: LocalManifold,
-    xf_a: math.Transform,
-    center_a: math.Vec3,
-    center_b: math.Vec3,
-) noalloc {
-    for k in local.point_count .. out.point_count {
-        out.points[k] = WORLD_MANIFOLD_POINT_ZERO
+    if local.point_count == 0u32 {
+        return out
     }
     out.point_count = local.point_count
-    if local.point_count == 0u32 {
-        out.normal = math.VEC3_AXIS_Y
-        return
-    }
     out.normal = math.q_rotate(xf_a.q, local.normal)
-    let mut i: u32 = 0u32
-    while i < local.point_count {
+    for i in 0u32 .. local.point_count {
         let lp = local.points[i]
         let wp = math.tf_point(xf_a, lp.point)
         out.points[
@@ -1895,8 +1877,8 @@ fn write_world_manifold(
             separation: lp.separation,
             feature_id: lp.feature_id,
         )
-        i += 1u32
     }
+    out
 }
 
 // General convex-convex dispatcher returning a WorldManifold with normal A -> B.
@@ -1909,31 +1891,19 @@ pub fn collide_shapes(
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
     let mut cache = EMPTY_AXIS
-    let mut out = WORLD_MANIFOLD_EMPTY
-    collide_relative(
-        mut out,
-        kind_a,
-        xf_a,
-        center_a,
-        kind_b,
-        math.tf_inv_mul(xf_a, xf_b),
-        center_b,
-        mut cache,
-    )
-    out
+    let mut local = LOCAL_MANIFOLD_EMPTY
+    collide_relative(mut local, kind_a, kind_b, math.tf_inv_mul(xf_a, xf_b), mut cache)
+    to_world_manifold(local, xf_a, center_a, center_b)
 }
 
+// Collide in the frame of A. `local` is empty on entry.
 pkg fn collide_relative(
-    mut out: WorldManifold,
+    mut local: LocalManifold,
     kind_a: shape.ShapeKind,
-    xf_a: math.Transform,
-    center_a: math.Vec3,
     kind_b: shape.ShapeKind,
     xf_b_to_a: math.Transform,
-    center_b: math.Vec3,
     mut cache: SatCache,
 ) noalloc {
-    let mut local = LOCAL_MANIFOLD_EMPTY
     match kind_a {
         Sphere(center: ca, radius: ra) => match kind_b {
             Sphere(center: cb, radius: rb) => {
@@ -2012,7 +1982,6 @@ pkg fn collide_relative(
             },
         },
     }
-    write_world_manifold(mut out, local, xf_a, center_a, center_b)
 }
 
 // The points whose hull, grown by `radius`, is a convex shape in its body frame. Distance queries run
