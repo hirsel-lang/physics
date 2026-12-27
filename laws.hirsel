@@ -224,6 +224,39 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     Ok(())
 }
 
+// Below the bounce threshold the normal constraint still transfers momentum.
+// A shared moving endpoint must see the other contact before its next pass.
+@test
+fn law_restitution_keeps_unarmed_corrections_in_color_order() -> Result[(), ()] {
+    let mut bodies = body.new_body_store(3u32)
+    let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
+    for i in 0u32 .. 3u32 {
+        let _ = body.add_body(mut bodies, def)
+        bodies.sims.inv_mass[i] = 1.0
+    }
+    bodies.states.linear_velocity[0].x = 4.0
+    body.touch(mut bodies)
+    let mut pool = contact.new_contact_pool(2u32)
+    for i in 0u32 .. 2u32 {
+        let mut row = contact.ACTIVE_CONTACT_ZERO
+        row.body_a = i
+        row.body_b = i + 1u32
+        row.normal = math.VEC3_AXIS_X
+        row.restitution = 0.5
+        row.point_count = 1u32
+        row.points[0].friction_weight = 1.0
+        contact.push_contact(mut pool, row)
+    }
+    let _ = contact.pack_wide4_bundles(mut pool, mut bodies)
+    contact.apply_restitution(mut pool, mut bodies, 60.0, 5.0, 2u32)
+    // Each pass averages neighboring velocities. (4,0,0) becomes (2,1,1),
+    // then (1.5,1.25,1.25).
+    assert(float.eq(bodies.states.linear_velocity[0].x, 1.5))
+    assert(float.eq(bodies.states.linear_velocity[1].x, 1.25))
+    assert(float.eq(bodies.states.linear_velocity[2].x, 1.25))
+    Ok(())
+}
+
 @test
 fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()] {
     let mut bodies = body.new_body_store(2u32)

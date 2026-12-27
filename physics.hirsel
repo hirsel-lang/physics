@@ -1215,16 +1215,13 @@ fn step_after_characters(
     }
     // Post-substep Restitution
     if ctx.any_restitution {
-        let mut ri: u32 = 0u32
-        while ri < cfg.restitution_iterations {
-            contact.apply_restitution(
-                mut w.contacts,
-                mut w.bodies,
-                ctx.inv_h,
-                cfg.restitution_threshold,
-            )
-            ri += 1u32
-        }
+        contact.apply_restitution(
+            mut w.contacts,
+            mut w.bodies,
+            ctx.inv_h,
+            cfg.restitution_threshold,
+            cfg.restitution_iterations,
+        )
     }
     // Store warm-start impulses
     solver.store_impulses(mut w.contacts)

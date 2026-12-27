@@ -659,6 +659,7 @@ pub type ContactPool {
     contacts: Columns[ActiveContact],
     wide4: List[ContactWide4],
     batch_count: u32,
+    independent: bool,
     order: List[u32],
     count: u32,
     capacity: u32,
@@ -678,6 +679,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         contacts,
         wide4,
         batch_count: 0u32,
+        independent: false,
         order,
         count: 0u32,
         capacity: cap,
@@ -1306,6 +1308,7 @@ fn pack_batch(
 // Color 31 keeps excess constraints in order, one per batch.
 pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
     pool.batch_count = 0u32
+    pool.independent = false
     let end = pool.count
     if end == 0u32 {
         return 0u32
@@ -1357,6 +1360,7 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
         last[color] = i
     }
     let mut n = 0u32
+    pool.independent = colors < 0x8000_0000u32 && (colors & (colors - 1u32)) == 0u32
     while colors != 0u32 {
         let color = int.trailing_zeros(colors)
         colors &= colors - 1u32
@@ -2509,7 +2513,8 @@ fn bounce(
     mut row: ContactWide4,
     mut states: Columns[body.BodyState],
     inv_h: Lane,
-    threshold: Lane,
+    negative_threshold: Lane,
+    passes: u32,
 ) noalloc {
     let active = simd.gt(row.restitution, simd.splat(0.0f32))
     if !simd.any(active) {
@@ -2517,82 +2522,106 @@ fn bounce(
     }
     let mut a = motion(states, row.body_a)
     let mut b = motion(states, row.body_b)
-    for i in 0u32 .. row.point_count {
-        let ra = row.points[i].r_a
-        let rb = row.points[i].r_b
-        let comp = simd.sub(row.points[i].total, row.points[i].restitution)
-        let armed = simd.lt(row.points[i].relative, simd.neg(threshold))
-            & simd.gt(comp, simd.splat(0.0f32))
-        let s = row.points[i].separation
-        let bias = simd.select(
-            armed,
-            simd.mul(row.restitution, row.points[i].relative),
-            simd.select(simd.gt(s, simd.splat(0.0f32)), simd.mul(s, inv_h), simd.splat(0.0f32)),
-        )
-        let vn = simd.add(
-            simd.add(
-                simd.mul(
-                    simd.sub(
-                        simd.add(b.v.x, simd.sub(simd.mul(b.w.y, rb.z), simd.mul(b.w.z, rb.y))),
-                        simd.add(a.v.x, simd.sub(simd.mul(a.w.y, ra.z), simd.mul(a.w.z, ra.y))),
-                    ),
-                    row.normal.x,
-                ),
-                simd.mul(
-                    simd.sub(
-                        simd.add(b.v.y, simd.sub(simd.mul(b.w.z, rb.x), simd.mul(b.w.x, rb.z))),
-                        simd.add(a.v.y, simd.sub(simd.mul(a.w.z, ra.x), simd.mul(a.w.x, ra.z))),
-                    ),
-                    row.normal.y,
-                ),
-            ),
-            simd.mul(
-                simd.sub(
-                    simd.add(b.v.z, simd.sub(simd.mul(b.w.x, rb.y), simd.mul(b.w.y, rb.x))),
-                    simd.add(a.v.z, simd.sub(simd.mul(a.w.x, ra.y), simd.mul(a.w.y, ra.x))),
-                ),
-                row.normal.z,
-            ),
-        )
-        let old = row.points[i].impulse
-        let mass = row.points[i].neg_mass
-        let raw = simd.mul(mass, simd.add(vn, bias))
-        let zero: Lane = simd.splat(0.0)
-        let candidate = simd.add(old, raw)
-        let impulse = simd.sub(simd.select(simd.gt(candidate, zero), candidate, zero), old)
-        let closing = simd.mul(mass, vn)
-        let required = simd.select(simd.gt(closing, zero), closing, zero)
-        let available = simd.select(simd.gt(impulse, zero), impulse, zero)
-        let approach = simd.select(simd.lt(required, available), required, available)
-        let allowance = simd.sub(
-            simd.mul(row.restitution, simd.add(comp, approach)),
-            row.points[i].restitution,
-        )
-        let limit = simd.add(approach, simd.select(simd.gt(allowance, zero), allowance, zero))
-        let d = simd.select(armed, simd.select(simd.lt(impulse, limit), impulse, limit), impulse)
-        row.points[i].impulse = simd.select(active, simd.add(old, d), old)
-        row.points[i]
-            .restitution = simd.select(
-            active,
-            simd.add(row.points[i].restitution, simd.sub(d, approach)),
-            row.points[i].restitution,
-        )
-        row.points[i]
-            .total = simd.select(active, simd.add(row.points[i].total, d), row.points[i].total)
-        apply(
-            mut a,
-            mut b,
-            row,
-            Wide3(
-                x: simd.mul(d, row.normal.x),
-                y: simd.mul(d, row.normal.y),
-                z: simd.mul(d, row.normal.z),
-            ),
-            ra,
-            rb,
-        )
-    }
     let mask: u32 = int.truncate(simd.bitmask(active))
+    let mut left = passes
+    loop {
+        for i in 0u32 .. row.point_count {
+            let ra = row.points[i].r_a
+            let rb = row.points[i].r_b
+            let comp = simd.sub(row.points[i].total, row.points[i].restitution)
+            let armed = simd.lt(row.points[i].relative, negative_threshold)
+                & simd.gt(comp, simd.splat(0.0f32))
+            let s = row.points[i].separation
+            let bias = simd.select(
+                armed,
+                simd.mul(row.restitution, row.points[i].relative),
+                simd.select(simd.gt(s, simd.splat(0.0f32)), simd.mul(s, inv_h), simd.splat(0.0f32)),
+            )
+            let vn = simd.add(
+                simd.add(
+                    simd.mul(
+                        simd.sub(
+                            simd.add(b.v.x, simd.sub(simd.mul(b.w.y, rb.z), simd.mul(b.w.z, rb.y))),
+                            simd.add(a.v.x, simd.sub(simd.mul(a.w.y, ra.z), simd.mul(a.w.z, ra.y))),
+                        ),
+                        row.normal.x,
+                    ),
+                    simd.mul(
+                        simd.sub(
+                            simd.add(b.v.y, simd.sub(simd.mul(b.w.z, rb.x), simd.mul(b.w.x, rb.z))),
+                            simd.add(a.v.y, simd.sub(simd.mul(a.w.z, ra.x), simd.mul(a.w.x, ra.z))),
+                        ),
+                        row.normal.y,
+                    ),
+                ),
+                simd.mul(
+                    simd.sub(
+                        simd.add(b.v.z, simd.sub(simd.mul(b.w.x, rb.y), simd.mul(b.w.y, rb.x))),
+                        simd.add(a.v.z, simd.sub(simd.mul(a.w.x, ra.y), simd.mul(a.w.y, ra.x))),
+                    ),
+                    row.normal.z,
+                ),
+            )
+            let old = row.points[i].impulse
+            let mass = row.points[i].neg_mass
+            let raw = simd.mul(mass, simd.add(vn, bias))
+            let zero: Lane = simd.splat(0.0)
+            let candidate = simd.add(old, raw)
+            let impulse = simd.sub(simd.select(simd.gt(candidate, zero), candidate, zero), old)
+            let closing = simd.mul(mass, vn)
+            let required = simd.select(simd.gt(closing, zero), closing, zero)
+            let available = simd.select(simd.gt(impulse, zero), impulse, zero)
+            let approach = simd.select(simd.lt(required, available), required, available)
+            let d = if simd.any(armed) {
+                let allowance = simd.sub(
+                    simd.mul(row.restitution, simd.add(comp, approach)),
+                    row.points[i].restitution,
+                )
+                let limit = simd.add(
+                    approach,
+                    simd.select(simd.gt(allowance, zero), allowance, zero),
+                )
+                simd.select(armed, simd.select(simd.lt(impulse, limit), impulse, limit), impulse)
+            } else {
+                impulse
+            }
+            row.points[i].impulse = simd.select(active, simd.add(old, d), old)
+            row.points[i]
+                .restitution = simd.select(
+                active,
+                simd.add(row.points[i].restitution, simd.sub(d, approach)),
+                row.points[i].restitution,
+            )
+            row.points[i]
+                .total = simd.select(active, simd.add(row.points[i].total, d), row.points[i].total)
+            apply(
+                mut a,
+                mut b,
+                row,
+                Wide3(
+                    x: simd.mul(d, row.normal.x),
+                    y: simd.mul(d, row.normal.y),
+                    z: simd.mul(d, row.normal.z),
+                ),
+                ra,
+                rb,
+            )
+        }
+        left -= 1u32
+        if left == 0u32 {
+            break
+        }
+        // Reload mixed batches so non-writing lanes keep their original velocity,
+        // including the sign of a zero component on an immovable body.
+        if row.write_a != 15u32 {
+            scatter(mut states, row.body_a, row.write_a & mask, a)
+            a = motion(states, row.body_a)
+        }
+        if row.write_b != 15u32 {
+            scatter(mut states, row.body_b, row.write_b & mask, b)
+            b = motion(states, row.body_b)
+        }
+    }
     scatter(mut states, row.body_a, row.write_a & mask, a)
     scatter(mut states, row.body_b, row.write_b & mask, b)
 }
@@ -2602,9 +2631,33 @@ pkg fn apply_restitution(
     mut bodies: body.BodyStore,
     inv_h: f32,
     threshold: f32,
+    iterations: u32,
 ) noalloc {
-    for k in 0u64 .. int.widen(pool.batch_count) {
-        bounce(mut pool.wide4[k], mut bodies.states, simd.splat(inv_h), simd.splat(threshold))
+    if iterations == 0u32 {
+        return
+    }
+    // A single color has no shared moving endpoint. Its batches can each
+    // finish all restitution passes with their velocities still local.
+    let passes = if pool.independent {
+        iterations
+    } else {
+        1u32
+    }
+    let sweeps = if pool.independent {
+        1u32
+    } else {
+        iterations
+    }
+    for _ in 0u32 .. sweeps {
+        for k in 0u64 .. int.widen(pool.batch_count) {
+            bounce(
+                mut pool.wide4[k],
+                mut bodies.states,
+                simd.splat(inv_h),
+                simd.splat(-threshold),
+                passes,
+            )
+        }
     }
 }
 
