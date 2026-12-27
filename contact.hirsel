@@ -466,6 +466,30 @@ pkg fn match_warm_start(
     contact.rolling_impulse = entries.rolling_impulse[slot]
 }
 
+// These quantities depend only on the saved manifold. Restore derives
+// them from the same hashed anchors and normal as a full collision.
+pub type ContactFrame {
+    tangent1: math.Vec3,
+    tangent2: math.Vec3,
+    projection: Inline[f32, 4],
+}
+
+const EMPTY_FRAME: ContactFrame = ContactFrame(
+    tangent1: math.VEC3_ZERO,
+    tangent2: math.VEC3_ZERO,
+    projection: [0.0; 4],
+)
+
+pkg fn contact_frame(m: narrowphase.WorldManifold) -> ContactFrame noalloc {
+    let t = math.b3_perp(m.normal)
+    let mut projection: Inline[f32, 4] = [0.0; 4]
+    for k in 0u32 .. m.point_count {
+        let d = math.v3_sub(m.points[k].anchor_b, m.points[k].anchor_a)
+        projection[k] = math.v3_dot(d, m.normal)
+    }
+    ContactFrame(tangent1: t, tangent2: math.v3_cross(t, m.normal), projection)
+}
+
 // The reference pose and manifold are from the last full collision, never the last refresh.
 // As in Box3D, a pair with zero points has a valid reference pose too.
 pub type CachedPair {
@@ -476,6 +500,7 @@ pub type CachedPair {
     rotation_b: math.Quat,
     relative: math.Transform,
     manifold: narrowphase.WorldManifold,
+    frame: ContactFrame,
     axis: narrowphase.SatCache,
 }
 
@@ -487,6 +512,7 @@ const EMPTY_PAIR: CachedPair = CachedPair(
     rotation_b: math.QUAT_IDENTITY,
     relative: math.TRANSFORM_IDENTITY,
     manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
+    frame: EMPTY_FRAME,
     axis: narrowphase.EMPTY_AXIS,
 )
 
@@ -504,8 +530,9 @@ pub type PairCache {
 }
 
 fn new_pair_cache(cap: u64) -> PairCache {
-    let mut rows: List[CachedPair] = list.with_capacity(cap)
-    list.fill(mut rows, cap, EMPTY_PAIR)
+    // One scratch row handles overflow without evicting any retained pair.
+    let mut rows: List[CachedPair] = list.with_capacity(cap + 1u64)
+    list.fill(mut rows, cap + 1u64, EMPTY_PAIR)
     let mut order: List[u64] = list.with_capacity(cap)
     list.fill(mut order, cap, 0u64)
     let mut previous: List[u64] = list.with_capacity(cap)
@@ -537,7 +564,7 @@ pkg fn end_pairs(mut cache: PairCache) noalloc {
     }
 }
 
-pkg fn pair_slot(mut cache: PairCache, key: u64) -> Option[u64] noalloc {
+pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 noalloc {
     while cache.cursor < cache.end {
         let slot = cache.previous[cache.cursor]
         let old = cache.rows[slot].key
@@ -548,19 +575,21 @@ pkg fn pair_slot(mut cache: PairCache, key: u64) -> Option[u64] noalloc {
         if old == key {
             cache.order[cache.count] = slot
             cache.count += 1u64
-            return Some(slot)
+            return slot
         }
         release_pair(mut cache, slot)
     }
     if cache.available == 0u64 {
-        return None
+        let scratch = list.len(cache.free)
+        cache.rows[scratch].key = 0u64
+        return scratch
     }
     cache.available -= 1u64
     let slot = cache.free[cache.available]
     cache.rows[slot].key = 0u64
     cache.order[cache.count] = slot
     cache.count += 1u64
-    Some(slot)
+    slot
 }
 
 fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
@@ -583,8 +612,11 @@ pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) noalloc {
     list.copy_from_slice(mut cache.rows, 0u64, pairs)
     for i in 0u64 .. cache.count {
         cache.order[i] = i
+        if pairs[i].manifold.point_count > 0u32 {
+            cache.rows[i].frame = contact_frame(pairs[i].manifold)
+        }
     }
-    let cap = list.len(cache.rows)
+    let cap = list.len(cache.free)
     cache.available = cap - cache.count
     for i in 0u64 .. cache.available {
         cache.free[i] = cap - i - 1u64

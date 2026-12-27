@@ -547,58 +547,29 @@ fn can_recycle(
     float.lt(4.0 * math.v3_len_sq(arc), slack * slack)
 }
 
-// Box3D b3UpdateRecycledManifolds. Keep the original anchors for the solver.
-// Only the separation uses the rotations accumulated since the full collision.
-fn refresh_pair(
-    pair: contact.CachedPair,
-    bodies: body.BodyStore,
-    i: u32,
-    j: u32,
-    mut m: narrowphase.WorldManifold,
-) noalloc {
-    if pair.manifold.point_count == 0u32 {
-        m.point_count = 0u32
-        return
-    }
-    m = pair.manifold
-    let a = math.m3_from_quat(math.q_mul(bodies.sims.transform[i].q, math.q_conj(pair.rotation_a)))
-    let b = math.m3_from_quat(math.q_mul(bodies.sims.transform[j].q, math.q_conj(pair.rotation_b)))
-    let dc = math.v3_sub(bodies.sims.center[j], bodies.sims.center[i])
-    for k in 0u32 .. m.point_count {
-        let ra = math.m3_mul_v(a, m.points[k].anchor_a)
-        let rb = math.m3_mul_v(b, m.points[k].anchor_b)
-        let dp = math.v3_add(dc, math.v3_sub(rb, ra))
-        m.points[k].separation = m.points[k].separation + math.v3_dot(dp, m.normal)
-    }
-}
-
+// Keep the full collision in its cache row. A hit returns true when
+// the solver must update separations from the saved reference pose.
 fn pair_manifold(
-    mut cache: contact.PairCache,
+    mut pair: contact.CachedPair,
+    key: u64,
     bodies: body.BodyStore,
     i: u32,
     j: u32,
-    mut m: narrowphase.WorldManifold,
-) noalloc {
-    let key = broadphase.pair_key(i, j)
-    let slot = contact.pair_slot(mut cache, key)
+) -> bool noalloc {
     let a = bodies.sims.transform[i]
     let b = bodies.sims.transform[j]
     let relative = math.tf_inv_mul(a, b)
     let revision_a = body.contact_revision(bodies, i)
     let revision_b = body.contact_revision(bodies, j)
     let mut axis = narrowphase.EMPTY_AXIS
-    if let Some(at) = slot {
-        if cache.rows[at].key == key
-            && cache.rows[at].revision_a == revision_a
-            && cache.rows[at].revision_b == revision_b {
-            if can_recycle(cache.rows[at], bodies, i, j, relative) {
-                refresh_pair(cache.rows[at], bodies, i, j, mut m)
-                return
-            }
-            axis = cache.rows[at].axis
+    if pair.key == key && pair.revision_a == revision_a && pair.revision_b == revision_b {
+        if can_recycle(pair, bodies, i, j, relative) {
+            return true
         }
+        axis = pair.axis
     }
-    m = narrowphase.collide_relative(
+    pair
+        .manifold = narrowphase.collide_relative(
         bodies.metas.shape[i].kind,
         a,
         bodies.sims.center[i],
@@ -607,16 +578,17 @@ fn pair_manifold(
         bodies.sims.center[j],
         mut axis,
     )
-    if let Some(at) = slot {
-        cache.rows[at].key = key
-        cache.rows[at].revision_a = revision_a
-        cache.rows[at].revision_b = revision_b
-        cache.rows[at].rotation_a = a.q
-        cache.rows[at].rotation_b = b.q
-        cache.rows[at].relative = relative
-        cache.rows[at].axis = axis
-        cache.rows[at].manifold = m
+    pair.key = key
+    pair.revision_a = revision_a
+    pair.revision_b = revision_b
+    pair.rotation_a = a.q
+    pair.rotation_b = b.q
+    pair.relative = relative
+    pair.axis = axis
+    if pair.manifold.point_count > 0u32 {
+        pair.frame = contact.contact_frame(pair.manifold)
     }
+    false
 }
 
 fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) noalloc {
@@ -627,9 +599,10 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         || !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
         return
     }
-    let mut wm = narrowphase.WORLD_MANIFOLD_EMPTY
-    pair_manifold(mut w.contacts.pairs, w.bodies, i, j, mut wm)
-    if wm.point_count > 0u32 {
+    let key = broadphase.pair_key(i, j)
+    let at = contact.pair_slot(mut w.contacts.pairs, key)
+    let recycled = pair_manifold(mut w.contacts.pairs.rows[at], key, w.bodies, i, j)
+    if w.contacts.pairs.rows[at].manifold.point_count > 0u32 {
         // Wake sleeping dynamic partner on awake impact
         if dyn_i && sleep_i {
             body.wake_index(mut w.bodies, i)
@@ -655,7 +628,12 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         if float.gt(rest, 0.0) {
             ctx.any_restitution = true
         }
-        let c = solver.prepare_single_contact(
+        let rotations = if recycled {
+            Some((w.contacts.pairs.rows[at].rotation_a, w.contacts.pairs.rows[at].rotation_b))
+        } else {
+            None
+        }
+        let c = solver.prepare_manifold(
             w.bodies,
             w.contacts.warm_start,
             i,
@@ -665,7 +643,9 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             fric,
             rest,
             roll,
-            wm,
+            w.contacts.pairs.rows[at].manifold,
+            w.contacts.pairs.rows[at].frame,
+            rotations,
             ctx,
             w.config.solver.enable_warm_starting,
         )
