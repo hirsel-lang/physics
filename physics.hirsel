@@ -895,10 +895,11 @@ fn step_after_characters(
         rji += 1u64
     }
     prepare_spherical(mut w, ctx.contact_softness)
+    solver.prepare_integration(mut w.bodies, cfg.gravity, ctx.h)
     // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
-        solver.integrate_velocities(mut w.bodies, cfg.gravity, ctx.h)
+        solver.integrate_velocities(mut w.bodies, ctx.h)
         if cfg.enable_warm_starting {
             solver.warm_start_contacts(w.contacts, mut w.bodies)
             vi = 0u32
@@ -925,7 +926,13 @@ fn step_after_characters(
         let mut use_bias = true
         loop {
             if use_bias {
-                solver.push_contacts(mut w.contacts, mut w.bodies, ctx.inv_h, cfg.contact_speed)
+                solver.push_contacts(
+                    mut w.contacts,
+                    mut w.bodies,
+                    ctx.inv_h,
+                    cfg.contact_speed,
+                    sub == 0u32,
+                )
             } else {
                 solver.relax_contacts(mut w.contacts, mut w.bodies, ctx.inv_h)
             }

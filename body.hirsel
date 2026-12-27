@@ -106,12 +106,23 @@ pub opaque type BodyLife {
     free_count: u32,
 }
 
+pub type Integration {
+    index: u32,
+    gyro: bool,
+    linear_damping: f32,
+    angular_damping: f32,
+    dv: math.Vec3,
+    dw: math.Vec3,
+}
+
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
     states: Columns[BodyState],
     metas: Columns[BodyMeta],
     life: BodyLife,
+    integration: List[Integration],
+    awake_count: u32,
     count: u32,
     capacity: u32,
 }
@@ -203,7 +214,20 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         free_slots,
         free_count: 0u32,
     )
-    BodyStore(sims, states, metas, life, count: 0u32, capacity: cap)
+    let mut integration: List[Integration] = list.with_capacity(cap64)
+    list.fill(
+        mut integration,
+        cap64,
+        Integration(
+            index: 0u32,
+            gyro: false,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            dv: math.VEC3_ZERO,
+            dw: math.VEC3_ZERO,
+        ),
+    )
+    BodyStore(sims, states, metas, life, integration, awake_count: 0u32, count: 0u32, capacity: cap)
 }
 
 // Add a body in the most recently freed slot, or else in the next unused one.

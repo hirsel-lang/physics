@@ -328,38 +328,28 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
     None
 }
 
-pub fn warm_start_store(mut tbl: WarmStartTable, entry: WarmStartEntry) noalloc {
-    let next_stamp = tbl.stamp + 1u32
+pkg fn warm_start_store(mut tbl: WarmStartTable, mut entry: WarmStartEntry) noalloc {
     let key = entry.key & 0x0fff_ffff_ffff_ffffu64
     let start = hash_key(key)
-    let mut free_slot: u32 = 0xffff_ffffu32
-    let mut probe: u32 = 0u32
-    while probe < 32u32 {
+    let mut dst = WARM_START_CAP
+    for probe in 0u32 .. 32u32 {
         let slot = (start + probe) & WARM_START_MASK
         let k = tbl.entries.key[slot]
-        let st = tbl.entries.stamp[slot]
         if k == key {
-            let mut e = entry
-            e.key = key
-            e.stamp = next_stamp
-            set_warm_start_entry(mut tbl.entries, slot, e)
-            return
+            dst = slot
+            break
         }
-        if k == 0u64 || st < tbl.stamp {
-            if free_slot == 0xffff_ffffu32 {
-                free_slot = slot
-            }
-            if k == 0u64 {
-                break
-            }
+        if dst == WARM_START_CAP && (k == 0u64 || tbl.entries.stamp[slot] < tbl.stamp) {
+            dst = slot
         }
-        probe += 1u32
+        if k == 0u64 {
+            break
+        }
     }
-    if free_slot != 0xffff_ffffu32 {
-        let mut e = entry
-        e.key = key
-        e.stamp = next_stamp
-        set_warm_start_entry(mut tbl.entries, free_slot, e)
+    if dst < WARM_START_CAP {
+        entry.key = key
+        entry.stamp = tbl.stamp + 1u32
+        set_warm_start_entry(mut tbl.entries, dst, entry)
     }
 }
 
@@ -368,10 +358,7 @@ pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
 }
 
 // Match manifold points against cached entry using claimed sentinel 0xFFFF_FFFF (Box3D contact.c:660-686).
-pub fn match_warm_start(
-    mut contact: ActiveContact,
-    entry: WarmStartEntry,
-) -> ActiveContact noalloc {
+pkg fn match_warm_start(mut contact: ActiveContact, entry: WarmStartEntry) noalloc {
     let mut used: Inline[bool, 4] = [false, false, false, false]
     let mut i: u32 = 0u32
     while i < contact.point_count {
@@ -394,13 +381,13 @@ pub fn match_warm_start(
     )
     contact.twist_impulse = entry.twist_impulse
     contact.rolling_impulse = entry.rolling_impulse
-    contact
 }
 
 pub type ContactPool {
     contacts: Columns[ActiveContact],
     wide4: Columns[ContactWide4],
     order: List[u32],
+    separation: List[Inline[f32, 4]],
     count: u32,
     capacity: u32,
     warm_start: WarmStartTable,
@@ -415,10 +402,13 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     columns.fill(mut wide4, wide_cap64, CONTACT_WIDE4_ZERO)
     let mut order: List[u32] = list.with_capacity(cap64)
     list.fill(mut order, cap64, 0u32)
+    let mut separation: List[Inline[f32, 4]] = list.with_capacity(cap64)
+    list.fill(mut separation, cap64, [0.0f32; 4])
     ContactPool(
         contacts,
         wide4,
         order,
+        separation,
         count: 0u32,
         capacity: cap,
         warm_start: new_warm_start_table(),
@@ -584,6 +574,42 @@ fn sort_indices(mut order: List[u32], rows: Columns[ActiveContact], n: u64) noal
     )
 }
 
+// Body pairs arrive in slot order. Partition the two ordered streams by the static bit.
+// Leave repeated keys to the general sort, whose tie order is part of the solver order.
+fn partition_pairs(mut order: List[u32], rows: Columns[ActiveContact], n: u32) -> bool noalloc {
+    let mut next = 0u32
+    let mut end = n
+    let mut dynamic_key = 0u64
+    let mut static_key = 0u64
+    for i in 0u32 .. n {
+        let key = rows.sort_key[i]
+        if (key >> 63u64) == 0u64 {
+            if key <= dynamic_key {
+                return false
+            }
+            dynamic_key = key
+            order[int.widen(next)] = i
+            next += 1u32
+        } else {
+            if key <= static_key {
+                return false
+            }
+            static_key = key
+            end -= 1u32
+            order[int.widen(end)] = i
+        }
+    }
+    let mut last = n
+    while next < last {
+        last -= 1u32
+        let tmp = order[int.widen(next)]
+        order[int.widen(next)] = order[int.widen(last)]
+        order[int.widen(last)] = tmp
+        next += 1u32
+    }
+    true
+}
+
 fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     let n = pool.count
     let mut first = 1u32
@@ -593,10 +619,12 @@ fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     if first >= n {
         return
     }
-    for i in 0u32 .. n {
-        pool.order[int.widen(i)] = i
+    if !partition_pairs(mut pool.order, pool.contacts, n) {
+        for i in 0u32 .. n {
+            pool.order[int.widen(i)] = i
+        }
+        sort_indices(mut pool.order, pool.contacts, int.widen(n))
     }
-    sort_indices(mut pool.order, pool.contacts, int.widen(n))
     // order[dst] names the original row. Close each cycle with its saved first row.
     for start in 0u32 .. n {
         let mut dst = start
