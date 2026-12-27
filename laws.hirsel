@@ -55,7 +55,7 @@ fn solve_test_point(
         body.set_linear_velocity(mut bodies.states, i, v3(speed[i], 0.0, 0.0))
     }
     pool.wide8[0] = row
-    pool.points[0][0] = point
+    pool.wide8[0].points[0] = point
     let mut span = contact.NO_SPAN
     span.end = 1u64
     span.points = 1u32
@@ -64,7 +64,7 @@ fn solve_test_point(
     pool.batch_count = 1u32
     pool.span_count = 1u32
     contact.solve_contacts(mut pool, mut bodies, inv_h, 3.0, true, true)
-    pool.points[0][0].impulse
+    pool.wide8[0].points[0].impulse
 }
 
 @test
@@ -479,12 +479,12 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
     assert(float.eq(simd.extract(batch.tangent_xx, 0), 2.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_xy, 0), 1.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_yy, 0), 2.0 / 3.0))
-    assert(float.eq(simd.extract(pool.points[0][0].neg_mass, 0), -1.0 / 3.0))
+    assert(float.eq(simd.extract(pool.wide8[0].points[0].neg_mass, 0), -1.0 / 3.0))
     assert(float.eq(simd.extract(batch.neg_twist_mass, 0), -1.0))
     assert(bits_eq(simd.extract(batch.tangent_xx, 1), 0u32))
     assert(bits_eq(simd.extract(batch.tangent_xy, 1), 0u32))
     assert(bits_eq(simd.extract(batch.tangent_yy, 1), 0u32))
-    assert(bits_eq(simd.extract(pool.points[0][0].neg_mass, 1), 0x8000_0000u32))
+    assert(bits_eq(simd.extract(pool.wide8[0].points[0].neg_mass, 1), 0x8000_0000u32))
     assert(bits_eq(simd.extract(batch.neg_twist_mass, 1), 0x8000_0000u32))
     Ok(())
 }
@@ -2392,7 +2392,7 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     step_world(mut restored, dt)
     assert(restored.contacts.count == 1u32)
-    assert(near_f32(simd.extract(restored.contacts.points[0][0].base, 0), 1.03, 1.0e-6))
+    assert(near_f32(simd.extract(restored.contacts.wide8[0].points[0].base, 0), 1.03, 1.0e-6))
     assert(hash_world_sha256(restored) == hash_world_sha256(w))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
