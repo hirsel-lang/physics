@@ -518,13 +518,11 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         || !joint.spherical_pair_collides(w.spherical_joints, w.broadphase.filtered, i, j) {
         return
     }
-    let sh_i = w.bodies.metas.shape[i]
-    let sh_j = w.bodies.metas.shape[j]
     let wm = narrowphase.collide_shapes(
-        sh_i.kind,
+        w.bodies.metas.shape[i].kind,
         w.bodies.sims.transform[i],
         w.bodies.sims.center[i],
-        sh_j.kind,
+        w.bodies.metas.shape[j].kind,
         w.bodies.sims.transform[j],
         w.bodies.sims.center[j],
     )
@@ -537,13 +535,13 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             body.wake_index(mut w.bodies, j)
         }
         let is_stat = !dyn_i || !dyn_j
-        let fric = mix_friction(sh_i.material.friction, sh_j.material.friction)
-        let rest = mix_restitution(sh_i.material.restitution, sh_j.material.restitution)
+        let fric = mix_friction(w.bodies.metas.shape[i].material.friction, w.bodies.metas.shape[j].material.friction)
+        let rest = mix_restitution(w.bodies.metas.shape[i].material.restitution, w.bodies.metas.shape[j].material.restitution)
         let roll = mix_rolling(
-            sh_i.material.rolling_resistance,
-            sh_j.material.rolling_resistance,
-            sh_i.kind,
-            sh_j.kind,
+            w.bodies.metas.shape[i].material.rolling_resistance,
+            w.bodies.metas.shape[j].material.rolling_resistance,
+            w.bodies.metas.shape[i].kind,
+            w.bodies.metas.shape[j].kind,
         )
         if float.gt(rest, 0.0) {
             ctx.any_restitution = true
