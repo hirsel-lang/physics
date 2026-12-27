@@ -1506,27 +1506,29 @@ fn solve_step(
     while sub < cfg.substep_count {
         solver.integrate_velocities(mut w.bodies, ctx.h)
         // With warm starting off each tick starts from zero, and its substeps still carry impulses.
-        contact.warm_start_contacts(w.contacts, mut w.bodies)
-        vi = 0u32
-        while vi < w.veh_count {
-            vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
-            vi += 1u32
+        if cfg.enable_warm_starting || sub != 0u32 {
+            contact.warm_start_contacts(w.contacts, mut w.bodies)
+            vi = 0u32
+            while vi < w.veh_count {
+                vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
+                vi += 1u32
+            }
+            tji = 0u64
+            while tji < ntj {
+                joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
+                tji += 1u64
+            }
+            for dj in w.distance_joints {
+                joint.warm_start_distance_joint(dj, mut w.bodies)
+            }
+            for wj in w.weld_joints {
+                joint.warm_start_weld_joint(wj, mut w.bodies)
+            }
+            for rj in w.revolute_joints {
+                joint.warm_start_revolute_joint(rj, mut w.bodies)
+            }
+            warm_start_spherical(mut w)
         }
-        tji = 0u64
-        while tji < ntj {
-            joint.warm_start_tire_joint(w.tire_joints[tji], mut w.bodies)
-            tji += 1u64
-        }
-        for dj in w.distance_joints {
-            joint.warm_start_distance_joint(dj, mut w.bodies)
-        }
-        for wj in w.weld_joints {
-            joint.warm_start_weld_joint(wj, mut w.bodies)
-        }
-        for rj in w.revolute_joints {
-            joint.warm_start_revolute_joint(rj, mut w.bodies)
-        }
-        warm_start_spherical(mut w)
         // Push with bias, integrate positions, then relax the same constraints.
         let mut use_bias = true
         loop {
