@@ -63,6 +63,25 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     for lane in 0u64 .. 4u64 {
         assert(float.to_bits32(output[lane]) == float.to_bits32(expected[lane]))
     }
+    // The scalar comparisons choose the right operand on both a tie and NaN.
+    let nan = float.from_bits32(0x7fc0_0000u32)
+    let mut row = contact.CONTACT_WIDE4_ZERO
+    row.points[0].mass = simd.splat(1.0f32)
+    row.points[0].impulse = simd.from([0.0f32, 1.0, -0.0, nan])
+    row.points[0].separation = simd.from([nan, 0.0, -0.0, 0.0])
+    row.bias_rate = simd.splat(1.0f32)
+    row.mass_scale = simd.splat(1.0f32)
+    let clamped = contact.eval_wide4_push_impulse(
+        row,
+        0u32,
+        simd.from([0.0f32, nan, 0.0, 0.0]),
+        simd.splat(1.0f32),
+        simd.splat(3.0f32),
+    )
+    assert(float.eq(simd.extract(clamped, 0), 3.0))
+    assert(bits_eq(simd.extract(clamped, 1), 0u32))
+    assert(bits_eq(simd.extract(clamped, 2), 0u32))
+    assert(bits_eq(simd.extract(clamped, 3), 0u32))
     Ok(())
 }
 
@@ -106,6 +125,58 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     )
     for i in 0u32 .. 6u32 {
         assert(float.eq(bodies.states.linear_velocity[i].x, float.from_int(i)))
+    }
+    Ok(())
+}
+
+@test
+fn law_speed_caps_apply_each_substep_and_only_to_their_own_body() -> Result[(), ()] {
+    let mut cfg = solver.default_solver_config()
+    cfg.substep_count = 2u32
+    cfg.gravity = math.VEC3_ZERO
+    cfg.max_linear_speed = 2.0
+    let ctx = solver.make_step_context(cfg, 1.0)
+    let ball = shape.make_sphere(0.5, shape.default_material())
+    for independent in [true, false] {
+        let mut bodies = body.new_body_store(4u32)
+        for i in 0u32 .. 4u32 {
+            let mut def = body.default_body_def(Dynamic, ball)
+            if i == 0u32 {
+                def.linear_velocity.x = 8.0
+                def.linear_damping = 2.0
+            }
+            if i == 1u32 || i == 2u32 {
+                def.angular_velocity.z = 4.0
+            }
+            if i == 3u32 {
+                def.linear_velocity.x = -0.0
+                def.linear_velocity.y = 1.0
+            }
+            let _ = body.add_body(mut bodies, def)
+        }
+        bodies.states.flags[1] = bodies.states.flags[1] | body.BODY_FLAG_ALLOW_FAST_ROT
+        result.unwrap(
+            bound bytes 0 {
+                solver.prepare_integration(mut bodies, cfg, ctx, independent, false)
+                for _ in 0u32 .. cfg.substep_count {
+                    solver.integrate_velocities(mut bodies, ctx.h)
+                    solver.integrate_positions(mut bodies, ctx.h, ctx.inv_dt, cfg.max_linear_speed)
+                }
+            },
+        )
+        // Half damping, then a limit of 2. Speeds are 2 and 1 over two half-seconds.
+        assert(float.eq(bodies.states.linear_velocity[0].x, 1.0))
+        assert(float.eq(bodies.states.delta_position[0].x, 1.5))
+        assert(bits_eq(bodies.states.linear_velocity[3].x, 0u32))
+        assert(float.eq(bodies.states.delta_position[3].y, 1.0))
+        assert(float.eq(bodies.states.angular_velocity[1].z, 4.0))
+        assert(near_f32(bodies.states.delta_rotation[1].z, 1.0, 0.000001))
+        assert(float.eq(bodies.states.angular_velocity[2].z, math.MAX_ROTATION))
+        assert(float.eq(bodies.states.delta_rotation[3].w, 1.0))
+        for i in 0u32 .. 4u32 {
+            let capped = (bodies.states.flags[i] & body.BODY_FLAG_SPEED_CAPPED) != 0u32
+            assert(capped == (i == 0u32 || i == 2u32))
+        }
     }
     Ok(())
 }

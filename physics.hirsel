@@ -964,8 +964,14 @@ fn step_after_characters(
         rji += 1u64
     }
     prepare_spherical(mut w, ctx.contact_softness)
-    solver.prepare_integration(mut w.bodies, cfg.gravity, ctx.h)
     contact.pack_wide4_bundles(mut w.contacts, mut w.bodies)
+    let no_joints = w.veh_count == 0u32
+        && ntj == 0u64
+        && ndj == 0u64
+        && nwj == 0u64
+        && nrj == 0u64
+        && list.len(w.spherical_order) == 0u64
+    solver.prepare_integration(mut w.bodies, cfg, ctx, no_joints, w.contacts.count != 0u32)
     // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {

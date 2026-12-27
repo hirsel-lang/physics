@@ -222,8 +222,72 @@ pub fn prepare_single_contact(
     c
 }
 
+// With no constraint, no spin and zero torque, linear motion is independent
+// for the entire step. Preserve substep rounding, including repeated caps.
+fn drift(
+    mut states: Columns[body.BodyState],
+    row: body.Integration,
+    cfg: SolverConfig,
+    h: f32,
+) -> bool noalloc {
+    let i = row.index
+    let w = states.angular_velocity[i]
+    let q = states.delta_rotation[i]
+    if (
+        float.to_bits32(w.x)
+            | float.to_bits32(w.y)
+            | float.to_bits32(w.z)
+            | float.to_bits32(row.dw.x)
+            | float.to_bits32(row.dw.y)
+            | float.to_bits32(row.dw.z)
+            | float.to_bits32(q.x)
+            | float.to_bits32(q.y)
+            | float.to_bits32(q.z)
+    )
+        != 0u32
+        || !float.eq(q.w, 1.0)
+        || !math.is_finite(row.angular_damping) {
+        return false
+    }
+    let mut v = states.linear_velocity[i]
+    let mut p = states.delta_position[i]
+    let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
+    if cfg.substep_count != 0u32
+        && float.eq(row.linear_damping, 1.0)
+        && (float.to_bits32(row.dv.x) | float.to_bits32(row.dv.y) | float.to_bits32(row.dv.z))
+            == 0u32
+        && float.le(math.v3_dot(v, v), max_sq) {
+        v = math.v3_add(math.VEC3_ZERO, v)
+        let dp = math.v3_scale(h, v)
+        for _ in 0u32 .. cfg.substep_count {
+            p = math.v3_add(p, dp)
+        }
+    } else {
+        for _ in 0u32 .. cfg.substep_count {
+            v = math.v3_mul_add(row.dv, row.linear_damping, v)
+            let speed_sq = math.v3_dot(v, v)
+            if float.gt(speed_sq, max_sq) {
+                v = math.v3_scale(cfg.max_linear_speed / float.sqrt(speed_sq), v)
+                states.flags[i] = states.flags[i] | body.BODY_FLAG_SPEED_CAPPED
+            }
+            p = math.v3_mul_add(p, h, v)
+        }
+    }
+    states.linear_velocity[i] = v
+    states.delta_position[i] = p
+    true
+}
+
 // Forces, damping and world inertia remain constant throughout the substeps.
-pkg fn prepare_integration(mut bodies: body.BodyStore, gravity: math.Vec3, h: f32) noalloc {
+pkg fn prepare_integration(
+    mut bodies: body.BodyStore,
+    cfg: SolverConfig,
+    ctx: StepContext,
+    no_joints: bool,
+    have_contacts: bool,
+) noalloc {
+    let h = ctx.h
+    let gravity = cfg.gravity
     let mut count = 0u32
     for i in 0u32 .. bodies.count {
         if !body.is_awake_dynamic(bodies, i) {
@@ -241,9 +305,7 @@ pkg fn prepare_integration(mut bodies: body.BodyStore, gravity: math.Vec3, h: f3
         let dv = math.v3_blend2(h * inv_mass, bodies.sims.force[i], h * g_scale, gravity)
         let inv_iw = bodies.sims.inv_inertia_world[i]
         let dw = math.v3_scale(h, math.sym3_mul_v(inv_iw, bodies.sims.torque[i]))
-        bodies.integration[
-            int.widen(count)
-        ] = body.Integration(
+        let row = body.Integration(
             index: i,
             gyro,
             linear_damping: lin_damp,
@@ -251,6 +313,13 @@ pkg fn prepare_integration(mut bodies: body.BodyStore, gravity: math.Vec3, h: f3
             dv,
             dw,
         )
+        if no_joints
+            && !gyro
+            && (!have_contacts || bodies.contact_depth[int.widen(i)] == 0u32)
+            && drift(mut bodies.states, row, cfg, h) {
+            continue
+        }
+        bodies.integration[int.widen(count)] = row
         count += 1u32
     }
     bodies.awake_count = count
