@@ -775,13 +775,7 @@ fn refill_pair(
     if !same_shapes {
         mix_shapes(mut pair, bodies, i, j)
     }
-    let drift: contact.Lane = simd.splat(
-        if manifold.point_count > 0u32 {
-            10.0f32 * math.LINEAR_SLOP
-        } else {
-            math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
-        },
-    )
+    let drift = contact.drift_row(manifold.point_count)
     pair.extent = simd.shuffle(pair.extent, drift, [0u8, 1, 2, 4])
     contact.keep_local_manifold(mut pair, manifold, a, bodies.sims.center[i], bodies.sims.center[j])
     pair.axis = axis
@@ -827,6 +821,7 @@ fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u
 // Pack a body when the walk first has a pair to test for it, and note it.
 fn meet_body(mut w: World, i: u32) noalloc {
     body.pack_pose(mut w.bodies, i)
+    body.pack_ball(mut w.bodies, i)
     let revision = body.contact_revision(w.bodies, i)
     contact.add_walk_body(mut w.contacts.walk, i, revision)
     let flags = w.bodies.sims.flags[i]
@@ -879,6 +874,7 @@ type OpenFour {
     fits: Inline[u32, 4],
     // Whether a pair of the walk has a sleeping body that a hit would wake.
     met_sleeper: bool,
+    balls: contact.BallFour,
 }
 
 // Collide the pairs of the open group and start the next one.
@@ -910,11 +906,13 @@ fn close_four(mut w: World, mut open: OpenFour) {
             fits & still_hold(w.contacts.walk.fours[f], w.bodies.poses),
         )
     }
-    let _ = collide_four(
+    collide_four(
         mut w.contacts.walk.fours[f],
         mut w.contacts.pairs.rows,
+        mut open.balls,
         w.contacts.warm_start,
         w.bodies,
+        open.fits,
         kept,
     )
     w.contacts.walk.count = f + 1u64
@@ -923,27 +921,63 @@ fn close_four(mut w: World, mut open: OpenFour) {
     open.fits = [0u32; 4]
 }
 
-// Collide the pairs of a group whose manifolds no longer hold. Whether a pair now has another number
-// of points. The solver updates the separations of a kept manifold from its pose.
+// Collide the pairs of a group whose manifolds no longer hold. Two spheres that keep their row wait in
+// `balls` for a full group of their own.
 fn collide_four(
     mut four: contact.PairFour,
     mut rows: List[contact.CachedPair],
+    mut balls: contact.BallFour,
     warm: contact.WarmStartTable,
     bodies: body.BodyStore,
+    fits: Inline[u32, 4],
     kept: Inline[u32, 4],
-) -> bool noalloc {
+) noalloc {
+    four.recycled = kept
+    four.all_recycled = (kept[0] & kept[1] & kept[2] & kept[3]) != 0u32
+    four.outdated = !four.all_recycled
+    if four.all_recycled {
+        return
+    }
+    for k in 0u32 .. four.used {
+        if kept[k] != 0u32 {
+            continue
+        }
+        let i = four.body_a[k]
+        let j = four.body_b[k]
+        let round = simd.lt(
+            simd.shuffle(bodies.poses[i].ball, bodies.poses[j].ball, [3u8, 3, 7, 7]),
+            simd.splat(0.0),
+        )
+        if fits[k] != 0u32 && simd.bitmask(round) == 0u64 {
+            let n = balls.used
+            balls.body_a[n] = i
+            balls.body_b[n] = j
+            balls.at[n] = four.at[k]
+            balls.used = n + 1u32
+            if balls.used == 4u32 {
+                contact.collide_balls(mut rows, mut balls, bodies.poses)
+            }
+        } else {
+            refill_pair(
+                mut rows[int.widen(four.at[k])],
+                warm,
+                broadphase.pair_key(i, j),
+                bodies,
+                i,
+                j,
+            )
+        }
+    }
+}
+
+// Note which pairs of a group touch. Whether a pair now has another number of points. The solver
+// updates the separations of a kept manifold from its pose.
+fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) -> bool noalloc {
     let mut touches = 0u32
     let mut bounces = 0u32
     let mut changed = false
-    let mut all_recycled = true
     for k in 0u32 .. four.used {
         let at: u64 = int.widen(four.at[k])
-        if kept[k] == 0u32 {
-            all_recycled = false
-            let i = four.body_a[k]
-            let j = four.body_b[k]
-            refill_pair(mut rows[at], warm, broadphase.pair_key(i, j), bodies, i, j)
-        }
         let point_count = rows[at].point_count
         if point_count != four.point_count[k] {
             changed = true
@@ -958,9 +992,6 @@ fn collide_four(
     }
     four.touches = touches
     four.bounces = bounces
-    four.recycled = kept
-    four.all_recycled = all_recycled
-    four.outdated = !all_recycled
     changed
 }
 
@@ -1028,7 +1059,8 @@ fn same_pairs(mut w: World) -> bool noalloc {
 // points each.
 fn collide_same_pairs(mut w: World) -> bool {
     let any_fast = w.contacts.walk.any_fast
-    let mut changed = false
+    let mut balls = contact.NO_BALLS
+    let mut renewed = false
     for f in 0u64 .. w.contacts.walk.count {
         if w.contacts.walk.fours[f].outdated {
             contact.load_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
@@ -1037,6 +1069,7 @@ fn collide_same_pairs(mut w: World) -> bool {
         if !any_fast && w.contacts.walk.fours[f].all_recycled && simd.bitmask(holds) == 15u64 {
             continue
         }
+        renewed = true
         let mut kept: Inline[u32, 4] = [0u32; 4]
         inline.set_lanes(mut kept, 0u64, holds)
         for k in 0u32 .. w.contacts.walk.fours[f].used {
@@ -1047,13 +1080,28 @@ fn collide_same_pairs(mut w: World) -> bool {
                 kept[k] = 0u32
             }
         }
-        if collide_four(
+        w.contacts.walk.fours[f].renewed = true
+        collide_four(
             mut w.contacts.walk.fours[f],
             mut w.contacts.pairs.rows,
+            mut balls,
             w.contacts.warm_start,
             w.bodies,
+            [0xffff_ffffu32; 4],
             kept,
-        ) {
+        )
+    }
+    if !renewed {
+        return false
+    }
+    contact.collide_balls(mut w.contacts.pairs.rows, mut balls, w.bodies.poses)
+    let mut changed = false
+    for f in 0u64 .. w.contacts.walk.count {
+        if !w.contacts.walk.fours[f].renewed {
+            continue
+        }
+        w.contacts.walk.fours[f].renewed = false
+        if count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows) {
             changed = true
         }
         if changed {
@@ -1062,7 +1110,7 @@ fn collide_same_pairs(mut w: World) -> bool {
         for k in 0u32 .. w.contacts.walk.fours[f].used {
             if w.contacts.walk.fours[f].point_count[k] > 0u32 {
                 let row = w.contacts.walk.fours[f].row[k]
-                w.contacts.contacts.recycled[row] = kept[k] != 0u32
+                w.contacts.contacts.recycled[row] = w.contacts.walk.fours[f].recycled[k] != 0u32
             }
         }
     }
@@ -1099,6 +1147,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         is_static: 0u32,
         fits: [0u32; 4],
         met_sleeper: false,
+        balls: contact.NO_BALLS,
     )
     let revision = w.bodies.revision
     let n = w.bodies.count
@@ -1234,6 +1283,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         if ((role_i | role_j) & body.ROLE_ASLEEP) != 0u64 {
             open.met_sleeper = true
             close_four(mut w, mut open)
+            contact.collide_balls(mut w.contacts.pairs.rows, mut open.balls, w.bodies.poses)
             if w.contacts.pairs.rows[row].point_count > 0u32 {
                 wake_pair(mut w, i, j, role_i, role_j)
                 if listed && w.bodies.revision != revision {
@@ -1248,6 +1298,10 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         }
     }
     close_four(mut w, mut open)
+    contact.collide_balls(mut w.contacts.pairs.rows, mut open.balls, w.bodies.poses)
+    for f in 0u64 .. w.contacts.walk.count {
+        let _ = count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
+    }
     if every {
         return
     }

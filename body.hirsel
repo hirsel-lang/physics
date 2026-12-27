@@ -171,6 +171,8 @@ pub type PoseRow {
     center: Simd[f32, 4],
     min: Simd[f32, 4],
     max: Simd[f32, 4],
+    // The centre and the radius of a sphere, or a radius below zero. Only the pair walk sets it.
+    ball: Simd[f32, 4],
 }
 
 // What a dynamic body is to the pair walk. Only an awake one makes a pair. The others have no role.
@@ -189,6 +191,7 @@ const NO_POSE_ROW: PoseRow = PoseRow(
     center: simd.splat(0.0f32),
     min: simd.splat(0.0f32),
     max: simd.splat(0.0f32),
+    ball: simd.splat(-1.0f32),
 )
 
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
@@ -726,6 +729,13 @@ pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
     store.poses[idx].center = inline.lanes([c.x, c.y, c.z, 0.0f32], 0u64)
     store.poses[idx].min = inline.lanes([box.min.x, box.min.y, box.min.z, 0.0f32], 0u64)
     store.poses[idx].max = inline.lanes([box.max.x, box.max.y, box.max.z, 0.0f32], 0u64)
+}
+
+pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {
+    store.poses[idx].ball = match store.shapes[int.widen(idx)].kind {
+        Sphere(center: c, radius: r) => inline.lanes([c.x, c.y, c.z, r], 0u64),
+        shape.Capsule(..) | shape.Box(..) | shape.Hull(..) => simd.splat(-1.0f32),
+    }
 }
 
 // List this step's awake dynamic bodies, in slot order.

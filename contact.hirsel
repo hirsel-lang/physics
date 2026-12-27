@@ -592,6 +592,279 @@ pkg fn keep_manifold(mut pair: CachedPair, m: narrowphase.WorldManifold) noalloc
     }
 }
 
+// Four pairs of spheres to collide in full. Each holds its cache row, and neither changed its shape.
+pkg type BallFour {
+    used: u32,
+    body_a: Inline[u32, 4],
+    body_b: Inline[u32, 4],
+    at: Inline[u32, 4],
+}
+
+pkg const NO_BALLS: BallFour = BallFour(
+    used: 0u32,
+    body_a: [0u32; 4],
+    body_b: [0u32; 4],
+    at: [0u32; 4],
+)
+
+fn cross(q: Quad, v: Wide3) -> Wide3 noalloc {
+    Wide3(
+        x: simd.sub(simd.mul(q.y, v.z), simd.mul(q.z, v.y)),
+        y: simd.sub(simd.mul(q.z, v.x), simd.mul(q.x, v.z)),
+        z: simd.sub(simd.mul(q.x, v.y), simd.mul(q.y, v.x)),
+    )
+}
+
+// `math.q_rotate` in lanes.
+fn turn(q: Quad, v: Wide3) -> Wide3 noalloc {
+    let two: Lane = simd.splat(2.0)
+    let c = cross(q, v)
+    let t = cross(
+        q,
+        Wide3(
+            x: simd.add(c.x, simd.mul(q.w, v.x)),
+            y: simd.add(c.y, simd.mul(q.w, v.y)),
+            z: simd.add(c.z, simd.mul(q.w, v.z)),
+        ),
+    )
+    Wide3(
+        x: simd.add(v.x, simd.mul(two, t.x)),
+        y: simd.add(v.y, simd.mul(two, t.y)),
+        z: simd.add(v.z, simd.mul(two, t.z)),
+    )
+}
+
+fn plus(a: Wide3, b: Wide3) -> Wide3 noalloc {
+    Wide3(x: simd.add(a.x, b.x), y: simd.add(a.y, b.y), z: simd.add(a.z, b.z))
+}
+
+fn minus(a: Wide3, b: Wide3) -> Wide3 noalloc {
+    Wide3(x: simd.sub(a.x, b.x), y: simd.sub(a.y, b.y), z: simd.sub(a.z, b.z))
+}
+
+// Four rows across, with their last lane.
+fn across4(a: Lane, b: Lane, c: Lane, d: Lane) -> Quad noalloc {
+    let low = simd.shuffle(a, b, [0u8, 4, 1, 5])
+    let low2 = simd.shuffle(c, d, [0u8, 4, 1, 5])
+    let high = simd.shuffle(a, b, [2u8, 6, 3, 7])
+    let high2 = simd.shuffle(c, d, [2u8, 6, 3, 7])
+    Quad(
+        x: simd.shuffle(low, low2, [0u8, 1, 4, 5]),
+        y: simd.shuffle(low, low2, [2u8, 3, 6, 7]),
+        z: simd.shuffle(high, high2, [0u8, 1, 4, 5]),
+        w: simd.shuffle(high, high2, [2u8, 3, 6, 7]),
+    )
+}
+
+// Collide the spheres of a group: `narrowphase.spheres_into` and `keep_local_manifold` in lanes, with
+// the same operations in the same order.
+pkg fn collide_balls(
+    mut rows: List[CachedPair],
+    mut four: BallFour,
+    poses: List[body.PoseRow],
+) noalloc {
+    if four.used == 0u32 {
+        return
+    }
+    for k in four.used .. 4u32 {
+        four.body_a[k] = four.body_a[0]
+        four.body_b[k] = four.body_b[0]
+        four.at[k] = four.at[0]
+    }
+    let a0 = four.body_a[0]
+    let a1 = four.body_a[1]
+    let a2 = four.body_a[2]
+    let a3 = four.body_a[3]
+    let b0 = four.body_b[0]
+    let b1 = four.body_b[1]
+    let b2 = four.body_b[2]
+    let b3 = four.body_b[3]
+    let zero: Lane = simd.splat(0.0)
+    let one: Lane = simd.splat(1.0)
+    let half: Lane = simd.splat(0.5)
+    let qa = across4(poses[a0].rotation, poses[a1].rotation, poses[a2].rotation, poses[a3].rotation)
+    let pa = across(poses[a0].position, poses[a1].position, poses[a2].position, poses[a3].position)
+    let qb = across4(poses[b0].rotation, poses[b1].rotation, poses[b2].rotation, poses[b3].rotation)
+    let pb = across(poses[b0].position, poses[b1].position, poses[b2].position, poses[b3].position)
+    // `math.tf_inv_mul`.
+    let v = minus(pb, pa)
+    let ct = cross(qa, v)
+    let cu = cross(
+        qa,
+        Wide3(
+            x: simd.sub(ct.x, simd.mul(qa.w, v.x)),
+            y: simd.sub(ct.y, simd.mul(qa.w, v.y)),
+            z: simd.sub(ct.z, simd.mul(qa.w, v.z)),
+        ),
+    )
+    let two: Lane = simd.splat(2.0)
+    let p = Wide3(
+        x: simd.add(v.x, simd.mul(two, cu.x)),
+        y: simd.add(v.y, simd.mul(two, cu.y)),
+        z: simd.add(v.z, simd.mul(two, cu.z)),
+    )
+    let m = cross(qb, Wide3(x: qa.x, y: qa.y, z: qa.z))
+    let q = Quad(
+        x: simd.sub(simd.add(m.x, simd.mul(qa.w, qb.x)), simd.mul(qb.w, qa.x)),
+        y: simd.sub(simd.add(m.y, simd.mul(qa.w, qb.y)), simd.mul(qb.w, qa.y)),
+        z: simd.sub(simd.add(m.z, simd.mul(qa.w, qb.z)), simd.mul(qb.w, qa.z)),
+        w: simd.add(
+            simd.mul(qa.w, qb.w),
+            simd.add(simd.add(simd.mul(qa.x, qb.x), simd.mul(qa.y, qb.y)), simd.mul(qa.z, qb.z)),
+        ),
+    )
+    let relative_p = down(p, zero)
+    let relative_q = down(Wide3(x: q.x, y: q.y, z: q.z), q.w)
+    let ball_a = across4(poses[a0].ball, poses[a1].ball, poses[a2].ball, poses[a3].ball)
+    let ball_b = across4(poses[b0].ball, poses[b1].ball, poses[b2].ball, poses[b3].ball)
+    let from = Wide3(x: ball_a.x, y: ball_a.y, z: ball_a.z)
+    let there = plus(turn(q, Wide3(x: ball_b.x, y: ball_b.y, z: ball_b.z)), p)
+    let ra = ball_a.w
+    let rb = ball_b.w
+    let total = simd.add(ra, rb)
+    let speculative: Lane = simd.splat(math.SPECULATIVE_DISTANCE)
+    let reach = simd.add(total, speculative)
+    let o = minus(there, from)
+    let gap = simd.add(simd.add(simd.mul(o.x, o.x), simd.mul(o.y, o.y)), simd.mul(o.z, o.z))
+    let apart = simd.bitmask(simd.gt(gap, simd.mul(reach, reach)))
+    let mut kept = BallRows(
+        normal: Rows(a: zero, b: zero, c: zero, d: zero),
+        anchor_a: Rows(a: zero, b: zero, c: zero, d: zero),
+        anchor_b: Rows(a: zero, b: zero, c: zero, d: zero),
+        point: Rows(a: zero, b: zero, c: zero, d: zero),
+    )
+    if apart != 15u64 {
+        let far = simd.sqrt(gap)
+        let least: Lane = simd.splat(1000.0 * math.FLT_MIN)
+        let split = simd.gt(simd.mul(far, far), least)
+        let inverse = simd.div(one, far)
+        let n = Wide3(
+            x: simd.select(split, simd.mul(inverse, o.x), zero),
+            y: simd.select(split, simd.mul(inverse, o.y), one),
+            z: simd.select(split, simd.mul(inverse, o.z), zero),
+        )
+        let s = Wide3(
+            x: simd.sub(simd.add(simd.add(from.x, simd.mul(ra, n.x)), there.x), simd.mul(rb, n.x)),
+            y: simd.sub(simd.add(simd.add(from.y, simd.mul(ra, n.y)), there.y), simd.mul(rb, n.y)),
+            z: simd.sub(simd.add(simd.add(from.z, simd.mul(ra, n.z)), there.z), simd.mul(rb, n.z)),
+        )
+        let middle = Wide3(x: simd.mul(half, s.x), y: simd.mul(half, s.y), z: simd.mul(half, s.z))
+        let at = plus(turn(qa, middle), pa)
+        let center_a = across(
+            poses[a0].center,
+            poses[a1].center,
+            poses[a2].center,
+            poses[a3].center,
+        )
+        let center_b = across(
+            poses[b0].center,
+            poses[b1].center,
+            poses[b2].center,
+            poses[b3].center,
+        )
+        kept.normal = down(turn(qa, n), zero)
+        kept.anchor_a = down(minus(at, center_a), simd.sub(far, total))
+        kept.anchor_b = down(minus(at, center_b), zero)
+        kept.point = down(at, zero)
+    }
+    keep_ball(
+        mut rows[int.widen(four.at[0])],
+        poses[a0].rotation,
+        poses[b0].rotation,
+        relative_p.a,
+        relative_q.a,
+        (apart & 1u64) == 0u64,
+        kept.normal.a,
+        KeptPoint(anchor_a: kept.anchor_a.a, anchor_b: kept.anchor_b.a, point: kept.point.a),
+    )
+    if four.used > 1u32 {
+        keep_ball(
+            mut rows[int.widen(four.at[1])],
+            poses[a1].rotation,
+            poses[b1].rotation,
+            relative_p.b,
+            relative_q.b,
+            (apart & 2u64) == 0u64,
+            kept.normal.b,
+            KeptPoint(anchor_a: kept.anchor_a.b, anchor_b: kept.anchor_b.b, point: kept.point.b),
+        )
+    }
+    if four.used > 2u32 {
+        keep_ball(
+            mut rows[int.widen(four.at[2])],
+            poses[a2].rotation,
+            poses[b2].rotation,
+            relative_p.c,
+            relative_q.c,
+            (apart & 4u64) == 0u64,
+            kept.normal.c,
+            KeptPoint(anchor_a: kept.anchor_a.c, anchor_b: kept.anchor_b.c, point: kept.point.c),
+        )
+    }
+    if four.used > 3u32 {
+        keep_ball(
+            mut rows[int.widen(four.at[3])],
+            poses[a3].rotation,
+            poses[b3].rotation,
+            relative_p.d,
+            relative_q.d,
+            (apart & 8u64) == 0u64,
+            kept.normal.d,
+            KeptPoint(anchor_a: kept.anchor_a.d, anchor_b: kept.anchor_b.d, point: kept.point.d),
+        )
+    }
+    four.used = 0u32
+}
+
+type BallRows {
+    normal: Rows,
+    anchor_a: Rows,
+    anchor_b: Rows,
+    point: Rows,
+}
+
+// Keep the collision of two spheres in the row of their last one.
+fn keep_ball(
+    mut pair: CachedPair,
+    rotation_a: Lane,
+    rotation_b: Lane,
+    relative_p: Lane,
+    relative_q: Lane,
+    touch: bool,
+    normal: Lane,
+    point: KeptPoint,
+) noalloc {
+    pair.rotation_a = rotation_a
+    pair.rotation_b = rotation_b
+    pair.relative_p = relative_p
+    pair.relative_q = relative_q
+    if touch {
+        pair.normal = normal
+        pair.points[0] = point
+        if pair.point_count == 0u32 {
+            pair.point_count = 1u32
+            pair.extent = simd.shuffle(pair.extent, drift_row(1u32), [0u8, 1, 2, 4])
+            keep_impulses(mut pair, NO_IMPULSES)
+        }
+    } else if pair.point_count > 0u32 {
+        pair.points[0] = NO_KEPT_POINT
+        pair.point_count = 0u32
+        pair.extent = simd.shuffle(pair.extent, drift_row(0u32), [0u8, 1, 2, 4])
+        pair.normal = vec3_row(math.VEC3_AXIS_Y, 0.0)
+    }
+}
+
+// How far a pair may drift before a full collision.
+pkg fn drift_row(points: u32) -> Lane noalloc {
+    simd.splat(
+        if points > 0u32 {
+            10.0f32 * math.LINEAR_SLOP
+        } else {
+            math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
+        },
+    )
+}
+
 // The same for a manifold in the frame of shape A, whose pose is `xf`.
 pkg fn keep_local_manifold(
     mut pair: CachedPair,
@@ -703,6 +976,8 @@ pub type PairFour {
     all_recycled: bool,
     // Whether a cache row changed after `load_four` read it.
     outdated: bool,
+    // Whether `collide_same_pairs` has yet to look at the new manifolds of this step.
+    renewed: bool,
     rotation_a: Quad,
     rotation_b: Quad,
     relative_q: Quad,
@@ -723,6 +998,7 @@ const NO_FOUR: PairFour = PairFour(
     bounces: 0u32,
     all_recycled: false,
     outdated: false,
+    renewed: false,
     rotation_a: QUAD_ZERO,
     rotation_b: QUAD_ZERO,
     relative_q: QUAD_ZERO,
