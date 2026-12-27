@@ -482,6 +482,25 @@ pub fn island_of(store: BodyStore, idx: u32) -> u32 noalloc {
     r
 }
 
+// During a union pass a root can move more than once. Follow every other
+// link and point visited nodes to their grandparents, keeping the same root.
+pkg fn shorten_path(mut links: List[u32], i: u32) -> u32 noalloc {
+    let mut r = i
+    loop {
+        let p = links[r]
+        let q = links[p]
+        if p == q {
+            return p
+        }
+        links[r] = q
+        r = q
+    }
+}
+
+pkg fn island_for_union(mut store: BodyStore, idx: u32) -> u32 noalloc {
+    shorten_path(mut store.life.island_id, idx)
+}
+
 // A dynamic body the solver integrates this step.
 pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
     (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32

@@ -487,8 +487,12 @@ fn union_islands(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
         || !body.is_dynamic(bodies, b) {
         return
     }
-    let ra = body.island_of(bodies, a)
-    let rb = body.island_of(bodies, b)
+    union_dynamic(mut bodies, a, b)
+}
+
+fn union_dynamic(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
+    let ra = body.island_for_union(mut bodies, a)
+    let rb = body.island_for_union(mut bodies, b)
     if ra != rb && (body.is_sleeping(bodies, a) || body.is_sleeping(bodies, b)) {
         bodies.settled = false
     }
@@ -799,7 +803,9 @@ pkg fn finalize_bodies_with_joints(
         let cc = pool.count
         let mut ci: u32 = 0u32
         while ci < cc {
-            union_islands(mut bodies, pool.contacts.body_a[ci], pool.contacts.body_b[ci])
+            if !pool.contacts.is_static[ci] {
+                union_dynamic(mut bodies, pool.contacts.body_a[ci], pool.contacts.body_b[ci])
+            }
             ci += 1u32
         }
         for j in distance {

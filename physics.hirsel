@@ -382,22 +382,9 @@ fn each_joint(mut w: World, visit: scoped fn(mut body.BodyStore, u32, u32) -> ()
     }
 }
 
-fn wake_root(mut links: List[u32], i: u32) -> u32 noalloc {
-    let mut r = i
-    loop {
-        let p = links[r]
-        let q = links[p]
-        if p == q {
-            return p
-        }
-        links[r] = q
-        r = q
-    }
-}
-
 fn link_sleepers(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
-    let x = wake_root(mut bodies.contact_depth, a)
-    let y = wake_root(mut bodies.contact_depth, b)
+    let x = body.shorten_path(mut bodies.contact_depth, a)
+    let y = body.shorten_path(mut bodies.contact_depth, b)
     if x == y {
         return
     }
@@ -414,7 +401,7 @@ fn link_sleepers(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
 
 fn wake_member(mut bodies: body.BodyStore, i: u32) noalloc {
     if body.is_sleeping(bodies, i) {
-        let root = wake_root(mut bodies.contact_depth, i)
+        let root = body.shorten_path(mut bodies.contact_depth, i)
         if body.is_moving(bodies, root) {
             body.wake_index(mut bodies, i)
         }
