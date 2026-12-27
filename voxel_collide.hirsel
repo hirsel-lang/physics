@@ -2635,7 +2635,47 @@ pub fn with_static_world[R](
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
     assert(float.gt(voxel_size_m, 0.0))
+    if voxel.world_chunk_count(grid) == 0u64 {
+        // Nothing to collide with, so no scratch to clear.
+        return with_collider(
+            grid,
+            voxel_size_m,
+            fn(
+                _: shape.ShapeKind,
+                _: math.Transform,
+                _: math.Vec3,
+                mut _: shape.StaticContactBatch,
+            ) noalloc {},
+            f,
+        )
+    }
     let mut scratch = new_voxel_scratch()
+    with_collider(
+        grid,
+        voxel_size_m,
+        fn(
+            k: shape.ShapeKind,
+            xf: math.Transform,
+            c: math.Vec3,
+            mut out: shape.StaticContactBatch,
+        ) noalloc {
+            collide_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out)
+        },
+        f,
+    )
+}
+
+fn with_collider[R](
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    collide: scoped fn(
+        shape.ShapeKind,
+        math.Transform,
+        math.Vec3,
+        mut shape.StaticContactBatch,
+    ) noalloc,
+    f: scoped fn(shape.StaticWorld) -> R noalloc,
+) -> R noalloc {
     f(shape.StaticWorld(
         voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
@@ -2653,7 +2693,7 @@ pub fn with_static_world[R](
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            collide_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out)
+            collide(k, xf, c, mut out)
         },
         box_has_solid: fn(box: math.Aabb) -> bool noalloc {
             box_has_solid(grid, voxel_size_m, box)
