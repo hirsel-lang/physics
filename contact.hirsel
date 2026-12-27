@@ -2258,13 +2258,17 @@ pkg fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noallo
     )
 }
 
-// Write back the lanes set in `writes`.
+// Write back the lanes set in `writes`. The rows are made before the first branch: made inside one,
+// each pair of vectors became a separate wide operation with its own processor check.
 pkg fn scatter(
     mut states: Columns[body.BodyState],
     ids: Inline[u32, 4],
     writes: u32,
     m: Motion,
 ) noalloc {
+    if writes == 0u32 {
+        return
+    }
     let zero: Lane = simd.splat(0.0f32)
     let v_low = simd.shuffle(m.v.x, m.v.y, [0u8, 4, 1, 5])
     let v_low2 = simd.shuffle(m.v.z, zero, [0u8, 4, 1, 5])
@@ -2274,37 +2278,32 @@ pkg fn scatter(
     let w_low2 = simd.shuffle(m.w.z, zero, [0u8, 4, 1, 5])
     let w_high = simd.shuffle(m.w.x, m.w.y, [2u8, 6, 3, 7])
     let w_high2 = simd.shuffle(m.w.z, zero, [2u8, 6, 3, 7])
+    let v0 = simd.shuffle(v_low, v_low2, [0u8, 1, 4, 5])
+    let w0 = simd.shuffle(w_low, w_low2, [0u8, 1, 4, 5])
+    let v1 = simd.shuffle(v_low, v_low2, [2u8, 3, 6, 7])
+    let w1 = simd.shuffle(w_low, w_low2, [2u8, 3, 6, 7])
+    let v2 = simd.shuffle(v_high, v_high2, [0u8, 1, 4, 5])
+    let w2 = simd.shuffle(w_high, w_high2, [0u8, 1, 4, 5])
+    let v3 = simd.shuffle(v_high, v_high2, [2u8, 3, 6, 7])
+    let w3 = simd.shuffle(w_high, w_high2, [2u8, 3, 6, 7])
+    if writes == 15u32 {
+        states.motion[ids[0]] = body.BodyMotion(v: v0, w: w0)
+        states.motion[ids[1]] = body.BodyMotion(v: v1, w: w1)
+        states.motion[ids[2]] = body.BodyMotion(v: v2, w: w2)
+        states.motion[ids[3]] = body.BodyMotion(v: v3, w: w3)
+        return
+    }
     if (writes & 1u32) != 0u32 {
-        states.motion[
-            ids[0]
-        ] = body.BodyMotion(
-            v: simd.shuffle(v_low, v_low2, [0u8, 1, 4, 5]),
-            w: simd.shuffle(w_low, w_low2, [0u8, 1, 4, 5]),
-        )
+        states.motion[ids[0]] = body.BodyMotion(v: v0, w: w0)
     }
     if (writes & 2u32) != 0u32 {
-        states.motion[
-            ids[1]
-        ] = body.BodyMotion(
-            v: simd.shuffle(v_low, v_low2, [2u8, 3, 6, 7]),
-            w: simd.shuffle(w_low, w_low2, [2u8, 3, 6, 7]),
-        )
+        states.motion[ids[1]] = body.BodyMotion(v: v1, w: w1)
     }
     if (writes & 4u32) != 0u32 {
-        states.motion[
-            ids[2]
-        ] = body.BodyMotion(
-            v: simd.shuffle(v_high, v_high2, [0u8, 1, 4, 5]),
-            w: simd.shuffle(w_high, w_high2, [0u8, 1, 4, 5]),
-        )
+        states.motion[ids[2]] = body.BodyMotion(v: v2, w: w2)
     }
     if (writes & 8u32) != 0u32 {
-        states.motion[
-            ids[3]
-        ] = body.BodyMotion(
-            v: simd.shuffle(v_high, v_high2, [2u8, 3, 6, 7]),
-            w: simd.shuffle(w_high, w_high2, [2u8, 3, 6, 7]),
-        )
+        states.motion[ids[3]] = body.BodyMotion(v: v3, w: w3)
     }
 }
 
@@ -2323,37 +2322,25 @@ pkg fn scatter_pose(
     let q_low2 = simd.shuffle(m.q.z, m.qw, [0u8, 4, 1, 5])
     let q_high = simd.shuffle(m.q.x, m.q.y, [2u8, 6, 3, 7])
     let q_high2 = simd.shuffle(m.q.z, m.qw, [2u8, 6, 3, 7])
+    let p0 = simd.shuffle(p_low, p_low2, [0u8, 1, 4, 5])
+    let q0 = simd.shuffle(q_low, q_low2, [0u8, 1, 4, 5])
+    let p1 = simd.shuffle(p_low, p_low2, [2u8, 3, 6, 7])
+    let q1 = simd.shuffle(q_low, q_low2, [2u8, 3, 6, 7])
+    let p2 = simd.shuffle(p_high, p_high2, [0u8, 1, 4, 5])
+    let q2 = simd.shuffle(q_high, q_high2, [0u8, 1, 4, 5])
+    let p3 = simd.shuffle(p_high, p_high2, [2u8, 3, 6, 7])
+    let q3 = simd.shuffle(q_high, q_high2, [2u8, 3, 6, 7])
     if (writes & 1u32) != 0u32 {
-        states.pose[
-            ids[0]
-        ] = body.BodyPose(
-            p: simd.shuffle(p_low, p_low2, [0u8, 1, 4, 5]),
-            q: simd.shuffle(q_low, q_low2, [0u8, 1, 4, 5]),
-        )
+        states.pose[ids[0]] = body.BodyPose(p: p0, q: q0)
     }
     if (writes & 2u32) != 0u32 {
-        states.pose[
-            ids[1]
-        ] = body.BodyPose(
-            p: simd.shuffle(p_low, p_low2, [2u8, 3, 6, 7]),
-            q: simd.shuffle(q_low, q_low2, [2u8, 3, 6, 7]),
-        )
+        states.pose[ids[1]] = body.BodyPose(p: p1, q: q1)
     }
     if (writes & 4u32) != 0u32 {
-        states.pose[
-            ids[2]
-        ] = body.BodyPose(
-            p: simd.shuffle(p_high, p_high2, [0u8, 1, 4, 5]),
-            q: simd.shuffle(q_high, q_high2, [0u8, 1, 4, 5]),
-        )
+        states.pose[ids[2]] = body.BodyPose(p: p2, q: q2)
     }
     if (writes & 8u32) != 0u32 {
-        states.pose[
-            ids[3]
-        ] = body.BodyPose(
-            p: simd.shuffle(p_high, p_high2, [2u8, 3, 6, 7]),
-            q: simd.shuffle(q_high, q_high2, [2u8, 3, 6, 7]),
-        )
+        states.pose[ids[3]] = body.BodyPose(p: p3, q: q3)
     }
 }
 
