@@ -1127,8 +1127,10 @@ pub type PairFour {
     point_count: Inline[u32, 4],
     // All ones when the manifold is from an earlier step.
     recycled: Inline[u32, 4],
-    // How many lanes hold a pair. The others repeat the first.
-    used: u32,
+    // A bit for each lane that holds a pair. The others repeat one that does.
+    lanes: u32,
+    // A bit for each pair that overlaps again in this step.
+    joined: u32,
     // A bit for each pair with only one dynamic body, that touches, and that touches with restitution.
     is_static: u32,
     touches: u32,
@@ -1136,8 +1138,8 @@ pub type PairFour {
     all_recycled: bool,
     // Whether a cache row changed after `load_four` read it.
     outdated: bool,
-    // Whether `collide_same_pairs` has yet to look at the new manifolds of this step.
-    renewed: bool,
+    // All ones when the manifold still holds in this step. Only set for a group in `moved`.
+    holds: Inline[u32, 4],
     rotation_a: Quad,
     rotation_b: Quad,
     relative_q: Quad,
@@ -1152,13 +1154,14 @@ const NO_FOUR: PairFour = PairFour(
     row: [0u32; 4],
     point_count: [0u32; 4],
     recycled: [0u32; 4],
-    used: 0u32,
+    lanes: 0u32,
+    joined: 0u32,
     is_static: 0u32,
     touches: 0u32,
     bounces: 0u32,
     all_recycled: false,
     outdated: false,
-    renewed: false,
+    holds: [0u32; 4],
     rotation_a: QUAD_ZERO,
     rotation_b: QUAD_ZERO,
     relative_q: QUAD_ZERO,
@@ -1171,6 +1174,9 @@ const NO_FOUR: PairFour = PairFour(
 pub type PairWalk {
     fours: List[PairFour],
     count: u64,
+    // The groups of this step with a manifold that no longer holds, or that did not in the last step.
+    moved: List[u64],
+    moved_count: u64,
     // The candidates that did not overlap, or that a joint keeps apart.
     misses: List[u64],
     miss_count: u64,
@@ -1185,16 +1191,23 @@ pub type PairWalk {
     // How many contacts the pairs made, and whether one of them bounces.
     listed: u32,
     any_restitution: bool,
-    // Whether a body moves fast this step.
+    // Whether a body moves fast this step, whether a pair left or joined, and whether one that left
+    // had touched.
     any_fast: bool,
+    reordered: bool,
+    parted: bool,
 }
 
 fn new_pair_walk(cap: u64) -> PairWalk {
     let mut fours: List[PairFour] = list.with_capacity(cap / 4u64 + 1u64)
     list.fill(mut fours, cap / 4u64 + 1u64, NO_FOUR)
+    let mut moved: List[u64] = list.with_capacity(cap / 4u64 + 1u64)
+    list.fill(mut moved, cap / 4u64 + 1u64, 0u64)
     PairWalk(
         fours,
         count: 0u64,
+        moved,
+        moved_count: 0u64,
         misses: list.new(),
         miss_count: 0u64,
         bodies: list.new(),
@@ -1206,6 +1219,8 @@ fn new_pair_walk(cap: u64) -> PairWalk {
         listed: 0u32,
         any_restitution: false,
         any_fast: false,
+        reordered: false,
+        parted: false,
     )
 }
 
@@ -1256,12 +1271,155 @@ pkg fn add_four(
     let n = list.len(walk.fours)
     if f == n {
         list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
+        list.fill(mut walk.moved, larger(n) - n, 0u64)
     }
     walk.fours[f].body_a = body_a
     walk.fours[f].body_b = body_b
     walk.fours[f].at = at
     walk.fours[f].is_static = is_static
-    walk.fours[f].used = used
+    walk.fours[f].lanes = (1u32 << used) - 1u32
+    walk.fours[f].joined = 0u32
+}
+
+// Let the lanes without a pair repeat one with a pair. A group without pairs repeats a body with itself,
+// which is never apart.
+fn repeat_lanes(mut four: PairFour) noalloc {
+    let mut from = 0u32
+    if four.lanes == 0u32 {
+        four.body_b[0] = four.body_a[0]
+    } else {
+        from = int.trailing_zeros(four.lanes)
+    }
+    for k in 0u32 .. 4u32 {
+        if (four.lanes >> k & 1u32) == 0u32 {
+            four.body_a[k] = four.body_a[from]
+            four.body_b[k] = four.body_b[from]
+            four.at[k] = four.at[from]
+            four.point_count[k] = four.point_count[from]
+            four.holds[k] = four.holds[from]
+        }
+    }
+}
+
+// Take the pairs of group `f` that are now apart out of the walk and the cache.
+pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noalloc {
+    let mut lanes = pool.walk.fours[f].lanes
+    for k in 0u32 .. 4u32 {
+        let i = pool.walk.fours[f].body_a[k]
+        let j = pool.walk.fours[f].body_b[k]
+        let gap = simd.lt(poses[i].max, poses[j].min) | simd.gt(poses[i].min, poses[j].max)
+        if (lanes >> k & 1u32) == 0u32 || simd.bitmask(gap) == 0u64 {
+            continue
+        }
+        lanes &= ~(1u32 << k)
+        add_miss(mut pool.walk, (int.widen(i) << 32u64) | int.widen(j))
+        release_pair(mut pool.pairs, int.widen(pool.walk.fours[f].at[k]))
+    }
+    if (pool.walk.fours[f].touches & ~lanes) != 0u32 {
+        pool.walk.parted = true
+    }
+    pool.walk.fours[f].touches &= lanes
+    pool.walk.fours[f].bounces &= lanes
+    pool.walk.fours[f].lanes = lanes
+    pool.walk.reordered = true
+    repeat_lanes(mut pool.walk.fours[f])
+    load_four(mut pool.walk.fours[f], pool.pairs.rows)
+}
+
+// Whether lane `k` of a group holds a pair that comes before `key`.
+fn is_before(four: PairFour, k: u32, key: u64) -> bool noalloc {
+    (four.lanes >> k & 1u32) != 0u32
+        && ((int.widen(four.body_a[k]) << 32u64) | int.widen(four.body_b[k])) < key
+}
+
+// Keep only some pairs of a group.
+fn keep_lanes(mut four: PairFour, lanes: u32) noalloc {
+    four.lanes &= lanes
+    four.joined &= lanes
+    four.touches &= lanes
+    four.bounces &= lanes
+    four.all_recycled = false
+    four.outdated = true
+    repeat_lanes(mut four)
+}
+
+// Move miss `m`, which overlaps now, into the walk at its place in the order of the keys, with an empty
+// cache row.
+pkg fn join_pair(mut pool: ContactPool, m: u64, is_static: bool) {
+    let key = pool.walk.misses[m]
+    pool.walk.miss_count -= 1u64
+    pool.walk.misses[m] = pool.walk.misses[pool.walk.miss_count]
+    // The last group with a pair that comes before it, or the first group.
+    let mut f = 0u64
+    let mut k = 0u32
+    for g in 0u64 .. pool.walk.count {
+        let lanes = pool.walk.fours[g].lanes
+        if lanes == 0u32 {
+            continue
+        }
+        if !is_before(pool.walk.fours[g], int.trailing_zeros(lanes), key) {
+            break
+        }
+        f = g
+    }
+    // The lane after the pairs that come before it.
+    for lane in 0u32 .. 4u32 {
+        if is_before(pool.walk.fours[f], lane, key) {
+            k = lane + 1u32
+        }
+    }
+    if k == 4u32 && f + 1u64 < pool.walk.count && (pool.walk.fours[f + 1u64].lanes & 1u32) == 0u32 {
+        f += 1u64
+        k = 0u32
+    }
+    if k == 4u32 || (pool.walk.fours[f].lanes >> k & 1u32) != 0u32 {
+        // No room: the pairs after it get a group of their own.
+        let n = list.len(pool.walk.fours)
+        if pool.walk.count == n {
+            list.fill(mut pool.walk.fours, larger(n) - n, NO_FOUR)
+            list.fill(mut pool.walk.moved, larger(n) - n, 0u64)
+        }
+        list.copy_within(mut pool.walk.fours, f, f + 1u64, pool.walk.count - f)
+        pool.walk.count += 1u64
+        let before = (1u32 << k) - 1u32
+        keep_lanes(mut pool.walk.fours[f], before)
+        keep_lanes(mut pool.walk.fours[f + 1u64], ~before)
+        if k == 4u32 {
+            f += 1u64
+            k = 0u32
+        }
+    }
+    let bit = 1u32 << k
+    pool.walk.fours[f].body_a[k] = int.truncate(key >> 32u64)
+    pool.walk.fours[f].body_b[k] = int.truncate(key)
+    pool.walk.fours[f].at[k] = int.truncate(free_row(mut pool.pairs))
+    pool.walk.fours[f].point_count[k] = 0u32
+    pool.walk.fours[f].joined |= bit
+    pool.walk.fours[f].is_static &= ~bit
+    if is_static {
+        pool.walk.fours[f].is_static |= bit
+    }
+    pool.walk.fours[f].lanes |= bit
+    keep_lanes(mut pool.walk.fours[f], pool.walk.fours[f].lanes)
+    pool.walk.reordered = true
+}
+
+// List the cache rows in the order of the walk again, after a pair left or joined.
+pkg fn reorder_pairs(mut pool: ContactPool) noalloc {
+    if !pool.walk.reordered {
+        return
+    }
+    pool.walk.reordered = false
+    let mut count = 0u64
+    for f in 0u64 .. pool.walk.count {
+        for k in 0u32 .. 4u32 {
+            if (pool.walk.fours[f].lanes >> k & 1u32) != 0u32 {
+                pool.pairs.order[count] = int.widen(pool.walk.fours[f].at[k])
+                count += 1u64
+            }
+        }
+    }
+    pool.pairs.count = count
 }
 
 // Load what the reuse test needs from the cache rows of a group. The shuffles are written out: through
