@@ -345,7 +345,12 @@ pub fn add_spherical_joint(
         i,
         j,
     )
-    joint.reserve_plan(mut w.spherical_plan, mut w.spherical_batches, list.len(w.spherical_order))
+    joint.reserve_plan(
+        mut w.spherical_plan,
+        mut w.spherical_batches,
+        list.len(w.spherical_order),
+        w.bodies,
+    )
     joint.SphericalJointId(index: i, generation: w.spherical_joints[i].generation)
 }
 
@@ -485,11 +490,19 @@ fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
 }
 
 fn warm_start_spherical_joints(mut w: World) noalloc {
+    // These joints solve last, so without contacts and other joints their push comes next.
+    let alone = w.contacts.count == 0u32
+        && w.veh_count == 0u32
+        && list.len(w.tire_joints) == 0u64
+        && list.len(w.distance_joints) == 0u64
+        && list.len(w.weld_joints) == 0u64
+        && list.len(w.revolute_joints) == 0u64
     joint.warm_start_spherical(
         mut w.spherical_plan,
         w.spherical_batches,
         mut w.spherical_joints,
         mut w.bodies,
+        alone,
     )
 }
 

@@ -455,6 +455,72 @@ fn bits_spherical_chains_and_tire_joints() -> Result[(), ()] {
     Ok(())
 }
 
+/// A tangled net of spherical joints whose hub holds more joints than there are colors, so some share
+/// a moving body and solve one by one. Fixed bodies hang in it, some joints have limits, and a body
+/// leaves and comes back.
+@test
+fn bits_spherical_net_around_a_hub() -> Result[(), ()] {
+    let mut w = new_world(default_world_config(0.25))
+    let ball = shape.make_sphere(0.2, shape.default_material())
+    let mut ids: List[body.BodyId] = list.new()
+    let mut at: List[math.Vec3] = list.new()
+    for i in 0u32 .. 40u32 {
+        let mut def = if i % 13u32 == 5u32 {
+            body.default_body_def(Static, ball)
+        } else {
+            body.default_body_def(Dynamic, ball)
+        }
+        let p = random_v3(7u32, i * 16u32, v3(-9.0, -9.0, -9.0), v3(9.0, 9.0, 9.0))
+        def.position = p
+        def
+            .linear_velocity = random_v3(
+            7u32,
+            i * 16u32 + 3u32,
+            v3(-2.0, -2.0, -2.0),
+            v3(2.0, 2.0, 2.0),
+        )
+        def
+            .angular_velocity = random_v3(
+            7u32,
+            i * 16u32 + 6u32,
+            v3(-1.0, -1.0, -1.0),
+            v3(1.0, 1.0, 1.0),
+        )
+        list.push(mut at, p)
+        list.push(mut ids, create_body(mut w, def))
+    }
+    for i in 0u32 .. 96u32 {
+        let a = if i % 2u32 == 0u32 {
+            0u32
+        } else {
+            eq_rand(11u32, i) % 40u32
+        }
+        let b = (a + 1u32 + eq_rand(12u32, i) % 39u32) % 40u32
+        let apart = math.v3_scale(0.5, math.v3_sub(at[b], at[a]))
+        let _ = add_spherical_joint(
+            mut w,
+            ids[a],
+            ids[b],
+            spherical_def(apart, math.v3_neg(apart), i % 11u32 == 3u32),
+        )
+    }
+    let mut r = new_recording()
+    for tick in 0u32 .. 60u32 {
+        if tick == 20u32 {
+            disable_body(mut w, ids[9])
+        } else if tick == 40u32 {
+            enable_body(mut w, ids[9])
+        }
+        step_world(mut w, 1.0 / 60.0)
+        rec_world(mut r, w)
+        if tick % 20u32 == 19u32 {
+            checkpoint(mut r)
+        }
+    }
+    matches_recording(r, [4531248332144969307u64, 14147110205800376290u64, 15832209186771567034u64])
+    Ok(())
+}
+
 /// Bullets of every shape cross a room at 40 to 140 m/s into one-voxel walls and hanging boxes, and
 /// free tops tumble with gyroscopic torque.
 @test
