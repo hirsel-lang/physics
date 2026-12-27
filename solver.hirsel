@@ -171,62 +171,6 @@ pub fn prepare_single_contact(
     c
 }
 
-// With no constraint, no spin and zero torque, linear motion is independent
-// for the entire step. Preserve substep rounding, including repeated caps.
-fn drift(
-    mut states: Columns[body.BodyState],
-    row: body.Integration,
-    cfg: SolverConfig,
-    h: f32,
-) -> bool noalloc {
-    let i = row.index
-    let w = states.angular_velocity[i]
-    let q = states.delta_rotation[i]
-    if (
-        float.to_bits32(w.x)
-            | float.to_bits32(w.y)
-            | float.to_bits32(w.z)
-            | float.to_bits32(row.dw.x)
-            | float.to_bits32(row.dw.y)
-            | float.to_bits32(row.dw.z)
-            | float.to_bits32(q.x)
-            | float.to_bits32(q.y)
-            | float.to_bits32(q.z)
-    )
-        != 0u32
-        || !float.eq(q.w, 1.0)
-        || !math.is_finite(row.angular_damping) {
-        return false
-    }
-    let mut v = states.linear_velocity[i]
-    let mut p = states.delta_position[i]
-    let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
-    if cfg.substep_count != 0u32
-        && float.eq(row.linear_damping, 1.0)
-        && (float.to_bits32(row.dv.x) | float.to_bits32(row.dv.y) | float.to_bits32(row.dv.z))
-            == 0u32
-        && float.le(math.v3_dot(v, v), max_sq) {
-        v = math.v3_add(math.VEC3_ZERO, v)
-        let dp = math.v3_scale(h, v)
-        for _ in 0u32 .. cfg.substep_count {
-            p = math.v3_add(p, dp)
-        }
-    } else {
-        for _ in 0u32 .. cfg.substep_count {
-            v = math.v3_mul_add(row.dv, row.linear_damping, v)
-            let speed_sq = math.v3_dot(v, v)
-            if float.gt(speed_sq, max_sq) {
-                v = math.v3_scale(cfg.max_linear_speed / float.sqrt(speed_sq), v)
-                states.flags[i] = states.flags[i] | body.BODY_FLAG_SPEED_CAPPED
-            }
-            p = math.v3_mul_add(p, h, v)
-        }
-    }
-    states.linear_velocity[i] = v
-    states.delta_position[i] = p
-    true
-}
-
 // Forces, damping and world inertia remain constant throughout the substeps.
 pkg fn prepare_integration(
     mut bodies: body.BodyStore,
@@ -253,6 +197,56 @@ pkg fn prepare_integration(
         let dv = math.v3_blend2(h * inv_mass, bodies.sims.force[i], h * g_scale, gravity)
         let inv_iw = bodies.sims.inv_inertia_world[i]
         let dw = math.v3_scale(h, math.sym3_mul_v(inv_iw, bodies.sims.torque[i]))
+        // Free bodies with no spin keep their velocity and displacement in
+        // registers across substeps. Caps and rounding still apply at each step.
+        if no_joints && !gyro && (!have_contacts || bodies.contact_depth[int.widen(i)] == 0u32) {
+            let w = bodies.states.angular_velocity[i]
+            let q = bodies.states.delta_rotation[i]
+            if (
+                float.to_bits32(w.x)
+                    | float.to_bits32(w.y)
+                    | float.to_bits32(w.z)
+                    | float.to_bits32(dw.x)
+                    | float.to_bits32(dw.y)
+                    | float.to_bits32(dw.z)
+                    | float.to_bits32(q.x)
+                    | float.to_bits32(q.y)
+                    | float.to_bits32(q.z)
+            )
+                == 0u32
+                && float.eq(q.w, 1.0)
+                && math.is_finite(ang_damp) {
+                let mut v = bodies.states.linear_velocity[i]
+                let mut p = bodies.states.delta_position[i]
+                let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
+                if cfg.substep_count != 0u32
+                    && float.eq(lin_damp, 1.0)
+                    && (float.to_bits32(dv.x) | float.to_bits32(dv.y) | float.to_bits32(dv.z))
+                        == 0u32
+                    && float.le(math.v3_dot(v, v), max_sq) {
+                    v = math.v3_add(math.VEC3_ZERO, v)
+                    let dp = math.v3_scale(h, v)
+                    for _ in 0u32 .. cfg.substep_count {
+                        p = math.v3_add(p, dp)
+                    }
+                } else {
+                    for _ in 0u32 .. cfg.substep_count {
+                        v = math.v3_mul_add(dv, lin_damp, v)
+                        let speed_sq = math.v3_dot(v, v)
+                        if float.gt(speed_sq, max_sq) {
+                            v = math.v3_scale(cfg.max_linear_speed / float.sqrt(speed_sq), v)
+                            bodies.states.flags[
+                                i
+                            ] = bodies.states.flags[i] | body.BODY_FLAG_SPEED_CAPPED
+                        }
+                        p = math.v3_mul_add(p, h, v)
+                    }
+                }
+                bodies.states.linear_velocity[i] = v
+                bodies.states.delta_position[i] = p
+                continue
+            }
+        }
         let row = body.Integration(
             index: i,
             gyro,
@@ -261,12 +255,6 @@ pkg fn prepare_integration(
             dv,
             dw,
         )
-        if no_joints
-            && !gyro
-            && (!have_contacts || bodies.contact_depth[int.widen(i)] == 0u32)
-            && drift(mut bodies.states, row, cfg, h) {
-            continue
-        }
         bodies.integration[int.widen(count)] = row
         count += 1u32
     }
@@ -278,6 +266,7 @@ pkg fn integrate_velocities(mut bodies: body.BodyStore, h: f32) noalloc {
         let row = bodies.integration[int.widen(k)]
         let i = row.index
         let v = math.v3_mul_add(row.dv, row.linear_damping, bodies.states.linear_velocity[i])
+        bodies.states.linear_velocity[i] = v
         let mut w = math.v3_mul_add(row.dw, row.angular_damping, bodies.states.angular_velocity[i])
         if row.gyro {
             let q0 = bodies.sims.transform[i].q
@@ -323,7 +312,6 @@ pkg fn integrate_velocities(mut bodies: body.BodyStore, h: f32) noalloc {
             omega2 = math.v3_sub(omega2, math.b3_solve3(jac, res))
             w = math.q_rotate(q, omega2)
         }
-        bodies.states.linear_velocity[i] = v
         bodies.states.angular_velocity[i] = w
     }
 }
@@ -342,21 +330,19 @@ pkg fn integrate_positions(
         let i = bodies.integration[int.widen(k)].index
         let mut v = bodies.states.linear_velocity[i]
         let mut w = bodies.states.angular_velocity[i]
-        let mut st_flags = bodies.states.flags[i]
         if float.gt(math.v3_dot(v, v), max_lin_sq) {
             let ratio = max_linear_speed / math.v3_len(v)
             v = math.v3_scale(ratio, v)
-            st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
+            bodies.states.linear_velocity[i] = v
+            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
         }
         if float.gt(math.v3_dot(w, w), max_ang_sq)
-            && (st_flags & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+            && (bodies.states.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
             let ratio = max_ang_speed / math.v3_len(w)
             w = math.v3_scale(ratio, w)
-            st_flags = st_flags | body.BODY_FLAG_SPEED_CAPPED
+            bodies.states.angular_velocity[i] = w
+            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
         }
-        bodies.states.linear_velocity[i] = v
-        bodies.states.angular_velocity[i] = w
-        bodies.states.flags[i] = st_flags
         bodies.states.delta_position[i] = math.v3_mul_add(bodies.states.delta_position[i], h, v)
         let q = bodies.states.delta_rotation[i]
         if (
