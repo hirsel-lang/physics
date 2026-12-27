@@ -108,6 +108,11 @@ pub fn prepare_single_contact(
         w_b = bodies.states.angular_velocity[body_b]
         sim_flags = sim_flags | bodies.sims.flags[body_b]
     }
+    let sep_limit = if body_a == contact.BODY_INDEX_STATIC || body_b == contact.BODY_INDEX_STATIC {
+        -math.VOXEL_REST_OFFSET - math.LINEAR_SLOP
+    } else {
+        math.TOI_RIGID_SEPARATION_LIMIT
+    }
     let sep_floor: f32 = if (sim_flags & body.BODY_FLAG_HAD_TOI) != 0u32 {
         math.TOI_RIGID_SEPARATION
     } else {
@@ -137,7 +142,7 @@ pub fn prepare_single_contact(
         let r_a = mp.anchor_a
         let r_b = mp.anchor_b
         let mut s = mp.separation
-        if float.gt(s, math.TOI_RIGID_SEPARATION_LIMIT) {
+        if float.gt(s, sep_limit) {
             s = math.max_f32(s, sep_floor)
         }
         let base_sep = s - math.v3_dot(math.v3_sub(r_b, r_a), normal)

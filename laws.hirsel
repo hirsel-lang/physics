@@ -954,7 +954,30 @@ fn p0_box3d_fast_impact_scene() -> Result[(), ()] {
         def.enable_gyroscopic_torque = true
         list.push(mut rig.b, create_body(mut rig.world, def))
     }
-    for _ in 0u32 .. 14u32 {
+    // Isolate how a previous impact affects shallow and deeper contacts.
+    let mut rest: List[body.BodyId] = list.new()
+    for i in 0u32 .. 3u32 {
+        let mut def = body.default_body_def(Dynamic, ball(0.5))
+        let y: f32 = if i == 1u32 {
+            0.4875
+        } else {
+            0.4925
+        }
+        def.position = v3(0.0, y, 25.0 + 5.0 * float.from_int(i))
+        let id = create_body(mut rig.world, def)
+        if i < 2u32 {
+            rig.world.bodies.sims.flags[
+                id.index
+            ] = rig.world.bodies.sims.flags[id.index] | body.BODY_FLAG_HAD_TOI
+        }
+        list.push(mut rest, id)
+    }
+    step_world(mut rig.world, 1.0 / 60.0)
+    for i in 0u64 .. list.len(rest) {
+        let y = body.get_transform(rig.world.bodies, rest[i]).p.y
+        assert(near_f32(y, ORACLE_RECONTACT_Y[i], 1.0e-5))
+    }
+    for _ in 1u32 .. 14u32 {
         step_world(mut rig.world, 1.0 / 60.0)
     }
     assert_rig_at(

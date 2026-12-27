@@ -8,7 +8,9 @@
 #include "box3d/constants.h"
 #include "box3d/math_functions.h"
 
+#include "body.h"
 #include "math_internal.h"
+#include "physics_world.h"
 #include "solver.h"
 
 #include <stdint.h>
@@ -759,8 +761,32 @@ static void emit_impact_scene( FILE* f )
 			b3CreateHullShape( s.b[i], &sdef, &box.base );
 		}
 	}
+	// A second contact just after an impact. Compare both sides of the rigid
+	// separation limit and an equally shallow contact without an impact.
+	b3World* world = b3GetWorldFromId( s.world );
+	b3BodyId rest[3];
+	for ( int i = 0; i < 3; ++i )
+	{
+		b3BodyDef def = b3DefaultBodyDef();
+		def.type = b3_dynamicBody;
+		def.position = (b3Pos){ 0.0f, i == 1 ? 0.4875f : 0.4925f, 25.0f + 5.0f * (float)i };
+		rest[i] = b3CreateBody( s.world, &def );
+		b3Sphere ball = { { 0.0f, 0.0f, 0.0f }, 0.5f };
+		b3CreateSphereShape( rest[i], &sdef, &ball );
+		if ( i < 2 )
+		{
+			b3GetBodySim( world, b3GetBodyFullId( world, rest[i] ) )->flags |= b3_hadTimeOfImpact;
+		}
+	}
+	b3World_Step( s.world, 1.0f / 60.0f, 4 );
+	fprintf( f, "pub const ORACLE_RECONTACT_Y: Inline[f32, 3] = [" );
+	for ( int i = 0; i < 3; ++i )
+	{
+		fprintf( f, "%s%.7f", i ? ", " : "", (float)b3Body_GetPosition( rest[i] ).y );
+	}
+	fprintf( f, "]\n\n" );
 	// Long enough for every body to land, too short for a tumble to amplify rounding.
-	for ( int step = 1; step <= 14; ++step )
+	for ( int step = 2; step <= 14; ++step )
 	{
 		b3World_Step( s.world, 1.0f / 60.0f, 4 );
 	}

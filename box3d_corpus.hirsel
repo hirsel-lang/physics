@@ -362,6 +362,8 @@ pub const ORACLE_SPHERICAL_SLEEP_STEP: Inline[
     8,
 ] = [0u32, 77u32, 73u32, 0u32, 0u32, 0u32, 0u32, 0u32]
 
+pub const ORACLE_RECONTACT_Y: Inline[f32, 3] = [0.4924267, 0.4927659, 0.4956478]
+
 pub const ORACLE_IMPACT_AT_14: Inline[
     f32,
     15,

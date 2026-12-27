@@ -31,7 +31,8 @@ pub const VOXEL_REST_OFFSET: f32 = 0.0
 
 pub const TOI_RIGID_SEPARATION: f32 = 0.00005
 
-pub const TOI_RIGID_SEPARATION_LIMIT: f32 = -0.005
+// Box3D includes one slop of mesh rest offset even for body pairs.
+pub const TOI_RIGID_SEPARATION_LIMIT: f32 = -2.0 * LINEAR_SLOP
 
 pub const MAX_ROTATION: f32 = 0.25 * 3.14159265359
 
