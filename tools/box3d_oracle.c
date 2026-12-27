@@ -779,6 +779,41 @@ static void emit_impact_scene( FILE* f )
 	b3DestroyWorld( s.world );
 }
 
+// Contacts of a box with capsules thrown at random around and through it, every other one lying along
+// its top, in the box's frame: the point count, the normal, then a point and its separation for each end of the capsule in turn.
+static void emit_capsule_contacts( FILE* f )
+{
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.3f, 0.2f );
+	uint32_t k = 0;
+	fprintf( f, "pub const ORACLE_CAPSULE_CONTACTS: Inline[Inline[f32, 12], 64] = [" );
+	for ( int i = 0; i < 64; ++i )
+	{
+		b3Capsule capsule = { draw_vec( &k, 0.8f ), draw_vec( &k, 0.8f ), 0.15f };
+		if ( i % 2 == 1 )
+		{
+			capsule.center1.y = 0.4f + 0.1f * capsule.center1.y;
+			capsule.center2.y = 0.4f + 0.1f * capsule.center2.y;
+		}
+		b3LocalManifoldPoint points[2] = { 0 };
+		b3LocalManifold m = { .points = points };
+		b3SimplexCache cache = { 0 };
+		b3CollideHullAndCapsule( &m, 2, &box.base, &capsule, b3Transform_identity, &cache );
+		if ( m.pointCount == 0 )
+		{
+			m.normal = b3Vec3_zero;
+		}
+		fprintf( f, "%s[%d.0, %.7f, %.7f, %.7f", i ? ", " : "", m.pointCount, m.normal.x, m.normal.y, m.normal.z );
+		int first = m.pointCount == 2 && points[1].pair.index1 < points[0].pair.index1;
+		for ( int j = 0; j < 2; ++j )
+		{
+			b3LocalManifoldPoint* p = points + ( j ^ first );
+			fprintf( f, ", %.7f, %.7f, %.7f, %.7f", p->point.x, p->point.y, p->point.z, p->separation );
+		}
+		fprintf( f, "]" );
+	}
+	fprintf( f, "]\n\n" );
+}
+
 int main( int argc, char** argv )
 {
 	const char* out_path = argc > 1 ? argv[1] : NULL;
@@ -794,6 +829,7 @@ int main( int argc, char** argv )
 	emit_joint_scenes( f );
 	emit_impact_scene( f );
 	emit_sweeps( f );
+	emit_capsule_contacts( f );
 	if ( out_path )
 	{
 		fclose( f );

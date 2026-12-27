@@ -89,8 +89,8 @@ fn pack_feature(owner1: u8, index1: u8, owner2: u8, index2: u8) -> u32 noalloc {
     (a << 24u32) | (b << 16u32) | (c << 8u32) | d
 }
 
-// Box3D b3FlipPair for a packed feature pair. Single-point round-shape ids (0x4000, 0x8000) are not
-// pairs and stay as they are.
+// Box3D b3FlipPair for a packed feature pair. Ids that are not
+// pairs stay as they are.
 fn flip_feature(f: u32) -> u32 noalloc {
     let o1: u32 = (f >> 24u32) & 0xffu32
     let i1: u32 = (f >> 16u32) & 0xffu32
@@ -1145,9 +1145,7 @@ pub fn collide_hulls_unreduced(
     out
 }
 
-// Exact Box A vs Capsule B in frame A: computes exact closest point between segment and AABB
-// when outside (preserving radial edge/corner normals for stairs & curbs), falling back to
-// hull-capsule SAT when the capsule segment penetrates inside the box.
+// Box A vs Capsule B in frame A, as `collide_hull_capsule` on the box's hull.
 pub fn collide_box_capsule(
     half: math.Vec3,
     cap_b: math.Capsule,
@@ -1164,6 +1162,53 @@ pub fn collide_box_capsule(
     out
 }
 
+// Half the slope of the squared distance to the box, moving along `d` through `x`.
+fn box_distance_slope(half: math.Vec3, x: math.Vec3, d: math.Vec3) -> f32 noalloc {
+    math.v3_dot(d, math.v3_sub(x, math.v3_clamp(x, math.v3_neg(half), half)))
+}
+
+// Where the segment from `p` to `q` first comes closest to the box. The slope of the squared
+// distance never falls and is straight between the crossings of the face planes, so its root is
+// exact once the crossings on either side of it are known.
+fn segment_nearest_box(half: math.Vec3, p: math.Vec3, q: math.Vec3) -> math.Vec3 noalloc {
+    let d = math.v3_sub(q, p)
+    let mut slope_lo = box_distance_slope(half, p, d)
+    if float.ge(slope_lo, 0.0) {
+        return p
+    }
+    let mut slope_hi = box_distance_slope(half, q, d)
+    if float.le(slope_hi, 0.0) {
+        return q
+    }
+    let mut lo: f32 = 0.0
+    let mut hi: f32 = 1.0
+    let crossings: Inline[
+        f32,
+        6,
+    ] = [
+        (half.x - p.x) / d.x,
+        (-half.x - p.x) / d.x,
+        (half.y - p.y) / d.y,
+        (-half.y - p.y) / d.y,
+        (half.z - p.z) / d.z,
+        (-half.z - p.z) / d.z,
+    ]
+    for i in 0u32 .. 6u32 {
+        let t = crossings[i]
+        if float.gt(t, lo) && float.lt(t, hi) {
+            let slope = box_distance_slope(half, math.v3_mul_add(p, t, d), d)
+            if float.lt(slope, 0.0) {
+                lo = t
+                slope_lo = slope
+            } else {
+                hi = t
+                slope_hi = slope
+            }
+        }
+    }
+    math.v3_mul_add(p, lo + (hi - lo) * (slope_lo / (slope_lo - slope_hi)), d)
+}
+
 // `collide_box_capsule` for the capsule with ends `p1` and `p2` in the box's frame, written over
 // `out`. Points of `out` past its count, and its normal when it has none, are left alone.
 pkg fn box_capsule_into(
@@ -1173,222 +1218,305 @@ pkg fn box_capsule_into(
     r: f32,
     mut out: LocalManifold,
 ) noalloc {
-    let max_sep = r + math.SPECULATIVE_DISTANCE
-    let lo_b = math.v3_neg(half)
-    let hi_b = half
-    // Find parameter t in [0, 1] on segment [p1, p2] minimizing squared distance to AABB [-half, +half].
-    // The squared distance to a convex AABB is unimodal along any line segment -> 16-step golden-section search.
-    let mut a_t: f32 = 0.0
-    let mut b_t: f32 = 1.0
-    let mut it: u32 = 0u32
-    while it < 16u32 {
-        let m1 = a_t + 0.38196601 * (b_t - a_t)
-        let m2 = a_t + 0.61803399 * (b_t - a_t)
-        let q1 = math.v3_lerp(p1, p2, m1)
-        let q2 = math.v3_lerp(p1, p2, m2)
-        let c1 = math.v3_clamp(q1, lo_b, hi_b)
-        let c2 = math.v3_clamp(q2, lo_b, hi_b)
-        let d1 = math.v3_dist_sq(q1, c1)
-        let d2 = math.v3_dist_sq(q2, c2)
-        if float.lt(d1, d2) {
-            b_t = m2
-        } else {
-            a_t = m1
-        }
-        it += 1u32
-    }
-    let best_t = 0.5 * (a_t + b_t)
-    // Check endpoints explicitly in case minimum is exactly at t=0 or t=1
-    let mut seg_pt = math.v3_lerp(p1, p2, best_t)
-    let mut box_pt = math.v3_clamp(seg_pt, lo_b, hi_b)
-    let mut best_dsq = math.v3_dist_sq(seg_pt, box_pt)
-    let c0 = math.v3_clamp(p1, lo_b, hi_b)
-    let d0 = math.v3_dist_sq(p1, c0)
-    if float.lt(d0, best_dsq) {
-        best_dsq = d0
-        seg_pt = p1
-        box_pt = c0
-    }
-    let c1 = math.v3_clamp(p2, lo_b, hi_b)
-    let d1 = math.v3_dist_sq(p2, c1)
-    if float.lt(d1, best_dsq) {
-        best_dsq = d1
-        seg_pt = p2
-        box_pt = c1
-    }
-    if float.gt(best_dsq, 1.0e-10) {
-        if float.gt(best_dsq, max_sep * max_sep) {
-            out.point_count = 0u32
-            return
-        }
-        let d = float.sqrt(best_dsq)
-        let n = math.v3_scale(1.0 / d, math.v3_sub(seg_pt, box_pt))
-        let sep = d - r
-        out.normal = n
-        out.point_count = 1u32
-        let mid = math.v3_scale(0.5, math.v3_add(box_pt, math.v3_mul_sub(seg_pt, r, n)))
-        out.points[0] = LocalManifoldPoint(point: mid, separation: sep, feature_id: 0x4000u32)
+    out.point_count = 0u32
+    let reach = r + math.SPECULATIVE_DISTANCE
+    let on_segment = segment_nearest_box(half, p1, p2)
+    let on_box = math.v3_clamp(on_segment, math.v3_neg(half), half)
+    let offset = math.v3_sub(on_segment, on_box)
+    let distance_sq = math.v3_len_sq(offset)
+    if float.gt(distance_sq, reach * reach) {
         return
     }
-    // Segment passes inside box: use hull-capsule SAT
-    hull_capsule_into(shape.make_box_hull(half), p1, p2, r, mut out)
+    let distance = float.sqrt(distance_sq)
+    if float.le(distance, CAPSULE_DEEP) {
+        hull_capsule_deep_into(shape.make_box_hull(half), p1, p2, r, mut out)
+        return
+    }
+    let normal = math.v3_scale(1.0 / distance, offset)
+    let mut segment = capsule_segment(p1, p2)
+    let sides: Inline[math.Vec3, 3] = [math.VEC3_AXIS_X, math.VEC3_AXIS_Y, math.VEC3_AXIS_Z]
+    let halves: Inline[f32, 3] = [half.x, half.y, half.z]
+    let along: Inline[f32, 3] = [normal.x, normal.y, normal.z]
+    for face in 0u32 .. 3u32 {
+        if float.gt(float.abs(along[face]), CAPSULE_FACE_COS) {
+            let b = (face + 1u32) % 3u32
+            let c = (face + 2u32) % 3u32
+            if clip_segment(mut segment, math.Plane(normal: sides[b], offset: halves[b]))
+                && clip_segment(
+                    mut segment,
+                    math.Plane(normal: math.v3_neg(sides[b]), offset: halves[b]),
+                )
+                && clip_segment(mut segment, math.Plane(normal: sides[c], offset: halves[c]))
+                && clip_segment(
+                    mut segment,
+                    math.Plane(normal: math.v3_neg(sides[c]), offset: halves[c]),
+                ) {
+                // `0 - n` has no negative zero, which a scale by -1 would leave.
+                let outward = if float.gt(along[face], 0.0) {
+                    sides[face]
+                } else {
+                    math.v3_sub(math.VEC3_ZERO, sides[face])
+                }
+                let plane = math.Plane(normal: outward, offset: halves[face])
+                if face_capsule_into(plane, segment, r, reach, mut out) {
+                    return
+                }
+            }
+        }
+    }
+    nearest_capsule_into(on_box, on_segment, normal, distance, r, mut out)
 }
 
-// Hull A vs Capsule B in frame A.
+// Hull A vs Capsule B in frame A. b3CollideHullAndCapsule.
 pub fn collide_hull_capsule(
     hull_a: shape.SmallHull,
     cap_b: math.Capsule,
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
     let mut out = LOCAL_MANIFOLD_EMPTY
-    hull_capsule_into(
-        hull_a,
-        math.tf_point(xf_b_to_a, cap_b.a),
-        math.tf_point(xf_b_to_a, cap_b.b),
-        cap_b.radius,
-        mut out,
+    let p1 = math.tf_point(xf_b_to_a, cap_b.a)
+    let p2 = math.tf_point(xf_b_to_a, cap_b.b)
+    let r = cap_b.radius
+    let reach = r + math.SPECULATIVE_DISTANCE
+    let mut ends: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    ends[0] = p1
+    ends[1] = p2
+    let mut cache = SIMPLEX_CACHE_EMPTY
+    let near = proxy_distance(
+        PointProxy(points: hull_a.points, count: int.widen(hull_a.vertex_count), radius: 0.0),
+        PointProxy(points: ends, count: 2u32, radius: 0.0),
+        math.TRANSFORM_IDENTITY,
+        mut cache,
     )
+    if float.gt(near.distance, reach) {
+        return out
+    }
+    if float.le(near.distance, CAPSULE_DEEP) {
+        hull_capsule_deep_into(hull_a, p1, p2, r, mut out)
+        return out
+    }
+    let mut face: u32 = 0u32
+    let mut most = -math.FLT_MAX
+    for i in 0u32 .. int.widen(hull_a.face_count) {
+        let d = math.v3_dot(hull_a.planes[i].normal, near.normal)
+        if float.gt(d, most) {
+            most = d
+            face = i
+        }
+    }
+    if float.gt(float.abs(most), CAPSULE_FACE_COS) {
+        let mut segment = capsule_segment(p1, p2)
+        if clip_segment_to_face(hull_a, face, mut segment)
+            && face_capsule_into(hull_a.planes[face], segment, r, reach, mut out) {
+            return out
+        }
+    }
+    nearest_capsule_into(near.point_a, near.point_b, near.normal, near.distance, r, mut out)
     out
 }
 
-fn hull_capsule_into(
-    hull_a: shape.SmallHull,
+// A capsule whose segment comes this near a hull has no usable direction from the closest points.
+const CAPSULE_DEEP: f32 = 100.0 * math.FLT_EPSILON
+
+// Cosine between the closest direction and a face normal over which the capsule rests on that face.
+const CAPSULE_FACE_COS: f32 = 0.998
+
+const PARALLEL_EDGE_TOL: f32 = 0.005
+
+// A point of the capsule's segment, named after the end it is or replaces.
+type SegmentVertex {
+    p: math.Vec3,
+    feature_id: u32,
+}
+
+fn capsule_segment(p1: math.Vec3, p2: math.Vec3) -> Inline[SegmentVertex, 2] noalloc {
+    [
+        SegmentVertex(p: p1, feature_id: pack_feature(0u8, 0u8, 0u8, 0u8)),
+        SegmentVertex(p: p2, feature_id: pack_feature(0u8, 1u8, 0u8, 1u8)),
+    ]
+}
+
+// Keep the part of the segment behind the plane. False when less than a segment is left.
+// b3ClipSegment.
+fn clip_segment(mut segment: Inline[SegmentVertex, 2], plane: math.Plane) -> bool noalloc {
+    let v1 = segment[0]
+    let v2 = segment[1]
+    let d1 = math.plane_separation(plane, v1.p)
+    let d2 = math.plane_separation(plane, v2.p)
+    if float.le(d1, 0.0) && float.le(d2, 0.0) {
+        return true
+    }
+    if float.ge(d1 * d2, 0.0) {
+        return false
+    }
+    let t = d1 / (d1 - d2)
+    let cut = math.v3_mul_add(math.v3_scale(1.0 - t, v1.p), t, v2.p)
+    if float.gt(d1, 0.0) {
+        segment[0] = v2
+        segment[1] = SegmentVertex(p: cut, feature_id: v1.feature_id)
+    } else {
+        segment[1] = SegmentVertex(p: cut, feature_id: v2.feature_id)
+    }
+    true
+}
+
+// b3ClipSegmentToHullFace.
+fn clip_segment_to_face(
+    hull: shape.SmallHull,
+    face: u32,
+    mut segment: Inline[SegmentVertex, 2],
+) -> bool noalloc {
+    let normal = hull.planes[face].normal
+    let first = hull.faces[face].edge
+    let mut at = first
+    loop {
+        let edge = hull.edges[at]
+        let v1 = hull.points[edge.origin]
+        let v2 = hull.points[hull.edges[edge.next].origin]
+        let side = math.v3_cross(math.v3_normalize(math.v3_sub(v2, v1)), normal)
+        if !clip_segment(mut segment, math.plane_from_normal_point(side, v1)) {
+            return false
+        }
+        at = edge.next
+        if at == first {
+            return true
+        }
+    }
+}
+
+// Both ends of a segment over a face, when either is within `reach` of it.
+fn face_capsule_into(
+    plane: math.Plane,
+    segment: Inline[SegmentVertex, 2],
+    r: f32,
+    reach: f32,
+    mut out: LocalManifold,
+) -> bool noalloc {
+    let d1 = math.plane_separation(plane, segment[0].p)
+    let d2 = math.plane_separation(plane, segment[1].p)
+    if float.gt(d1, reach) && float.gt(d2, reach) {
+        return false
+    }
+    out.normal = plane.normal
+    out.point_count = 2u32
+    out.points[
+        0
+    ] = LocalManifoldPoint(
+        point: math.v3_mul_sub(segment[0].p, 0.5 * (r + d1), plane.normal),
+        separation: d1 - r,
+        feature_id: segment[0].feature_id,
+    )
+    out.points[
+        1
+    ] = LocalManifoldPoint(
+        point: math.v3_mul_sub(segment[1].p, 0.5 * (r + d2), plane.normal),
+        separation: d2 - r,
+        feature_id: segment[1].feature_id,
+    )
+    true
+}
+
+fn nearest_capsule_into(
+    on_hull: math.Vec3,
+    on_segment: math.Vec3,
+    normal: math.Vec3,
+    distance: f32,
+    r: f32,
+    mut out: LocalManifold,
+) noalloc {
+    out.normal = normal
+    out.point_count = 1u32
+    out.points[
+        0
+    ] = LocalManifoldPoint(
+        point: math.v3_scale(0.5, math.v3_add(math.v3_mul_sub(on_segment, r, normal), on_hull)),
+        separation: distance - r,
+        feature_id: 0u32,
+    )
+}
+
+// A capsule whose segment touches or enters the hull: the axis of least penetration over the faces
+// and over the hull edges crossed with the segment. `out` holds no points on entry.
+fn hull_capsule_deep_into(
+    hull: shape.SmallHull,
     p1: math.Vec3,
     p2: math.Vec3,
     r: f32,
     mut out: LocalManifold,
 ) noalloc {
-    out.point_count = 0u32
-    let max_sep = r + math.SPECULATIVE_DISTANCE
-    // Face query
-    let mut best_face: u32 = 0u32
-    let mut max_face_sep: f32 = -math.FLT_MAX
-    let fc: u32 = int.widen(hull_a.face_count)
-    let mut fi: u32 = 0u32
-    while fi < fc {
-        let plane = hull_a.planes[fi]
-        let s1 = math.plane_separation(plane, p1)
-        let s2 = math.plane_separation(plane, p2)
-        let sep = math.min_f32(s1, s2)
-        if float.gt(sep, max_sep) {
-            return
-        }
-        if float.gt(sep, max_face_sep) {
-            max_face_sep = sep
-            best_face = fi
-        }
-        fi += 1u32
-    }
-    // Clip capsule segment against reference face side planes
-    let ref_plane = hull_a.planes[best_face]
-    let mut seg0 = p1
-    let mut seg1 = p2
-    let mut valid = true
-    let f_ref = hull_a.faces[best_face]
-    let mut re_idx: u8 = f_ref.edge
-    let mut guard: u32 = 0u32
-    while guard < 16u32 {
-        let re = hull_a.edges[re_idx]
-        let next_re = hull_a.edges[re.next]
-        let v1 = hull_a.points[re.origin]
-        let v2 = hull_a.points[next_re.origin]
-        let tangent = math.v3_normalize(math.v3_sub(v2, v1))
-        let binormal = math.v3_cross(tangent, ref_plane.normal)
-        let clip_plane = math.plane_from_normal_point(binormal, v1)
-        let d0 = math.plane_separation(clip_plane, seg0)
-        let d1 = math.plane_separation(clip_plane, seg1)
-        if float.gt(d0, 0.0) && float.gt(d1, 0.0) {
-            valid = false
-            break
-        }
-        if float.gt(d0, 0.0) && float.le(d1, 0.0) {
-            let t = d0 / (d0 - d1)
-            seg0 = math.v3_lerp(seg0, seg1, t)
-        } else if float.gt(d1, 0.0) && float.le(d0, 0.0) {
-            let t = d0 / (d0 - d1)
-            seg1 = math.v3_lerp(seg0, seg1, t)
-        }
-        re_idx = re.next
-        guard += 1u32
-        if re_idx == f_ref.edge {
-            break
+    let mut face: u32 = 0u32
+    let mut face_separation = -math.FLT_MAX
+    for i in 0u32 .. int.widen(hull.face_count) {
+        let separation = math.min_f32(
+            math.plane_separation(hull.planes[i], p1),
+            math.plane_separation(hull.planes[i], p2),
+        )
+        if float.gt(separation, face_separation) {
+            face_separation = separation
+            face = i
         }
     }
-    if valid {
-        let sep0 = math.plane_separation(ref_plane, seg0) - r
-        let sep1 = math.plane_separation(ref_plane, seg1) - r
-        out.normal = ref_plane.normal
-        let mut cnt: u32 = 0u32
-        if float.le(sep0, math.SPECULATIVE_DISTANCE) {
-            let pt0 = math.v3_mul_sub(seg0, 0.5 * (sep0 + r + r), ref_plane.normal)
-            out.points[
-                cnt
-            ] = LocalManifoldPoint(
-                point: pt0,
-                separation: sep0,
-                feature_id: (best_face << 4u32) | 0u32,
-            )
-            cnt += 1u32
-        }
-        if float.le(sep1, math.SPECULATIVE_DISTANCE)
-            && float.gt(math.v3_dist_sq(seg0, seg1), 1.0e-6) {
-            let pt1 = math.v3_mul_sub(seg1, 0.5 * (sep1 + r + r), ref_plane.normal)
-            out.points[
-                cnt
-            ] = LocalManifoldPoint(
-                point: pt1,
-                separation: sep1,
-                feature_id: (best_face << 4u32) | 1u32,
-            )
-            cnt += 1u32
-        }
-        out.point_count = cnt
+    if float.gt(face_separation, r) {
+        return
     }
-    // Closest point on capsule segment to hull edges if segment clipped away
-    if out.point_count == 0u32 {
-        let mut best_dist_sq: f32 = max_sep * max_sep
-        let mut found = false
-        let mut best_n = ref_plane.normal
-        let mut best_p = p1
-        let mut best_d: f32 = max_sep
-        let ec: u32 = int.widen(hull_a.edge_count)
-        let mut ei: u32 = 0u32
-        while ei < ec {
-            let e = hull_a.edges[ei]
-            let t = hull_a.edges[e.twin]
-            let sres = math.segment_distance(
-                hull_a.points[e.origin],
-                hull_a.points[t.origin],
-                p1,
-                p2,
-            )
-            let diff = math.v3_sub(sres.point2, sres.point1)
-            let dsq = math.v3_len_sq(diff)
-            if float.lt(dsq, best_dist_sq) {
-                best_dist_sq = dsq
-                found = true
-                let d = float.sqrt(dsq)
-                best_d = d
-                best_n = if float.gt(d, 1.0e-6) {
-                    math.v3_scale(1.0 / d, diff)
-                } else {
-                    ref_plane.normal
-                }
-                best_p = math.v3_scale(
-                    0.5,
-                    math.v3_add(sres.point1, math.v3_mul_sub(sres.point2, r, best_n)),
-                )
+    let along = math.v3_sub(p2, p1)
+    let parallel = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL * math.v3_len_sq(along)
+    let mut axis = math.VEC3_ZERO
+    let mut edge_separation = -math.FLT_MAX
+    let mut nearest_edge: Option[u32] = None
+    let mut i: u32 = 0u32
+    while i < int.widen(hull.edge_count) {
+        let edge = hull.edges[i]
+        let twin = hull.edges[edge.twin]
+        let u = hull.planes[edge.face].normal
+        let v = hull.planes[twin.face].normal
+        let cu = math.v3_dot(u, along)
+        let cv = math.v3_dot(v, along)
+        if float.lt(cu * cv, 0.0) && float.ge(math.max_f32(cu * cu, cv * cv), parallel) {
+            let n = math.v3_normalize(math.v3_lerp(u, v, cu / (cu - cv)))
+            let separation = math.v3_dot(n, math.v3_sub(p2, hull.points[twin.origin]))
+            if float.gt(separation, edge_separation) {
+                axis = n
+                edge_separation = separation
+                nearest_edge = Some(i)
             }
-            ei += 2u32
         }
-        if found {
-            out.normal = best_n
-            out.point_count = 1u32
-            out.points[
-                0
-            ] = LocalManifoldPoint(point: best_p, separation: best_d - r, feature_id: 0x8000u32)
-        }
+        i += 2u32
     }
+    if float.gt(edge_separation, r) {
+        return
+    }
+    let mut clipped_separation = face_separation - r
+    let mut segment = capsule_segment(p1, p2)
+    if clip_segment_to_face(hull, face, mut segment)
+        && face_capsule_into(hull.planes[face], segment, r, math.SPECULATIVE_DISTANCE, mut out) {
+        clipped_separation = math.min_f32(out.points[0].separation, out.points[1].separation)
+    }
+    let Some(e) = nearest_edge else {
+        return
+    }
+    if out.point_count > 0u32
+        && float.le(edge_separation - r, clipped_separation + math.LINEAR_SLOP) {
+        return
+    }
+    let from = hull.points[hull.edges[e].origin]
+    let to = hull.points[hull.edges[hull.edges[e].twin].origin]
+    let near = math.line_distance(from, math.v3_sub(to, from), p1, along)
+    if float.lt(near.fraction1, 0.0)
+        || float.gt(near.fraction1, 1.0)
+        || float.lt(near.fraction2, 0.0)
+        || float.gt(near.fraction2, 1.0) {
+        return
+    }
+    out.normal = axis
+    out.point_count = 1u32
+    out.points[
+        0
+    ] = LocalManifoldPoint(
+        point: math.v3_scale(0.5, math.v3_add(math.v3_mul_sub(near.point1, r, axis), near.point2)),
+        separation: math.v3_dot(axis, math.v3_sub(near.point2, near.point1)) - r,
+        feature_id: pack_feature(0u8, 0u8, 1u8, int.truncate(e)),
+    )
 }
 
 fn flip_local_manifold(m: LocalManifold, xf_b_to_a: math.Transform) -> LocalManifold noalloc {

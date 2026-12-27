@@ -742,6 +742,52 @@ fn p0_box3d_sweeps() -> Result[(), ()] {
     Ok(())
 }
 
+/// P0 — a box, given as a box or as a hull, touches 64 random capsules around and through it at the
+/// points, depths and normal Box3D gives, with both ends of a capsule that lies or stands on a face.
+@test
+fn p0_box3d_capsule_contacts() -> Result[(), ()] {
+    let half = v3(0.5, 0.3, 0.2)
+    let hull = shape.make_box_hull(half)
+    let reach = v3(0.8, 0.8, 0.8)
+    for i in 0u32 .. 64u32 {
+        let end = fn(k: u32) -> math.Vec3 {
+            let at = random_v3(71u32, k, math.v3_neg(reach), reach)
+            if i % 2u32 == 1u32 {
+                v3(at.x, 0.4 + 0.1 * at.y, at.z)
+            } else {
+                at
+            }
+        }
+        let capsule = math3d.Capsule(a: end(6u32 * i), b: end(6u32 * i + 3u32), radius: 0.15)
+        let want = ORACLE_CAPSULE_CONTACTS[i]
+        let near_v = fn(v: math.Vec3, at: u32) -> bool {
+            float.le(math.v3_dist(v, v3(want[at], want[at + 1u32], want[at + 2u32])), 1.0e-5)
+        }
+        for m in [
+            narrowphase.collide_box_capsule(half, capsule, math.TRANSFORM_IDENTITY),
+            narrowphase.collide_hull_capsule(hull, capsule, math.TRANSFORM_IDENTITY),
+        ] {
+            assert(float.eq(float.from_int(m.point_count), want[0]))
+            if m.point_count > 0u32 {
+                assert(near_v(m.normal, 1u32))
+            }
+            let swapped = m.point_count == 2u32 && m.points[1].feature_id < m.points[0].feature_id
+            for j in 0u32 .. m.point_count {
+                let slot: u32 = if swapped {
+                    1u32 - j
+                } else {
+                    j
+                }
+                let p = m.points[slot]
+                let at = 4u32 + 4u32 * j
+                assert(near_v(p.point, at))
+                assert(near_f32(p.separation, want[at + 3u32], 1.0e-5))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// P0 scene — a box slides down a 20-degree ramp and sleeps on the same step as in Box3D, within
 /// 2 mm along and 1 mm down.
 @test
@@ -3916,38 +3962,38 @@ const P6_PINNED_SHA256: Inline[
     u8,
     32,
 ] = [
-    0xd4u8,
-    0x67u8,
+    0x55u8,
+    0x5cu8,
+    0x38u8,
+    0x24u8,
+    0x90u8,
+    0x1cu8,
+    0xe1u8,
+    0x78u8,
+    0x3du8,
+    0x02u8,
+    0xefu8,
+    0x57u8,
+    0x9cu8,
+    0x72u8,
+    0xc3u8,
+    0xbfu8,
+    0x73u8,
+    0x8eu8,
+    0xedu8,
     0x3fu8,
-    0xdau8,
-    0xd8u8,
-    0xa8u8,
-    0x11u8,
-    0xa3u8,
-    0x01u8,
-    0x27u8,
-    0x07u8,
-    0x8fu8,
-    0x00u8,
-    0xcau8,
-    0xe6u8,
-    0x45u8,
-    0xf0u8,
-    0x43u8,
-    0x7fu8,
-    0xd9u8,
-    0x5eu8,
-    0x76u8,
-    0xffu8,
-    0x29u8,
-    0x42u8,
-    0x19u8,
-    0xabu8,
-    0xb7u8,
-    0xa6u8,
-    0x95u8,
-    0xa8u8,
-    0xebu8,
+    0x24u8,
+    0x38u8,
+    0xc1u8,
+    0xc4u8,
+    0xcdu8,
+    0x41u8,
+    0x67u8,
+    0x88u8,
+    0xbdu8,
+    0x06u8,
+    0x35u8,
+    0xeeu8,
 ]
 
 fn build_p6_world() -> (
