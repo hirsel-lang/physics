@@ -1230,17 +1230,43 @@ fn new_pair_walk(cap: u64) -> PairWalk {
 
 // Start a walk over at most `candidates` pairs of at most `bodies` bodies.
 pkg fn start_walk(mut walk: PairWalk, candidates: u64, bodies: u64) {
-    if candidates > list.len(walk.misses) {
-        list.fill(mut walk.misses, candidates - list.len(walk.misses), 0u64)
-    }
+    clear_misses(mut walk, candidates)
     if bodies > list.len(walk.bodies) {
         list.fill(mut walk.bodies, bodies - list.len(walk.bodies), 0u32)
     }
     walk.count = 0u64
-    walk.miss_count = 0u64
     walk.body_count = 0u64
     walk.revisions = 0u64
     walk.valid = false
+}
+
+// Forget the misses, and make room for every candidate and every pair that may leave the walk.
+pkg fn clear_misses(mut walk: PairWalk, candidates: u64) {
+    walk.miss_count = 0u64
+    let n = list.len(walk.misses)
+    if 2u64 * candidates > n {
+        list.fill(mut walk.misses, 2u64 * candidates - n, 0u64)
+    }
+}
+
+// The first lane from `lane` on that holds a pair, counted over all groups.
+pkg fn pair_from(walk: PairWalk, lane: u64) -> u64 noalloc {
+    let mut at = lane
+    while at < 4u64 * walk.count
+        && (int.widen(walk.fours[at / 4u64].lanes) >> (at % 4u64) & 1u64) == 0u64 {
+        at += 1u64
+    }
+    at
+}
+
+// The key of a lane. The largest key after the last lane.
+pkg fn lane_key(walk: PairWalk, lane: u64) -> u64 noalloc {
+    if lane >= 4u64 * walk.count {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let f = lane / 4u64
+    let k = lane % 4u64
+    (int.widen(walk.fours[f].body_a[k]) << 32u64) | int.widen(walk.fours[f].body_b[k])
 }
 
 // Note a candidate that is no pair. A walk without candidates is not kept, so it may run out of room.
@@ -1347,16 +1373,13 @@ fn keep_lanes(mut four: PairFour, lanes: u32) noalloc {
     repeat_lanes(mut four)
 }
 
-// Move miss `m`, which overlaps now, into the walk at its place in the order of the keys, with an empty
-// cache row.
-pkg fn join_pair(mut pool: ContactPool, m: u64, is_static: bool) {
-    let key = pool.walk.misses[m]
-    pool.walk.miss_count -= 1u64
-    pool.walk.misses[m] = pool.walk.misses[pool.walk.miss_count]
+// Put a pair into the walk at its place in the order of the keys, with an empty cache row. Returns its
+// group. The search starts at group `from`, which must not come after that place.
+pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) -> u64 {
     // The last group with a pair that comes before it, or the first group.
-    let mut f = 0u64
+    let mut f = from
     let mut k = 0u32
-    for g in 0u64 .. pool.walk.count {
+    for g in from .. pool.walk.count {
         let lanes = pool.walk.fours[g].lanes
         if lanes == 0u32 {
             continue
@@ -1406,6 +1429,7 @@ pkg fn join_pair(mut pool: ContactPool, m: u64, is_static: bool) {
     pool.walk.fours[f].lanes |= bit
     keep_lanes(mut pool.walk.fours[f], pool.walk.fours[f].lanes)
     pool.walk.reordered = true
+    f
 }
 
 // List the cache rows in the order of the walk again, after a pair left or joined.
