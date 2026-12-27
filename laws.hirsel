@@ -41,7 +41,7 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
         bound bytes 0 {
             let mut bundle = contact.CONTACT_WIDE4_ZERO
             bundle.lane_count = 4
-            bundle.points[0].mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
+            bundle.points[0].neg_mass = simd.from([-2.0f32, -3.0, -4.0, -5.0])
             bundle.points[0].impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
             bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
             bundle.mass_scale = simd.splat(0.5f32)
@@ -52,7 +52,7 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
                 0u32,
                 simd.from([-3.0f32, -4.0, 1.0, -1.0]),
                 simd.splat(2.0f32),
-                simd.splat(3.0f32),
+                simd.splat(-3.0f32),
             )
             let mut values = [0.0f32; 4]
             inline.set_lanes(mut values, 0u64, impulses)
@@ -66,7 +66,7 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     // The scalar comparisons choose the right operand on both a tie and NaN.
     let nan = float.from_bits32(0x7fc0_0000u32)
     let mut row = contact.CONTACT_WIDE4_ZERO
-    row.points[0].mass = simd.splat(1.0f32)
+    row.points[0].neg_mass = simd.splat(-1.0f32)
     row.points[0].impulse = simd.from([0.0f32, 1.0, -0.0, nan])
     row.points[0].separation = simd.from([nan, 0.0, -0.0, 0.0])
     row.bias_rate = simd.splat(1.0f32)
@@ -76,7 +76,7 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
         0u32,
         simd.from([0.0f32, nan, 0.0, 0.0]),
         simd.splat(1.0f32),
-        simd.splat(3.0f32),
+        simd.splat(-3.0f32),
     )
     assert(float.eq(simd.extract(clamped, 0), 3.0))
     assert(bits_eq(simd.extract(clamped, 1), 0u32))
