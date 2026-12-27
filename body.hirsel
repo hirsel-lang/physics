@@ -393,7 +393,9 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         cap64,
         Sweep(k: 0u32, start: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)),
     )
-    let mut hold: List[contact.Hold] = list.with_capacity(1u64)
+    // One row is enough, but a list of more than 256 KiB starts on a page of its own. There the lanes
+    // of the row lie at multiples of 32 bytes, so no load of eight of them crosses a cache line.
+    let mut hold: List[contact.Hold] = list.with_capacity(65u64)
     list.push(mut hold, contact.NO_HOLD)
     BodyStore(
         sims,

@@ -104,6 +104,9 @@ pub type Grip8 {
 pub type ContactWide8 {
     lane_count: u32,
     point_count: u32,
+    // Not used. With these the lanes below start at a multiple of 32 bytes in every row, so no load of
+    // eight of them crosses a cache line.
+    spare: Inline[u32, 4],
     rows: Inline[u32, 8],
     body_a: Inline[u32, 8],
     body_b: Inline[u32, 8],
@@ -190,6 +193,7 @@ pub const CONTACT_WIDE8_ZERO: ContactWide8 = ContactWide8(
     out_a: [0u32; 8],
     out_b: [0u32; 8],
     point_count: 0u32,
+    spare: [0u32; 4],
     points: [NO_POINT; 4],
     normal: ZERO8,
     t1: ZERO8,
