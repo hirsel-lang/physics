@@ -1169,27 +1169,6 @@ pub fn key_names_body(key: u64, body_index: u32) -> bool noalloc {
     a == body_index || b == body_index
 }
 
-// Drop every active contact and every live warm-start entry that names body slot `body_index`, so
-// a body later placed in the slot starts with no contact history.
-pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
-    forget_pairs(mut pool.pairs, body_index)
-    forget_resting(mut pool.pairs, body_index)
-    let mut kept: u32 = 0u32
-    let mut ci: u32 = 0u32
-    while ci < pool.count {
-        if pool.contacts.body_a[ci] != body_index && pool.contacts.body_b[ci] != body_index {
-            if kept != ci {
-                move_contact(mut pool.contacts, kept, ci)
-            }
-            kept += 1u32
-        }
-        ci += 1u32
-    }
-    pool.count = kept
-    edited(mut pool)
-    forget_warm_start(mut pool.warm_start, body_index)
-}
-
 // A zero stamp frees the slot without breaking the probe chains through it.
 fn forget_warm_start(mut tbl: WarmStartTable, body_index: u32) noalloc {
     let mut wi: u32 = 0u32
@@ -1203,7 +1182,8 @@ fn forget_warm_start(mut tbl: WarmStartTable, body_index: u32) noalloc {
 }
 
 // Drop every active contact, kept contact and live warm-start entry naming `body_index`, waking
-// every partner body that shared a contact with it.
+// every partner body that shared a contact with it. A body later placed in the slot starts with no
+// contact history.
 pkg fn forget_body_and_wake(
     mut pool: ContactPool,
     mut bodies: body.BodyStore,

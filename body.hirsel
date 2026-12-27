@@ -846,7 +846,7 @@ fn leave_island(mut store: BodyStore, idx: u32) noalloc {
     }
 }
 
-// Disable an enabled body. The caller drops its contacts (`contact.forget_body`).
+// Disable an enabled body. The caller drops its contacts (`contact.forget_body_and_wake`).
 pkg fn disable_index(mut store: BodyStore, idx: u32) noalloc {
     touch(mut store)
     leave_island(mut store, idx)
