@@ -188,83 +188,94 @@ pub fn make_box(half_extents: math.Vec3, material: ShapeMaterial) -> Shape noall
 
 // Build a Box3D-topology half-edge SmallHull for an axis-aligned box [-hx..hx, -hy..hy, -hz..hz].
 // Matches Box3D's exact 8 vertices, 6 CCW faces, 24 half-edges (12 twin pairs).
+const BOX_HULL_ZERO_PLANE: math.Plane = math.Plane(normal: math.VEC3_ZERO, offset: 0.0)
+const BOX_HULL_ZERO_FACE: HullFace = HullFace(edge: 0u8, count: 0u8)
+const BOX_HULL_ZERO_EDGE: HullHalfEdge = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
+
+const BOX_HULL_TOPOLOGY: SmallHull = SmallHull(
+    vertex_count: 8u8,
+    face_count: 6u8,
+    edge_count: 24u8,
+    center: math.VEC3_ZERO,
+    volume: 0.0,
+    central_inertia: math.MAT3_ZERO,
+    min_extent: 0.0,
+    max_extent: math.VEC3_ZERO,
+    points: [math.VEC3_ZERO; 16],
+    vertex_edges: [8u8, 1u8, 0u8, 9u8, 13u8, 3u8, 5u8, 11u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    planes: [
+        math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: 0.0),
+        math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: 0.0),
+        math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: 0.0),
+        math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: 0.0),
+        math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: 0.0),
+        math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: 0.0),
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+        BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE, BOX_HULL_ZERO_PLANE,
+    ],
+    faces: [
+        HullFace(edge: 0u8, count: 4u8), HullFace(edge: 8u8, count: 4u8),
+        HullFace(edge: 16u8, count: 4u8), HullFace(edge: 20u8, count: 4u8),
+        HullFace(edge: 19u8, count: 4u8), HullFace(edge: 21u8, count: 4u8),
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+        BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE, BOX_HULL_ZERO_FACE,
+    ],
+    edges: [
+        HullHalfEdge(origin: 2u8, twin: 1u8, face: 0u8, next: 2u8),
+        HullHalfEdge(origin: 1u8, twin: 0u8, face: 5u8, next: 17u8),
+        HullHalfEdge(origin: 1u8, twin: 3u8, face: 0u8, next: 4u8),
+        HullHalfEdge(origin: 5u8, twin: 2u8, face: 3u8, next: 20u8),
+        HullHalfEdge(origin: 5u8, twin: 5u8, face: 0u8, next: 6u8),
+        HullHalfEdge(origin: 6u8, twin: 4u8, face: 4u8, next: 23u8),
+        HullHalfEdge(origin: 6u8, twin: 7u8, face: 0u8, next: 0u8),
+        HullHalfEdge(origin: 2u8, twin: 6u8, face: 2u8, next: 18u8),
+        HullHalfEdge(origin: 0u8, twin: 9u8, face: 1u8, next: 10u8),
+        HullHalfEdge(origin: 3u8, twin: 8u8, face: 5u8, next: 21u8),
+        HullHalfEdge(origin: 3u8, twin: 11u8, face: 1u8, next: 12u8),
+        HullHalfEdge(origin: 7u8, twin: 10u8, face: 2u8, next: 16u8),
+        HullHalfEdge(origin: 7u8, twin: 13u8, face: 1u8, next: 14u8),
+        HullHalfEdge(origin: 4u8, twin: 12u8, face: 4u8, next: 19u8),
+        HullHalfEdge(origin: 4u8, twin: 15u8, face: 1u8, next: 8u8),
+        HullHalfEdge(origin: 0u8, twin: 14u8, face: 3u8, next: 22u8),
+        HullHalfEdge(origin: 3u8, twin: 17u8, face: 2u8, next: 7u8),
+        HullHalfEdge(origin: 2u8, twin: 16u8, face: 5u8, next: 9u8),
+        HullHalfEdge(origin: 6u8, twin: 19u8, face: 2u8, next: 11u8),
+        HullHalfEdge(origin: 7u8, twin: 18u8, face: 4u8, next: 5u8),
+        HullHalfEdge(origin: 1u8, twin: 21u8, face: 3u8, next: 15u8),
+        HullHalfEdge(origin: 0u8, twin: 20u8, face: 5u8, next: 1u8),
+        HullHalfEdge(origin: 4u8, twin: 23u8, face: 3u8, next: 3u8),
+        HullHalfEdge(origin: 5u8, twin: 22u8, face: 4u8, next: 13u8),
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+        BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE, BOX_HULL_ZERO_EDGE,
+    ],
+)
+
 pub fn make_box_hull(h: math.Vec3) -> SmallHull noalloc {
-    let z3 = math.VEC3_ZERO
-    let zp = math.Plane(normal: math.VEC3_AXIS_Y, offset: 0.0)
-    let zf = HullFace(edge: 0u8, count: 0u8)
-    let ze = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
-    // Exact Box3D s_boxHull vertex, plane, face, and half-edge topology (hull.c:2928-3030)
-    let mut planes: Inline[math.Plane, 28] = [zp; 28]
-    // Face 0: -X, Face 1: +X, Face 2: -Y, Face 3: +Y, Face 4: -Z, Face 5: +Z
-    planes[0] = math.Plane(normal: math3d.Vec3(x: -1.0, y: 0.0, z: 0.0), offset: 0.0)
-    planes[1] = math.Plane(normal: math3d.Vec3(x: 1.0, y: 0.0, z: 0.0), offset: 0.0)
-    planes[2] = math.Plane(normal: math3d.Vec3(x: 0.0, y: -1.0, z: 0.0), offset: 0.0)
-    planes[3] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0), offset: 0.0)
-    planes[4] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), offset: 0.0)
-    planes[5] = math.Plane(normal: math3d.Vec3(x: 0.0, y: 0.0, z: 1.0), offset: 0.0)
-    let mut faces: Inline[HullFace, 28] = [zf; 28]
-    let mut edges: Inline[HullHalfEdge, 84] = [ze; 84]
-    edges[0] = HullHalfEdge(origin: 2u8, twin: 1u8, face: 0u8, next: 2u8)
-    edges[1] = HullHalfEdge(origin: 1u8, twin: 0u8, face: 5u8, next: 17u8)
-    edges[2] = HullHalfEdge(origin: 1u8, twin: 3u8, face: 0u8, next: 4u8)
-    edges[3] = HullHalfEdge(origin: 5u8, twin: 2u8, face: 3u8, next: 20u8)
-    edges[4] = HullHalfEdge(origin: 5u8, twin: 5u8, face: 0u8, next: 6u8)
-    edges[5] = HullHalfEdge(origin: 6u8, twin: 4u8, face: 4u8, next: 23u8)
-    edges[6] = HullHalfEdge(origin: 6u8, twin: 7u8, face: 0u8, next: 0u8)
-    edges[7] = HullHalfEdge(origin: 2u8, twin: 6u8, face: 2u8, next: 18u8)
-    edges[8] = HullHalfEdge(origin: 0u8, twin: 9u8, face: 1u8, next: 10u8)
-    edges[9] = HullHalfEdge(origin: 3u8, twin: 8u8, face: 5u8, next: 21u8)
-    edges[10] = HullHalfEdge(origin: 3u8, twin: 11u8, face: 1u8, next: 12u8)
-    edges[11] = HullHalfEdge(origin: 7u8, twin: 10u8, face: 2u8, next: 16u8)
-    edges[12] = HullHalfEdge(origin: 7u8, twin: 13u8, face: 1u8, next: 14u8)
-    edges[13] = HullHalfEdge(origin: 4u8, twin: 12u8, face: 4u8, next: 19u8)
-    edges[14] = HullHalfEdge(origin: 4u8, twin: 15u8, face: 1u8, next: 8u8)
-    edges[15] = HullHalfEdge(origin: 0u8, twin: 14u8, face: 3u8, next: 22u8)
-    edges[16] = HullHalfEdge(origin: 3u8, twin: 17u8, face: 2u8, next: 7u8)
-    edges[17] = HullHalfEdge(origin: 2u8, twin: 16u8, face: 5u8, next: 9u8)
-    edges[18] = HullHalfEdge(origin: 6u8, twin: 19u8, face: 2u8, next: 11u8)
-    edges[19] = HullHalfEdge(origin: 7u8, twin: 18u8, face: 4u8, next: 5u8)
-    edges[20] = HullHalfEdge(origin: 1u8, twin: 21u8, face: 3u8, next: 15u8)
-    edges[21] = HullHalfEdge(origin: 0u8, twin: 20u8, face: 5u8, next: 1u8)
-    edges[22] = HullHalfEdge(origin: 4u8, twin: 23u8, face: 3u8, next: 3u8)
-    edges[23] = HullHalfEdge(origin: 5u8, twin: 22u8, face: 4u8, next: 13u8)
-    faces[0] = HullFace(edge: 0u8, count: 4u8)
-    faces[1] = HullFace(edge: 8u8, count: 4u8)
-    faces[2] = HullFace(edge: 16u8, count: 4u8)
-    faces[3] = HullFace(edge: 20u8, count: 4u8)
-    faces[4] = HullFace(edge: 19u8, count: 4u8)
-    faces[5] = HullFace(edge: 21u8, count: 4u8)
-    let mut vertex_edges: Inline[
-        u8,
-        16,
-    ] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    vertex_edges[0] = 8u8
-    vertex_edges[1] = 1u8
-    vertex_edges[2] = 0u8
-    vertex_edges[3] = 9u8
-    vertex_edges[4] = 13u8
-    vertex_edges[5] = 3u8
-    vertex_edges[6] = 5u8
-    vertex_edges[7] = 11u8
-    let mut hull = SmallHull(
-        vertex_count: 8u8,
-        face_count: 6u8,
-        edge_count: 24u8,
-        center: math.VEC3_ZERO,
-        volume: 0.0,
-        central_inertia: math.Mat3(cx: z3, cy: z3, cz: z3),
-        min_extent: 0.0,
-        max_extent: z3,
-        points: [z3; 16],
-        vertex_edges,
-        planes,
-        faces,
-        edges,
-    )
+    let mut hull = BOX_HULL_TOPOLOGY
     resize_box_hull(mut hull, h)
     hull
 }
-
 // Give a hull from `make_box_hull` other half-extents; its topology and normals stay.
 pkg fn resize_box_hull(mut hull: SmallHull, h: math.Vec3) noalloc {
     let hx = h.x
