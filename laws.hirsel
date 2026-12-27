@@ -2151,6 +2151,23 @@ fn restored_pair_and_teleport() {
     body.set_body_meta(mut w.bodies.metas, id.index, meta)
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
+    // The same pair touches along another axis before the restore. Its packed manifold must not
+    // stand in for the restored one, which is reused without a new collision.
+    restore_world_snapshot(mut w, snap)
+    body.set_transform(mut w.bodies, id, math.VEC3_AXIS_Y, math.QUAT_IDENTITY)
+    step_world(mut w, dt)
+    step_world(mut w, dt)
+    assert(w.contacts.count == 1u32)
+    restore_world_snapshot(mut w, snap)
+    restored = new_world(cfg)
+    restore_world_snapshot(mut restored, snap)
+    let back = math3d.Vec3(x: -3.0, y: 0.0, z: 0.0)
+    body.set_velocity(mut w.bodies, id, back, math.VEC3_ZERO)
+    body.set_velocity(mut restored.bodies, id, back, math.VEC3_ZERO)
+    step_world(mut w, dt)
+    step_world(mut restored, dt)
+    assert(body.get_linear_velocity(restored.bodies, id).x > -2.0)
+    assert(hash_world_sha256(w) == hash_world_sha256(restored))
 }
 
 // A body disabled and then recycled leaves nothing behind. The old cube rests on the ground long
