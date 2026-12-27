@@ -1,0 +1,522 @@
+//! Pose, inertia and bounds of up to four bodies at once at the end of a step.
+
+// Ported from Box3D (c) 2026 Erin Catto, MIT License (solver.c b3FinalizeBodies). Every lane does the
+// operations of `math.hirsel` in their order, so a body's result does not depend on its neighbours.
+
+// Results by field, four lanes to a component.
+pkg const CENTER: u64 = 0
+
+pkg const POSITION: u64 = 12
+
+pkg const ROTATION: u64 = 24
+
+const INERTIA: u64 = 40
+
+pkg const LOW: u64 = 64
+
+pkg const HIGH: u64 = 76
+
+pkg const MAX_VELOCITY: u64 = 88
+
+pkg const MAX_MOTION: u64 = 92
+
+pkg const SLEEP_VELOCITY: u64 = 96
+
+pkg type Moved {
+    lanes: Inline[f32, 100],
+    // Lanes whose bounds are left to `shape.shape_aabb`.
+    hulls: u32,
+}
+
+pkg fn new_moved() -> Moved noalloc {
+    Moved(lanes: [0.0f32; 100], hulls: 0u32)
+}
+
+pkg fn vec3_at(m: Moved, field: u64, lane: u64) -> math.Vec3 noalloc {
+    let at = field + lane
+    math3d.Vec3(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8])
+}
+
+pkg fn quat_at(m: Moved, field: u64, lane: u64) -> math.Quat noalloc {
+    let at = field + lane
+    math3d.Quat(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8], w: m.lanes[at + 12])
+}
+
+pkg fn inertia_at(m: Moved, lane: u64) -> math.SymMat3 noalloc {
+    let at = INERTIA + (lane & 3)
+    math.SymMat3(
+        xx: m.lanes[at],
+        xy: m.lanes[at + 4],
+        xz: m.lanes[at + 8],
+        yy: m.lanes[at + 12],
+        yz: m.lanes[at + 16],
+        zz: m.lanes[at + 20],
+    )
+}
+
+fn put_end(mut ends: Inline[f32, 28], at: u64, v: math.Vec3) noalloc {
+    ends[at] = v.x
+    ends[at + 4] = v.y
+    ends[at + 8] = v.z
+}
+
+// In place of a radius.
+const IS_BOX: f32 = -math.FLT_MAX
+
+// Integrate four bodies' poses and find their new inertia and bounds, writing nothing to the store.
+// The vector math is written out: calls would pass every lane through memory.
+pkg fn move_four(
+    bodies: body.BodyStore,
+    ids: Inline[u32, 4],
+    half_inv_dt: f32,
+    mut m: Moved,
+) noalloc {
+    let a = ids[0]
+    let b = ids[1]
+    let c = ids[2]
+    let d = ids[3]
+    let mut ends: Inline[f32, 28] = [0.0f32; 28]
+    let mut hulls = 0u32
+    let mut boxes = 0u32
+    // A sphere is a capsule whose ends meet.
+    for lane in 0u64 .. 4u64 {
+        match bodies.metas.shape[ids[lane]].kind {
+            Sphere(center, radius) => {
+                put_end(mut ends, lane, center)
+                put_end(mut ends, 12 + lane, center)
+                ends[24 + lane] = radius
+            },
+            Capsule(cap) => {
+                put_end(mut ends, lane, cap.a)
+                put_end(mut ends, 12 + lane, cap.b)
+                ends[24 + lane] = cap.radius
+            },
+            Box(half_extents) => {
+                put_end(mut ends, lane, half_extents)
+                ends[24 + lane] = IS_BOX
+                boxes += 1u32
+            },
+            Hull(_) => {
+                hulls = hulls | (1u32 << int.truncate(lane))
+            },
+        }
+    }
+    m.hulls = hulls
+    let two: contact.Lane = simd.splat(2.0)
+    let one: contact.Lane = simd.splat(1.0)
+    let zero: contact.Lane = simd.splat(0.0)
+    let old_a = bodies.sims.transform[a].q
+    let old_b = bodies.sims.transform[b].q
+    let old_c = bodies.sims.transform[c].q
+    let old_d = bodies.sims.transform[d].q
+    let old_x: contact.Lane = simd.from([old_a.x, old_b.x, old_c.x, old_d.x])
+    let old_y: contact.Lane = simd.from([old_a.y, old_b.y, old_c.y, old_d.y])
+    let old_z: contact.Lane = simd.from([old_a.z, old_b.z, old_c.z, old_d.z])
+    let old_w: contact.Lane = simd.from([old_a.w, old_b.w, old_c.w, old_d.w])
+    let dq_a = bodies.states.delta_rotation[a]
+    let dq_b = bodies.states.delta_rotation[b]
+    let dq_c = bodies.states.delta_rotation[c]
+    let dq_d = bodies.states.delta_rotation[d]
+    let dq_x: contact.Lane = simd.from([dq_a.x, dq_b.x, dq_c.x, dq_d.x])
+    let dq_y: contact.Lane = simd.from([dq_a.y, dq_b.y, dq_c.y, dq_d.y])
+    let dq_z: contact.Lane = simd.from([dq_a.z, dq_b.z, dq_c.z, dq_d.z])
+    let dq_w: contact.Lane = simd.from([dq_a.w, dq_b.w, dq_c.w, dq_d.w])
+    let dp_a = bodies.states.delta_position[a]
+    let dp_b = bodies.states.delta_position[b]
+    let dp_c = bodies.states.delta_position[c]
+    let dp_d = bodies.states.delta_position[d]
+    let dp_x: contact.Lane = simd.from([dp_a.x, dp_b.x, dp_c.x, dp_d.x])
+    let dp_y: contact.Lane = simd.from([dp_a.y, dp_b.y, dp_c.y, dp_d.y])
+    let dp_z: contact.Lane = simd.from([dp_a.z, dp_b.z, dp_c.z, dp_d.z])
+    let v_a = bodies.states.linear_velocity[a]
+    let v_b = bodies.states.linear_velocity[b]
+    let v_c = bodies.states.linear_velocity[c]
+    let v_d = bodies.states.linear_velocity[d]
+    let v_x: contact.Lane = simd.from([v_a.x, v_b.x, v_c.x, v_d.x])
+    let v_y: contact.Lane = simd.from([v_a.y, v_b.y, v_c.y, v_d.y])
+    let v_z: contact.Lane = simd.from([v_a.z, v_b.z, v_c.z, v_d.z])
+    let w_a = bodies.states.angular_velocity[a]
+    let w_b = bodies.states.angular_velocity[b]
+    let w_c = bodies.states.angular_velocity[c]
+    let w_d = bodies.states.angular_velocity[d]
+    let w_x: contact.Lane = simd.from([w_a.x, w_b.x, w_c.x, w_d.x])
+    let w_y: contact.Lane = simd.from([w_a.y, w_b.y, w_c.y, w_d.y])
+    let w_z: contact.Lane = simd.from([w_a.z, w_b.z, w_c.z, w_d.z])
+    let extent_a = bodies.sims.max_extent[a]
+    let extent_b = bodies.sims.max_extent[b]
+    let extent_c = bodies.sims.max_extent[c]
+    let extent_d = bodies.sims.max_extent[d]
+    let extent_x: contact.Lane = simd.from([extent_a.x, extent_b.x, extent_c.x, extent_d.x])
+    let extent_y: contact.Lane = simd.from([extent_a.y, extent_b.y, extent_c.y, extent_d.y])
+    let extent_z: contact.Lane = simd.from([extent_a.z, extent_b.z, extent_c.z, extent_d.z])
+    // How fast the farthest corner moves, and how far it moved.
+    let spin_t_x = simd.sub(
+        simd.sub(simd.mul(old_y, w_z), simd.mul(old_z, w_y)),
+        simd.mul(old_w, w_x),
+    )
+    let spin_t_y = simd.sub(
+        simd.sub(simd.mul(old_z, w_x), simd.mul(old_x, w_z)),
+        simd.mul(old_w, w_y),
+    )
+    let spin_t_z = simd.sub(
+        simd.sub(simd.mul(old_x, w_y), simd.mul(old_y, w_x)),
+        simd.mul(old_w, w_z),
+    )
+    let spin_x = simd.add(
+        w_x,
+        simd.mul(two, simd.sub(simd.mul(old_y, spin_t_z), simd.mul(old_z, spin_t_y))),
+    )
+    let spin_y = simd.add(
+        w_y,
+        simd.mul(two, simd.sub(simd.mul(old_z, spin_t_x), simd.mul(old_x, spin_t_z))),
+    )
+    let spin_z = simd.add(
+        w_z,
+        simd.mul(two, simd.sub(simd.mul(old_x, spin_t_y), simd.mul(old_y, spin_t_x))),
+    )
+    let spin_abs_x = simd.abs(spin_x)
+    let spin_abs_y = simd.abs(spin_y)
+    let spin_abs_z = simd.abs(spin_z)
+    let spin_arc_x = simd.add(simd.mul(spin_abs_y, extent_z), simd.mul(spin_abs_z, extent_y))
+    let spin_arc_y = simd.add(simd.mul(spin_abs_z, extent_x), simd.mul(spin_abs_x, extent_z))
+    let spin_arc_z = simd.add(simd.mul(spin_abs_x, extent_y), simd.mul(spin_abs_y, extent_x))
+    let speed = simd.add(
+        simd.sqrt(simd.add(simd.add(simd.mul(v_x, v_x), simd.mul(v_y, v_y)), simd.mul(v_z, v_z))),
+        simd
+            .sqrt(simd.add(
+            simd.add(simd.mul(spin_arc_x, spin_arc_x), simd.mul(spin_arc_y, spin_arc_y)),
+            simd.mul(spin_arc_z, spin_arc_z),
+        )),
+    )
+    let turn_t_x = simd.sub(
+        simd.sub(simd.mul(old_y, dq_z), simd.mul(old_z, dq_y)),
+        simd.mul(old_w, dq_x),
+    )
+    let turn_t_y = simd.sub(
+        simd.sub(simd.mul(old_z, dq_x), simd.mul(old_x, dq_z)),
+        simd.mul(old_w, dq_y),
+    )
+    let turn_t_z = simd.sub(
+        simd.sub(simd.mul(old_x, dq_y), simd.mul(old_y, dq_x)),
+        simd.mul(old_w, dq_z),
+    )
+    let turn_x = simd.add(
+        dq_x,
+        simd.mul(two, simd.sub(simd.mul(old_y, turn_t_z), simd.mul(old_z, turn_t_y))),
+    )
+    let turn_y = simd.add(
+        dq_y,
+        simd.mul(two, simd.sub(simd.mul(old_z, turn_t_x), simd.mul(old_x, turn_t_z))),
+    )
+    let turn_z = simd.add(
+        dq_z,
+        simd.mul(two, simd.sub(simd.mul(old_x, turn_t_y), simd.mul(old_y, turn_t_x))),
+    )
+    let turn_abs_x = simd.abs(turn_x)
+    let turn_abs_y = simd.abs(turn_y)
+    let turn_abs_z = simd.abs(turn_z)
+    let turn_arc_x = simd.add(simd.mul(turn_abs_y, extent_z), simd.mul(turn_abs_z, extent_y))
+    let turn_arc_y = simd.add(simd.mul(turn_abs_z, extent_x), simd.mul(turn_abs_x, extent_z))
+    let turn_arc_z = simd.add(simd.mul(turn_abs_x, extent_y), simd.mul(turn_abs_y, extent_x))
+    let motion = simd.add(
+        simd
+            .sqrt(simd.add(
+            simd.add(simd.mul(dp_x, dp_x), simd.mul(dp_y, dp_y)),
+            simd.mul(dp_z, dp_z),
+        )),
+        simd.mul(
+            two,
+            simd
+                .sqrt(simd.add(
+                simd.add(simd.mul(turn_arc_x, turn_arc_x), simd.mul(turn_arc_y, turn_arc_y)),
+                simd.mul(turn_arc_z, turn_arc_z),
+            )),
+        ),
+    )
+    let half_inv: contact.Lane = simd.splat(half_inv_dt)
+    let half_rate = simd.mul(half_inv, motion)
+    inline.set_lanes(mut m.lanes, MAX_VELOCITY, speed)
+    inline.set_lanes(mut m.lanes, MAX_MOTION, motion)
+    inline.set_lanes(
+        mut m.lanes,
+        SLEEP_VELOCITY,
+        simd.select(simd.gt(speed, half_rate), speed, half_rate),
+    )
+    // `math.q_mul(dq, old_q)`, normalized.
+    let raw_x = simd.add(
+        simd.add(simd.sub(simd.mul(dq_y, old_z), simd.mul(dq_z, old_y)), simd.mul(dq_w, old_x)),
+        simd.mul(old_w, dq_x),
+    )
+    let raw_y = simd.add(
+        simd.add(simd.sub(simd.mul(dq_z, old_x), simd.mul(dq_x, old_z)), simd.mul(dq_w, old_y)),
+        simd.mul(old_w, dq_y),
+    )
+    let raw_z = simd.add(
+        simd.add(simd.sub(simd.mul(dq_x, old_y), simd.mul(dq_y, old_x)), simd.mul(dq_w, old_z)),
+        simd.mul(old_w, dq_z),
+    )
+    let raw_w = simd.sub(
+        simd.mul(dq_w, old_w),
+        simd.add(simd.add(simd.mul(dq_x, old_x), simd.mul(dq_y, old_y)), simd.mul(dq_z, old_z)),
+    )
+    let len_sq = simd.add(
+        simd.add(simd.add(simd.mul(raw_x, raw_x), simd.mul(raw_y, raw_y)), simd.mul(raw_z, raw_z)),
+        simd.mul(raw_w, raw_w),
+    )
+    let whole = simd.gt(len_sq, simd.splat(1000.0 * math.FLT_MIN))
+    let scale = simd.div(one, simd.sqrt(len_sq))
+    let q_x = simd.select(whole, simd.mul(scale, raw_x), zero)
+    let q_y = simd.select(whole, simd.mul(scale, raw_y), zero)
+    let q_z = simd.select(whole, simd.mul(scale, raw_z), zero)
+    let q_w = simd.select(whole, simd.mul(scale, raw_w), one)
+    inline.set_lanes(mut m.lanes, ROTATION, q_x)
+    inline.set_lanes(mut m.lanes, ROTATION + 4, q_y)
+    inline.set_lanes(mut m.lanes, ROTATION + 8, q_z)
+    inline.set_lanes(mut m.lanes, ROTATION + 12, q_w)
+    let center_a = bodies.sims.center[a]
+    let center_b = bodies.sims.center[b]
+    let center_c = bodies.sims.center[c]
+    let center_d = bodies.sims.center[d]
+    let center_x: contact.Lane = simd.from([center_a.x, center_b.x, center_c.x, center_d.x])
+    let center_y: contact.Lane = simd.from([center_a.y, center_b.y, center_c.y, center_d.y])
+    let center_z: contact.Lane = simd.from([center_a.z, center_b.z, center_c.z, center_d.z])
+    let local_a = bodies.sims.local_center[a]
+    let local_b = bodies.sims.local_center[b]
+    let local_c = bodies.sims.local_center[c]
+    let local_d = bodies.sims.local_center[d]
+    let local_x: contact.Lane = simd.from([local_a.x, local_b.x, local_c.x, local_d.x])
+    let local_y: contact.Lane = simd.from([local_a.y, local_b.y, local_c.y, local_d.y])
+    let local_z: contact.Lane = simd.from([local_a.z, local_b.z, local_c.z, local_d.z])
+    let new_x = simd.add(center_x, dp_x)
+    let new_y = simd.add(center_y, dp_y)
+    let new_z = simd.add(center_z, dp_z)
+    inline.set_lanes(mut m.lanes, CENTER, new_x)
+    inline.set_lanes(mut m.lanes, CENTER + 4, new_y)
+    inline.set_lanes(mut m.lanes, CENTER + 8, new_z)
+    let arm_t_x = simd.add(
+        simd.sub(simd.mul(q_y, local_z), simd.mul(q_z, local_y)),
+        simd.mul(q_w, local_x),
+    )
+    let arm_t_y = simd.add(
+        simd.sub(simd.mul(q_z, local_x), simd.mul(q_x, local_z)),
+        simd.mul(q_w, local_y),
+    )
+    let arm_t_z = simd.add(
+        simd.sub(simd.mul(q_x, local_y), simd.mul(q_y, local_x)),
+        simd.mul(q_w, local_z),
+    )
+    let arm_x = simd.add(
+        local_x,
+        simd.mul(two, simd.sub(simd.mul(q_y, arm_t_z), simd.mul(q_z, arm_t_y))),
+    )
+    let arm_y = simd.add(
+        local_y,
+        simd.mul(two, simd.sub(simd.mul(q_z, arm_t_x), simd.mul(q_x, arm_t_z))),
+    )
+    let arm_z = simd.add(
+        local_z,
+        simd.mul(two, simd.sub(simd.mul(q_x, arm_t_y), simd.mul(q_y, arm_t_x))),
+    )
+    let p_x = simd.sub(new_x, arm_x)
+    let p_y = simd.sub(new_y, arm_y)
+    let p_z = simd.sub(new_z, arm_z)
+    inline.set_lanes(mut m.lanes, POSITION, p_x)
+    inline.set_lanes(mut m.lanes, POSITION + 4, p_y)
+    inline.set_lanes(mut m.lanes, POSITION + 8, p_z)
+    // The columns of the rotation matrix.
+    let xx = simd.mul(q_x, q_x)
+    let yy = simd.mul(q_y, q_y)
+    let zz = simd.mul(q_z, q_z)
+    let xy = simd.mul(q_x, q_y)
+    let xz = simd.mul(q_x, q_z)
+    let xw = simd.mul(q_x, q_w)
+    let yz = simd.mul(q_y, q_z)
+    let yw = simd.mul(q_y, q_w)
+    let zw = simd.mul(q_z, q_w)
+    let rx_x = simd.sub(one, simd.mul(two, simd.add(yy, zz)))
+    let rx_y = simd.mul(two, simd.add(xy, zw))
+    let rx_z = simd.mul(two, simd.sub(xz, yw))
+    let ry_x = simd.mul(two, simd.sub(xy, zw))
+    let ry_y = simd.sub(one, simd.mul(two, simd.add(xx, zz)))
+    let ry_z = simd.mul(two, simd.add(yz, xw))
+    let rz_x = simd.mul(two, simd.add(xz, yw))
+    let rz_y = simd.mul(two, simd.sub(yz, xw))
+    let rz_z = simd.sub(one, simd.mul(two, simd.add(xx, yy)))
+    // R * I * R^T, of which the upper triangle is kept.
+    let i_a = bodies.sims.inv_inertia_local[a]
+    let i_b = bodies.sims.inv_inertia_local[b]
+    let i_c = bodies.sims.inv_inertia_local[c]
+    let i_d = bodies.sims.inv_inertia_local[d]
+    let i_xx: contact.Lane = simd.from([i_a.xx, i_b.xx, i_c.xx, i_d.xx])
+    let i_xy: contact.Lane = simd.from([i_a.xy, i_b.xy, i_c.xy, i_d.xy])
+    let i_xz: contact.Lane = simd.from([i_a.xz, i_b.xz, i_c.xz, i_d.xz])
+    let i_yy: contact.Lane = simd.from([i_a.yy, i_b.yy, i_c.yy, i_d.yy])
+    let i_yz: contact.Lane = simd.from([i_a.yz, i_b.yz, i_c.yz, i_d.yz])
+    let i_zz: contact.Lane = simd.from([i_a.zz, i_b.zz, i_c.zz, i_d.zz])
+    let tx_x = simd.add(simd.add(simd.mul(rx_x, i_xx), simd.mul(ry_x, i_xy)), simd.mul(rz_x, i_xz))
+    let tx_y = simd.add(simd.add(simd.mul(rx_x, i_xy), simd.mul(ry_x, i_yy)), simd.mul(rz_x, i_yz))
+    let tx_z = simd.add(simd.add(simd.mul(rx_x, i_xz), simd.mul(ry_x, i_yz)), simd.mul(rz_x, i_zz))
+    let ty_x = simd.add(simd.add(simd.mul(rx_y, i_xx), simd.mul(ry_y, i_xy)), simd.mul(rz_y, i_xz))
+    let ty_y = simd.add(simd.add(simd.mul(rx_y, i_xy), simd.mul(ry_y, i_yy)), simd.mul(rz_y, i_yz))
+    let ty_z = simd.add(simd.add(simd.mul(rx_y, i_xz), simd.mul(ry_y, i_yz)), simd.mul(rz_y, i_zz))
+    let tz_x = simd.add(simd.add(simd.mul(rx_z, i_xx), simd.mul(ry_z, i_xy)), simd.mul(rz_z, i_xz))
+    let tz_y = simd.add(simd.add(simd.mul(rx_z, i_xy), simd.mul(ry_z, i_yy)), simd.mul(rz_z, i_yz))
+    let tz_z = simd.add(simd.add(simd.mul(rx_z, i_xz), simd.mul(ry_z, i_yz)), simd.mul(rz_z, i_zz))
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA,
+        simd.add(simd.add(simd.mul(tx_x, rx_x), simd.mul(tx_y, ry_x)), simd.mul(tx_z, rz_x)),
+    )
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA + 4,
+        simd.add(simd.add(simd.mul(tx_x, rx_y), simd.mul(tx_y, ry_y)), simd.mul(tx_z, rz_y)),
+    )
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA + 8,
+        simd.add(simd.add(simd.mul(tx_x, rx_z), simd.mul(tx_y, ry_z)), simd.mul(tx_z, rz_z)),
+    )
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA + 12,
+        simd.add(simd.add(simd.mul(ty_x, rx_y), simd.mul(ty_y, ry_y)), simd.mul(ty_z, rz_y)),
+    )
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA + 16,
+        simd.add(simd.add(simd.mul(ty_x, rx_z), simd.mul(ty_y, ry_z)), simd.mul(ty_z, rz_z)),
+    )
+    inline.set_lanes(
+        mut m.lanes,
+        INERTIA + 20,
+        simd.add(simd.add(simd.mul(tz_x, rx_z), simd.mul(tz_y, ry_z)), simd.mul(tz_z, rz_z)),
+    )
+    let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
+    let reach: contact.Lane = inline.lanes(ends, 24)
+    let a_x: contact.Lane = inline.lanes(ends, 0)
+    let a_y: contact.Lane = inline.lanes(ends, 4)
+    let a_z: contact.Lane = inline.lanes(ends, 8)
+    let mut low_x = p_x
+    let mut high_x = p_x
+    let mut low_y = p_y
+    let mut high_y = p_y
+    let mut low_z = p_z
+    let mut high_z = p_z
+    if boxes > 0u32 {
+        let half_x = simd.add(
+            simd.add(simd.mul(simd.abs(rx_x), a_x), simd.mul(simd.abs(ry_x), a_y)),
+            simd.mul(simd.abs(rz_x), a_z),
+        )
+        low_x = simd.sub(p_x, half_x)
+        high_x = simd.add(p_x, half_x)
+        let half_y = simd.add(
+            simd.add(simd.mul(simd.abs(rx_y), a_x), simd.mul(simd.abs(ry_y), a_y)),
+            simd.mul(simd.abs(rz_y), a_z),
+        )
+        low_y = simd.sub(p_y, half_y)
+        high_y = simd.add(p_y, half_y)
+        let half_z = simd.add(
+            simd.add(simd.mul(simd.abs(rx_z), a_x), simd.mul(simd.abs(ry_z), a_y)),
+            simd.mul(simd.abs(rz_z), a_z),
+        )
+        low_z = simd.sub(p_z, half_z)
+        high_z = simd.add(p_z, half_z)
+    }
+    if boxes < 4u32 {
+        let b_x: contact.Lane = inline.lanes(ends, 12)
+        let b_y: contact.Lane = inline.lanes(ends, 16)
+        let b_z: contact.Lane = inline.lanes(ends, 20)
+        let start_r_t_x = simd.add(
+            simd.sub(simd.mul(q_y, a_z), simd.mul(q_z, a_y)),
+            simd.mul(q_w, a_x),
+        )
+        let start_r_t_y = simd.add(
+            simd.sub(simd.mul(q_z, a_x), simd.mul(q_x, a_z)),
+            simd.mul(q_w, a_y),
+        )
+        let start_r_t_z = simd.add(
+            simd.sub(simd.mul(q_x, a_y), simd.mul(q_y, a_x)),
+            simd.mul(q_w, a_z),
+        )
+        let start_r_x = simd.add(
+            a_x,
+            simd.mul(two, simd.sub(simd.mul(q_y, start_r_t_z), simd.mul(q_z, start_r_t_y))),
+        )
+        let start_r_y = simd.add(
+            a_y,
+            simd.mul(two, simd.sub(simd.mul(q_z, start_r_t_x), simd.mul(q_x, start_r_t_z))),
+        )
+        let start_r_z = simd.add(
+            a_z,
+            simd.mul(two, simd.sub(simd.mul(q_x, start_r_t_y), simd.mul(q_y, start_r_t_x))),
+        )
+        let start_x = simd.add(start_r_x, p_x)
+        let start_y = simd.add(start_r_y, p_y)
+        let start_z = simd.add(start_r_z, p_z)
+        let end_r_t_x = simd.add(
+            simd.sub(simd.mul(q_y, b_z), simd.mul(q_z, b_y)),
+            simd.mul(q_w, b_x),
+        )
+        let end_r_t_y = simd.add(
+            simd.sub(simd.mul(q_z, b_x), simd.mul(q_x, b_z)),
+            simd.mul(q_w, b_y),
+        )
+        let end_r_t_z = simd.add(
+            simd.sub(simd.mul(q_x, b_y), simd.mul(q_y, b_x)),
+            simd.mul(q_w, b_z),
+        )
+        let end_r_x = simd.add(
+            b_x,
+            simd.mul(two, simd.sub(simd.mul(q_y, end_r_t_z), simd.mul(q_z, end_r_t_y))),
+        )
+        let end_r_y = simd.add(
+            b_y,
+            simd.mul(two, simd.sub(simd.mul(q_z, end_r_t_x), simd.mul(q_x, end_r_t_z))),
+        )
+        let end_r_z = simd.add(
+            b_z,
+            simd.mul(two, simd.sub(simd.mul(q_x, end_r_t_y), simd.mul(q_y, end_r_t_x))),
+        )
+        let end_x = simd.add(end_r_x, p_x)
+        let end_y = simd.add(end_r_y, p_y)
+        let end_z = simd.add(end_r_z, p_z)
+        let is_box = simd.le(reach, simd.splat(IS_BOX))
+        low_x = simd.select(
+            is_box,
+            low_x,
+            simd.sub(simd.select(simd.lt(start_x, end_x), start_x, end_x), reach),
+        )
+        high_x = simd.select(
+            is_box,
+            high_x,
+            simd.add(simd.select(simd.gt(start_x, end_x), start_x, end_x), reach),
+        )
+        low_y = simd.select(
+            is_box,
+            low_y,
+            simd.sub(simd.select(simd.lt(start_y, end_y), start_y, end_y), reach),
+        )
+        high_y = simd.select(
+            is_box,
+            high_y,
+            simd.add(simd.select(simd.gt(start_y, end_y), start_y, end_y), reach),
+        )
+        low_z = simd.select(
+            is_box,
+            low_z,
+            simd.sub(simd.select(simd.lt(start_z, end_z), start_z, end_z), reach),
+        )
+        high_z = simd.select(
+            is_box,
+            high_z,
+            simd.add(simd.select(simd.gt(start_z, end_z), start_z, end_z), reach),
+        )
+    }
+    inline.set_lanes(mut m.lanes, LOW, simd.sub(low_x, margin))
+    inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(low_y, margin))
+    inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(low_z, margin))
+    inline.set_lanes(mut m.lanes, HIGH, simd.add(high_x, margin))
+    inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(high_y, margin))
+    inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(high_z, margin))
+}

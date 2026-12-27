@@ -468,6 +468,13 @@ fn union_joined(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
     }
 }
 
+fn active_or_last(bodies: body.BodyStore, k: u32) -> u32 noalloc {
+    if k < bodies.active_count {
+        return bodies.active[int.widen(k)]
+    }
+    bodies.active[int.widen(bodies.active_count - 1u32)]
+}
+
 pkg fn finalize_bodies_with_joints(
     mut bodies: body.BodyStore,
     pool: contact.ContactPool,
@@ -484,33 +491,38 @@ pkg fn finalize_bodies_with_joints(
     ctx: StepContext,
 ) noalloc {
     let n = bodies.count
+    let mut moved = finalize.new_moved()
+    let half_inv_dt = 0.5 * ctx.inv_dt
     for k in 0u32 .. bodies.active_count {
+        let lane_bit = k & 3u32
+        let lane: u64 = int.widen(lane_bit)
+        if lane_bit == 0u32 {
+            // The last body is repeated to fill the lanes, and read once.
+            let ids: Inline[
+                u32,
+                4,
+            ] = [
+                bodies.active[int.widen(k)],
+                active_or_last(bodies, k + 1u32),
+                active_or_last(bodies, k + 2u32),
+                active_or_last(bodies, k + 3u32),
+            ]
+            finalize.move_four(bodies, ids, half_inv_dt, mut moved)
+        }
         let i = bodies.active[int.widen(k)]
         let flags = bodies.sims.flags[i]
         let v = bodies.states.linear_velocity[i]
-        let w = bodies.states.angular_velocity[i]
-        let old_q = bodies.sims.transform[i].q
-        let dp = bodies.states.delta_position[i]
-        let dq = bodies.states.delta_rotation[i]
-        let local_omega = math.q_inv_rotate(old_q, w)
-        let local_dq_v = math.q_inv_rotate(old_q, math.q_vec(dq))
-        let new_center = math.v3_add(bodies.sims.center[i], dp)
-        let new_q = math.q_normalize(math.q_mul(dq, old_q))
-        let max_ext = bodies.sims.max_extent[i]
-        let vel_arc = math.v3_modified_cross(math.v3_abs(local_omega), max_ext)
-        let max_vel = math.v3_len(v) + math.v3_len(vel_arc)
-        let rot_arc = math.v3_modified_cross(math.v3_abs(local_dq_v), max_ext)
-        let max_dp = math.v3_len(dp) + 2.0 * math.v3_len(rot_arc)
-        let sleep_vel = math.max_f32(max_vel, 0.5 * ctx.inv_dt * max_dp)
+        let max_vel = moved.lanes[finalize.MAX_VELOCITY + lane]
+        let max_dp = moved.lanes[finalize.MAX_MOTION + lane]
+        let sleep_vel = moved.lanes[finalize.SLEEP_VELOCITY + lane]
+        let new_center = finalize.vec3_at(moved, finalize.CENTER, lane)
+        let new_q = finalize.quat_at(moved, finalize.ROTATION, lane)
         bodies.states.delta_position[i] = math.VEC3_ZERO
         bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
         bodies.sims.center[i] = new_center
         bodies.sims.transform[
             i
-        ] = math.Transform(
-            p: math.v3_sub(new_center, math.q_rotate(new_q, bodies.sims.local_center[i])),
-            q: new_q,
-        )
+        ] = math.Transform(p: finalize.vec3_at(moved, finalize.POSITION, lane), q: new_q)
         bodies.sims.force[i] = math.VEC3_ZERO
         bodies.sims.torque[i] = math.VEC3_ZERO
         bodies.metas.sleep_velocity[i] = sleep_vel
@@ -644,16 +656,36 @@ pkg fn finalize_bodies_with_joints(
             body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
         }
         bodies.sims.flags[i] = next_flags
-        let final_xf = bodies.sims.transform[i]
-        bodies.sims.inv_inertia_world[
-            i
-        ] = math.sym3_rotate(final_xf.q, bodies.sims.inv_inertia_local[i])
-        bodies.metas.aabb[
-            i
-        ] = math.aabb_inflate(
-            shape.shape_aabb(bodies.metas.shape[i].kind, final_xf),
-            math.SPECULATIVE_DISTANCE,
-        )
+        if (next_flags & body.BODY_FLAG_HAD_TOI) != 0u32 {
+            // Stopped part way, so the inertia and bounds of the whole step are not its own.
+            let xf = bodies.sims.transform[i]
+            bodies.sims.inv_inertia_world[
+                i
+            ] = math.sym3_rotate(xf.q, bodies.sims.inv_inertia_local[i])
+            bodies.metas.aabb[
+                i
+            ] = math.aabb_inflate(
+                shape.shape_aabb(bodies.metas.shape[i].kind, xf),
+                math.SPECULATIVE_DISTANCE,
+            )
+        } else {
+            bodies.sims.inv_inertia_world[i] = finalize.inertia_at(moved, lane)
+            if ((moved.hulls >> lane_bit) & 1u32) != 0u32 {
+                bodies.metas.aabb[
+                    i
+                ] = math.aabb_inflate(
+                    shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
+                    math.SPECULATIVE_DISTANCE,
+                )
+            } else {
+                bodies.metas.aabb[
+                    i
+                ] = math3d.Aabb(
+                    min: finalize.vec3_at(moved, finalize.LOW, lane),
+                    max: finalize.vec3_at(moved, finalize.HIGH, lane),
+                )
+            }
+        }
     }
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and
     // grounded vehicle tires.
