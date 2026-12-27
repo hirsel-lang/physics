@@ -593,6 +593,8 @@ type Held {
     body_a: Inline[u32, 4],
     body_b: Inline[u32, 4],
     at: Inline[u64, 4],
+    // One when only one body is dynamic.
+    is_static: Inline[u32, 4],
     // All ones when the row holds this pair and neither body changed shape or moves fast.
     fits: Inline[u32, 4],
 }
@@ -602,6 +604,7 @@ const NONE_HELD: Held = Held(
     body_a: [0u32; 4],
     body_b: [0u32; 4],
     at: [0u64; 4],
+    is_static: [0u32; 4],
     fits: [0u32; 4],
 )
 
@@ -901,6 +904,11 @@ fn collide_pair(
     held.body_a[k] = i
     held.body_b[k] = j
     held.at[k] = at
+    held.is_static[k] = if dyn_i && dyn_j {
+        0u32
+    } else {
+        1u32
+    }
     held.fits[k] = 0u32
     if w.contacts.pairs.rows[at].key == key
         && w.contacts.pairs.rows[at].revision_a == body.contact_revision(w.bodies, i)
@@ -957,7 +965,7 @@ fn collide_held(mut w: World, mut ctx: solver.StepContext, mut held: Held) {
             )
         }
         if w.contacts.pairs.rows[at].point_count > 0u32 {
-            let is_stat = !body.is_dynamic(w.bodies, i) || !body.is_dynamic(w.bodies, j)
+            let is_stat = held.is_static[k] != 0u32
             if float.gt(simd.extract(w.contacts.pairs.rows[at].materials, 1), 0.0) {
                 ctx.any_restitution = true
             }
