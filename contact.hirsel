@@ -231,8 +231,10 @@ pub type Span {
     end: u64,
     // The number of points of every lane.
     points: u32,
-    // Whether any lane resists rolling, and whether any bounces.
+    // Whether any lane resists rolling, whether the pair rows take the rolling impulse back, and
+    // whether any lane bounces.
     rolling: bool,
+    keeps_roll: bool,
     bouncy: bool,
     // Whether the solver moves any first or any second body.
     moves_a: bool,
@@ -248,6 +250,7 @@ pub const NO_SPAN: Span = Span(
     end: 0u64,
     points: 0u32,
     rolling: false,
+    keeps_roll: false,
     bouncy: false,
     moves_a: false,
     moves_b: false,
@@ -284,6 +287,8 @@ pub type Work {
     reach: Lane8,
     // How far the bodies have parted along the normal since the step began.
     parted: Lane8,
+    // Zero while every lane looked at was as hoped.
+    odd: Simd[u32, 8],
 }
 
 const NO_WORK: Work = Work(
@@ -295,6 +300,7 @@ const NO_WORK: Work = Work(
     total: simd.splat(0.0f32),
     reach: simd.splat(0.0f32),
     parted: simd.splat(0.0f32),
+    odd: simd.splat(0u32),
 )
 
 pub type Hold = Inline[Work, 4]
@@ -616,21 +622,21 @@ fn match_impulses(
 pkg fn match_pushes(mut pair: CachedPair, count: u32, ids: Inline[u32, 4]) noalloc {
     if count == 1u32 && pair.point_count == 1u32 {
         let none: Lane = simd.splat(0.0f32)
-        pair.impulses.push = if ids[0] == pair.feature_ids[0] {
-            simd.shuffle(pair.impulses.push, none, [0u8, 4, 5, 6])
+        let old: Lane = inline.lanes(pair.impulses.solved, 4u64)
+        let push = if ids[0] == pair.feature_ids[0] {
+            simd.shuffle(old, none, [0u8, 4, 5, 6])
         } else {
             none
         }
+        inline.set_lanes(mut pair.impulses.solved, 4u64, push)
         return
     }
+    let s = pair.impulses.solved
     let mut old = NO_IMPULSES
-    old.normal = lanes(pair.impulses.push)
-    pair
-        .impulses
-        .push = inline.lanes(
-        match_impulses(pair.point_count, pair.feature_ids, count, ids, old).normal,
-        0u64,
-    )
+    old.normal = [s[4], s[5], s[6], s[7]]
+    let new = match_impulses(pair.point_count, pair.feature_ids, count, ids, old)
+    let push: Lane = inline.lanes(new.normal, 0u64)
+    inline.set_lanes(mut pair.impulses.solved, 4u64, push)
 }
 
 pkg fn feature_ids(pair: CachedPair) -> Inline[u32, 4] noalloc {
@@ -654,71 +660,58 @@ pkg fn stored_impulses(tbl: WarmStartTable, key: u64, pair: CachedPair) -> Conta
     NO_IMPULSES
 }
 
-// The impulses of the last solve: friction and twist, rolling, and one for each point.
+// The impulses of the last solve: rolling, then friction, twist and one for each point.
 pub type KeptImpulses {
-    slide: Lane,
-    roll: Lane,
-    push: Lane,
+    solved: Inline[f32, 8],
 }
 
 pub type KeptPoint {
-    // The separation follows the first anchor.
-    anchor_a: Lane,
-    anchor_b: Lane,
+    // The anchor on A and the separation, then the anchor on B.
+    anchors: Inline[f32, 8],
     point: Lane,
 }
 
-const NO_KEPT_POINT: KeptPoint = KeptPoint(
-    anchor_a: simd.splat(0.0f32),
-    anchor_b: simd.splat(0.0f32),
-    point: simd.splat(0.0f32),
-)
+const NO_KEPT_POINT: KeptPoint = KeptPoint(anchors: [0.0f32; 8], point: simd.splat(0.0f32))
 
 // The reference pose and manifold are from the last full collision, never the last refresh.
 // As in Box3D, a pair with zero points has a valid reference pose too. The materials
 // are mixed at the same collision; the revisions cover the shapes they come from.
-// Each `Lane` is one row of four numbers, so that the solver loads four pairs with four
-// reads and a transpose. A position or direction leaves its last number zero.
+// Each `Lane` is one row of four numbers, and eight numbers hold two of them, so that the solver
+// loads eight pairs with eight reads and a transpose. A position or direction leaves its last
+// number zero. What the reuse test reads comes first.
 pub type CachedPair {
-    key: u64,
-    revision_a: u64,
-    revision_b: u64,
-    rotation_a: Lane,
-    rotation_b: Lane,
+    // The rotations of A and B.
+    turned: Inline[f32, 8],
     relative_q: Lane,
     relative_p: Lane,
     // The larger extent of the two shapes on each axis, zero for a static body, and how far the
-    // pair may drift before a full collision.
-    extent: Lane,
-    normal: Lane,
-    // Friction, restitution and rolling resistance.
-    materials: Lane,
+    // pair may drift before a full collision. Then the rolling impulse of the last solve.
+    extent_roll: Inline[f32, 8],
+    key: u64,
+    revision_a: u64,
+    revision_b: u64,
+    point_count: u32,
     impulses: KeptImpulses,
+    // The normal, then friction, restitution and rolling resistance.
+    face: Inline[f32, 8],
     points: Inline[KeptPoint, 4],
     feature_ids: Inline[u32, 4],
-    point_count: u32,
     axis: narrowphase.SatCache,
 }
 
 pub const EMPTY_PAIR: CachedPair = CachedPair(
+    turned: [0.0f32; 8],
+    relative_q: simd.splat(0.0f32),
+    relative_p: simd.splat(0.0f32),
+    extent_roll: [0.0f32; 8],
     key: 0u64,
     revision_a: 0u64,
     revision_b: 0u64,
-    rotation_a: simd.splat(0.0f32),
-    rotation_b: simd.splat(0.0f32),
-    relative_q: simd.splat(0.0f32),
-    relative_p: simd.splat(0.0f32),
-    extent: simd.splat(0.0f32),
-    normal: simd.splat(0.0f32),
-    materials: simd.splat(0.0f32),
-    impulses: KeptImpulses(
-        slide: simd.splat(0.0f32),
-        roll: simd.splat(0.0f32),
-        push: simd.splat(0.0f32),
-    ),
+    point_count: 0u32,
+    impulses: KeptImpulses(solved: [0.0f32; 8]),
+    face: [0.0f32; 8],
     points: [NO_KEPT_POINT; 4],
     feature_ids: [0u32; 4],
-    point_count: 0u32,
     axis: narrowphase.EMPTY_AXIS,
 )
 
@@ -736,11 +729,15 @@ pkg fn keep_manifold(mut pair: CachedPair, m: narrowphase.WorldManifold) noalloc
         pair.points[k] = NO_KEPT_POINT
         pair.feature_ids[k] = 0u32
     }
-    pair.normal = vec3_row(m.normal, 0.0)
+    inline.set_lanes(mut pair.face, 0u64, vec3_row(m.normal, 0.0))
     pair.point_count = m.point_count
     for k in 0u32 .. m.point_count {
-        pair.points[k].anchor_a = vec3_row(m.points[k].anchor_a, m.points[k].separation)
-        pair.points[k].anchor_b = vec3_row(m.points[k].anchor_b, 0.0)
+        inline.set_lanes(
+            mut pair.points[k].anchors,
+            0u64,
+            vec3_row(m.points[k].anchor_a, m.points[k].separation),
+        )
+        inline.set_lanes(mut pair.points[k].anchors, 4u64, vec3_row(m.points[k].anchor_b, 0.0))
         pair.points[k].point = vec3_row(m.points[k].point, 0.0)
         pair.feature_ids[k] = m.points[k].feature_id
     }
@@ -939,7 +936,9 @@ pkg fn collide_balls(
         relative_q.a,
         (apart & 1u64) == 0u64,
         kept.normal.a,
-        KeptPoint(anchor_a: kept.anchor_a.a, anchor_b: kept.anchor_b.a, point: kept.point.a),
+        kept.anchor_a.a,
+        kept.anchor_b.a,
+        kept.point.a,
     )
     if four.used > 1u32 {
         keep_ball(
@@ -950,7 +949,9 @@ pkg fn collide_balls(
             relative_q.b,
             (apart & 2u64) == 0u64,
             kept.normal.b,
-            KeptPoint(anchor_a: kept.anchor_a.b, anchor_b: kept.anchor_b.b, point: kept.point.b),
+            kept.anchor_a.b,
+            kept.anchor_b.b,
+            kept.point.b,
         )
     }
     if four.used > 2u32 {
@@ -962,7 +963,9 @@ pkg fn collide_balls(
             relative_q.c,
             (apart & 4u64) == 0u64,
             kept.normal.c,
-            KeptPoint(anchor_a: kept.anchor_a.c, anchor_b: kept.anchor_b.c, point: kept.point.c),
+            kept.anchor_a.c,
+            kept.anchor_b.c,
+            kept.point.c,
         )
     }
     if four.used > 3u32 {
@@ -974,7 +977,9 @@ pkg fn collide_balls(
             relative_q.d,
             (apart & 8u64) == 0u64,
             kept.normal.d,
-            KeptPoint(anchor_a: kept.anchor_a.d, anchor_b: kept.anchor_b.d, point: kept.point.d),
+            kept.anchor_a.d,
+            kept.anchor_b.d,
+            kept.point.d,
         )
     }
     four.used = 0u32
@@ -996,26 +1001,34 @@ fn keep_ball(
     relative_q: Lane,
     touch: bool,
     normal: Lane,
-    point: KeptPoint,
+    anchor_a: Lane,
+    anchor_b: Lane,
+    point: Lane,
 ) noalloc {
-    pair.rotation_a = rotation_a
-    pair.rotation_b = rotation_b
+    inline.set_lanes(mut pair.turned, 0u64, rotation_a)
+    inline.set_lanes(mut pair.turned, 4u64, rotation_b)
     pair.relative_p = relative_p
     pair.relative_q = relative_q
     if touch {
-        pair.normal = normal
-        pair.points[0] = point
+        inline.set_lanes(mut pair.face, 0u64, normal)
+        inline.set_lanes(mut pair.points[0].anchors, 0u64, anchor_a)
+        inline.set_lanes(mut pair.points[0].anchors, 4u64, anchor_b)
+        pair.points[0].point = point
         if pair.point_count == 0u32 {
             pair.point_count = 1u32
-            pair.extent = simd.shuffle(pair.extent, drift_row(1u32), [0u8, 1, 2, 4])
+            set_drift(mut pair, drift_row(1u32))
             keep_impulses(mut pair, NO_IMPULSES)
         }
     } else if pair.point_count > 0u32 {
         pair.points[0] = NO_KEPT_POINT
         pair.point_count = 0u32
-        pair.extent = simd.shuffle(pair.extent, drift_row(0u32), [0u8, 1, 2, 4])
-        pair.normal = vec3_row(math.VEC3_AXIS_Y, 0.0)
+        set_drift(mut pair, drift_row(0u32))
+        inline.set_lanes(mut pair.face, 0u64, vec3_row(math.VEC3_AXIS_Y, 0.0))
     }
+}
+
+pkg fn set_drift(mut pair: CachedPair, drift: Lane) noalloc {
+    pair.extent_roll[3] = simd.extract(drift, 0)
 }
 
 // How far a pair may drift before a full collision.
@@ -1043,41 +1056,38 @@ pkg fn keep_local_manifold(
     }
     pair.point_count = m.point_count
     if m.point_count == 0u32 {
-        pair.normal = vec3_row(math.VEC3_AXIS_Y, 0.0)
+        inline.set_lanes(mut pair.face, 0u64, vec3_row(math.VEC3_AXIS_Y, 0.0))
         return
     }
-    pair.normal = vec3_row(math.q_rotate(xf.q, m.normal), 0.0)
+    inline.set_lanes(mut pair.face, 0u64, vec3_row(math.q_rotate(xf.q, m.normal), 0.0))
     let from_a = vec3_row(center_a, 0.0)
     let from_b = vec3_row(center_b, 0.0)
     let none: Lane = simd.splat(0.0f32)
     for k in 0u32 .. m.point_count {
         let at = vec3_row(math.tf_point(xf, m.points[k].point), m.points[k].separation)
         let point = simd.shuffle(at, none, [0u8, 1, 2, 4])
-        pair.points[
-            k
-        ] = KeptPoint(
-            anchor_a: simd.sub(at, from_a),
-            anchor_b: simd.sub(point, from_b),
-            point: point,
-        )
+        inline.set_lanes(mut pair.points[k].anchors, 0u64, simd.sub(at, from_a))
+        inline.set_lanes(mut pair.points[k].anchors, 4u64, simd.sub(point, from_b))
+        pair.points[k].point = point
         pair.feature_ids[k] = m.points[k].feature_id
     }
 }
 
 pkg fn keep_impulses(mut pair: CachedPair, impulses: ContactImpulses) noalloc {
-    pair.impulses.slide = vec3_row(impulses.friction, impulses.twist)
-    pair.impulses.roll = vec3_row(impulses.rolling, 0.0)
-    pair.impulses.push = inline.lanes(impulses.normal, 0u64)
+    inline.set_lanes(mut pair.extent_roll, 4u64, vec3_row(impulses.rolling, 0.0))
+    inline.set_lanes(mut pair.impulses.solved, 0u64, vec3_row(impulses.friction, impulses.twist))
+    let push: Lane = inline.lanes(impulses.normal, 0u64)
+    inline.set_lanes(mut pair.impulses.solved, 4u64, push)
 }
 
 pkg fn kept_impulses(pair: CachedPair) -> ContactImpulses noalloc {
-    let slide = lanes(pair.impulses.slide)
-    let roll = lanes(pair.impulses.roll)
+    let slide = pair.impulses.solved
+    let roll = pair.extent_roll
     ContactImpulses(
-        normal: lanes(pair.impulses.push),
+        normal: [slide[4], slide[5], slide[6], slide[7]],
         friction: math3d.Vec3(x: slide[0], y: slide[1], z: slide[2]),
         twist: slide[3],
-        rolling: math3d.Vec3(x: roll[0], y: roll[1], z: roll[2]),
+        rolling: math3d.Vec3(x: roll[4], y: roll[5], z: roll[6]),
     )
 }
 
@@ -1457,18 +1467,26 @@ pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
     let b: u64 = int.widen(four.at[1])
     let c: u64 = int.widen(four.at[2])
     let d: u64 = int.widen(four.at[3])
-    let qa_ac = simd.shuffle(rows[a].rotation_a, rows[c].rotation_a, [0u8, 4, 1, 5])
-    let qa_bd = simd.shuffle(rows[b].rotation_a, rows[d].rotation_a, [0u8, 4, 1, 5])
-    let qa_ac_hi = simd.shuffle(rows[a].rotation_a, rows[c].rotation_a, [2u8, 6, 3, 7])
-    let qa_bd_hi = simd.shuffle(rows[b].rotation_a, rows[d].rotation_a, [2u8, 6, 3, 7])
+    let a_a: Lane = inline.lanes(rows[a].turned, 0u64)
+    let a_b: Lane = inline.lanes(rows[a].turned, 4u64)
+    let b_a: Lane = inline.lanes(rows[b].turned, 0u64)
+    let b_b: Lane = inline.lanes(rows[b].turned, 4u64)
+    let c_a: Lane = inline.lanes(rows[c].turned, 0u64)
+    let c_b: Lane = inline.lanes(rows[c].turned, 4u64)
+    let d_a: Lane = inline.lanes(rows[d].turned, 0u64)
+    let d_b: Lane = inline.lanes(rows[d].turned, 4u64)
+    let qa_ac = simd.shuffle(a_a, c_a, [0u8, 4, 1, 5])
+    let qa_bd = simd.shuffle(b_a, d_a, [0u8, 4, 1, 5])
+    let qa_ac_hi = simd.shuffle(a_a, c_a, [2u8, 6, 3, 7])
+    let qa_bd_hi = simd.shuffle(b_a, d_a, [2u8, 6, 3, 7])
     four.rotation_a.x = simd.shuffle(qa_ac, qa_bd, [0u8, 4, 1, 5])
     four.rotation_a.y = simd.shuffle(qa_ac, qa_bd, [2u8, 6, 3, 7])
     four.rotation_a.z = simd.shuffle(qa_ac_hi, qa_bd_hi, [0u8, 4, 1, 5])
     four.rotation_a.w = simd.shuffle(qa_ac_hi, qa_bd_hi, [2u8, 6, 3, 7])
-    let qb_ac = simd.shuffle(rows[a].rotation_b, rows[c].rotation_b, [0u8, 4, 1, 5])
-    let qb_bd = simd.shuffle(rows[b].rotation_b, rows[d].rotation_b, [0u8, 4, 1, 5])
-    let qb_ac_hi = simd.shuffle(rows[a].rotation_b, rows[c].rotation_b, [2u8, 6, 3, 7])
-    let qb_bd_hi = simd.shuffle(rows[b].rotation_b, rows[d].rotation_b, [2u8, 6, 3, 7])
+    let qb_ac = simd.shuffle(a_b, c_b, [0u8, 4, 1, 5])
+    let qb_bd = simd.shuffle(b_b, d_b, [0u8, 4, 1, 5])
+    let qb_ac_hi = simd.shuffle(a_b, c_b, [2u8, 6, 3, 7])
+    let qb_bd_hi = simd.shuffle(b_b, d_b, [2u8, 6, 3, 7])
     four.rotation_b.x = simd.shuffle(qb_ac, qb_bd, [0u8, 4, 1, 5])
     four.rotation_b.y = simd.shuffle(qb_ac, qb_bd, [2u8, 6, 3, 7])
     four.rotation_b.z = simd.shuffle(qb_ac_hi, qb_bd_hi, [0u8, 4, 1, 5])
@@ -1488,10 +1506,14 @@ pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
     four.relative_p.x = simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5])
     four.relative_p.y = simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7])
     four.relative_p.z = simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5])
-    let e_ac = simd.shuffle(rows[a].extent, rows[c].extent, [0u8, 4, 1, 5])
-    let e_bd = simd.shuffle(rows[b].extent, rows[d].extent, [0u8, 4, 1, 5])
-    let e_ac_hi = simd.shuffle(rows[a].extent, rows[c].extent, [2u8, 6, 3, 7])
-    let e_bd_hi = simd.shuffle(rows[b].extent, rows[d].extent, [2u8, 6, 3, 7])
+    let a_e: Lane = inline.lanes(rows[a].extent_roll, 0u64)
+    let b_e: Lane = inline.lanes(rows[b].extent_roll, 0u64)
+    let c_e: Lane = inline.lanes(rows[c].extent_roll, 0u64)
+    let d_e: Lane = inline.lanes(rows[d].extent_roll, 0u64)
+    let e_ac = simd.shuffle(a_e, c_e, [0u8, 4, 1, 5])
+    let e_bd = simd.shuffle(b_e, d_e, [0u8, 4, 1, 5])
+    let e_ac_hi = simd.shuffle(a_e, c_e, [2u8, 6, 3, 7])
+    let e_bd_hi = simd.shuffle(b_e, d_e, [2u8, 6, 3, 7])
     four.extent.x = simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5])
     four.extent.y = simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7])
     four.extent.z = simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5])
@@ -1750,6 +1772,8 @@ pub type ContactPool {
     wide8: List[ContactWide8],
     spans: List[Span],
     kept: List[KeptBatch],
+    // The pair row of every lane of a batch. A lane without a contact repeats the first one.
+    slots: List[Inline[u32, 8]],
     batch_count: u32,
     span_count: u32,
     independent: bool,
@@ -1807,6 +1831,8 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut kept, batches, NOTHING_KEPT)
     let mut hull_work: List[narrowphase.HullWork] = list.with_capacity(1)
     list.push(mut hull_work, narrowphase.NO_WORK)
+    let mut slots: List[Inline[u32, 8]] = list.with_capacity(batches)
+    list.fill(mut slots, batches, [0u32; 8])
     ContactPool(
         pairs: new_pair_cache(cap64),
         walk: new_pair_walk(cap64),
@@ -1815,6 +1841,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         wide8,
         spans,
         kept,
+        slots,
         batch_count: 0u32,
         span_count: 0u32,
         independent: false,
@@ -1851,6 +1878,7 @@ fn reserve_batches(mut pool: ContactPool, batches: u64) {
         list.fill(mut pool.wide8, more, CONTACT_WIDE8_ZERO)
         list.fill(mut pool.spans, more, NO_SPAN)
         list.fill(mut pool.kept, more, NOTHING_KEPT)
+        list.fill(mut pool.slots, more, [0u32; 8])
     }
 }
 
@@ -2220,33 +2248,13 @@ fn rolling_mass(sims: Columns[body.BodySim], a: u32, b: u32) -> math.Mat3 noallo
     math.b3_invert3(math.sym3_to_mat3(inertia))
 }
 
-// Eight rows of four numbers, each number across the rows.
-type Spread {
-    x: Inline[f32, 8],
-    y: Inline[f32, 8],
-    z: Inline[f32, 8],
-    w: Inline[f32, 8],
+// The first four numbers of two rows, and the last four.
+fn first4(a: Lane8, b: Lane8) -> Lane8 noalloc {
+    simd.shuffle(a, b, [0u8, 1, 2, 3, 8, 9, 10, 11])
 }
 
-const NO_SPREAD: Spread = Spread(x: [0.0f32; 8], y: [0.0f32; 8], z: [0.0f32; 8], w: [0.0f32; 8])
-
-// Turn four rows into the lanes from `at` on.
-fn spread(mut s: Spread, at: u64, a: Lane, b: Lane, c: Lane, d: Lane) noalloc {
-    let r = down(Wide3(x: a, y: b, z: c), d)
-    inline.set_lanes(mut s.x, at, r.a)
-    inline.set_lanes(mut s.y, at, r.b)
-    inline.set_lanes(mut s.z, at, r.c)
-    inline.set_lanes(mut s.w, at, r.d)
-}
-
-fn spread3(s: Spread) -> Wide8 noalloc {
-    Wide8(x: inline.lanes(s.x, 0u64), y: inline.lanes(s.y, 0u64), z: inline.lanes(s.z, 0u64))
-}
-
-// The friction arms at the manifold centre, from the anchors and tangents alone.
-fn grip_arms(mut g: Grip8, center: Wide8, t1: Wide8, t2: Wide8) noalloc {
-    g.arm1 = cross8(center, t1)
-    g.arm2 = cross8(center, t2)
+fn last4(a: Lane8, b: Lane8) -> Lane8 noalloc {
+    simd.shuffle(a, b, [4u8, 5, 6, 7, 12, 13, 14, 15])
 }
 
 // The arms of the points and of friction through the inverse inertias, and the masses. `through8` is
@@ -2519,176 +2527,198 @@ fn refresh_manifolds(
 }
 
 // The friction centre: the anchors weighted by how close each point is to touching.
-fn weigh_center(mut batch: ContactWide8) noalloc {
+fn weigh_centers(mut rows: List[ContactWide8], mut hold: Hold, span: Span) noalloc {
+    let at = span.at
+    let end = span.end
     let zero: Lane8 = simd.splat(0.0)
     let one: Lane8 = simd.splat(1.0)
     let two: Lane8 = simd.splat(2.0)
     let inv_tau: Lane8 = simd.splat(1.0 / math.SPECULATIVE_DISTANCE)
     let least: Lane8 = simd.splat(math.MIN_FRICTION_WEIGHT)
-    let mut total = zero
-    let mut ca = ZERO8
-    let mut cb = ZERO8
-    for j in 0u32 .. batch.point_count {
-        let near = simd.sub(two, simd.mul(batch.points[j].separation, inv_tau))
-        let weight = simd.select(
-            simd.lt(near, least),
-            least,
-            simd.select(simd.lt(one, near), one, near),
-        )
-        ca = add8(ca, scale8(weight, batch.points[j].r_a))
-        cb = add8(cb, scale8(weight, batch.points[j].r_b))
-        total = simd.add(total, weight)
+    for k in at .. end {
+        hold[k - at].a.v = ZERO8
+        hold[k - at].b.v = ZERO8
+        hold[k - at].total = zero
     }
-    let inv = simd.select(simd.gt(total, zero), simd.div(one, total), one)
-    let a = scale8(inv, ca)
-    let b = scale8(inv, cb)
-    for j in 0u32 .. batch.point_count {
-        let d = sub8(a, batch.points[j].r_a)
-        batch.points[j].lever = simd.sqrt(dot8(d, d))
-    }
-    grip_arms(mut batch.grip_a, a, batch.t1, batch.t2)
-    grip_arms(mut batch.grip_b, b, batch.t1, batch.t2)
-}
-
-// How many of the two sets of four lanes hold a contact.
-fn used_halves(batch: ContactWide8) -> u64 noalloc {
-    if batch.lane_count > 4u32 {
-        2u64
-    } else {
-        1u64
-    }
-}
-
-// The row of each lane's pair.
-fn pair_rows(batch: ContactWide8, contacts: Columns[ActiveContact]) -> Inline[u64, 8] noalloc {
-    let mut ids: Inline[u64, 8] = [0u64; 8]
-    for lane in 0u32 .. 8u32 {
-        if lane == batch.lane_count {
-            break
+    for j in 0u32 .. span.points {
+        for k in at .. end {
+            let near = simd.sub(two, simd.mul(rows[k].points[j].separation, inv_tau))
+            let weight = simd.select(
+                simd.lt(near, least),
+                least,
+                simd.select(simd.lt(one, near), one, near),
+            )
+            hold[k - at].a.v = add8(hold[k - at].a.v, scale8(weight, rows[k].points[j].r_a))
+            hold[k - at].b.v = add8(hold[k - at].b.v, scale8(weight, rows[k].points[j].r_b))
+            hold[k - at].total = simd.add(hold[k - at].total, weight)
         }
-        ids[lane] = int.widen(contacts.pair[batch.rows[lane]])
     }
-    ids
+    for k in at .. end {
+        let total = hold[k - at].total
+        let inv = simd.select(simd.gt(total, zero), simd.div(one, total), one)
+        let a = scale8(inv, hold[k - at].a.v)
+        let b = scale8(inv, hold[k - at].b.v)
+        hold[k - at].a.v = a
+        rows[k].grip_a.arm1 = cross8(a, rows[k].t1)
+        rows[k].grip_a.arm2 = cross8(a, rows[k].t2)
+        rows[k].grip_b.arm1 = cross8(b, rows[k].t1)
+        rows[k].grip_b.arm2 = cross8(b, rows[k].t2)
+    }
+    for j in 0u32 .. span.points {
+        for k in at .. end {
+            let d = sub8(hold[k - at].a.v, rows[k].points[j].r_a)
+            rows[k].points[j].lever = simd.sqrt(dot8(d, d))
+        }
+    }
 }
 
-// Everything in a batch that follows from the manifolds alone, so that a batch of the same
-// manifolds in the next step keeps it.
+// Everything in the batches of a span that follows from the manifolds alone, so that a batch of the
+// same manifolds in the next step keeps it. Each loop loads eight pair rows and turns them at once:
+// the compiler keeps a loop narrow if a call or a branch stands in it.
 fn load_manifolds(
-    mut batch: ContactWide8,
-    mut kept: KeptBatch,
+    mut rows: List[ContactWide8],
+    mut kept: List[KeptBatch],
+    mut hold: Hold,
+    slots: List[Inline[u32, 8]],
     pairs: List[CachedPair],
-    ids: Inline[u64, 8],
+    span: Span,
 ) noalloc {
+    let at = span.at
+    let end = span.end
     let zero: Lane8 = simd.splat(0.0)
     let one: Lane8 = simd.splat(1.0)
     let neg_zero: Lane8 = simd.splat(-0.0)
-    let halves = used_halves(batch)
-    let mut normals = NO_SPREAD
-    let mut materials = NO_SPREAD
-    let mut start_a = NO_SPREAD
-    let mut start_b = NO_SPREAD
-    for half in 0u64 .. halves {
-        let lane = 4u64 * half
-        let a = ids[lane]
-        let b = ids[lane + 1u64]
-        let c = ids[lane + 2u64]
-        let d = ids[lane + 3u64]
-        spread(
-            mut normals,
-            lane,
-            pairs[a].normal,
-            pairs[b].normal,
-            pairs[c].normal,
-            pairs[d].normal,
-        )
-        spread(
-            mut materials,
-            lane,
-            pairs[a].materials,
-            pairs[b].materials,
-            pairs[c].materials,
-            pairs[d].materials,
-        )
-        spread(
-            mut start_a,
-            lane,
-            pairs[a].rotation_a,
-            pairs[b].rotation_a,
-            pairs[c].rotation_a,
-            pairs[d].rotation_a,
-        )
-        spread(
-            mut start_b,
-            lane,
-            pairs[a].rotation_b,
-            pairs[b].rotation_b,
-            pairs[c].rotation_b,
-            pairs[d].rotation_b,
-        )
-    }
-    let n = spread3(normals)
-    batch.normal = n
-    // The tangents are math.b3_perp of the normal and its cross product with the normal.
     let half: Lane8 = simd.splat(0.5)
-    let side = simd.lt(n.x, simd.neg(half)) | simd.lt(half, n.x)
-    let p = Wide8(
-        x: simd.select(side, n.y, zero),
-        y: simd.select(side, simd.sub(neg_zero, n.x), n.z),
-        z: simd.select(side, zero, simd.sub(neg_zero, n.y)),
-    )
-    let len_sq = dot8(p, p)
-    let long = simd.gt(len_sq, simd.splat(1000.0 * math.FLT_MIN))
-    let scale = simd.div(one, simd.sqrt(len_sq))
-    let t1 = select8(long, scale8(scale, p), ZERO8)
-    batch.t1 = t1
-    batch.t2 = cross8(t1, n)
-    batch.friction = inline.lanes(materials.x, 0u64)
-    batch.restitution = inline.lanes(materials.y, 0u64)
-    batch.rolling = inline.lanes(materials.z, 0u64)
-    kept.turned_a = Turned(v: spread3(start_a), w: inline.lanes(start_a.w, 0u64))
-    kept.turned_b = Turned(v: spread3(start_b), w: inline.lanes(start_b.w, 0u64))
-    for j in 0u32 .. batch.point_count {
-        let mut anchor_a = NO_SPREAD
-        let mut anchor_b = NO_SPREAD
-        for half in 0u64 .. halves {
-            let lane = 4u64 * half
-            let a = ids[lane]
-            let b = ids[lane + 1u64]
-            let c = ids[lane + 2u64]
-            let d = ids[lane + 3u64]
-            spread(
-                mut anchor_a,
-                lane,
-                pairs[a].points[j].anchor_a,
-                pairs[b].points[j].anchor_a,
-                pairs[c].points[j].anchor_a,
-                pairs[d].points[j].anchor_a,
-            )
-            spread(
-                mut anchor_b,
-                lane,
-                pairs[a].points[j].anchor_b,
-                pairs[b].points[j].anchor_b,
-                pairs[c].points[j].anchor_b,
-                pairs[d].points[j].anchor_b,
-            )
-        }
-        let ra = spread3(anchor_a)
-        let rb = spread3(anchor_b)
-        batch.points[j].r_a = ra
-        batch.points[j].r_b = rb
-        batch.points[j].arm_a = cross8(ra, n)
-        batch.points[j].arm_b = cross8(rb, n)
-        kept.points[j].rest = inline.lanes(anchor_a.w, 0u64)
-        kept.points[j].gap = dot8(sub8(rb, ra), n)
+    let least: Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    for k in at .. end {
+        let ids = view slots[k]
+        let p0 = view pairs[ids[0]]
+        let p1 = view pairs[ids[1]]
+        let p2 = view pairs[ids[2]]
+        let p3 = view pairs[ids[3]]
+        let p4 = view pairs[ids[4]]
+        let p5 = view pairs[ids[5]]
+        let p6 = view pairs[ids[6]]
+        let p7 = view pairs[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.face, 0u64)
+        let r1: Lane8 = inline.lanes(p1.face, 0u64)
+        let r2: Lane8 = inline.lanes(p2.face, 0u64)
+        let r3: Lane8 = inline.lanes(p3.face, 0u64)
+        let r4: Lane8 = inline.lanes(p4.face, 0u64)
+        let r5: Lane8 = inline.lanes(p5.face, 0u64)
+        let r6: Lane8 = inline.lanes(p6.face, 0u64)
+        let r7: Lane8 = inline.lanes(p7.face, 0u64)
+        let a = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let b = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        rows[k].normal = Wide8(x: a.a, y: a.b, z: a.c)
+        rows[k].friction = b.a
+        rows[k].restitution = b.b
+        rows[k].rolling = b.c
     }
-    kept.centered = false
+    // The tangents are math.b3_perp of the normal and its cross product with the normal.
+    for k in at .. end {
+        let n = rows[k].normal
+        let side = simd.lt(n.x, simd.neg(half)) | simd.lt(half, n.x)
+        let p = Wide8(
+            x: simd.select(side, n.y, zero),
+            y: simd.select(side, simd.sub(neg_zero, n.x), n.z),
+            z: simd.select(side, zero, simd.sub(neg_zero, n.y)),
+        )
+        let len_sq = dot8(p, p)
+        let long = simd.gt(len_sq, least)
+        let scale = simd.div(one, simd.sqrt(len_sq))
+        let t1 = Wide8(
+            x: simd.select(long, simd.mul(scale, p.x), zero),
+            y: simd.select(long, simd.mul(scale, p.y), zero),
+            z: simd.select(long, simd.mul(scale, p.z), zero),
+        )
+        rows[k].t1 = t1
+        rows[k].t2 = cross8(t1, n)
+    }
+    for k in at .. end {
+        let ids = view slots[k]
+        let p0 = view pairs[ids[0]]
+        let p1 = view pairs[ids[1]]
+        let p2 = view pairs[ids[2]]
+        let p3 = view pairs[ids[3]]
+        let p4 = view pairs[ids[4]]
+        let p5 = view pairs[ids[5]]
+        let p6 = view pairs[ids[6]]
+        let p7 = view pairs[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.turned, 0u64)
+        let r1: Lane8 = inline.lanes(p1.turned, 0u64)
+        let r2: Lane8 = inline.lanes(p2.turned, 0u64)
+        let r3: Lane8 = inline.lanes(p3.turned, 0u64)
+        let r4: Lane8 = inline.lanes(p4.turned, 0u64)
+        let r5: Lane8 = inline.lanes(p5.turned, 0u64)
+        let r6: Lane8 = inline.lanes(p6.turned, 0u64)
+        let r7: Lane8 = inline.lanes(p7.turned, 0u64)
+        let a = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let b = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        kept[k].turned_a = Turned(v: Wide8(x: a.a, y: a.b, z: a.c), w: a.d)
+        kept[k].turned_b = Turned(v: Wide8(x: b.a, y: b.b, z: b.c), w: b.d)
+    }
+    for j in 0u32 .. span.points {
+        for k in at .. end {
+            let ids = view slots[k]
+            // The compiler sees that `q` is below four.
+            let q = j & 3u32
+            let p0 = view pairs[ids[0]].points[q]
+            let p1 = view pairs[ids[1]].points[q]
+            let p2 = view pairs[ids[2]].points[q]
+            let p3 = view pairs[ids[3]].points[q]
+            let p4 = view pairs[ids[4]].points[q]
+            let p5 = view pairs[ids[5]].points[q]
+            let p6 = view pairs[ids[6]].points[q]
+            let p7 = view pairs[ids[7]].points[q]
+            let r0: Lane8 = inline.lanes(p0.anchors, 0u64)
+            let r1: Lane8 = inline.lanes(p1.anchors, 0u64)
+            let r2: Lane8 = inline.lanes(p2.anchors, 0u64)
+            let r3: Lane8 = inline.lanes(p3.anchors, 0u64)
+            let r4: Lane8 = inline.lanes(p4.anchors, 0u64)
+            let r5: Lane8 = inline.lanes(p5.anchors, 0u64)
+            let r6: Lane8 = inline.lanes(p6.anchors, 0u64)
+            let r7: Lane8 = inline.lanes(p7.anchors, 0u64)
+            let a = down8(
+                Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+                first4(r3, r7),
+            )
+            let b = down8(
+                Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)),
+                last4(r3, r7),
+            )
+            hold[k - at].a.v = Wide8(x: a.a, y: a.b, z: a.c)
+            hold[k - at].b.v = Wide8(x: b.a, y: b.b, z: b.c)
+            hold[k - at].speed = a.d
+        }
+        for k in at .. end {
+            let n = rows[k].normal
+            let ra = hold[k - at].a.v
+            let rb = hold[k - at].b.v
+            rows[k].points[j].r_a = ra
+            rows[k].points[j].r_b = rb
+            kept[k].points[j].rest = hold[k - at].speed
+            rows[k].points[j].arm_a = cross8(ra, n)
+            rows[k].points[j].arm_b = cross8(rb, n)
+            kept[k].points[j].gap = dot8(sub8(rb, ra), n)
+        }
+    }
+    for k in at .. end {
+        kept[k].centered = false
+    }
 }
 
 // The bodies of each lane and what follows from them alone.
 fn load_ends(
     mut batch: ContactWide8,
     mut kept: KeptBatch,
+    mut slots: Inline[u32, 8],
     contacts: Columns[ActiveContact],
     bodies: body.BodyStore,
 ) noalloc {
@@ -2697,6 +2727,7 @@ fn load_ends(
     let mut m_b: Inline[f32, 8] = [0.0f32; 8]
     for lane in 0u32 .. 8u32 {
         let row = batch.rows[lane]
+        slots[lane] = contacts.pair[row]
         let mut a = contacts.body_a[row]
         let mut b = contacts.body_b[row]
         if a == BODY_INDEX_STATIC {
@@ -2722,7 +2753,8 @@ fn load_ends(
     kept.fixed = inline.lanes(fixed, 0u64)
 }
 
-fn load_inertia(sims: Columns[body.BodySim], ids: Inline[u32, 8], used: u32) -> Inertia8 noalloc {
+// The inverse inertias of eight bodies. Unused places name the body of the first.
+fn inertia_of(sims: Columns[body.BodySim], ids: Inline[u32, 8]) -> Inertia8 noalloc {
     let mut xx: Inline[f32, 8] = [0.0f32; 8]
     let mut xy: Inline[f32, 8] = [0.0f32; 8]
     let mut xz: Inline[f32, 8] = [0.0f32; 8]
@@ -2730,9 +2762,6 @@ fn load_inertia(sims: Columns[body.BodySim], ids: Inline[u32, 8], used: u32) -> 
     let mut yz: Inline[f32, 8] = [0.0f32; 8]
     let mut zz: Inline[f32, 8] = [0.0f32; 8]
     for lane in 0u32 .. 8u32 {
-        if lane == used {
-            break
-        }
         let i = sims.inv_inertia_world[ids[lane]]
         xx[lane] = i.xx
         xy[lane] = i.xy
@@ -2749,6 +2778,26 @@ fn load_inertia(sims: Columns[body.BodySim], ids: Inline[u32, 8], used: u32) -> 
         yz: inline.lanes(yz, 0u64),
         zz: inline.lanes(zz, 0u64),
     )
+}
+
+// The inverse inertias of the bodies of a span. Only a dynamic body turns.
+fn load_inertia(
+    mut rows: List[ContactWide8],
+    sims: Columns[body.BodySim],
+    span: Span,
+    scheduled: bool,
+) noalloc {
+    for k in span.at .. span.end {
+        rows[k].i_b = inertia_of(sims, rows[k].body_b)
+        if span.moves_a {
+            rows[k].i_a = inertia_of(sims, rows[k].body_a)
+        } else if !scheduled {
+            rows[k].i_a = NO_INERTIA8
+            rows[k].grip_a.turn1 = ZERO8
+            rows[k].grip_a.turn2 = ZERO8
+            rows[k].grip_a.spin = ZERO8
+        }
+    }
 }
 
 // Whether an impact stopped a body in the last step. Looking at every body is only worth it when
@@ -2802,36 +2851,71 @@ fn hold_stopped(mut batch: ContactWide8, bodies: body.BodyStore) noalloc {
     }
 }
 
-// Load the impulses the pair rows kept from the last step.
-fn load_impulses(mut batch: ContactWide8, pairs: List[CachedPair], ids: Inline[u64, 8]) noalloc {
-    let halves = used_halves(batch)
-    let mut slide = NO_SPREAD
-    let mut roll = NO_SPREAD
-    let mut push = NO_SPREAD
-    for half in 0u64 .. halves {
-        let lane = 4u64 * half
-        let a = pairs[ids[lane]].impulses
-        let b = pairs[ids[lane + 1u64]].impulses
-        let c = pairs[ids[lane + 2u64]].impulses
-        let d = pairs[ids[lane + 3u64]].impulses
-        spread(mut slide, lane, a.slide, b.slide, c.slide, d.slide)
-        spread(mut roll, lane, a.roll, b.roll, c.roll, d.roll)
-        spread(mut push, lane, a.push, b.push, c.push, d.push)
+// The impulses the pairs of a span kept from the last step.
+fn load_impulses(
+    mut rows: List[ContactWide8],
+    slots: List[Inline[u32, 8]],
+    pairs: List[CachedPair],
+    span: Span,
+    rolling: bool,
+) noalloc {
+    let at = span.at
+    let end = span.end
+    for k in at .. end {
+        let ids = view slots[k]
+        let p0 = view pairs[ids[0]]
+        let p1 = view pairs[ids[1]]
+        let p2 = view pairs[ids[2]]
+        let p3 = view pairs[ids[3]]
+        let p4 = view pairs[ids[4]]
+        let p5 = view pairs[ids[5]]
+        let p6 = view pairs[ids[6]]
+        let p7 = view pairs[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.impulses.solved, 0u64)
+        let r1: Lane8 = inline.lanes(p1.impulses.solved, 0u64)
+        let r2: Lane8 = inline.lanes(p2.impulses.solved, 0u64)
+        let r3: Lane8 = inline.lanes(p3.impulses.solved, 0u64)
+        let r4: Lane8 = inline.lanes(p4.impulses.solved, 0u64)
+        let r5: Lane8 = inline.lanes(p5.impulses.solved, 0u64)
+        let r6: Lane8 = inline.lanes(p6.impulses.solved, 0u64)
+        let r7: Lane8 = inline.lanes(p7.impulses.solved, 0u64)
+        let a = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let b = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        let f = Wide8(x: a.a, y: a.b, z: a.c)
+        rows[k].friction_x = dot8(f, rows[k].t1)
+        rows[k].friction_y = dot8(f, rows[k].t2)
+        rows[k].twist = a.d
+        rows[k].points[0].impulse = b.a
+        rows[k].points[1].impulse = b.b
+        rows[k].points[2].impulse = b.c
+        rows[k].points[3].impulse = b.d
     }
-    let f = spread3(slide)
-    batch.friction_x = dot8(f, batch.t1)
-    batch.friction_y = dot8(f, batch.t2)
-    batch.twist = inline.lanes(slide.w, 0u64)
-    batch.roll = spread3(roll)
-    batch.points[0].impulse = inline.lanes(push.x, 0u64)
-    if batch.point_count > 1u32 {
-        batch.points[1].impulse = inline.lanes(push.y, 0u64)
+    if !rolling {
+        return
     }
-    if batch.point_count > 2u32 {
-        batch.points[2].impulse = inline.lanes(push.z, 0u64)
-    }
-    if batch.point_count > 3u32 {
-        batch.points[3].impulse = inline.lanes(push.w, 0u64)
+    for k in at .. end {
+        let ids = view slots[k]
+        let p0 = view pairs[ids[0]]
+        let p1 = view pairs[ids[1]]
+        let p2 = view pairs[ids[2]]
+        let p3 = view pairs[ids[3]]
+        let p4 = view pairs[ids[4]]
+        let p5 = view pairs[ids[5]]
+        let p6 = view pairs[ids[6]]
+        let p7 = view pairs[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.extent_roll, 0u64)
+        let r1: Lane8 = inline.lanes(p1.extent_roll, 0u64)
+        let r2: Lane8 = inline.lanes(p2.extent_roll, 0u64)
+        let r3: Lane8 = inline.lanes(p3.extent_roll, 0u64)
+        let r4: Lane8 = inline.lanes(p4.extent_roll, 0u64)
+        let r5: Lane8 = inline.lanes(p5.extent_roll, 0u64)
+        let r6: Lane8 = inline.lanes(p6.extent_roll, 0u64)
+        let r7: Lane8 = inline.lanes(p7.extent_roll, 0u64)
+        let b = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        rows[k].roll = Wide8(x: b.a, y: b.b, z: b.c)
     }
 }
 
@@ -2856,139 +2940,190 @@ fn load_rolling(mut batch: ContactWide8, sims: Columns[body.BodySim]) noalloc {
     batch.rolling_z = Wide8(x: inline.lanes(z, 0), y: inline.lanes(z, 8), z: inline.lanes(z, 16))
 }
 
-// Build one batch from the pair rows. Every lane has the same number of points. A scheduled batch
-// whose pairs were all recycled still has its bodies, its manifolds and its solved impulses.
-fn pack_batch(
-    mut batch: ContactWide8,
+// Note the lanes whose manifold is from an earlier step. Whether any is, and whether all are.
+fn note_recycled(
     mut kept: KeptBatch,
-    scheduled: bool,
-    moves_a: bool,
+    batch: ContactWide8,
     contacts: Columns[ActiveContact],
-    pairs: List[CachedPair],
-    bodies: body.BodyStore,
+) -> (bool, bool) noalloc {
+    let mut moved: Inline[u32, 8] = [0u32; 8]
+    let mut any = 0u32
+    let mut all = 0xffff_ffffu32
+    for lane in 0u32 .. 8u32 {
+        let old = if contacts.recycled[batch.rows[lane]] {
+            0xffff_ffffu32
+        } else {
+            0u32
+        }
+        moved[lane] = old
+        any |= old
+        all &= old
+    }
+    kept.moved = inline.lanes(moved, 0u64)
+    (any != 0u32, all != 0u32)
+}
+
+// How soft the contacts of a span are, which depends on whether they touch a static body.
+fn load_softness(
+    mut rows: List[ContactWide8],
+    kept: List[KeptBatch],
+    span: Span,
+    contact_softness: math.Softness,
+    static_softness: math.Softness,
+) noalloc {
+    let rate: Lane8 = simd.splat(contact_softness.bias_rate)
+    let static_rate: Lane8 = simd.splat(static_softness.bias_rate)
+    let mass: Lane8 = simd.splat(contact_softness.mass_scale)
+    let static_mass: Lane8 = simd.splat(static_softness.mass_scale)
+    let impulse: Lane8 = simd.splat(contact_softness.impulse_scale)
+    let static_impulse: Lane8 = simd.splat(static_softness.impulse_scale)
+    for k in span.at .. span.end {
+        let soft = kept[k].fixed
+        rows[k].bias_rate = simd.select(soft, static_rate, rate)
+        rows[k].mass_scale = simd.select(soft, static_mass, mass)
+        rows[k].impulse_scale = simd.select(soft, static_impulse, impulse)
+    }
+}
+
+// The batches still hold the impulses they wrote to the pair rows. Friction is kept there in world
+// space, so turn it there and back as a load would: the two turns round it.
+fn turn_friction(mut rows: List[ContactWide8], span: Span) noalloc {
+    for k in span.at .. span.end {
+        let row = view rows[k]
+        let f = add8(scale8(row.friction_x, row.t1), scale8(row.friction_y, row.t2))
+        rows[k].friction_x = dot8(f, rows[k].t1)
+        rows[k].friction_y = dot8(f, rows[k].t2)
+    }
+}
+
+fn clear_impulses(mut rows: List[ContactWide8], span: Span) noalloc {
+    let zero: Lane8 = simd.splat(0.0)
+    for k in span.at .. span.end {
+        rows[k].friction_x = zero
+        rows[k].friction_y = zero
+        rows[k].twist = zero
+        rows[k].roll = ZERO8
+        for j in 0u32 .. 4u32 {
+            rows[k].points[j].impulse = zero
+        }
+    }
+}
+
+// Build the batches of a span from the pair rows. Every lane has the same number of points. Scheduled
+// batches whose pairs were all recycled still have their bodies, manifolds and solved impulses.
+// Whether any pair was recycled.
+fn pack_span(
+    mut pool: ContactPool,
+    s: u64,
+    scheduled: bool,
+    mut bodies: body.BodyStore,
     contact_softness: math.Softness,
     static_softness: math.Softness,
     enable_warm_start: bool,
 ) -> bool noalloc {
-    let mut moved: Inline[u32, 8] = [0u32; 8]
-    let mut all = true
-    let mut any = false
-    for lane in 0u32 .. 8u32 {
-        if lane == batch.lane_count {
-            break
-        }
-        if contacts.recycled[batch.rows[lane]] {
-            moved[lane] = 0xffff_ffffu32
-            any = true
-        } else {
-            all = false
-        }
+    let span = pool.spans[s]
+    let mut recycled = false
+    let mut same = scheduled
+    for k in span.at .. span.end {
+        let (any, all) = note_recycled(mut pool.kept[k], pool.wide8[k], pool.contacts)
+        recycled = recycled || any
+        same = same && all
     }
-    kept.moved = inline.lanes(moved, 0u64)
-    let same = scheduled && all
-    let mut ids: Inline[u64, 8] = [0u64; 8]
-    let zero: Lane8 = simd.splat(0.0)
     if !same {
-        load_ends(mut batch, mut kept, contacts, bodies)
-        ids = pair_rows(batch, contacts)
-        load_manifolds(mut batch, mut kept, pairs, ids)
-    }
-    let count = batch.point_count
-    let soft = kept.fixed
-    batch
-        .bias_rate = simd.select(
-        soft,
-        simd.splat(static_softness.bias_rate),
-        simd.splat(contact_softness.bias_rate),
-    )
-    batch
-        .mass_scale = simd.select(
-        soft,
-        simd.splat(static_softness.mass_scale),
-        simd.splat(contact_softness.mass_scale),
-    )
-    batch
-        .impulse_scale = simd.select(
-        soft,
-        simd.splat(static_softness.impulse_scale),
-        simd.splat(contact_softness.impulse_scale),
-    )
-    // Only a dynamic body turns.
-    if moves_a {
-        batch.i_a = load_inertia(bodies.sims, batch.body_a, batch.lane_count)
-    } else if !scheduled {
-        batch.i_a = NO_INERTIA8
-        batch.grip_a.turn1 = ZERO8
-        batch.grip_a.turn2 = ZERO8
-        batch.grip_a.spin = ZERO8
-    }
-    batch.i_b = load_inertia(bodies.sims, batch.body_b, batch.lane_count)
-    if enable_warm_start && same {
-        // The batch still holds the impulses it wrote to the pair rows. Friction is kept there in
-        // world space, so turn it there and back as a load would: the two turns round it.
-        let f = add8(scale8(batch.friction_x, batch.t1), scale8(batch.friction_y, batch.t2))
-        batch.friction_x = dot8(f, batch.t1)
-        batch.friction_y = dot8(f, batch.t2)
-    } else if enable_warm_start {
-        load_impulses(mut batch, pairs, ids)
-    } else {
-        batch.friction_x = zero
-        batch.friction_y = zero
-        batch.twist = zero
-        batch.roll = ZERO8
-        for j in 0u32 .. count {
-            batch.points[j].impulse = zero
+        for k in span.at .. span.end {
+            load_ends(mut pool.wide8[k], mut pool.kept[k], mut pool.slots[k], pool.contacts, bodies)
         }
+        load_manifolds(
+            mut pool.wide8,
+            mut pool.kept,
+            mut bodies.hold[0],
+            pool.slots,
+            pool.pairs.rows,
+            span,
+        )
+        let zero: Lane8 = simd.splat(0.0)
+        let mut rolling = false
+        let mut bouncy = false
+        for k in span.at .. span.end {
+            rolling = rolling || simd.any(simd.gt(pool.wide8[k].rolling, zero))
+            bouncy = bouncy || simd.any(simd.gt(pool.wide8[k].restitution, zero))
+        }
+        pool.spans[s].rolling = rolling
+        pool.spans[s].bouncy = bouncy
     }
-    if simd.any(simd.gt(batch.rolling, zero)) {
-        load_rolling(mut batch, bodies.sims)
+    let rolling = pool.spans[s].rolling
+    // Otherwise the pair rows still hold what a load would find.
+    pool.spans[s].keeps_roll = rolling || !enable_warm_start
+    load_softness(mut pool.wide8, pool.kept, span, contact_softness, static_softness)
+    load_inertia(mut pool.wide8, bodies.sims, span, scheduled)
+    if !enable_warm_start {
+        clear_impulses(mut pool.wide8, span)
+    } else if same {
+        turn_friction(mut pool.wide8, span)
+    } else {
+        load_impulses(mut pool.wide8, pool.slots, pool.pairs.rows, span, rolling)
     }
-    any
+    recycled
+}
+
+// The speed at which the points of a bouncing lane meet.
+fn note_impact(mut batch: ContactWide8, states: Columns[body.BodyState]) noalloc {
+    let zero: Lane8 = simd.splat(0.0)
+    let bouncy = simd.gt(batch.restitution, zero)
+    if !simd.any(bouncy) {
+        return
+    }
+    let a = motion8(states, batch.body_a)
+    let b = motion8(states, batch.body_b)
+    for j in 0u32 .. batch.point_count {
+        let speed = dot8(
+            batch.normal,
+            sub8(
+                add8(b.v, cross8(b.w, batch.points[j].r_b)),
+                add8(a.v, cross8(a.w, batch.points[j].r_a)),
+            ),
+        )
+        batch.points[j].relative = simd.select(bouncy, speed, zero)
+    }
 }
 
 // What follows from the separations at the start of the step.
-fn finish_batch(
-    mut batch: ContactWide8,
-    mut kept: KeptBatch,
-    stopped: bool,
-    bodies: body.BodyStore,
+fn finish_span(
+    mut rows: List[ContactWide8],
+    mut kept: List[KeptBatch],
+    mut hold: Hold,
+    span: Span,
 ) noalloc {
+    let at = span.at
+    let end = span.end
     let zero: Lane8 = simd.splat(0.0)
     let one: Lane8 = simd.splat(1.0)
     let two: Lane8 = simd.splat(2.0)
-    let count = batch.point_count
-    if stopped {
-        hold_stopped(mut batch, bodies)
-    }
-    let bouncy = simd.gt(batch.restitution, zero)
-    if simd.any(bouncy) {
-        let a = motion8(bodies.states, batch.body_a)
-        let b = motion8(bodies.states, batch.body_b)
-        for j in 0u32 .. count {
-            let speed = dot8(
-                batch.normal,
-                sub8(
-                    add8(b.v, cross8(b.w, batch.points[j].r_b)),
-                    add8(a.v, cross8(a.w, batch.points[j].r_a)),
-                ),
-            )
-            batch.points[j].relative = simd.select(bouncy, speed, zero)
+    let inv_tau: Lane8 = simd.splat(1.0 / math.SPECULATIVE_DISTANCE)
+    // The points of each lane that are not touching.
+    hold[0].sum = zero
+    for j in 0u32 .. span.points {
+        for k in at .. end {
+            let s = rows[k].points[j].separation
+            let touches = simd.ge(simd.sub(two, simd.mul(s, inv_tau)), one)
+            hold[0].sum = simd.add(hold[0].sum, simd.select(touches, zero, one))
+            rows[k].points[j].base = simd.sub(s, kept[k].points[j].gap)
+            rows[k].points[j].total = zero
+            rows[k].points[j].restitution = zero
         }
     }
-    let inv_tau: Lane8 = simd.splat(1.0 / math.SPECULATIVE_DISTANCE)
-    let mut full = simd.eq(zero, zero)
-    for j in 0u32 .. count {
-        let s = batch.points[j].separation
-        batch.points[j].base = simd.sub(s, kept.points[j].gap)
-        full = full & simd.ge(simd.sub(two, simd.mul(s, inv_tau)), one)
-        batch.points[j].total = zero
-        batch.points[j].restitution = zero
+    // With every weight at one, the friction centres too follow from the manifolds alone.
+    let even = simd.bitmask(simd.eq(hold[0].sum, zero)) == 255u64
+    let mut centered = even
+    for k in at .. end {
+        centered = centered && kept[k].centered
     }
-    // With every weight at one, the friction centre too follows from the manifolds alone.
-    let even = simd.bitmask(full) == 255u64
-    if !(even && kept.centered) {
-        weigh_center(mut batch)
-        kept.centered = even
+    if centered {
+        return
+    }
+    weigh_centers(mut rows, mut hold, span)
+    for k in at .. end {
+        kept[k].centered = even
     }
 }
 
@@ -3172,29 +3307,105 @@ fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
     pool.span_count = int.narrow(spans)
 }
 
-// Whether every body of a batch is still where the step began, and whether each `a` is also
-// a body that neither turns nor moves.
-fn rest_of(batch: ContactWide8, bodies: body.BodyStore) -> (bool, bool) noalloc {
+// Whether every body of a span is still where the step began.
+fn is_unmoved(
+    rows: List[ContactWide8],
+    states: Columns[body.BodyState],
+    mut hold: Hold,
+    span: Span,
+) -> bool noalloc {
     let rest: Simd[u32, 8] = simd.from([0u32, 0, 0, 0, 0, 0, 0, 0x3f80_0000])
-    let mut moved: Simd[u32, 8] = simd.splat(0u32)
-    let mut speed: Simd[u32, 8] = simd.splat(0u32)
-    let mut flags = 0u32
-    for lane in 0u32 .. 8u32 {
-        if lane == batch.lane_count {
-            break
-        }
-        let ia = batch.body_a[lane]
-        flags |= bodies.sims.flags[ia]
-        let v: Lane8 = inline.lanes(bodies.states.motion[ia].row, 0u64)
-        speed = speed | simd.to_bits(v)
-        let a: Lane8 = inline.lanes(bodies.states.pose[ia].row, 0u64)
-        let b: Lane8 = inline.lanes(bodies.states.pose[batch.body_b[lane]].row, 0u64)
-        moved = moved | (simd.to_bits(a) ^ rest) | (simd.to_bits(b) ^ rest)
-    }
     let zero: Simd[u32, 8] = simd.splat(0u32)
-    let unmoved = (simd.bitmask(simd.eq(moved, zero)) | 8u64) == 255u64
-    let fixed = (flags & body.BODY_FLAG_DYNAMIC) == 0u32
-    (unmoved, unmoved && fixed && simd.bitmask(simd.eq(speed, zero)) == 255u64)
+    hold[0].odd = zero
+    for k in span.at .. span.end {
+        let ids = rows[k].body_a
+        let p0 = view states.pose[ids[0]]
+        let p1 = view states.pose[ids[1]]
+        let p2 = view states.pose[ids[2]]
+        let p3 = view states.pose[ids[3]]
+        let p4 = view states.pose[ids[4]]
+        let p5 = view states.pose[ids[5]]
+        let p6 = view states.pose[ids[6]]
+        let p7 = view states.pose[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.row, 0u64)
+        let r1: Lane8 = inline.lanes(p1.row, 0u64)
+        let r2: Lane8 = inline.lanes(p2.row, 0u64)
+        let r3: Lane8 = inline.lanes(p3.row, 0u64)
+        let r4: Lane8 = inline.lanes(p4.row, 0u64)
+        let r5: Lane8 = inline.lanes(p5.row, 0u64)
+        let r6: Lane8 = inline.lanes(p6.row, 0u64)
+        let r7: Lane8 = inline.lanes(p7.row, 0u64)
+        hold[0]
+            .odd = hold[0].odd
+            | ((simd.to_bits(r0) ^ rest) | (simd.to_bits(r1) ^ rest))
+            | ((simd.to_bits(r2) ^ rest) | (simd.to_bits(r3) ^ rest))
+            | ((simd.to_bits(r4) ^ rest) | (simd.to_bits(r5) ^ rest))
+            | ((simd.to_bits(r6) ^ rest) | (simd.to_bits(r7) ^ rest))
+    }
+    for k in span.at .. span.end {
+        let ids = rows[k].body_b
+        let p0 = view states.pose[ids[0]]
+        let p1 = view states.pose[ids[1]]
+        let p2 = view states.pose[ids[2]]
+        let p3 = view states.pose[ids[3]]
+        let p4 = view states.pose[ids[4]]
+        let p5 = view states.pose[ids[5]]
+        let p6 = view states.pose[ids[6]]
+        let p7 = view states.pose[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.row, 0u64)
+        let r1: Lane8 = inline.lanes(p1.row, 0u64)
+        let r2: Lane8 = inline.lanes(p2.row, 0u64)
+        let r3: Lane8 = inline.lanes(p3.row, 0u64)
+        let r4: Lane8 = inline.lanes(p4.row, 0u64)
+        let r5: Lane8 = inline.lanes(p5.row, 0u64)
+        let r6: Lane8 = inline.lanes(p6.row, 0u64)
+        let r7: Lane8 = inline.lanes(p7.row, 0u64)
+        hold[0]
+            .odd = hold[0].odd
+            | ((simd.to_bits(r0) ^ rest) | (simd.to_bits(r1) ^ rest))
+            | ((simd.to_bits(r2) ^ rest) | (simd.to_bits(r3) ^ rest))
+            | ((simd.to_bits(r4) ^ rest) | (simd.to_bits(r5) ^ rest))
+            | ((simd.to_bits(r6) ^ rest) | (simd.to_bits(r7) ^ rest))
+    }
+    // The fourth number of a position means nothing.
+    (simd.bitmask(simd.eq(hold[0].odd, zero)) | 8u64) == 255u64
+}
+
+// Whether no first body of a span has a speed.
+fn is_still(
+    rows: List[ContactWide8],
+    states: Columns[body.BodyState],
+    mut hold: Hold,
+    span: Span,
+) -> bool noalloc {
+    let zero: Simd[u32, 8] = simd.splat(0u32)
+    hold[0].odd = zero
+    for k in span.at .. span.end {
+        let ids = rows[k].body_a
+        let p0 = view states.motion[ids[0]]
+        let p1 = view states.motion[ids[1]]
+        let p2 = view states.motion[ids[2]]
+        let p3 = view states.motion[ids[3]]
+        let p4 = view states.motion[ids[4]]
+        let p5 = view states.motion[ids[5]]
+        let p6 = view states.motion[ids[6]]
+        let p7 = view states.motion[ids[7]]
+        let r0: Lane8 = inline.lanes(p0.row, 0u64)
+        let r1: Lane8 = inline.lanes(p1.row, 0u64)
+        let r2: Lane8 = inline.lanes(p2.row, 0u64)
+        let r3: Lane8 = inline.lanes(p3.row, 0u64)
+        let r4: Lane8 = inline.lanes(p4.row, 0u64)
+        let r5: Lane8 = inline.lanes(p5.row, 0u64)
+        let r6: Lane8 = inline.lanes(p6.row, 0u64)
+        let r7: Lane8 = inline.lanes(p7.row, 0u64)
+        hold[0]
+            .odd = hold[0].odd
+            | (simd.to_bits(r0) | simd.to_bits(r1))
+            | (simd.to_bits(r2) | simd.to_bits(r3))
+            | (simd.to_bits(r4) | simd.to_bits(r5))
+            | (simd.to_bits(r6) | simd.to_bits(r7))
+    }
+    simd.bitmask(simd.eq(hold[0].odd, zero)) == 255u64
 }
 
 // Choose the batches and make room for them. The solve allocates nothing: a body it wakes changes
@@ -3228,37 +3439,29 @@ pkg fn pack_wide8_bundles(
     for s in 0u64 .. int.widen(pool.span_count) {
         let at = pool.spans[s].at
         let end = pool.spans[s].end
-        let mut rolling = false
-        let mut bouncy = false
-        let mut recycled = false
-        let mut unmoved = true
-        let mut still = !pool.spans[s].moves_a
-        for k in at .. end {
-            let some = pack_batch(
-                mut pool.wide8[k],
-                mut pool.kept[k],
-                scheduled,
-                pool.spans[s].moves_a,
-                pool.contacts,
-                pool.pairs.rows,
-                bodies,
-                contact_softness,
-                static_softness,
-                enable_warm_start,
-            )
-            recycled = recycled || some
-            if unmoved {
-                let (origin, fixed) = rest_of(pool.wide8[k], bodies)
-                unmoved = origin
-                still = still && fixed
+        let recycled = pack_span(
+            mut pool,
+            s,
+            scheduled,
+            mut bodies,
+            contact_softness,
+            static_softness,
+            enable_warm_start,
+        )
+        if pool.spans[s].rolling {
+            for k in at .. end {
+                if simd.any(simd.gt(pool.wide8[k].rolling, zero)) {
+                    load_rolling(mut pool.wide8[k], bodies.sims)
+                }
             }
-            rolling = rolling || simd.any(simd.gt(pool.wide8[k].rolling, zero))
-            bouncy = bouncy || simd.any(simd.gt(pool.wide8[k].restitution, zero))
         }
-        pool.spans[s].rolling = rolling
-        pool.spans[s].bouncy = bouncy
+        let unmoved = is_unmoved(pool.wide8, bodies.states, mut bodies.hold[0], pool.spans[s])
         pool.spans[s].unmoved = unmoved
-        pool.spans[s].still_a = still && unmoved
+        // The solver moves no body that is not dynamic.
+        pool.spans[s]
+            .still_a = unmoved
+            && !pool.spans[s].moves_a
+            && is_still(pool.wide8, bodies.states, mut bodies.hold[0], pool.spans[s])
         if recycled {
             refresh_manifolds(
                 mut pool.wide8,
@@ -3274,9 +3477,17 @@ pkg fn pack_wide8_bundles(
                 }
             }
         }
-        for k in at .. end {
-            finish_batch(mut pool.wide8[k], mut pool.kept[k], stopped, bodies)
+        if stopped {
+            for k in at .. end {
+                hold_stopped(mut pool.wide8[k], bodies)
+            }
         }
+        if pool.spans[s].bouncy {
+            for k in at .. end {
+                note_impact(mut pool.wide8[k], bodies.states)
+            }
+        }
+        finish_span(mut pool.wide8, mut pool.kept, mut bodies.hold[0], pool.spans[s])
         turn_arms(mut pool.wide8, pool.spans[s])
     }
     n
@@ -4804,55 +5015,94 @@ pkg fn lanes(x: Lane) -> Inline[f32, 4] noalloc {
     out
 }
 
-// Write the solved impulses to the pair rows. The next step starts from them.
+// Write the impulses of a span to its pair rows. A lane without a contact works out what the first
+// lane does, so it may write the same row again.
 fn unpack(
-    row: ContactWide8,
-    contacts: Columns[ActiveContact],
+    rows: List[ContactWide8],
+    slots: List[Inline[u32, 8]],
     mut pairs: List[CachedPair],
+    span: Span,
 ) noalloc {
+    let at = span.at
+    let end = span.end
+    for k in at .. end {
+        let row = view rows[k]
+        let ids = slots[k]
+        let friction = add8(scale8(row.friction_x, row.t1), scale8(row.friction_y, row.t2))
+        let slide = down8(friction, row.twist)
+        let push = down8(
+            Wide8(x: row.points[0].impulse, y: row.points[1].impulse, z: row.points[2].impulse),
+            row.points[3].impulse,
+        )
+        inline.set_lanes(mut pairs[ids[0]].impulses.solved, 0u64, first4(slide.a, push.a))
+        inline.set_lanes(mut pairs[ids[1]].impulses.solved, 0u64, first4(slide.b, push.b))
+        inline.set_lanes(mut pairs[ids[2]].impulses.solved, 0u64, first4(slide.c, push.c))
+        inline.set_lanes(mut pairs[ids[3]].impulses.solved, 0u64, first4(slide.d, push.d))
+        inline.set_lanes(mut pairs[ids[4]].impulses.solved, 0u64, last4(slide.a, push.a))
+        inline.set_lanes(mut pairs[ids[5]].impulses.solved, 0u64, last4(slide.b, push.b))
+        inline.set_lanes(mut pairs[ids[6]].impulses.solved, 0u64, last4(slide.c, push.c))
+        inline.set_lanes(mut pairs[ids[7]].impulses.solved, 0u64, last4(slide.d, push.d))
+    }
+    if !span.keeps_roll {
+        return
+    }
     let zero: Lane8 = simd.splat(0.0)
-    let friction = add8(scale8(row.friction_x, row.t1), scale8(row.friction_y, row.t2))
-    let slide = down8(friction, row.twist)
-    let roll = down8(row.roll, zero)
-    let mut p = Rows8(a: zero, b: zero, c: zero, d: zero)
-    p.a = row.points[0].impulse
-    if row.point_count > 1u32 {
-        p.b = row.points[1].impulse
-    }
-    if row.point_count > 2u32 {
-        p.c = row.points[2].impulse
-    }
-    if row.point_count > 3u32 {
-        p.d = row.points[3].impulse
-    }
-    let push = down8(Wide8(x: p.a, y: p.b, z: p.c), p.d)
-    let mut slides: Inline[f32, 32] = [0.0f32; 32]
-    let mut rolls: Inline[f32, 32] = [0.0f32; 32]
-    let mut pushes: Inline[f32, 32] = [0.0f32; 32]
-    keep_rows(mut slides, slide)
-    keep_rows(mut rolls, roll)
-    keep_rows(mut pushes, push)
-    for lane in 0u64 .. int.widen(row.lane_count) {
-        // `down8` leaves the rows of lanes 0 and 4 in one vector, then of 1 and 5, and so on.
-        let r = 8u64 * (lane & 3u64) + (lane & 4u64)
-        pairs[int.widen(contacts.pair[row.rows[lane]])]
-            .impulses = KeptImpulses(
-            slide: inline.lanes(slides, r),
-            roll: inline.lanes(rolls, r),
-            push: inline.lanes(pushes, r),
+    for k in at .. end {
+        let ids = slots[k]
+        let roll = down8(rows[k].roll, zero)
+        let r0: Lane8 = inline.lanes(pairs[ids[0]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[0]].extent_roll,
+            0u64,
+            simd.shuffle(r0, roll.a, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        let r1: Lane8 = inline.lanes(pairs[ids[1]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[1]].extent_roll,
+            0u64,
+            simd.shuffle(r1, roll.b, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        let r2: Lane8 = inline.lanes(pairs[ids[2]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[2]].extent_roll,
+            0u64,
+            simd.shuffle(r2, roll.c, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        let r3: Lane8 = inline.lanes(pairs[ids[3]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[3]].extent_roll,
+            0u64,
+            simd.shuffle(r3, roll.d, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+        )
+        let r4: Lane8 = inline.lanes(pairs[ids[4]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[4]].extent_roll,
+            0u64,
+            simd.shuffle(r4, roll.a, [0u8, 1, 2, 3, 12, 13, 14, 15]),
+        )
+        let r5: Lane8 = inline.lanes(pairs[ids[5]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[5]].extent_roll,
+            0u64,
+            simd.shuffle(r5, roll.b, [0u8, 1, 2, 3, 12, 13, 14, 15]),
+        )
+        let r6: Lane8 = inline.lanes(pairs[ids[6]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[6]].extent_roll,
+            0u64,
+            simd.shuffle(r6, roll.c, [0u8, 1, 2, 3, 12, 13, 14, 15]),
+        )
+        let r7: Lane8 = inline.lanes(pairs[ids[7]].extent_roll, 0u64)
+        inline.set_lanes(
+            mut pairs[ids[7]].extent_roll,
+            0u64,
+            simd.shuffle(r7, roll.d, [0u8, 1, 2, 3, 12, 13, 14, 15]),
         )
     }
 }
 
-fn keep_rows(mut out: Inline[f32, 32], r: Rows8) noalloc {
-    inline.set_lanes(mut out, 0u64, r.a)
-    inline.set_lanes(mut out, 8u64, r.b)
-    inline.set_lanes(mut out, 16u64, r.c)
-    inline.set_lanes(mut out, 24u64, r.d)
-}
-
 pkg fn unpack_impulses(mut pool: ContactPool) noalloc {
-    for k in 0u64 .. int.widen(pool.batch_count) {
-        unpack(pool.wide8[k], pool.contacts, mut pool.pairs.rows)
+    for s in 0u64 .. int.widen(pool.span_count) {
+        unpack(pool.wide8, pool.slots, mut pool.pairs.rows, pool.spans[s])
     }
 }

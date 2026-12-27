@@ -143,9 +143,11 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
             body_b += 1u32
             key = contact.make_contact_key(i, body_b, 0u32, false)
         }
-        pair
-            .impulses
-            .push = contact.vec3_row(math3d.Vec3(x: float.from_int(i), y: 0.0, z: 0.0), 0.0)
+        inline.set_lanes(
+            mut pair.impulses.solved,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: float.from_int(i), y: 0.0, z: 0.0), 0.0),
+        )
         contact.push_contact(mut w.contacts, i, body_b, key, false, pair)
     }
     result.unwrap(
@@ -184,10 +186,14 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
         kept.feature_ids = ids
         kept.point_count = count
         let second = [0.0f32, 3.0f32][old_count - 1u32]
-        kept.impulses.push = contact.vec3_row(math3d.Vec3(x: 2.0, y: second, z: 0.0), 0.0)
+        inline.set_lanes(
+            mut kept.impulses.solved,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: 2.0, y: second, z: 0.0), 0.0),
+        )
         contact.match_pushes(mut kept, old_count, old_ids)
-        assert(float.eq(simd.extract(kept.impulses.push, 0), expected[0]))
-        assert(float.eq(simd.extract(kept.impulses.push, 1), expected[1]))
+        assert(float.eq(kept.impulses.solved[4], expected[0]))
+        assert(float.eq(kept.impulses.solved[5], expected[1]))
     }
     Ok(())
 }
@@ -336,9 +342,11 @@ fn law_high_body_slots_do_not_share_impulses_or_terrain_keys() -> Result[(), ()]
     let ids = [0u32, 32767u32, 32768u32, 65535u32, 65536u32, terrain]
     for i in 0u32 .. 6u32 {
         let key = contact.make_contact_key(ids[i], 1u32, 0u32, true)
-        pair
-            .impulses
-            .push = contact.vec3_row(math3d.Vec3(x: float.from_int(i + 1u32), y: 0.0, z: 0.0), 0.0)
+        inline.set_lanes(
+            mut pair.impulses.solved,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: float.from_int(i + 1u32), y: 0.0, z: 0.0), 0.0),
+        )
         contact.push_contact(mut pool, ids[i], 1u32, key, true, pair)
     }
     solver.store_impulses(mut pool)
@@ -367,7 +375,7 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     }
     let mut pool = contact.new_contact_pool(7u32)
     let mut pair = contact.EMPTY_PAIR
-    pair.normal = contact.vec3_row(math.VEC3_AXIS_X, 0.0)
+    inline.set_lanes(mut pair.face, 0u64, contact.vec3_row(math.VEC3_AXIS_X, 0.0))
     pair.point_count = 1u32
     for i in 0u32 .. 6u32 {
         bodies.sims.inv_mass[i] = 1.0
@@ -375,7 +383,11 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
     }
     body.touch(mut bodies)
     // At 2^24 adding one rounds back down. The subtraction must happen first.
-    pair.impulses.push = contact.vec3_row(math3d.Vec3(x: 16777216.0, y: 0.0, z: 0.0), 0.0)
+    inline.set_lanes(
+        mut pair.impulses.solved,
+        4u64,
+        contact.vec3_row(math3d.Vec3(x: 16777216.0, y: 0.0, z: 0.0), 0.0),
+    )
     contact.push_contact(mut pool, 0u32, 1u32, 0u64, false, pair)
     contact.push_contact(mut pool, 1u32, 0u32, 0u64, false, pair)
     for i in 1u32 .. 6u32 {
@@ -384,9 +396,11 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
         } else {
             0u32
         }
-        pair
-            .impulses
-            .push = contact.vec3_row(math3d.Vec3(x: float.from_int(i), y: 0.0, z: 0.0), 0.0)
+        inline.set_lanes(
+            mut pair.impulses.solved,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: float.from_int(i), y: 0.0, z: 0.0), 0.0),
+        )
         contact.push_contact(mut pool, body_a, i, 0u64, false, pair)
     }
     result.unwrap(
@@ -422,9 +436,13 @@ fn law_restitution_keeps_unarmed_corrections_in_color_order() -> Result[(), ()] 
     let mut pool = contact.new_contact_pool(2u32)
     for i in 0u32 .. 2u32 {
         let mut pair = contact.EMPTY_PAIR
-        pair.normal = contact.vec3_row(math.VEC3_AXIS_X, 0.0)
+        inline.set_lanes(mut pair.face, 0u64, contact.vec3_row(math.VEC3_AXIS_X, 0.0))
         pair.point_count = 1u32
-        pair.materials = contact.vec3_row(math3d.Vec3(x: 0.6, y: 0.5, z: 0.0), 0.0)
+        inline.set_lanes(
+            mut pair.face,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: 0.6, y: 0.5, z: 0.0), 0.0),
+        )
         contact.push_contact(mut pool, i, i + 1u32, 0u64, false, pair)
     }
     let _ = contact.pack_wide8_bundles(
@@ -451,10 +469,18 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
     for i in 0u32 .. 2u32 {
         let _ = body.add_body(mut bodies, body.default_body_def(Dynamic, ball))
         let mut pair = contact.EMPTY_PAIR
-        pair.normal = contact.vec3_row(math.VEC3_AXIS_X, 0.0)
+        inline.set_lanes(mut pair.face, 0u64, contact.vec3_row(math.VEC3_AXIS_X, 0.0))
         pair.point_count = 1u32
-        pair.materials = contact.vec3_row(math3d.Vec3(x: 0.6, y: 0.0, z: 0.0), 0.0)
-        pair.points[0].anchor_a = contact.vec3_row(math3d.Vec3(x: 0.0, y: 1.0, z: -1.0), 0.0)
+        inline.set_lanes(
+            mut pair.face,
+            4u64,
+            contact.vec3_row(math3d.Vec3(x: 0.6, y: 0.0, z: 0.0), 0.0),
+        )
+        inline.set_lanes(
+            mut pair.points[0].anchors,
+            0u64,
+            contact.vec3_row(math3d.Vec3(x: 0.0, y: 1.0, z: -1.0), 0.0),
+        )
         if i == 0u32 {
             bodies.sims.inv_mass[i] = 1.0
             bodies.sims.inv_inertia_world[
@@ -549,7 +575,14 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
         let key = (i * 313u32) % 769u32
         let mut pair = contact.EMPTY_PAIR
         pair.feature_ids[3] = key
-        pair.normal = simd.splat(float.from_int(i))
+        inline.set_lanes(
+            mut pair.face,
+            0u64,
+            contact.vec3_row(
+                math3d.Vec3(x: float.from_int(i), y: float.from_int(i), z: float.from_int(i)),
+                float.from_int(i),
+            ),
+        )
         contact.push_contact(mut pool, i, contact.BODY_INDEX_STATIC, int.widen(key), false, pair)
     }
     result.unwrap(
@@ -567,7 +600,7 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
         let kept = pool.pairs.rows[int.widen(row.pair)]
         assert(row.sort_key == int.widen(key) && kept.feature_ids[3] == key)
         assert((row.body_a * 313u32) % 769u32 == key)
-        assert(float.eq(simd.extract(kept.normal, 0), float.from_int(row.body_a)))
+        assert(float.eq(kept.face[0], float.from_int(row.body_a)))
         at += 1u32
     }
     assert(pool.count == at)

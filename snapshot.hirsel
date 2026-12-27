@@ -241,8 +241,8 @@ fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
     sha_add_u64(mut h, pair.key)
     sha_add_u64(mut h, pair.revision_a)
     sha_add_u64(mut h, pair.revision_b)
-    sha_add_row(mut h, pair.rotation_a, 4u64)
-    sha_add_row(mut h, pair.rotation_b, 4u64)
+    sha_add_row(mut h, inline.lanes(pair.turned, 0u64), 4u64)
+    sha_add_row(mut h, inline.lanes(pair.turned, 4u64), 4u64)
     sha_add_row(mut h, pair.relative_p, 3u64)
     sha_add_row(mut h, pair.relative_q, 4u64)
     sha_add_u32(mut h, pair.axis.kind)
@@ -251,13 +251,13 @@ fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
         sha_add_u32(mut h, pair.axis.index_b)
         sha_add_f32(mut h, pair.axis.separation)
     }
-    sha_add_row(mut h, pair.normal, 3u64)
+    sha_add_row(mut h, inline.lanes(pair.face, 0u64), 3u64)
     sha_add_u32(mut h, pair.point_count)
     for i in 0u32 .. pair.point_count {
         sha_add_row(mut h, pair.points[i].point, 3u64)
-        sha_add_row(mut h, pair.points[i].anchor_a, 3u64)
-        sha_add_row(mut h, pair.points[i].anchor_b, 3u64)
-        sha_add_f32(mut h, simd.extract(pair.points[i].anchor_a, 3))
+        sha_add_row(mut h, inline.lanes(pair.points[i].anchors, 0u64), 3u64)
+        sha_add_row(mut h, inline.lanes(pair.points[i].anchors, 4u64), 3u64)
+        sha_add_f32(mut h, pair.points[i].anchors[3])
         sha_add_u32(mut h, pair.feature_ids[i])
     }
 }

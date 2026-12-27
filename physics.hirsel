@@ -777,15 +777,17 @@ fn refill_pair(
     pair.key = key
     pair.revision_a = revision_a
     pair.revision_b = revision_b
-    pair.rotation_a = inline.lanes(bodies.poses[i].turned, 0u64)
-    pair.rotation_b = inline.lanes(bodies.poses[j].turned, 0u64)
+    let turned_a: contact.Lane = inline.lanes(bodies.poses[i].turned, 0u64)
+    let turned_b: contact.Lane = inline.lanes(bodies.poses[j].turned, 0u64)
+    inline.set_lanes(mut pair.turned, 0u64, turned_a)
+    inline.set_lanes(mut pair.turned, 4u64, turned_b)
     pair.relative_q = contact.quat_row(relative.q)
     pair.relative_p = contact.vec3_row(relative.p, 0.0)
     if !same_shapes {
         mix_shapes(mut pair, bodies, i, j)
     }
     let drift = contact.drift_row(manifold.point_count)
-    pair.extent = simd.shuffle(pair.extent, drift, [0u8, 1, 2, 4])
+    contact.set_drift(mut pair, drift)
     contact.keep_local_manifold(mut pair, manifold, a, bodies.sims.center[i], bodies.sims.center[j])
     pair.axis = axis
     if manifold.point_count == 0u32 {
@@ -805,11 +807,8 @@ fn refill_pair(
 
 // What a pair keeps of its two shapes until one of them changes.
 fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u32) noalloc {
-    pair
-        .extent = contact.vec3_row(
-        math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j)),
-        0.0,
-    )
+    let extent = math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j))
+    inline.set_lanes(mut pair.extent_roll, 0u64, contact.vec3_row(extent, 0.0))
     let friction = mix_friction(
         bodies.shapes[int.widen(i)].material.friction,
         bodies.shapes[int.widen(j)].material.friction,
@@ -824,7 +823,8 @@ fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u
         bodies.shapes[int.widen(i)].kind,
         bodies.shapes[int.widen(j)].kind,
     )
-    pair.materials = inline.lanes([friction, restitution, rolling, 0.0f32], 0u64)
+    let materials: Simd[f32, 4] = simd.from([friction, restitution, rolling, 0.0f32])
+    inline.set_lanes(mut pair.face, 4u64, materials)
 }
 
 // Pack a body when the walk first has a pair to test for it, and note it.
@@ -992,9 +992,13 @@ fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) -> boo
     let in_c = rows[c].point_count
     let in_d = rows[d].point_count
     let counts: Simd[u32, 4] = simd.from([in_a, in_b, in_c, in_d])
+    let face_a: contact.Lane = inline.lanes(rows[a].face, 4u64)
+    let face_b: contact.Lane = inline.lanes(rows[b].face, 4u64)
+    let face_c: contact.Lane = inline.lanes(rows[c].face, 4u64)
+    let face_d: contact.Lane = inline.lanes(rows[d].face, 4u64)
     let restitution = simd.shuffle(
-        simd.shuffle(rows[a].materials, rows[b].materials, [0u8, 4, 1, 5]),
-        simd.shuffle(rows[c].materials, rows[d].materials, [0u8, 4, 1, 5]),
+        simd.shuffle(face_a, face_b, [0u8, 4, 1, 5]),
+        simd.shuffle(face_c, face_d, [0u8, 4, 1, 5]),
         [2u8, 3, 6, 7],
     )
     inline.set_lanes(mut four.point_count, 0u64, counts)

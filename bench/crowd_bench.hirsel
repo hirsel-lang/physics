@@ -529,17 +529,15 @@ pub fn mix_world(mut h: u64, w: physics.World) noalloc {
         mix(mut h, int.truncate(c.sort_key))
         mix(mut h, int.truncate(c.sort_key >> 32))
         let pair = w.contacts.pairs.rows[int.widen(c.pair)]
-        mix_row(mut h, pair.normal, 3u64)
-        mix_row(mut h, pair.materials, 2u64)
-        mix_row(mut h, pair.impulses.slide, 4u64)
-        mix_row(mut h, pair.impulses.roll, 3u64)
-        let mut push = [0.0f32; 4]
-        inline.set_lanes(mut push, 0u64, pair.impulses.push)
+        mix_row(mut h, inline.lanes(pair.face, 0u64), 3u64)
+        mix_row(mut h, inline.lanes(pair.face, 4u64), 2u64)
+        mix_row(mut h, inline.lanes(pair.impulses.solved, 0u64), 4u64)
+        mix_row(mut h, inline.lanes(pair.extent_roll, 4u64), 3u64)
         for k in 0u32 .. c.point_count {
-            mix_row(mut h, pair.points[k].anchor_a, 3u64)
-            mix_row(mut h, pair.points[k].anchor_b, 3u64)
-            mix_f(mut h, simd.extract(pair.points[k].anchor_a, 3))
-            mix_f(mut h, push[k])
+            mix_row(mut h, inline.lanes(pair.points[k].anchors, 0u64), 3u64)
+            mix_row(mut h, inline.lanes(pair.points[k].anchors, 4u64), 3u64)
+            mix_f(mut h, pair.points[k].anchors[3])
+            mix_f(mut h, pair.impulses.solved[k + 4u32])
             mix(mut h, pair.feature_ids[k])
         }
     }

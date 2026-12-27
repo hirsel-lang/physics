@@ -81,7 +81,7 @@ pub fn prepare_single_contact(
         [friction, restitution, rolling_resistance, 0.0f32],
         0u64,
     )
-    pool.pairs.rows[at].materials = materials
+    inline.set_lanes(mut pool.pairs.rows[at].face, 4u64, materials)
     contact.keep_manifold(mut pool.pairs.rows[at], manifold)
     let impulses = contact.stored_impulses(pool.warm_start, key, pool.pairs.rows[at])
     contact.keep_impulses(mut pool.pairs.rows[at], impulses)
