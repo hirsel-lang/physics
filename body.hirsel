@@ -157,6 +157,22 @@ pub type Mover {
     spheres: u32,
 }
 
+// The pose of a body at the start of contact generation, as rows that load four at a time.
+pub type PoseRow {
+    // The step that packed this row.
+    step: u64,
+    rotation: Simd[f32, 4],
+    position: Simd[f32, 4],
+    center: Simd[f32, 4],
+}
+
+const NO_POSE_ROW: PoseRow = PoseRow(
+    step: 0u64,
+    rotation: simd.splat(0.0f32),
+    position: simd.splat(0.0f32),
+    center: simd.splat(0.0f32),
+)
+
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
@@ -164,6 +180,9 @@ pub type BodyStore {
     metas: Columns[BodyMeta],
     life: BodyLife,
     integration: List[Integration],
+    // Scratch of contact generation: a row is current when its step is `pose_step`.
+    poses: List[PoseRow],
+    pose_step: u64,
     contact_depth: List[u32],
     // The colours of the contacts of each awake dynamic body, kept with the contact schedule.
     contact_colors: List[u32],
@@ -325,6 +344,9 @@ pub fn new_body_store(cap: u32) -> BodyStore {
             dw: simd.splat(0.0f32),
         ),
     )
+    // The last row stands for the world, like the last rows of `sims` and `states`.
+    let mut poses: List[PoseRow] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut poses, cap64 + 1u64, NO_POSE_ROW)
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
     let mut contact_colors: List[u32] = list.with_capacity(cap64)
@@ -345,6 +367,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         metas,
         life,
         integration,
+        poses,
+        pose_step: 0u64,
         contact_depth,
         contact_colors,
         awake_count: 0u32,
@@ -657,6 +681,16 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
             Awake => true,
             _ => false,
         }
+}
+
+// Pack the pose of a body with a kept pair for this step.
+pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
+    let xf = store.sims.transform[idx]
+    let c = store.sims.center[idx]
+    store.poses[idx].step = store.pose_step
+    store.poses[idx].rotation = inline.lanes([xf.q.x, xf.q.y, xf.q.z, xf.q.w], 0u64)
+    store.poses[idx].position = inline.lanes([xf.p.x, xf.p.y, xf.p.z, 0.0f32], 0u64)
+    store.poses[idx].center = inline.lanes([c.x, c.y, c.z, 0.0f32], 0u64)
 }
 
 // List this step's awake dynamic bodies, in slot order.

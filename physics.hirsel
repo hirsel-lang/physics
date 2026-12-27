@@ -586,49 +586,208 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
-fn row_quat(row: contact.Lane) -> math.Quat noalloc {
-    let v = contact.lanes(row)
-    math3d.Quat(x: v[0], y: v[1], z: v[2], w: v[3])
+// Up to four pairs whose manifolds are tested together. Their contacts are listed in the order
+// the pairs came.
+type Held {
+    count: u32,
+    body_a: Inline[u32, 4],
+    body_b: Inline[u32, 4],
+    at: Inline[u64, 4],
+    // All ones when the row holds this pair and neither body changed shape or moves fast.
+    fits: Inline[u32, 4],
 }
 
-fn row_vec3(row: contact.Lane) -> math.Vec3 noalloc {
-    let v = contact.lanes(row)
-    math3d.Vec3(x: v[0], y: v[1], z: v[2])
-}
+const NONE_HELD: Held = Held(
+    count: 0u32,
+    body_a: [0u32; 4],
+    body_b: [0u32; 4],
+    at: [0u64; 4],
+    fits: [0u32; 4],
+)
 
-fn can_recycle(
-    pair: contact.CachedPair,
-    key: u64,
-    bodies: body.BodyStore,
-    i: u32,
-    j: u32,
-) -> bool noalloc {
-    if pair.key != key
-        || pair.revision_a != body.contact_revision(bodies, i)
-        || pair.revision_b != body.contact_revision(bodies, j)
-        || ((bodies.sims.flags[i] | bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) != 0u32 {
-        return false
-    }
-    let distance = 10.0f32 * math.LINEAR_SLOP
-    let tolerance = if pair.point_count > 0u32 {
-        distance
-    } else {
-        math.min_f32(distance, math.SPECULATIVE_DISTANCE)
-    }
-    let da = math.q_dot(bodies.sims.transform[i].q, row_quat(pair.rotation_a))
-    let db = math.q_dot(bodies.sims.transform[j].q, row_quat(pair.rotation_b))
-    if !float.gt(da * da, 0.99240388) || !float.gt(db * db, 0.99240388) {
-        return false
-    }
-    let relative = math.tf_inv_mul(bodies.sims.transform[i], bodies.sims.transform[j])
-    let d2 = math.v3_dist_sq(relative.p, row_vec3(pair.relative_p))
-    if !float.lt(d2, tolerance * tolerance) {
-        return false
-    }
-    let slack = tolerance - float.sqrt(d2)
-    let rotation = math.q_inv_mul(row_quat(pair.relative_q), relative.q)
-    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), row_vec3(pair.extent))
-    float.lt(4.0 * math.v3_len_sq(arc), slack * slack)
+// Whether each kept manifold still holds, for four pairs at a time. Box3D's test: neither body
+// turned far since the full collision, and the bodies drifted less than the tolerance.
+fn still_hold(
+    held: Held,
+    pairs: List[contact.CachedPair],
+    poses: List[body.PoseRow],
+) -> Inline[u32, 4] noalloc {
+    let a0 = held.body_a[0]
+    let a1 = held.body_a[1]
+    let a2 = held.body_a[2]
+    let a3 = held.body_a[3]
+    let b0 = held.body_b[0]
+    let b1 = held.body_b[1]
+    let b2 = held.body_b[2]
+    let b3 = held.body_b[3]
+    let pa = held.at[0]
+    let pb = held.at[1]
+    let pc = held.at[2]
+    let pd = held.at[3]
+    let two: contact.Lane = simd.splat(2.0)
+    let four: contact.Lane = simd.splat(4.0)
+    let least: contact.Lane = simd.splat(0.99240388)
+    let qa_0 = poses[a0].rotation
+    let qa_1 = poses[a1].rotation
+    let qa_2 = poses[a2].rotation
+    let qa_3 = poses[a3].rotation
+    let qa_02 = simd.shuffle(qa_0, qa_2, [0u8, 4, 1, 5])
+    let qa_13 = simd.shuffle(qa_1, qa_3, [0u8, 4, 1, 5])
+    let qax = simd.shuffle(qa_02, qa_13, [0u8, 4, 1, 5])
+    let qay = simd.shuffle(qa_02, qa_13, [2u8, 6, 3, 7])
+    let qa_02_hi = simd.shuffle(qa_0, qa_2, [2u8, 6, 3, 7])
+    let qa_13_hi = simd.shuffle(qa_1, qa_3, [2u8, 6, 3, 7])
+    let qaz = simd.shuffle(qa_02_hi, qa_13_hi, [0u8, 4, 1, 5])
+    let qaw = simd.shuffle(qa_02_hi, qa_13_hi, [2u8, 6, 3, 7])
+    let qb_0 = poses[b0].rotation
+    let qb_1 = poses[b1].rotation
+    let qb_2 = poses[b2].rotation
+    let qb_3 = poses[b3].rotation
+    let qb_02 = simd.shuffle(qb_0, qb_2, [0u8, 4, 1, 5])
+    let qb_13 = simd.shuffle(qb_1, qb_3, [0u8, 4, 1, 5])
+    let qbx = simd.shuffle(qb_02, qb_13, [0u8, 4, 1, 5])
+    let qby = simd.shuffle(qb_02, qb_13, [2u8, 6, 3, 7])
+    let qb_02_hi = simd.shuffle(qb_0, qb_2, [2u8, 6, 3, 7])
+    let qb_13_hi = simd.shuffle(qb_1, qb_3, [2u8, 6, 3, 7])
+    let qbz = simd.shuffle(qb_02_hi, qb_13_hi, [0u8, 4, 1, 5])
+    let qbw = simd.shuffle(qb_02_hi, qb_13_hi, [2u8, 6, 3, 7])
+    let sa_a = pairs[pa].rotation_a
+    let sa_b = pairs[pb].rotation_a
+    let sa_c = pairs[pc].rotation_a
+    let sa_d = pairs[pd].rotation_a
+    let sa_ac = simd.shuffle(sa_a, sa_c, [0u8, 4, 1, 5])
+    let sa_bd = simd.shuffle(sa_b, sa_d, [0u8, 4, 1, 5])
+    let sax = simd.shuffle(sa_ac, sa_bd, [0u8, 4, 1, 5])
+    let say = simd.shuffle(sa_ac, sa_bd, [2u8, 6, 3, 7])
+    let sa_ac_hi = simd.shuffle(sa_a, sa_c, [2u8, 6, 3, 7])
+    let sa_bd_hi = simd.shuffle(sa_b, sa_d, [2u8, 6, 3, 7])
+    let saz = simd.shuffle(sa_ac_hi, sa_bd_hi, [0u8, 4, 1, 5])
+    let saw = simd.shuffle(sa_ac_hi, sa_bd_hi, [2u8, 6, 3, 7])
+    let sb_a = pairs[pa].rotation_b
+    let sb_b = pairs[pb].rotation_b
+    let sb_c = pairs[pc].rotation_b
+    let sb_d = pairs[pd].rotation_b
+    let sb_ac = simd.shuffle(sb_a, sb_c, [0u8, 4, 1, 5])
+    let sb_bd = simd.shuffle(sb_b, sb_d, [0u8, 4, 1, 5])
+    let sbx = simd.shuffle(sb_ac, sb_bd, [0u8, 4, 1, 5])
+    let sby = simd.shuffle(sb_ac, sb_bd, [2u8, 6, 3, 7])
+    let sb_ac_hi = simd.shuffle(sb_a, sb_c, [2u8, 6, 3, 7])
+    let sb_bd_hi = simd.shuffle(sb_b, sb_d, [2u8, 6, 3, 7])
+    let sbz = simd.shuffle(sb_ac_hi, sb_bd_hi, [0u8, 4, 1, 5])
+    let sbw = simd.shuffle(sb_ac_hi, sb_bd_hi, [2u8, 6, 3, 7])
+    let da = simd.add(
+        simd.add(simd.add(simd.mul(qax, sax), simd.mul(qay, say)), simd.mul(qaz, saz)),
+        simd.mul(qaw, saw),
+    )
+    let db = simd.add(
+        simd.add(simd.add(simd.mul(qbx, sbx), simd.mul(qby, sby)), simd.mul(qbz, sbz)),
+        simd.mul(qbw, sbw),
+    )
+    let level = simd.gt(simd.mul(da, da), least) & simd.gt(simd.mul(db, db), least)
+    // The pose of the second body in the frame of the first.
+    let pa_0 = poses[a0].position
+    let pa_1 = poses[a1].position
+    let pa_2 = poses[a2].position
+    let pa_3 = poses[a3].position
+    let pa_02 = simd.shuffle(pa_0, pa_2, [0u8, 4, 1, 5])
+    let pa_13 = simd.shuffle(pa_1, pa_3, [0u8, 4, 1, 5])
+    let pax = simd.shuffle(pa_02, pa_13, [0u8, 4, 1, 5])
+    let pay = simd.shuffle(pa_02, pa_13, [2u8, 6, 3, 7])
+    let pa_02_hi = simd.shuffle(pa_0, pa_2, [2u8, 6, 3, 7])
+    let pa_13_hi = simd.shuffle(pa_1, pa_3, [2u8, 6, 3, 7])
+    let paz = simd.shuffle(pa_02_hi, pa_13_hi, [0u8, 4, 1, 5])
+    let pb_0 = poses[b0].position
+    let pb_1 = poses[b1].position
+    let pb_2 = poses[b2].position
+    let pb_3 = poses[b3].position
+    let pb_02 = simd.shuffle(pb_0, pb_2, [0u8, 4, 1, 5])
+    let pb_13 = simd.shuffle(pb_1, pb_3, [0u8, 4, 1, 5])
+    let pbx = simd.shuffle(pb_02, pb_13, [0u8, 4, 1, 5])
+    let pby = simd.shuffle(pb_02, pb_13, [2u8, 6, 3, 7])
+    let pb_02_hi = simd.shuffle(pb_0, pb_2, [2u8, 6, 3, 7])
+    let pb_13_hi = simd.shuffle(pb_1, pb_3, [2u8, 6, 3, 7])
+    let pbz = simd.shuffle(pb_02_hi, pb_13_hi, [0u8, 4, 1, 5])
+    let vx = simd.sub(pbx, pax)
+    let vy = simd.sub(pby, pay)
+    let vz = simd.sub(pbz, paz)
+    let tx = simd.sub(simd.mul(qay, vz), simd.mul(qaz, vy))
+    let ty = simd.sub(simd.mul(qaz, vx), simd.mul(qax, vz))
+    let tz = simd.sub(simd.mul(qax, vy), simd.mul(qay, vx))
+    let ux = simd.sub(tx, simd.mul(qaw, vx))
+    let uy = simd.sub(ty, simd.mul(qaw, vy))
+    let uz = simd.sub(tz, simd.mul(qaw, vz))
+    let cx = simd.sub(simd.mul(qay, uz), simd.mul(qaz, uy))
+    let cy = simd.sub(simd.mul(qaz, ux), simd.mul(qax, uz))
+    let cz = simd.sub(simd.mul(qax, uy), simd.mul(qay, ux))
+    let rp_a = pairs[pa].relative_p
+    let rp_b = pairs[pb].relative_p
+    let rp_c = pairs[pc].relative_p
+    let rp_d = pairs[pd].relative_p
+    let rp_ac = simd.shuffle(rp_a, rp_c, [0u8, 4, 1, 5])
+    let rp_bd = simd.shuffle(rp_b, rp_d, [0u8, 4, 1, 5])
+    let rpx = simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5])
+    let rpy = simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7])
+    let rp_ac_hi = simd.shuffle(rp_a, rp_c, [2u8, 6, 3, 7])
+    let rp_bd_hi = simd.shuffle(rp_b, rp_d, [2u8, 6, 3, 7])
+    let rpz = simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5])
+    let gx = simd.sub(rpx, simd.add(vx, simd.mul(two, cx)))
+    let gy = simd.sub(rpy, simd.add(vy, simd.mul(two, cy)))
+    let gz = simd.sub(rpz, simd.add(vz, simd.mul(two, cz)))
+    let gap = simd.add(simd.add(simd.mul(gx, gx), simd.mul(gy, gy)), simd.mul(gz, gz))
+    let e_a = pairs[pa].extent
+    let e_b = pairs[pb].extent
+    let e_c = pairs[pc].extent
+    let e_d = pairs[pd].extent
+    let e_ac = simd.shuffle(e_a, e_c, [0u8, 4, 1, 5])
+    let e_bd = simd.shuffle(e_b, e_d, [0u8, 4, 1, 5])
+    let ex = simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5])
+    let ey = simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7])
+    let e_ac_hi = simd.shuffle(e_a, e_c, [2u8, 6, 3, 7])
+    let e_bd_hi = simd.shuffle(e_b, e_d, [2u8, 6, 3, 7])
+    let ez = simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5])
+    let tolerance = simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7])
+    let near = simd.lt(gap, simd.mul(tolerance, tolerance))
+    let slack = simd.sub(tolerance, simd.sqrt(gap))
+    let mx = simd.sub(simd.mul(qby, qaz), simd.mul(qbz, qay))
+    let my = simd.sub(simd.mul(qbz, qax), simd.mul(qbx, qaz))
+    let mz = simd.sub(simd.mul(qbx, qay), simd.mul(qby, qax))
+    let rx = simd.sub(simd.add(mx, simd.mul(qaw, qbx)), simd.mul(qbw, qax))
+    let ry = simd.sub(simd.add(my, simd.mul(qaw, qby)), simd.mul(qbw, qay))
+    let rz = simd.sub(simd.add(mz, simd.mul(qaw, qbz)), simd.mul(qbw, qaz))
+    let rw = simd.add(
+        simd.mul(qaw, qbw),
+        simd.add(simd.add(simd.mul(qax, qbx), simd.mul(qay, qby)), simd.mul(qaz, qbz)),
+    )
+    let rq_a = pairs[pa].relative_q
+    let rq_b = pairs[pb].relative_q
+    let rq_c = pairs[pc].relative_q
+    let rq_d = pairs[pd].relative_q
+    let rq_ac = simd.shuffle(rq_a, rq_c, [0u8, 4, 1, 5])
+    let rq_bd = simd.shuffle(rq_b, rq_d, [0u8, 4, 1, 5])
+    let ox = simd.shuffle(rq_ac, rq_bd, [0u8, 4, 1, 5])
+    let oy = simd.shuffle(rq_ac, rq_bd, [2u8, 6, 3, 7])
+    let rq_ac_hi = simd.shuffle(rq_a, rq_c, [2u8, 6, 3, 7])
+    let rq_bd_hi = simd.shuffle(rq_b, rq_d, [2u8, 6, 3, 7])
+    let oz = simd.shuffle(rq_ac_hi, rq_bd_hi, [0u8, 4, 1, 5])
+    let ow = simd.shuffle(rq_ac_hi, rq_bd_hi, [2u8, 6, 3, 7])
+    let nx = simd.sub(simd.mul(ry, oz), simd.mul(rz, oy))
+    let ny = simd.sub(simd.mul(rz, ox), simd.mul(rx, oz))
+    let nz = simd.sub(simd.mul(rx, oy), simd.mul(ry, ox))
+    let wx = simd.abs(simd.sub(simd.add(nx, simd.mul(ow, rx)), simd.mul(rw, ox)))
+    let wy = simd.abs(simd.sub(simd.add(ny, simd.mul(ow, ry)), simd.mul(rw, oy)))
+    let wz = simd.abs(simd.sub(simd.add(nz, simd.mul(ow, rz)), simd.mul(rw, oz)))
+    let arcx = simd.add(simd.mul(wy, ez), simd.mul(wz, ey))
+    let arcy = simd.add(simd.mul(wz, ex), simd.mul(wx, ez))
+    let arcz = simd.add(simd.mul(wx, ey), simd.mul(wy, ex))
+    let arc = simd.mul(
+        four,
+        simd.add(simd.add(simd.mul(arcx, arcx), simd.mul(arcy, arcy)), simd.mul(arcz, arcz)),
+    )
+    let small = simd.lt(arc, simd.mul(slack, slack))
+    let fits: Simd[u32, 4] = inline.lanes(held.fits, 0u64)
+    let mut out: Inline[u32, 4] = [0u32; 4]
+    inline.set_lanes(mut out, 0u64, fits & level & near & small)
+    out
 }
 
 fn moving_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
@@ -684,7 +843,11 @@ fn refill_pair(
     pair
         .extent = contact.vec3_row(
         math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j)),
-        0.0,
+        if manifold.point_count > 0u32 {
+            10.0f32 * math.LINEAR_SLOP
+        } else {
+            math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
+        },
     )
     contact.keep_manifold(mut pair, manifold)
     pair.axis = axis
@@ -717,7 +880,14 @@ fn refill_pair(
     contact.keep_impulses(mut pair, impulses)
 }
 
-fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) {
+fn collide_pair(
+    mut w: World,
+    mut ctx: solver.StepContext,
+    mut held: Held,
+    i: u32,
+    j: u32,
+    sleep_i: bool,
+) {
     let dyn_i = body.is_dynamic(w.bodies, i)
     let dyn_j = body.is_dynamic(w.bodies, j)
     let sleep_j = body.is_sleeping(w.bodies, j)
@@ -727,37 +897,87 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
     }
     let key = broadphase.pair_key(i, j)
     let at = contact.pair_slot(mut w.contacts.pairs, key)
-    // The solver updates the separations of a kept manifold from its saved pose.
-    let recycled = can_recycle(w.contacts.pairs.rows[at], key, w.bodies, i, j)
-    if !recycled {
-        refill_pair(mut w.contacts.pairs.rows[at], w.contacts.warm_start, key, w.bodies, i, j)
+    let k = held.count
+    held.body_a[k] = i
+    held.body_b[k] = j
+    held.at[k] = at
+    held.fits[k] = 0u32
+    if w.contacts.pairs.rows[at].key == key
+        && w.contacts.pairs.rows[at].revision_a == body.contact_revision(w.bodies, i)
+        && w.contacts.pairs.rows[at].revision_b == body.contact_revision(w.bodies, j)
+        && ((w.bodies.sims.flags[i] | w.bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) == 0u32 {
+        held.fits[k] = 0xffff_ffffu32
+        if w.bodies.poses[i].step != w.bodies.pose_step {
+            body.pack_pose(mut w.bodies, i)
+        }
+        if w.bodies.poses[j].step != w.bodies.pose_step {
+            body.pack_pose(mut w.bodies, j)
+        }
     }
-    if w.contacts.pairs.rows[at].point_count > 0u32 {
-        // Wake sleeping dynamic partner on awake impact
-        if dyn_i && sleep_i {
-            body.wake_index(mut w.bodies, i)
+    held.count = k + 1u32
+    // A hit wakes a sleeping partner, which the pairs after it must see.
+    let wakes = (dyn_i && sleep_i) || (dyn_j && sleep_j)
+    if held.count == 4u32 || wakes {
+        collide_held(mut w, mut ctx, mut held)
+        if wakes && w.contacts.pairs.rows[at].point_count > 0u32 {
+            if dyn_i && sleep_i {
+                body.wake_index(mut w.bodies, i)
+            }
+            if dyn_j && sleep_j {
+                body.wake_index(mut w.bodies, j)
+            }
         }
-        if dyn_j && sleep_j {
-            body.wake_index(mut w.bodies, j)
-        }
-        let is_stat = !dyn_i || !dyn_j
-        if float.gt(simd.extract(w.contacts.pairs.rows[at].materials, 1), 0.0) {
-            ctx.any_restitution = true
-        }
-        contact.list_contact(
-            mut w.contacts,
-            at,
-            contact.make_contact_key(i, j, 0u32, is_stat),
-            i,
-            j,
-            is_stat,
-            recycled,
-        )
     }
+}
+
+// Collide the held pairs, reusing the manifolds that still hold, and list the ones that touch.
+fn collide_held(mut w: World, mut ctx: solver.StepContext, mut held: Held) {
+    let count = held.count
+    if count == 0u32 {
+        return
+    }
+    let mut kept: Inline[u32, 4] = [0u32; 4]
+    if (held.fits[0] | held.fits[1] | held.fits[2] | held.fits[3]) != 0u32 {
+        kept = still_hold(held, w.contacts.pairs.rows, w.bodies.poses)
+    }
+    for k in 0u32 .. count {
+        let i = held.body_a[k]
+        let j = held.body_b[k]
+        let at = held.at[k]
+        // The solver updates the separations of a kept manifold from its saved pose.
+        let recycled = kept[k] != 0u32
+        if !recycled {
+            refill_pair(
+                mut w.contacts.pairs.rows[at],
+                w.contacts.warm_start,
+                broadphase.pair_key(i, j),
+                w.bodies,
+                i,
+                j,
+            )
+        }
+        if w.contacts.pairs.rows[at].point_count > 0u32 {
+            let is_stat = !body.is_dynamic(w.bodies, i) || !body.is_dynamic(w.bodies, j)
+            if float.gt(simd.extract(w.contacts.pairs.rows[at].materials, 1), 0.0) {
+                ctx.any_restitution = true
+            }
+            contact.list_contact(
+                mut w.contacts,
+                at,
+                contact.make_contact_key(i, j, 0u32, is_stat),
+                i,
+                j,
+                is_stat,
+                recycled,
+            )
+        }
+    }
+    held = NONE_HELD
 }
 
 // Replay in slot order: a contact can wake a later body.
 fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
+    let mut held = NONE_HELD
     if let Some(end) = broadphase.update_pairs(mut w.broadphase, w.bodies) {
         let revision = w.bodies.revision
         let mut count = end
@@ -796,7 +1016,7 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
                 broadphase.add_live(mut w.broadphase, at)
             }
             if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                collide_pair(mut w, mut ctx, i, j, sleep_i)
+                collide_pair(mut w, mut ctx, mut held, i, j, sleep_i)
                 if listed && w.bodies.revision != revision {
                     // The hit woke a body, so any later candidate may have an awake one now.
                     listed = false
@@ -805,6 +1025,7 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
                 }
             }
         }
+        collide_held(mut w, mut ctx, mut held)
         if listing {
             broadphase.finish_live(mut w.broadphase, revision)
         }
@@ -819,10 +1040,11 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
         let aabb_i = w.bodies.metas.aabb[i]
         for j in i + 1u32 .. n {
             if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
-                collide_pair(mut w, mut ctx, i, j, sleep_i)
+                collide_pair(mut w, mut ctx, mut held, i, j, sleep_i)
             }
         }
     }
+    collide_held(mut w, mut ctx, mut held)
 }
 
 // Broadphase + narrowphase contact generation (body-body + body-voxel). The one stage of a tick that
@@ -838,6 +1060,7 @@ fn generate_contacts(
     }
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
+    w.bodies.pose_step += 1u64
     joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
     contact.begin_pairs(mut w.contacts.pairs)
     generate_body_contacts(mut w, mut ctx)

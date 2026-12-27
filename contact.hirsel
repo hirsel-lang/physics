@@ -513,7 +513,8 @@ pub type CachedPair {
     rotation_b: Lane,
     relative_q: Lane,
     relative_p: Lane,
-    // The larger extent of the two shapes on each axis, zero for a static body.
+    // The larger extent of the two shapes on each axis, zero for a static body, and how far the
+    // pair may drift before a full collision.
     extent: Lane,
     normal: Lane,
     // Friction, restitution and rolling resistance.
@@ -1366,7 +1367,7 @@ fn refresh_manifolds(
     mut batch: ContactWide4,
     pairs: List[CachedPair],
     at: Inline[u64, 4],
-    sims: Columns[body.BodySim],
+    poses: List[body.PoseRow],
     moved: Simd[u32, 4],
 ) noalloc {
     let pa = at[0]
@@ -1385,6 +1386,18 @@ fn refresh_manifolds(
     let b3 = ib[3]
     let one: Lane = simd.splat(1.0)
     let two: Lane = simd.splat(2.0)
+    let qa_0 = poses[a0].rotation
+    let qa_1 = poses[a1].rotation
+    let qa_2 = poses[a2].rotation
+    let qa_3 = poses[a3].rotation
+    let qa_02 = simd.shuffle(qa_0, qa_2, [0u8, 4, 1, 5])
+    let qa_13 = simd.shuffle(qa_1, qa_3, [0u8, 4, 1, 5])
+    let qxa = simd.shuffle(qa_02, qa_13, [0u8, 4, 1, 5])
+    let qya = simd.shuffle(qa_02, qa_13, [2u8, 6, 3, 7])
+    let qa_02_hi = simd.shuffle(qa_0, qa_2, [2u8, 6, 3, 7])
+    let qa_13_hi = simd.shuffle(qa_1, qa_3, [2u8, 6, 3, 7])
+    let qza = simd.shuffle(qa_02_hi, qa_13_hi, [0u8, 4, 1, 5])
+    let qwa = simd.shuffle(qa_02_hi, qa_13_hi, [2u8, 6, 3, 7])
     let sa_a = pairs[pa].rotation_a
     let sa_b = pairs[pb].rotation_a
     let sa_c = pairs[pc].rotation_a
@@ -1397,42 +1410,6 @@ fn refresh_manifolds(
     let sa_bd_hi = simd.shuffle(sa_b, sa_d, [2u8, 6, 3, 7])
     let sza = simd.shuffle(sa_ac_hi, sa_bd_hi, [0u8, 4, 1, 5])
     let swa = simd.shuffle(sa_ac_hi, sa_bd_hi, [2u8, 6, 3, 7])
-    let qxa: Lane = inline.lanes(
-        [
-            sims.transform[a0].q.x,
-            sims.transform[a1].q.x,
-            sims.transform[a2].q.x,
-            sims.transform[a3].q.x,
-        ],
-        0u64,
-    )
-    let qya: Lane = inline.lanes(
-        [
-            sims.transform[a0].q.y,
-            sims.transform[a1].q.y,
-            sims.transform[a2].q.y,
-            sims.transform[a3].q.y,
-        ],
-        0u64,
-    )
-    let qza: Lane = inline.lanes(
-        [
-            sims.transform[a0].q.z,
-            sims.transform[a1].q.z,
-            sims.transform[a2].q.z,
-            sims.transform[a3].q.z,
-        ],
-        0u64,
-    )
-    let qwa: Lane = inline.lanes(
-        [
-            sims.transform[a0].q.w,
-            sims.transform[a1].q.w,
-            sims.transform[a2].q.w,
-            sims.transform[a3].q.w,
-        ],
-        0u64,
-    )
     let rxa = simd.add(
         simd.sub(simd.sub(simd.mul(qza, sya), simd.mul(qya, sza)), simd.mul(qwa, sxa)),
         simd.mul(swa, qxa),
@@ -1467,6 +1444,18 @@ fn refresh_manifolds(
     let m31a = simd.mul(two, simd.add(xza, ywa))
     let m32a = simd.mul(two, simd.sub(yza, xwa))
     let m33a = simd.sub(one, simd.mul(two, simd.add(xxa, yya)))
+    let qb_0 = poses[b0].rotation
+    let qb_1 = poses[b1].rotation
+    let qb_2 = poses[b2].rotation
+    let qb_3 = poses[b3].rotation
+    let qb_02 = simd.shuffle(qb_0, qb_2, [0u8, 4, 1, 5])
+    let qb_13 = simd.shuffle(qb_1, qb_3, [0u8, 4, 1, 5])
+    let qxb = simd.shuffle(qb_02, qb_13, [0u8, 4, 1, 5])
+    let qyb = simd.shuffle(qb_02, qb_13, [2u8, 6, 3, 7])
+    let qb_02_hi = simd.shuffle(qb_0, qb_2, [2u8, 6, 3, 7])
+    let qb_13_hi = simd.shuffle(qb_1, qb_3, [2u8, 6, 3, 7])
+    let qzb = simd.shuffle(qb_02_hi, qb_13_hi, [0u8, 4, 1, 5])
+    let qwb = simd.shuffle(qb_02_hi, qb_13_hi, [2u8, 6, 3, 7])
     let sb_a = pairs[pa].rotation_b
     let sb_b = pairs[pb].rotation_b
     let sb_c = pairs[pc].rotation_b
@@ -1479,42 +1468,6 @@ fn refresh_manifolds(
     let sb_bd_hi = simd.shuffle(sb_b, sb_d, [2u8, 6, 3, 7])
     let szb = simd.shuffle(sb_ac_hi, sb_bd_hi, [0u8, 4, 1, 5])
     let swb = simd.shuffle(sb_ac_hi, sb_bd_hi, [2u8, 6, 3, 7])
-    let qxb: Lane = inline.lanes(
-        [
-            sims.transform[b0].q.x,
-            sims.transform[b1].q.x,
-            sims.transform[b2].q.x,
-            sims.transform[b3].q.x,
-        ],
-        0u64,
-    )
-    let qyb: Lane = inline.lanes(
-        [
-            sims.transform[b0].q.y,
-            sims.transform[b1].q.y,
-            sims.transform[b2].q.y,
-            sims.transform[b3].q.y,
-        ],
-        0u64,
-    )
-    let qzb: Lane = inline.lanes(
-        [
-            sims.transform[b0].q.z,
-            sims.transform[b1].q.z,
-            sims.transform[b2].q.z,
-            sims.transform[b3].q.z,
-        ],
-        0u64,
-    )
-    let qwb: Lane = inline.lanes(
-        [
-            sims.transform[b0].q.w,
-            sims.transform[b1].q.w,
-            sims.transform[b2].q.w,
-            sims.transform[b3].q.w,
-        ],
-        0u64,
-    )
     let rxb = simd.add(
         simd.sub(simd.sub(simd.mul(qzb, syb), simd.mul(qyb, szb)), simd.mul(qwb, sxb)),
         simd.mul(swb, qxb),
@@ -1549,32 +1502,30 @@ fn refresh_manifolds(
     let m31b = simd.mul(two, simd.add(xzb, ywb))
     let m32b = simd.mul(two, simd.sub(yzb, xwb))
     let m33b = simd.sub(one, simd.mul(two, simd.add(xxb, yyb)))
-    let cbx: Lane = inline.lanes(
-        [sims.center[b0].x, sims.center[b1].x, sims.center[b2].x, sims.center[b3].x],
-        0u64,
-    )
-    let cax: Lane = inline.lanes(
-        [sims.center[a0].x, sims.center[a1].x, sims.center[a2].x, sims.center[a3].x],
-        0u64,
-    )
+    let cb_0 = poses[b0].center
+    let cb_1 = poses[b1].center
+    let cb_2 = poses[b2].center
+    let cb_3 = poses[b3].center
+    let cb_02 = simd.shuffle(cb_0, cb_2, [0u8, 4, 1, 5])
+    let cb_13 = simd.shuffle(cb_1, cb_3, [0u8, 4, 1, 5])
+    let cbx = simd.shuffle(cb_02, cb_13, [0u8, 4, 1, 5])
+    let cby = simd.shuffle(cb_02, cb_13, [2u8, 6, 3, 7])
+    let cb_02_hi = simd.shuffle(cb_0, cb_2, [2u8, 6, 3, 7])
+    let cb_13_hi = simd.shuffle(cb_1, cb_3, [2u8, 6, 3, 7])
+    let cbz = simd.shuffle(cb_02_hi, cb_13_hi, [0u8, 4, 1, 5])
+    let ca_0 = poses[a0].center
+    let ca_1 = poses[a1].center
+    let ca_2 = poses[a2].center
+    let ca_3 = poses[a3].center
+    let ca_02 = simd.shuffle(ca_0, ca_2, [0u8, 4, 1, 5])
+    let ca_13 = simd.shuffle(ca_1, ca_3, [0u8, 4, 1, 5])
+    let cax = simd.shuffle(ca_02, ca_13, [0u8, 4, 1, 5])
+    let cay = simd.shuffle(ca_02, ca_13, [2u8, 6, 3, 7])
+    let ca_02_hi = simd.shuffle(ca_0, ca_2, [2u8, 6, 3, 7])
+    let ca_13_hi = simd.shuffle(ca_1, ca_3, [2u8, 6, 3, 7])
+    let caz = simd.shuffle(ca_02_hi, ca_13_hi, [0u8, 4, 1, 5])
     let dx = simd.sub(cbx, cax)
-    let cby: Lane = inline.lanes(
-        [sims.center[b0].y, sims.center[b1].y, sims.center[b2].y, sims.center[b3].y],
-        0u64,
-    )
-    let cay: Lane = inline.lanes(
-        [sims.center[a0].y, sims.center[a1].y, sims.center[a2].y, sims.center[a3].y],
-        0u64,
-    )
     let dy = simd.sub(cby, cay)
-    let cbz: Lane = inline.lanes(
-        [sims.center[b0].z, sims.center[b1].z, sims.center[b2].z, sims.center[b3].z],
-        0u64,
-    )
-    let caz: Lane = inline.lanes(
-        [sims.center[a0].z, sims.center[a1].z, sims.center[a2].z, sims.center[a3].z],
-        0u64,
-    )
     let dz = simd.sub(cbz, caz)
     let n = batch.normal
     for j in 0u32 .. batch.point_count {
@@ -1999,7 +1950,7 @@ fn pack_batch(
             mut batch,
             pairs,
             [pa, pb, pc, pd],
-            bodies.sims,
+            bodies.poses,
             inline.lanes(moved, 0u64),
         )
     }
