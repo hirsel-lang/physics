@@ -59,6 +59,7 @@ pub opaque type Broadphase {
     dirty: List[bool],
     keys: List[f32],
     hits: List[u32],
+    stack: Inline[u64, 46],
     valid: bool,
     // The body revision of the last update.
     seen: u32,
@@ -125,6 +126,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         dirty,
         keys,
         hits,
+        stack: [0u64; 46],
         seen: 0u32,
         live,
         live_count: 0,
@@ -148,6 +150,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         dirty: list.new(),
         keys: list.new(),
         hits: list.new(),
+        stack: [0u64; 46],
         seen: 0u32,
         live: list.new(),
         live_count: 0,
@@ -387,7 +390,13 @@ fn append(mut tree: Tree, mut records: List[Record], i: u32) -> bool noalloc {
     true
 }
 
-fn query(tree: Tree, lo: math.Vec3, hi: math.Vec3, mut hits: List[u32]) -> u64 noalloc {
+fn query(
+    tree: Tree,
+    lo: math.Vec3,
+    hi: math.Vec3,
+    mut hits: List[u32],
+    mut stack: Inline[u64, 46],
+) -> u64 noalloc {
     if tree.count == 0 {
         return 0
     }
@@ -398,15 +407,15 @@ fn query(tree: Tree, lo: math.Vec3, hi: math.Vec3, mut hits: List[u32]) -> u64 n
     let hi_y: contact.Lane = simd.splat(hi.y)
     let hi_z: contact.Lane = simd.splat(hi.z)
     let mut found = 0u64
-    // The low bits are a node's place in its level, the high bits the level.
-    let mut stack: Inline[u32, 64] = [0u32; 64]
-    stack[0] = tree.top << 27u32
+    // One entry per pending node. A u32 body count needs at most 16 levels and
+    // 1 + 3 * 15 pending nodes. Keep the whole node index below its level.
+    stack[0] = int.widen(tree.top) << 32u64
     let mut depth = 1u64
     while depth > 0 {
         depth -= 1
         let entry = stack[depth]
-        let level = entry >> 27u32
-        let k: u64 = int.widen(entry & 0x07ff_ffffu32)
+        let level = entry >> 32u64
+        let k: u64 = entry & 0xffff_ffffu64
         let at = (tree.first[level] + k) * NODE_FLOATS
         let min_x: contact.Lane = list.lanes(tree.boxes, at)
         let min_y: contact.Lane = list.lanes(tree.boxes, at + 4)
@@ -425,11 +434,11 @@ fn query(tree: Tree, lo: math.Vec3, hi: math.Vec3, mut hits: List[u32]) -> u64 n
         while mask != 0 {
             let child = 4 * k + int.widen(int.trailing_zeros(mask))
             mask = mask & (mask - 1)
-            if level == 0u32 {
+            if level == 0u64 {
                 hits[found] = tree.slots[child]
                 found += 1
             } else {
-                stack[depth] = ((level - 1u32) << 27u32) | int.truncate::[u64, u32](child)
+                stack[depth] = ((level - 1u64) << 32u64) | child
                 depth += 1
             }
         }
@@ -502,6 +511,22 @@ fn settle(
     tree.touched = 0
 }
 
+fn same_live_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
+    let mut n = 0u64
+    for at in 0u64 .. b.live_count {
+        let key = b.pairs[b.live[at]]
+        let first: u32 = int.truncate(key >> 32u64)
+        let second: u32 = int.truncate(key)
+        if b.dirty[first] || b.dirty[second] {
+            if n == fresh || b.fresh[n] != key {
+                return false
+            }
+            n += 1
+        }
+    }
+    n == fresh
+}
+
 // Bring the candidates up to date with every enabled body's bounds. They are in slot order and hold
 // every pair with a moving body whose bounds overlap. None when the scratch cannot hold them or a
 // bound is not finite; then nothing is kept.
@@ -512,6 +537,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
     let only_active = was_valid && b.seen == bodies.revision
     b.seen = bodies.revision
     if !was_valid {
+        b.live_valid = false
         b.pair_count = 0
         b.moving.count = 0
         b.fixed.count = 0
@@ -610,21 +636,10 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
         b.valid = true
         return Some(b.pair_count)
     }
-    b.live_valid = false
     settle(mut b.moving, mut b.records, mut b.keys, MOVING, end, b.changed, count, rebuild_moving)
     settle(mut b.fixed, mut b.records, mut b.keys, FIXED, end, b.changed, count, rebuild_fixed)
     for c in 0u64 .. count {
         b.dirty[b.changed[c]] = true
-    }
-    let mut kept = 0u64
-    for at in 0u64 .. b.pair_count {
-        let key = b.pairs[at]
-        let first: u32 = int.truncate(key >> 32u64)
-        let second: u32 = int.truncate(key)
-        if !b.dirty[first] && !b.dirty[second] {
-            b.pairs[kept] = key
-            kept += 1
-        }
     }
     let mut fresh = 0u64
     let mut full = false
@@ -639,9 +654,9 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
                 break
             }
             let found = if search_fixed {
-                query(b.fixed, r.min, r.max, mut b.hits)
+                query(b.fixed, r.min, r.max, mut b.hits, mut b.stack)
             } else {
-                query(b.moving, r.min, r.max, mut b.hits)
+                query(b.moving, r.min, r.max, mut b.hits, mut b.stack)
             }
             for h in 0u64 .. found {
                 let j = b.hits[h]
@@ -658,12 +673,12 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
             }
         }
     }
-    for c in 0u64 .. count {
-        b.dirty[b.changed[c]] = false
-    }
-    let total = kept + fresh
-    if full || total > list.len(b.pairs) {
+    if full {
+        for c in 0u64 .. count {
+            b.dirty[b.changed[c]] = false
+        }
         b.tracked = end
+        b.live_valid = false
         return None
     }
     contact.shell_sort(
@@ -673,6 +688,34 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
             x < y
         },
     )
+    // A changed active body can only affect pairs in the awake list. When
+    // their keys match, both the ordered array and every live index still hold.
+    if only_active && b.live_valid && b.live_seen == b.seen && same_live_pairs(b, fresh) {
+        for c in 0u64 .. count {
+            b.dirty[b.changed[c]] = false
+        }
+        b.valid = true
+        return Some(b.pair_count)
+    }
+    b.live_valid = false
+    let mut kept = 0u64
+    for at in 0u64 .. b.pair_count {
+        let key = b.pairs[at]
+        let first: u32 = int.truncate(key >> 32u64)
+        let second: u32 = int.truncate(key)
+        if !b.dirty[first] && !b.dirty[second] {
+            b.pairs[kept] = key
+            kept += 1
+        }
+    }
+    for c in 0u64 .. count {
+        b.dirty[b.changed[c]] = false
+    }
+    let total = kept + fresh
+    if total > list.len(b.pairs) {
+        b.tracked = end
+        return None
+    }
     let mut out = total
     while fresh > 0 {
         out -= 1
@@ -744,5 +787,5 @@ pkg fn find_fixed(mut b: Broadphase, box: math.Aabb) -> Option[u64] noalloc {
     if !b.valid {
         return None
     }
-    Some(query(b.fixed, box.min, box.max, mut b.hits))
+    Some(query(b.fixed, box.min, box.max, mut b.hits, mut b.stack))
 }
