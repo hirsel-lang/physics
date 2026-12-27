@@ -98,6 +98,85 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     Ok(())
 }
 
+// A full pool must recover every solved impulse, including collisions that
+// run beyond a short probe window and slots beyond the default table size.
+@test
+fn law_every_contact_can_warm_start() -> Result[(), ()] {
+    let n = 4097u32
+    let mut cfg = default_world_config(0.25)
+    cfg.contact_capacity = n
+    let mut w = new_world(cfg)
+    let mut row = contact.ACTIVE_CONTACT_ZERO
+    row.point_count = 1u32
+    for i in 1u32 .. n + 1u32 {
+        row.body_a = i
+        row.body_b = n + 1u32
+        row.sort_key = contact.make_contact_key(i, row.body_b, 0u32, false)
+        // Give the first 33 pairs the same home slot in the empty table.
+        while i <= 33u32
+            && contact.warm_start_destination(w.contacts.warm_start, row.sort_key) != 0u32 {
+            row.body_b += 1u32
+            row.sort_key = contact.make_contact_key(i, row.body_b, 0u32, false)
+        }
+        row.points[0].normal_impulse = float.from_int(i)
+        contact.push_contact(mut w.contacts, row)
+    }
+    result.unwrap(
+        bound bytes 0 {
+            solver.store_impulses(mut w.contacts)
+        },
+    )
+    let snap = capture_world_snapshot(w)
+    contact.clear_warm_start_table(mut w.contacts.warm_start)
+    restore_world_snapshot(mut w, snap)
+    for i in 0u32 .. n {
+        let key = w.contacts.contacts.sort_key[i]
+        let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, key))
+        assert(float.eq(entry.normal_impulses[0], float.from_int(i + 1u32)))
+    }
+    // Forgetting the first body must not break the rest of the chain.
+    let last = w.contacts.contacts.sort_key[32]
+    contact.forget_body(mut w.contacts, 1u32)
+    let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, last))
+    assert(float.eq(entry.normal_impulses[0], 33.0))
+    Ok(())
+}
+
+@test
+fn law_high_body_slots_do_not_share_impulses_or_terrain_keys() -> Result[(), ()] {
+    let terrain = contact.BODY_INDEX_STATIC
+    let plane = contact.make_contact_key(65536u32, terrain, 0x5_0123u32, true)
+    assert(plane == contact.make_contact_key(terrain, 65536u32, 0x5_0123u32, true))
+    assert(plane != contact.make_contact_key(terrain, 65536u32, 0x5_0124u32, true))
+    assert(contact.key_names_body(plane, 65536u32))
+    assert(contact.key_names_body(plane, terrain))
+    assert(!contact.key_names_body(plane, 0u32))
+    let mut pool = contact.new_contact_pool(6u32)
+    let mut row = contact.ACTIVE_CONTACT_ZERO
+    row.point_count = 1u32
+    let ids = [0u32, 32767u32, 32768u32, 65535u32, 65536u32, terrain]
+    for i in 0u32 .. 6u32 {
+        row.body_a = ids[i]
+        row.body_b = 1u32
+        row.sort_key = contact.make_contact_key(ids[i], 1u32, 0u32, true)
+        row.points[0].normal_impulse = float.from_int(i + 1u32)
+        contact.push_contact(mut pool, row)
+    }
+    solver.store_impulses(mut pool)
+    contact.forget_body(mut pool, 32767u32)
+    for i in 0u32 .. 6u32 {
+        let key = contact.make_contact_key(1u32, ids[i], 0u32, true)
+        let cached = contact.warm_start_lookup(pool.warm_start, key)
+        if let Some(entry) = cached {
+            assert(i != 1u32)
+            assert(float.eq(entry.normal_impulses[0], float.from_int(i + 1u32)))
+        } else {
+            assert(i == 1u32)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Result[(), ()] {
     let mut bodies = body.new_body_store(6u32)
@@ -1824,7 +1903,7 @@ fn recycled_slot_matches_fresh_world() {
         ci += 1u32
     }
     let mut wi: u32 = 0u32
-    while wi < contact.WARM_START_CAP {
+    while wi < contact.warm_capacity(wa.contacts.warm_start) {
         let live = wa.contacts.warm_start.entries.stamp[wi] == wa.contacts.warm_start.stamp
         assert(!live || !contact.key_names_body(wa.contacts.warm_start.entries.key[wi], old.index))
         wi += 1u32

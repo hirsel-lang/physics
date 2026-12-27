@@ -82,7 +82,7 @@ pub fn prepare_single_contact(
         warm_tbl,
         body_a,
         body_b,
-        sub_key,
+        contact.make_contact_key(body_a, body_b, sub_key, is_static),
         is_static,
         friction,
         restitution,
@@ -102,7 +102,7 @@ pkg fn prepare_manifold(
     warm_tbl: contact.WarmStartTable,
     body_a: u32,
     body_b: u32,
-    sub_key: u32,
+    sort_key: u64,
     is_static: bool,
     friction: f32,
     restitution: f32,
@@ -114,7 +114,7 @@ pkg fn prepare_manifold(
     enable_warm_start: bool,
 ) -> contact.ActiveContact noalloc {
     let mut c = contact.ACTIVE_CONTACT_ZERO
-    c.sort_key = contact.make_contact_key(body_a, body_b, sub_key, is_static)
+    c.sort_key = sort_key
     c.body_a = body_a
     c.body_b = body_b
     c.is_static = is_static
@@ -404,15 +404,13 @@ pkg fn integrate_positions(
 // Store solved impulses back into persistent warm-start cache (world-space friction impulse).
 pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     contact.unpack_impulses(mut pool)
+    contact.warm_start_advance_stamp(mut pool.warm_start)
     for ci in 0u32 .. pool.count {
-        let key = pool.contacts.sort_key[ci] & 0x0fff_ffff_ffff_ffffu64
+        let key = pool.contacts.sort_key[ci] & contact.WARM_KEY_MASK
         let slot = contact.warm_start_destination(pool.warm_start, key)
-        if slot == contact.WARM_START_CAP {
-            continue
-        }
         let count = pool.contacts.point_count[ci]
         pool.warm_start.entries.key[slot] = key
-        pool.warm_start.entries.stamp[slot] = pool.warm_start.stamp + 1u32
+        pool.warm_start.entries.stamp[slot] = pool.warm_start.stamp
         pool.warm_start.entries.point_count[slot] = count
         let mut ids: Inline[u32, 4] = [0xffff_ffffu32; 4]
         let mut impulses: Inline[f32, 4] = [0.0; 4]
@@ -434,7 +432,6 @@ pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
         pool.warm_start.entries.twist_impulse[slot] = pool.contacts.twist_impulse[ci]
         pool.warm_start.entries.rolling_impulse[slot] = pool.contacts.rolling_impulse[ci]
     }
-    contact.warm_start_advance_stamp(mut pool.warm_start)
 }
 
 // Finalize bodies, continuous TOI sweep against static bodies & static world, and island sleeping.

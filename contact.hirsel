@@ -3,7 +3,12 @@
 // Ported from Box3D (c) 2026 Erin Catto, MIT License
 pub const WARM_START_CAP: u32 = 4096u32
 
-pub const WARM_START_MASK: u32 = 4095u32
+// The static bit orders contacts but is not part of the warm-start identity.
+pkg const WARM_KEY_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
+
+const LARGE_PAIR: u64 = 1u64 << 62u64
+
+const LARGE_TERRAIN: u64 = 1u64 << 61u64
 
 pub const BODY_INDEX_STATIC: u32 = 0xffff_ffffu32
 
@@ -227,19 +232,34 @@ pub const WARM_START_ENTRY_EMPTY: WarmStartEntry = WarmStartEntry(
 
 pub type WarmStartTable {
     entries: Columns[WarmStartEntry],
+    mask: u32,
     stamp: u32,
 }
 
 pub fn new_warm_start_table() -> WarmStartTable {
-    let cap64: u64 = int.widen(WARM_START_CAP)
+    warm_table_for(0u32)
+}
+
+// Leave at least one free slot per active contact. Capacity is derived
+// from the pool size and therefore identical after restoring a snapshot.
+fn warm_table_for(contacts: u32) -> WarmStartTable {
+    let mut cap64: u64 = int.widen(WARM_START_CAP)
+    while cap64 < 2u64 * int.widen(contacts) {
+        cap64 *= 2u64
+    }
+    let mask: u32 = int.narrow(cap64 - 1u64)
     let mut entries: Columns[WarmStartEntry] = columns.with_capacity(cap64)
     columns.fill(mut entries, cap64, WARM_START_ENTRY_EMPTY)
-    WarmStartTable(entries, stamp: 1u32)
+    WarmStartTable(entries, mask, stamp: 1u32)
+}
+
+pub fn warm_capacity(tbl: WarmStartTable) -> u32 noalloc {
+    int.narrow(columns.len(tbl.entries))
 }
 
 pub fn clear_warm_start_table(mut tbl: WarmStartTable) noalloc {
     let mut i: u32 = 0u32
-    while i < WARM_START_CAP {
+    while i < warm_capacity(tbl) {
         tbl.entries.key[i] = 0u64
         tbl.entries.stamp[i] = 0u32
         tbl.entries.point_count[i] = 0u32
@@ -248,13 +268,12 @@ pub fn clear_warm_start_table(mut tbl: WarmStartTable) noalloc {
     tbl.stamp = 1u32
 }
 
-// Canonical key packing: guarantees identical Gauss-Seidel ordering regardless of creation order.
 // Canonical 64-bit sort key: static contacts carry bit 63 = 1 so dynamic-dynamic constraints
 // solve before static ground/wall constraints (matching Box3D constraint_graph.c:115 priority).
 pub fn make_contact_key(body_a: u32, body_b: u32, sub_key: u32, is_static: bool) -> u64 noalloc {
-    let a64: u64 = int.widen(body_a & 0xffffu32)
-    let b64: u64 = int.widen(body_b & 0xffffu32)
-    let s64: u64 = int.widen(sub_key & 0x7fff_ffffu32)
+    let a64: u64 = int.widen(body_a)
+    let b64: u64 = int.widen(body_b)
+    let s64: u64 = int.widen(sub_key & 0x3fff_ffffu32)
     let lo: u64 = if a64 <= b64 {
         a64
     } else {
@@ -270,10 +289,21 @@ pub fn make_contact_key(body_a: u32, body_b: u32, sub_key: u32, is_static: bool)
     } else {
         0u64
     }
-    let raw = st_bit
-        | ((lo & 0x7fffu64) << 45u64)
-        | ((hi & 0x7fffu64) << 30u64)
-        | (s64 & 0x3fff_ffffu64)
+    // Keep the compact order for ordinary slots. The compact all-ones
+    // slot belongs to terrain. Larger body pairs have no plane subkey,
+    // so they can use two 31-bit slots instead. Terrain uses one 31-bit
+    // slot and the same 30-bit plane subkey in both formats.
+    if hi >= 0x7fffu64 {
+        if hi != int.widen(BODY_INDEX_STATIC) {
+            assert(hi <= 0x7fff_ffffu64 && sub_key == 0u32)
+            return st_bit | LARGE_PAIR | (lo << 31u64) | hi
+        }
+        if lo >= 0x7fffu64 {
+            assert(lo <= 0x7fff_ffffu64)
+            return st_bit | LARGE_TERRAIN | (lo << 30u64) | s64
+        }
+    }
+    let raw = st_bit | ((lo & 0x7fffu64) << 45u64) | ((hi & 0x7fffu64) << 30u64) | s64
     if raw == 0u64 {
         1u64
     } else {
@@ -287,8 +317,7 @@ fn hash_key(k: u64) -> u32 noalloc {
     x = x ^ (x >> 27u64)
     x = int.wrapping_mul(x, 0x94d0_49bb_1331_11ebu64)
     x = x ^ (x >> 31u64)
-    let h: u32 = int.truncate(x)
-    h & WARM_START_MASK
+    int.truncate(x)
 }
 
 pub fn get_warm_start_entry(entries: Columns[WarmStartEntry], slot: u32) -> WarmStartEntry noalloc {
@@ -369,45 +398,44 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
 }
 
 pkg fn warm_start_slot(tbl: WarmStartTable, raw_key: u64) -> Option[u32] noalloc {
-    let key = raw_key & 0x0fff_ffff_ffff_ffffu64
-    let start = hash_key(key)
-    let mut probe: u32 = 0u32
-    while probe < 32u32 {
-        let slot = (start + probe) & WARM_START_MASK
-        let k = tbl.entries.key[slot]
-        if k == key && tbl.entries.stamp[slot] == tbl.stamp {
-            return Some(slot)
+    let key = raw_key & WARM_KEY_MASK
+    let start = hash_key(key) & tbl.mask
+    let mut slot = start
+    loop {
+        let stamp = tbl.entries.stamp[slot]
+        if stamp == tbl.stamp {
+            if tbl.entries.key[slot] == key {
+                return Some(slot)
+            }
+        } else if stamp != 0u32 || tbl.entries.key[slot] == 0u64 {
+            break
         }
-        if k == 0u64 {
-            return None
+        // A forgotten body leaves a tombstone in this generation.
+        slot = (slot + 1u32) & tbl.mask
+        if slot == start {
+            break
         }
-        probe += 1u32
     }
     None
 }
 
+// Preparation has finished reading the previous generation. Rebuild in
+// place, stopping at the first available slot, even in a long cluster.
 pkg fn warm_start_destination(tbl: WarmStartTable, key: u64) -> u32 noalloc {
-    let start = hash_key(key)
-    let mut dst = WARM_START_CAP
-    for probe in 0u32 .. 32u32 {
-        let slot = (start + probe) & WARM_START_MASK
-        let k = tbl.entries.key[slot]
-        if k == key {
-            dst = slot
-            break
-        }
-        if dst == WARM_START_CAP && (k == 0u64 || tbl.entries.stamp[slot] < tbl.stamp) {
-            dst = slot
-        }
-        if k == 0u64 {
-            break
-        }
+    let mut slot = hash_key(key) & tbl.mask
+    while tbl.entries.stamp[slot] == tbl.stamp && tbl.entries.key[slot] != key {
+        slot = (slot + 1u32) & tbl.mask
     }
-    dst
+    slot
 }
 
 pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
-    tbl.stamp = tbl.stamp + 1u32
+    if tbl.stamp == 0xffff_ffffu32 {
+        // Zero marks a tombstone. Retire old generations before reusing one.
+        clear_warm_start_table(mut tbl)
+    } else {
+        tbl.stamp += 1u32
+    }
 }
 
 // A recycled manifold has the same feature order. Claim that prefix
@@ -632,7 +660,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         order,
         count: 0u32,
         capacity: cap,
-        warm_start: new_warm_start_table(),
+        warm_start: warm_table_for(cap),
     )
 }
 
@@ -640,10 +668,29 @@ pub fn reset_contacts(mut pool: ContactPool) noalloc {
     pool.count = 0u32
 }
 
-// Whether the cache key `key` (as `make_contact_key` packs it) names body slot `body_index`.
+fn key_bodies(key: u64) -> (u32, u32) noalloc {
+    if (key & LARGE_PAIR) != 0u64 {
+        return (int.truncate((key >> 31u64) & 0x7fff_ffffu64), int.truncate(key & 0x7fff_ffffu64))
+    }
+    if (key & LARGE_TERRAIN) != 0u64 {
+        return (int.truncate((key >> 30u64) & 0x7fff_ffffu64), BODY_INDEX_STATIC)
+    }
+    let lo: u32 = int.truncate((key >> 45u64) & 0x7fffu64)
+    let hi: u32 = int.truncate((key >> 30u64) & 0x7fffu64)
+    (
+        lo,
+        if hi == 0x7fffu32 {
+            BODY_INDEX_STATIC
+        } else {
+            hi
+        },
+    )
+}
+
+// Whether the cache key names a body slot.
 pub fn key_names_body(key: u64, body_index: u32) -> bool noalloc {
-    let b: u64 = int.widen(body_index & 0x7fffu32)
-    ((key >> 45u64) & 0x7fffu64) == b || ((key >> 30u64) & 0x7fffu64) == b
+    let (a, b) = key_bodies(key)
+    a == body_index || b == body_index
 }
 
 // Drop every active contact and every live warm-start entry that names body slot `body_index`, so
@@ -664,7 +711,7 @@ pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
     pool.count = kept
     // A stale stamp frees the slot without breaking the probe chains through it.
     let mut wi: u32 = 0u32
-    while wi < WARM_START_CAP {
+    while wi < warm_capacity(pool.warm_start) {
         let k = pool.warm_start.entries.key[wi]
         if k != 0u64 && key_names_body(k, body_index) {
             pool.warm_start.entries.stamp[wi] = 0u32
@@ -705,20 +752,18 @@ pkg fn forget_body_and_wake(
     }
     pool.count = kept
     // A stale stamp frees the slot without breaking the probe chains through it.
-    let masked: u32 = body_index & 0x7fffu32
     let mut wi: u32 = 0u32
-    while wi < WARM_START_CAP {
+    while wi < warm_capacity(pool.warm_start) {
         let k = pool.warm_start.entries.key[wi]
         if k != 0u64 && key_names_body(k, body_index) {
             if pool.warm_start.entries.stamp[wi] != 0u32 {
-                let lo: u32 = int.truncate((k >> 45u64) & 0x7fffu64)
-                let hi: u32 = int.truncate((k >> 30u64) & 0x7fffu64)
-                let other: u32 = if lo == masked {
+                let (lo, hi) = key_bodies(k)
+                let other: u32 = if lo == body_index {
                     hi
                 } else {
                     lo
                 }
-                if other != 0x7fffu32 && other < bodies.count {
+                if other != BODY_INDEX_STATIC && other < bodies.count {
                     body.wake_index(mut bodies, other)
                 }
             }

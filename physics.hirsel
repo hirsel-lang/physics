@@ -638,7 +638,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             w.contacts.warm_start,
             i,
             j,
-            0u32,
+            contact.make_contact_key(i, j, 0u32, is_stat),
             is_stat,
             fric,
             rest,

@@ -66,11 +66,12 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         }
         list.push(mut bodies, BodySnapshot(sim, state, meta))
     }
-    let mut warm_slots: List[(u64, u32)] = list.with_capacity(int.widen(contact.WARM_START_CAP))
+    let capacity = contact.warm_capacity(w.contacts.warm_start)
+    let mut warm_slots: List[(u64, u32)] = list.with_capacity(int.widen(capacity))
     let mut warm_entries: List[
         contact.WarmStartEntry,
     ] = list.with_capacity(int.widen(w.contacts.count))
-    for i in 0u32 .. contact.WARM_START_CAP {
+    for i in 0u32 .. capacity {
         let stamp = w.contacts.warm_start.entries.stamp[i]
         list.push(mut warm_slots, (w.contacts.warm_start.entries.key[i], stamp))
         if stamp == w.contacts.warm_start.stamp {
@@ -152,7 +153,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     }
     w.contacts.warm_start.stamp = snap.warm_stamp
     let mut live: u64 = 0u64
-    for i in 0u32 .. contact.WARM_START_CAP {
+    for i in 0u32 .. contact.warm_capacity(w.contacts.warm_start) {
         let (key, stamp) = snap.warm_slots[int.widen(i)]
         if stamp == snap.warm_stamp {
             contact.set_warm_start_entry(

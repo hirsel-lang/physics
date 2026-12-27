@@ -618,7 +618,7 @@ pub fn mix_world(mut h: u64, w: physics.World) noalloc {
 }
 
 fn mix_warm(mut h: u64, w: physics.World) noalloc {
-    for i in 0u32 .. physics.contact.WARM_START_CAP {
+    for i in 0u32 .. physics.contact.warm_capacity(w.contacts.warm_start) {
         let e = physics.contact.get_warm_start_entry(w.contacts.warm_start.entries, i)
         mix(mut h, int.truncate(e.key))
         mix(mut h, int.truncate(e.key >> 32))
