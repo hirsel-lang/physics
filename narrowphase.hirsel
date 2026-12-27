@@ -1581,7 +1581,17 @@ pub fn collide_shapes(
     xf_b: math.Transform,
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
-    let xf_b_to_a = math.tf_inv_mul(xf_a, xf_b)
+    collide_relative(kind_a, xf_a, center_a, kind_b, math.tf_inv_mul(xf_a, xf_b), center_b)
+}
+
+pkg fn collide_relative(
+    kind_a: shape.ShapeKind,
+    xf_a: math.Transform,
+    center_a: math.Vec3,
+    kind_b: shape.ShapeKind,
+    xf_b_to_a: math.Transform,
+    center_b: math.Vec3,
+) -> WorldManifold noalloc {
     let local: LocalManifold = match kind_a {
         Sphere(center: ca, radius: ra) => match kind_b {
             Sphere(center: cb, radius: rb) => collide_spheres(ca, ra, cb, rb, xf_b_to_a),

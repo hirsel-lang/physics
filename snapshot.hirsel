@@ -14,6 +14,7 @@ pub type PhysicsSnapshot {
     bodies: List[BodySnapshot],
     body_life: body.BodyLife,
     contacts: List[contact.ActiveContact],
+    pairs: List[contact.CachedPair],
     warm_stamp: u32,
     // The key and stamp of every cache slot: old ones still steer probes and wake partners.
     warm_slots: List[(u64, u32)],
@@ -79,7 +80,12 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
             )
         }
     }
+    let mut pairs: List[contact.CachedPair] = list.with_capacity(w.contacts.pairs.count)
+    for i in 0u64 .. w.contacts.pairs.count {
+        list.push(mut pairs, w.contacts.pairs.rows[w.contacts.pairs.order[i]])
+    }
     PhysicsSnapshot(
+        pairs,
         tick: w.tick,
         config: w.config,
         bodies,
@@ -135,8 +141,11 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
         body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
         body.set_body_state(mut w.bodies.states, i, snap.bodies[at].state)
         body.set_body_meta(mut w.bodies.metas, i, snap.bodies[at].meta)
+        w.bodies.sims.contact_revision[i] = snap.bodies[at].sim.contact_revision
+        w.bodies.metas.contact_revision[i] = snap.bodies[at].meta.contact_revision
     }
     body.restore_life(mut w.bodies, snap.body_life)
+    contact.restore_pairs(mut w.contacts.pairs, snap.pairs)
     w.contacts.count = int.narrow(list.len(snap.contacts))
     for i in 0u32 .. w.contacts.count {
         contact.set_contact(mut w.contacts.contacts, i, snap.contacts[int.widen(i)])
@@ -205,9 +214,34 @@ fn sha_add_quat(mut h: std.sha256.Sha256, q: math.Quat) noalloc {
     sha_add_f32(mut h, q.w)
 }
 
-// Compute bit-exact SHA-256 over all body poses/velocities, character states, vehicle wheel states, and projectiles.
+fn sha_add_u64(mut h: std.sha256.Sha256, v: u64) noalloc {
+    sha_add_u32(mut h, int.truncate(v))
+    sha_add_u32(mut h, int.truncate(v >> 32u64))
+}
+
+fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
+    sha_add_u64(mut h, pair.key)
+    sha_add_u64(mut h, pair.revision_a)
+    sha_add_u64(mut h, pair.revision_b)
+    sha_add_quat(mut h, pair.rotation_a)
+    sha_add_quat(mut h, pair.rotation_b)
+    sha_add_v3(mut h, pair.relative.p)
+    sha_add_quat(mut h, pair.relative.q)
+    sha_add_v3(mut h, pair.manifold.normal)
+    sha_add_u32(mut h, pair.manifold.point_count)
+    for i in 0u32 .. pair.manifold.point_count {
+        let p = pair.manifold.points[i]
+        sha_add_v3(mut h, p.point)
+        sha_add_v3(mut h, p.anchor_a)
+        sha_add_v3(mut h, p.anchor_b)
+        sha_add_f32(mut h, p.separation)
+        sha_add_u32(mut h, p.feature_id)
+    }
+}
+
 pub fn hash_state_sha256(
     bodies: body.BodyStore,
+    pairs: contact.PairCache,
     chars: Columns[character.Character],
     char_count: u32,
     vehs: Columns[vehicle.Vehicle],
@@ -225,7 +259,12 @@ pub fn hash_state_sha256(
         sha_add_v3(mut h, bodies.states.linear_velocity[bi])
         sha_add_v3(mut h, bodies.states.angular_velocity[bi])
         sha_add_u32(mut h, body.state_word(bodies, bi))
+        sha_add_u64(mut h, body.contact_revision(bodies, bi))
         bi += 1u32
+    }
+    sha_add_u64(mut h, pairs.count)
+    for i in 0u64 .. pairs.count {
+        sha_add_pair(mut h, pairs.rows[pairs.order[i]])
     }
     sha_add_u32(mut h, char_count)
     let mut ci: u32 = 0u32

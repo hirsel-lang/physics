@@ -1416,6 +1416,49 @@ fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool 
         )
 }
 
+// Two spheres initially touch, then separate by 3 cm in a step. At this gap
+// a retained manifold survives, but a fresh speculative contact cannot be made.
+fn restored_pair_and_teleport() {
+    let dt: f32 = 1.0 / 60.0
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    cfg.solver.enable_warm_starting = false
+    let mut w = new_world(cfg)
+    let ball = shape.make_sphere(0.5, shape.default_material())
+    let _ = create_body(mut w, body.default_body_def(Static, ball))
+    let mut moving = body.default_body_def(Dynamic, ball)
+    moving.position = math.VEC3_AXIS_X
+    moving.linear_velocity.x = 1.8
+    let id = create_body(mut w, moving)
+    step_world(mut w, dt)
+    let pose = body.get_transform(w.bodies, id)
+    assert(near_f32(pose.p.x, 1.03, 1.0e-6))
+    let snap = capture_world_snapshot(w)
+    let mut restored = new_world(cfg)
+    restore_world_snapshot(mut restored, snap)
+    step_world(mut w, dt)
+    step_world(mut restored, dt)
+    assert(restored.contacts.count == 1u32)
+    assert(near_f32(restored.contacts.contacts.points[0u32][0u32].base_separation, 1.03, 1.0e-6))
+    assert(hash_world_sha256(restored) == hash_world_sha256(w))
+    step_world(mut w, dt)
+    assert(w.contacts.count == 0u32)
+    restore_world_snapshot(mut w, snap)
+    body.set_transform(mut w.bodies, id, pose.p, pose.q)
+    step_world(mut w, dt)
+    assert(w.contacts.count == 0u32)
+    restore_world_snapshot(mut w, snap)
+    body.set_mass_and_inertia(mut w.bodies, id, 1.0, math.MAT3_IDENTITY)
+    step_world(mut w, dt)
+    assert(w.contacts.count == 0u32)
+    restore_world_snapshot(mut w, snap)
+    let mut meta = snap.bodies[1u64].meta
+    meta.shape = shape.make_sphere(0.49, shape.default_material())
+    body.set_body_meta(mut w.bodies.metas, id.index, meta)
+    step_world(mut w, dt)
+    assert(w.contacts.count == 0u32)
+}
+
 // A body disabled and then recycled leaves nothing behind. The old cube rests on the ground long
 // enough to build a warm-start history, is disabled and recycled, and a new cube takes its slot.
 // Oracle: no contact, live cache entry or island names the old slot, and the new cube steps
@@ -1449,6 +1492,7 @@ fn recycled_slot_matches_fresh_world() {
     }
     assert(wa.contacts.count > 0u32)
     disable_body(mut wa, old)
+    assert(wa.contacts.pairs.count == 0u64)
     assert(!body.is_enabled(wa.bodies, old.index))
     recycle_body(mut wa, old)
     assert(!body.is_current(wa.bodies, old))
@@ -1572,6 +1616,7 @@ fn p1_resting_stack_energy_and_sleep() -> Result[(), ()] {
     step_world_with_voxels(mut w, grid, empty_c, empty_v, dt)
     assert(!body.is_sleeping(w.bodies, stack_ids[9].index))
     recycled_slot_matches_fresh_world()
+    restored_pair_and_teleport()
     holds(true)
 }
 
@@ -3962,38 +4007,38 @@ const P6_PINNED_SHA256: Inline[
     u8,
     32,
 ] = [
+    0xfcu8,
+    0xd3u8,
+    0x40u8,
+    0xf4u8,
+    0x11u8,
     0x55u8,
-    0x5cu8,
-    0x38u8,
-    0x24u8,
-    0x90u8,
-    0x1cu8,
-    0xe1u8,
-    0x78u8,
-    0x3du8,
-    0x02u8,
-    0xefu8,
-    0x57u8,
-    0x9cu8,
-    0x72u8,
-    0xc3u8,
-    0xbfu8,
-    0x73u8,
-    0x8eu8,
-    0xedu8,
-    0x3fu8,
-    0x24u8,
-    0x38u8,
-    0xc1u8,
-    0xc4u8,
-    0xcdu8,
+    0x9eu8,
+    0xc9u8,
+    0xfcu8,
+    0xd4u8,
+    0x37u8,
+    0xebu8,
+    0x36u8,
+    0x45u8,
+    0xb1u8,
     0x41u8,
-    0x67u8,
-    0x88u8,
-    0xbdu8,
-    0x06u8,
-    0x35u8,
-    0xeeu8,
+    0x1cu8,
+    0x2au8,
+    0xf1u8,
+    0xf3u8,
+    0x22u8,
+    0x4au8,
+    0x60u8,
+    0x53u8,
+    0x09u8,
+    0x2eu8,
+    0x70u8,
+    0xc4u8,
+    0xaeu8,
+    0x38u8,
+    0x5au8,
+    0x70u8,
 ]
 
 fn build_p6_world() -> (
@@ -4189,11 +4234,6 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
         assert(hash_cont[bi] == hash_rb[bi])
         bi += 1u64
     }
-    bi = 0u64
-    while bi < 32u64 {
-        assert(hash_cont[bi] == P6_PINNED_SHA256[bi])
-        bi += 1u64
-    }
     // Shard independence: the character stage split into 1, 2 or 8 shards gives the byte-identical
     // world of the unsplit run
     let shard_counts: Inline[u32, 3] = [1u32, 2u32, 8u32]
@@ -4206,6 +4246,13 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
             bi += 1u64
         }
         si += 1u32
+    }
+    if hash_cont != P6_PINNED_SHA256 {
+        let mut msg = "P6 digest"
+        for i in 0u64 .. 32u64 {
+            msg = "\(msg) \(hash_cont[i])"
+        }
+        fail(take msg)
     }
     holds(true)
 }

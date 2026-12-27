@@ -54,6 +54,7 @@ pub type BodyDef {
 }
 
 pub type BodySim {
+    contact_revision: u32,
     transform: math.Transform,
     center: math.Vec3,
     center0: math.Vec3,
@@ -83,6 +84,7 @@ pub type BodyState {
 }
 
 pub type BodyMeta {
+    contact_revision: u32,
     kind: BodyKind,
     shape: shape.Shape,
     aabb: math.Aabb,
@@ -149,6 +151,7 @@ pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
 }
 
 const EMPTY_SIM: BodySim = BodySim(
+    contact_revision: 0u32,
     transform: math.TRANSFORM_IDENTITY,
     center: math.VEC3_ZERO,
     center0: math.VEC3_ZERO,
@@ -179,6 +182,7 @@ const EMPTY_STATE: BodyState = BodyState(
 
 fn empty_meta() -> BodyMeta noalloc {
     BodyMeta(
+        contact_revision: 0u32,
         kind: Static,
         shape: shape.make_sphere(0.5, shape.default_material()),
         aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
@@ -302,6 +306,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         flags = flags | BODY_FLAG_ENABLE_GYRO
     }
     let sim = BodySim(
+        contact_revision: 0u32,
         transform: xf,
         center,
         center0: center,
@@ -342,6 +347,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     )
     let aabb = math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
     let meta = BodyMeta(
+        contact_revision: 0u32,
         kind: def.kind,
         shape: def.shape,
         aabb,
@@ -353,6 +359,8 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     set_body_sim(mut store.sims, idx, sim)
     set_body_state(mut store.states, idx, state)
     set_body_meta(mut store.metas, idx, meta)
+    store.sims.contact_revision[idx] = 0u32
+    store.metas.contact_revision[idx] = 0u32
     let i64: u64 = int.widen(idx)
     let generation = store.life.generation[i64] + 1u32
     store.life.state[i64] = Awake
@@ -363,6 +371,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
 }
 
 pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc {
+    sims.contact_revision[idx] = int.wrapping_add(sims.contact_revision[idx], 1u32)
     sims.transform[idx] = sim.transform
     sims.center[idx] = sim.center
     sims.center0[idx] = sim.center0
@@ -392,6 +401,7 @@ pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) n
 }
 
 pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {
+    metas.contact_revision[idx] = int.wrapping_add(metas.contact_revision[idx], 1u32)
     metas.kind[idx] = meta.kind
     metas.shape[idx] = meta.shape
     metas.aabb[idx] = meta.aabb
@@ -399,6 +409,11 @@ pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noa
     metas.sleep_threshold[idx] = meta.sleep_threshold
     metas.time_to_sleep[idx] = meta.time_to_sleep
     metas.safety_factor[idx] = meta.safety_factor
+}
+
+pkg fn contact_revision(store: BodyStore, idx: u32) -> u64 noalloc {
+    (int.widen(store.metas.contact_revision[idx]) << 32u64)
+        | int.widen(store.sims.contact_revision[idx])
 }
 
 pub fn is_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
@@ -712,6 +727,7 @@ pub fn set_velocity(
 
 pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math.Quat) noalloc {
     let idx = id.index
+    store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     let q = math.q_normalize(rot)
     let xf = math.Transform(p: pos, q)
     let center = math.tf_point(xf, store.sims.local_center[idx])
@@ -739,6 +755,7 @@ pub fn set_mass_and_inertia(
     if !is_dynamic(store, idx) {
         return
     }
+    store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     store.sims.mass[idx] = mass
     store.sims.inv_mass[idx] = if float.gt(mass, 0.0) {
         1.0 / mass

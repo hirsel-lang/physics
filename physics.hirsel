@@ -528,6 +528,112 @@ fn sweep_pairs(mut scratch: Broadphase, bodies: body.BodyStore) -> Option[u64] n
     Some(count)
 }
 
+fn recycle_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
+    match bodies.metas.kind[i] {
+        Static => math.VEC3_ZERO,
+        _ => bodies.sims.max_extent[i],
+    }
+}
+
+fn can_recycle(
+    pair: contact.CachedPair,
+    bodies: body.BodyStore,
+    i: u32,
+    j: u32,
+    relative: math.Transform,
+) -> bool noalloc {
+    if ((bodies.sims.flags[i] | bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST) != 0u32 {
+        return false
+    }
+    let distance = 10.0f32 * math.LINEAR_SLOP
+    let tolerance = if pair.manifold.point_count > 0u32 {
+        distance
+    } else {
+        math.min_f32(distance, math.SPECULATIVE_DISTANCE)
+    }
+    let da = math.q_dot(bodies.sims.transform[i].q, pair.rotation_a)
+    let db = math.q_dot(bodies.sims.transform[j].q, pair.rotation_b)
+    let d2 = math.v3_dist_sq(relative.p, pair.relative.p)
+    if !float.gt(math.min_f32(da * da, db * db), 0.99240388)
+        || !float.lt(d2, tolerance * tolerance) {
+        return false
+    }
+    let slack = tolerance - float.sqrt(d2)
+    let extent = math.v3_max(recycle_extent(bodies, i), recycle_extent(bodies, j))
+    let rotation = math.q_inv_mul(pair.relative.q, relative.q)
+    let arc = math.v3_modified_cross(math.v3_abs(math.q_vec(rotation)), extent)
+    float.lt(4.0 * math.v3_len_sq(arc), slack * slack)
+}
+
+// Box3D b3UpdateRecycledManifolds. Keep the original anchors for the solver.
+// Only the separation uses the rotations accumulated since the full collision.
+fn refresh_pair(
+    pair: contact.CachedPair,
+    bodies: body.BodyStore,
+    i: u32,
+    j: u32,
+) -> narrowphase.WorldManifold noalloc {
+    let mut m = pair.manifold
+    if m.point_count == 0u32 {
+        return m
+    }
+    let a = math.m3_from_quat(math.q_mul(bodies.sims.transform[i].q, math.q_conj(pair.rotation_a)))
+    let b = math.m3_from_quat(math.q_mul(bodies.sims.transform[j].q, math.q_conj(pair.rotation_b)))
+    let dc = math.v3_sub(bodies.sims.center[j], bodies.sims.center[i])
+    for k in 0u32 .. m.point_count {
+        let ra = math.m3_mul_v(a, m.points[k].anchor_a)
+        let rb = math.m3_mul_v(b, m.points[k].anchor_b)
+        let dp = math.v3_add(dc, math.v3_sub(rb, ra))
+        m.points[k].separation = m.points[k].separation + math.v3_dot(dp, m.normal)
+    }
+    m
+}
+
+fn pair_manifold(
+    mut cache: contact.PairCache,
+    bodies: body.BodyStore,
+    i: u32,
+    j: u32,
+) -> narrowphase.WorldManifold noalloc {
+    let key = pair_key(i, j)
+    let slot = contact.pair_slot(mut cache, key)
+    let a = bodies.sims.transform[i]
+    let b = bodies.sims.transform[j]
+    let relative = math.tf_inv_mul(a, b)
+    let revision_a = body.contact_revision(bodies, i)
+    let revision_b = body.contact_revision(bodies, j)
+    if let Some(at) = slot {
+        if cache.rows[at].key == key
+            && cache.rows[at].revision_a == revision_a
+            && cache.rows[at].revision_b == revision_b
+            && can_recycle(cache.rows[at], bodies, i, j, relative) {
+            return refresh_pair(cache.rows[at], bodies, i, j)
+        }
+    }
+    let m = narrowphase.collide_relative(
+        bodies.metas.shape[i].kind,
+        a,
+        bodies.sims.center[i],
+        bodies.metas.shape[j].kind,
+        relative,
+        bodies.sims.center[j],
+    )
+    if let Some(at) = slot {
+        cache.rows[
+            at
+        ] = contact.CachedPair(
+            key,
+            revision_a,
+            revision_b,
+            rotation_a: a.q,
+            rotation_b: b.q,
+            relative,
+            manifold: m,
+        )
+    }
+    m
+}
+
 fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) noalloc {
     let dyn_i = body.is_dynamic(w.bodies, i)
     let dyn_j = body.is_dynamic(w.bodies, j)
@@ -536,14 +642,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         || !joint.spherical_pair_collides(w.spherical_joints, w.broadphase.filtered, i, j) {
         return
     }
-    let wm = narrowphase.collide_shapes(
-        w.bodies.metas.shape[i].kind,
-        w.bodies.sims.transform[i],
-        w.bodies.sims.center[i],
-        w.bodies.metas.shape[j].kind,
-        w.bodies.sims.transform[j],
-        w.bodies.sims.center[j],
-    )
+    let wm = pair_manifold(mut w.contacts.pairs, w.bodies, i, j)
     if wm.point_count > 0u32 {
         // Wake sleeping dynamic partner on awake impact
         if dyn_i && sleep_i {
@@ -631,7 +730,9 @@ fn generate_contacts(
     let n = w.bodies.count
     let enable_ws = w.config.solver.enable_warm_starting
     joint.mark_filtered(mut w.broadphase.filtered, w.spherical_joints, n)
+    contact.begin_pairs(mut w.contacts.pairs)
     generate_body_contacts(mut w, mut ctx)
+    contact.end_pairs(mut w.contacts.pairs)
     // Dynamic awake bodies vs VoxelGrid (coplanar 4-point merged manifolds + O(1) internal-edge clamp)
     if voxel.world_chunk_count(grid) > 0u64 {
         let mut scratch = voxel_collide.new_voxel_scratch()
@@ -1131,6 +1232,7 @@ pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) {
 pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
     snapshot.hash_state_sha256(
         w.bodies,
+        w.contacts.pairs,
         w.characters,
         w.char_count,
         w.vehicles,

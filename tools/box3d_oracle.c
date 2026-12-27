@@ -174,7 +174,6 @@ static void emit_scenes( FILE* f )
 		b3WorldDef wdef = b3DefaultWorldDef();
 		wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
 		b3WorldId world = b3CreateWorld( &wdef );
-		b3World_SetContactRecycleDistance( world, 0.0f );
 
 		b3BodyDef gdef = b3DefaultBodyDef();
 		gdef.type = b3_staticBody;
@@ -234,7 +233,6 @@ static void emit_scenes( FILE* f )
 		b3WorldDef wdef = b3DefaultWorldDef();
 		wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
 		b3WorldId world = b3CreateWorld( &wdef );
-		b3World_SetContactRecycleDistance( world, 0.0f );
 
 		b3BodyDef gdef = b3DefaultBodyDef();
 		gdef.type = b3_staticBody;
@@ -279,7 +277,6 @@ static void emit_scenes( FILE* f )
 		b3WorldDef wdef = b3DefaultWorldDef();
 		wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
 		b3WorldId world = b3CreateWorld( &wdef );
-		b3World_SetContactRecycleDistance( world, 0.0f );
 
 		b3BodyDef gdef = b3DefaultBodyDef();
 		gdef.type = b3_staticBody;
@@ -327,7 +324,6 @@ static void emit_scenes( FILE* f )
 		b3WorldDef wdef = b3DefaultWorldDef();
 		wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
 		b3WorldId world = b3CreateWorld( &wdef );
-		b3World_SetContactRecycleDistance( world, 0.0f );
 
 		b3Quat rq = b3MakeQuatFromAxisAngle( (b3Vec3){ 0.0f, 0.0f, 1.0f }, -0.34906585f );
 		b3BodyDef gdef = b3DefaultBodyDef();
@@ -373,7 +369,6 @@ static void emit_scenes( FILE* f )
 		b3WorldDef wdef = b3DefaultWorldDef();
 		wdef.gravity = (b3Vec3){ 0.0f, -9.81f, 0.0f };
 		b3WorldId world = b3CreateWorld( &wdef );
-		b3World_SetContactRecycleDistance( world, 0.0f );
 
 		b3BodyDef gdef = b3DefaultBodyDef();
 		gdef.type = b3_staticBody;

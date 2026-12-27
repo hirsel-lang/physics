@@ -137,7 +137,7 @@ pub const ORACLE_PLANES_BITS: Inline[
     6,
 ] = [0x3d3851eau32, 0x3cccccccu32, 0x3ca3d70au32, 0x00000000u32, 0x00000000u32, 0x3fa00000u32]
 
-pub const ORACLE_TOWER_SLEEP_STEP: u32 = 0u32
+pub const ORACLE_TOWER_SLEEP_STEP: u32 = 41u32
 
 pub const ORACLE_TOWER_CONTACTS: u32 = 10u32
 
@@ -145,23 +145,23 @@ pub const ORACLE_TOWER_Y: Inline[
     f32,
     10,
 ] = [
-    0.4992761,
-    1.4937416,
-    2.4891868,
-    3.4841769,
-    4.4807682,
-    5.4770517,
-    6.4747772,
-    7.4730344,
-    8.4718790,
-    9.4712343,
+    0.4993100,
+    1.4946036,
+    2.4902091,
+    3.4866178,
+    4.4833226,
+    5.4807668,
+    6.4785695,
+    7.4770350,
+    8.4759359,
+    9.4754238,
 ]
 
 pub const ORACLE_ROLL_SLEEP_STEP: u32 = 0u32
 
-pub const ORACLE_ROLL_FINAL_X: f32 = 6.4038615
+pub const ORACLE_ROLL_FINAL_X: f32 = 6.4035077
 
-pub const ORACLE_ROLL_FINAL_Y: f32 = 0.4999196
+pub const ORACLE_ROLL_FINAL_Y: f32 = 0.4995638
 
 pub const ORACLE_BOXDROP_SLEEP_STEP: u32 = 57u32
 
@@ -171,9 +171,9 @@ pub const ORACLE_BOXDROP_Y: f32 = 0.4999309
 
 pub const ORACLE_RAMP_SLEEP_STEP: u32 = 132u32
 
-pub const ORACLE_RAMP_X: f32 = 1.7560134
+pub const ORACLE_RAMP_X: f32 = 1.7544793
 
-pub const ORACLE_RAMP_Y: f32 = -0.0802113
+pub const ORACLE_RAMP_Y: f32 = -0.0796473
 
 pub const ORACLE_TIRE_SETTLED_Y: f32 = 0.9308341
 

@@ -466,7 +466,131 @@ pkg fn match_warm_start(mut contact: ActiveContact, entry: WarmStartEntry) noall
     contact.rolling_impulse = entry.rolling_impulse
 }
 
+// The reference pose and manifold are from the last full collision, never the last refresh.
+// As in Box3D, a pair with zero points has a valid reference pose too.
+pub type CachedPair {
+    key: u64,
+    revision_a: u64,
+    revision_b: u64,
+    rotation_a: math.Quat,
+    rotation_b: math.Quat,
+    relative: math.Transform,
+    manifold: narrowphase.WorldManifold,
+}
+
+const EMPTY_PAIR: CachedPair = CachedPair(
+    key: 0u64,
+    revision_a: 0u64,
+    revision_b: 0u64,
+    rotation_a: math.QUAT_IDENTITY,
+    rotation_b: math.QUAT_IDENTITY,
+    relative: math.TRANSFORM_IDENTITY,
+    manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
+)
+
+// Both broad phases visit pairs in key order. Merge their stream with the previous
+// step's indices, leaving the much larger manifolds in place.
+pub type PairCache {
+    rows: List[CachedPair],
+    order: List[u64],
+    count: u64,
+    previous: List[u64],
+    cursor: u64,
+    end: u64,
+    free: List[u64],
+    available: u64,
+}
+
+fn new_pair_cache(cap: u64) -> PairCache {
+    let mut rows: List[CachedPair] = list.with_capacity(cap)
+    list.fill(mut rows, cap, EMPTY_PAIR)
+    let mut order: List[u64] = list.with_capacity(cap)
+    list.fill(mut order, cap, 0u64)
+    let mut previous: List[u64] = list.with_capacity(cap)
+    list.fill(mut previous, cap, 0u64)
+    let mut free: List[u64] = list.with_capacity(cap)
+    for i in 0u64 .. cap {
+        list.push(mut free, cap - i - 1u64)
+    }
+    PairCache(rows, order, count: 0u64, previous, cursor: 0u64, end: 0u64, free, available: cap)
+}
+
+pkg fn begin_pairs(mut cache: PairCache) noalloc {
+    cache.cursor = 0u64
+    cache.end = cache.count
+    list.copy_from_slice(mut cache.previous, 0u64, list.slice(cache.order, 0u64, cache.count))
+    cache.count = 0u64
+}
+
+fn release_pair(mut cache: PairCache, slot: u64) noalloc {
+    cache.free[cache.available] = slot
+    cache.available += 1u64
+}
+
+pkg fn end_pairs(mut cache: PairCache) noalloc {
+    while cache.cursor < cache.end {
+        let slot = cache.previous[cache.cursor]
+        release_pair(mut cache, slot)
+        cache.cursor += 1u64
+    }
+}
+
+pkg fn pair_slot(mut cache: PairCache, key: u64) -> Option[u64] noalloc {
+    while cache.cursor < cache.end {
+        let slot = cache.previous[cache.cursor]
+        let old = cache.rows[slot].key
+        if old > key {
+            break
+        }
+        cache.cursor += 1u64
+        if old == key {
+            cache.order[cache.count] = slot
+            cache.count += 1u64
+            return Some(slot)
+        }
+        release_pair(mut cache, slot)
+    }
+    if cache.available == 0u64 {
+        return None
+    }
+    cache.available -= 1u64
+    let slot = cache.free[cache.available]
+    cache.rows[slot].key = 0u64
+    cache.order[cache.count] = slot
+    cache.count += 1u64
+    Some(slot)
+}
+
+fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. cache.count {
+        let slot = cache.order[i]
+        let key = cache.rows[slot].key
+        if int.truncate(key >> 32u64) == idx || int.truncate(key) == idx {
+            release_pair(mut cache, slot)
+        } else {
+            cache.order[kept] = slot
+            kept += 1u64
+        }
+    }
+    cache.count = kept
+}
+
+pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) noalloc {
+    cache.count = list.len(pairs)
+    list.copy_from_slice(mut cache.rows, 0u64, pairs)
+    for i in 0u64 .. cache.count {
+        cache.order[i] = i
+    }
+    let cap = list.len(cache.rows)
+    cache.available = cap - cache.count
+    for i in 0u64 .. cache.available {
+        cache.free[i] = cap - i - 1u64
+    }
+}
+
 pub type ContactPool {
+    pairs: PairCache,
     contacts: Columns[ActiveContact],
     wide4: List[ContactWide4],
     batch_count: u32,
@@ -488,6 +612,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     let mut heads: List[Inline[u32, 4]] = list.with_capacity(cap64)
     list.fill(mut heads, cap64, [0u32; 4])
     ContactPool(
+        pairs: new_pair_cache(cap64),
         contacts,
         wide4,
         batch_count: 0u32,
@@ -512,6 +637,7 @@ pub fn key_names_body(key: u64, body_index: u32) -> bool noalloc {
 // Drop every active contact and every live warm-start entry that names body slot `body_index`, so
 // a body later placed in the slot starts with no contact history.
 pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
+    forget_pairs(mut pool.pairs, body_index)
     let mut kept: u32 = 0u32
     let mut ci: u32 = 0u32
     while ci < pool.count {
@@ -542,6 +668,7 @@ pkg fn forget_body_and_wake(
     mut bodies: body.BodyStore,
     body_index: u32,
 ) noalloc {
+    forget_pairs(mut pool.pairs, body_index)
     let mut kept: u32 = 0u32
     let mut ci: u32 = 0u32
     while ci < pool.count {
@@ -730,7 +857,7 @@ fn shell_sort_by_key(mut pool: ContactPool) noalloc {
 pub fn sort_contacts(mut pool: ContactPool) noalloc {
     // Canonical sort by (is_static, body_a, body_b, sub_key): dynamic-dynamic contacts solve first,
     // static ground/wall contacts solve last (matching Box3D constraint_graph.c:115 priority),
-    // and sequential Gauss-Seidel ordering gives rapid resting-stack convergence without contact recycling.
+    // and sequential Gauss-Seidel ordering gives rapid resting-stack convergence in the stack.
     shell_sort_by_key(mut pool)
 }
 
