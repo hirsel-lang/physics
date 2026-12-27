@@ -57,8 +57,6 @@ pub type BodySim {
     contact_revision: u32,
     transform: math.Transform,
     center: math.Vec3,
-    center0: math.Vec3,
-    rotation0: math.Quat,
     local_center: math.Vec3,
     force: math.Vec3,
     torque: math.Vec3,
@@ -124,10 +122,12 @@ pub type Integration {
     gain: Inline[f32, 8],
 }
 
-// A body to sweep at the end of the step: its place in `active` and the bounds it started from.
+// A body to sweep at the end of the step: its place in `active` and where it was before the step.
 pub type Sweep {
     k: u32,
-    start: math.Aabb,
+    bounds: math.Aabb,
+    center: math.Vec3,
+    rotation: math.Quat,
 }
 
 // What finalize needs of eight awake bodies and only `touch` can change, by lanes, with the pose it
@@ -281,8 +281,6 @@ const EMPTY_SIM: BodySim = BodySim(
     contact_revision: 0u32,
     transform: math.TRANSFORM_IDENTITY,
     center: math.VEC3_ZERO,
-    center0: math.VEC3_ZERO,
-    rotation0: math.QUAT_IDENTITY,
     local_center: math.VEC3_ZERO,
     force: math.VEC3_ZERO,
     torque: math.VEC3_ZERO,
@@ -420,7 +418,12 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(
         mut sweeps,
         cap64,
-        Sweep(k: 0u32, start: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)),
+        Sweep(
+            k: 0u32,
+            bounds: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
+            center: math.VEC3_ZERO,
+            rotation: math.QUAT_IDENTITY,
+        ),
     )
     // One row is enough, but a list of more than 256 KiB starts on a page of its own. There the lanes
     // of the row lie at multiples of 32 bytes, so no load of eight of them crosses a cache line.
@@ -520,8 +523,6 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         contact_revision: 0u32,
         transform: xf,
         center,
-        center0: center,
-        rotation0: q,
         local_center: props.center,
         force: math.VEC3_ZERO,
         torque: math.VEC3_ZERO,
@@ -579,8 +580,6 @@ pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc 
     sims.contact_revision[idx] = int.wrapping_add(sims.contact_revision[idx], 1u32)
     sims.transform[idx] = sim.transform
     sims.center[idx] = sim.center
-    sims.center0[idx] = sim.center0
-    sims.rotation0[idx] = sim.rotation0
     sims.local_center[idx] = sim.local_center
     sims.force[idx] = sim.force
     sims.torque[idx] = sim.torque
@@ -1064,8 +1063,6 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
     let center = math.tf_point(xf, store.sims.local_center[idx])
     store.sims.transform[idx] = xf
     store.sims.center[idx] = center
-    store.sims.center0[idx] = center
-    store.sims.rotation0[idx] = q
     if is_dynamic(store, idx) {
         store.sims.inv_inertia_world[idx] = math.sym3_rotate(q, store.sims.inv_inertia_local[idx])
     }

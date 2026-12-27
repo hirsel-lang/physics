@@ -561,12 +561,12 @@ fn translation_clears(
     float.gt(gap, 32.0 * math.FLT_EPSILON * scale - inset)
 }
 
-// Sweep body `i` from the start of the step, where its bounds were `start_aabb`, to where it is now.
+// Sweep body `i` from where it was before the step to where it is now.
 // If it hits something fixed on the way, leave it there and return true.
 fn stop_at_impact(
     mut bodies: body.BodyStore,
     i: u32,
-    start_aabb: math.Aabb,
+    start: body.Sweep,
     spherical: List[joint.SphericalSlot],
     filtered: List[bool],
     mut broad: broadphase.Broadphase,
@@ -574,15 +574,15 @@ fn stop_at_impact(
     cfg: SolverConfig,
     ctx: StepContext,
 ) -> bool noalloc {
-    let c0 = bodies.sims.center0[i]
-    let q0 = bodies.sims.rotation0[i]
+    let c0 = start.center
+    let q0 = start.rotation
     let c1 = bodies.sims.center[i]
     let q1 = bodies.sims.transform[i].q
     let lc = bodies.sims.local_center[i]
     let sweep = narrowphase.Sweep(local_center: lc, c0, c1, q0, q1)
     let mut best_frac: f32 = 1.0
     let mut world_normal: Option[math.Vec3] = None
-    let swept_aabb = math.aabb_union(start_aabb, bodies.metas.aabb[i])
+    let swept_aabb = math.aabb_union(start.bounds, bodies.metas.aabb[i])
     let fixed = broadphase.find_fixed(mut broad, i, swept_aabb)
     let mut end: u64 = int.widen(bodies.count)
     if let Some(count) = fixed {
@@ -630,19 +630,19 @@ fn stop_at_impact(
         // from there needs no support point.
         let corner = math3d.Vec3(
             x: if float.ge(dir.x, 0.0) {
-                start_aabb.max.x
+                start.bounds.max.x
             } else {
-                start_aabb.min.x
+                start.bounds.min.x
             },
             y: if float.ge(dir.y, 0.0) {
-                start_aabb.max.y
+                start.bounds.max.y
             } else {
-                start_aabb.min.y
+                start.bounds.min.y
             },
             z: if float.ge(dir.z, 0.0) {
-                start_aabb.max.z
+                start.bounds.max.z
             } else {
-                start_aabb.min.z
+                start.bounds.min.z
             },
         )
         let most_lead = math.v3_dot(math.v3_sub(corner, c0), dir)
@@ -677,8 +677,6 @@ fn stop_at_impact(
     let xf = math.Transform(p: p_toi, q: q_toi)
     bodies.sims.transform[i] = xf
     bodies.sims.center[i] = c_toi
-    bodies.sims.center0[i] = c_toi
-    bodies.sims.rotation0[i] = q_toi
     // Compensate lost gravity (Box3D solver.c:582-584)
     let time_loss = (1.0 - best_frac) * ctx.dt
     let mut v_toi = math.v3_mul_add(
@@ -750,6 +748,50 @@ pkg fn finalize_bodies_with_joints(
             let move = view bodies.moves[k / 8 - at]
             let row = view move.rows[lane]
             let i = bodies.active[k]
+            let sleep_velocity = row[finalize.SLEEP]
+            bodies.metas.sleep_velocity[i] = sleep_velocity
+            let flags = bodies.sims.flags[i]
+            let mut next_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
+            let mut is_fast = cfg.enable_continuous
+                && (
+                    (flags & body.BODY_FLAG_IS_BULLET) != 0u32
+                        || ((move.fast >> lane) & 1u64) != 0u64
+                )
+            let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
+            if !enable_sleep || float.gt(sleep_velocity, bodies.metas.sleep_threshold[i]) {
+                body.set_sleep_time(mut bodies, i, 0.0)
+            } else {
+                is_fast = false
+                body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
+            }
+            if is_fast {
+                next_flags = next_flags | body.BODY_FLAG_IS_FAST
+                let now = math3d.Aabb(
+                    min: math3d.Vec3(
+                        x: row[finalize.LOW],
+                        y: row[finalize.LOW + 1],
+                        z: row[finalize.LOW + 2],
+                    ),
+                    max: math3d.Vec3(
+                        x: row[finalize.HIGH],
+                        y: row[finalize.HIGH + 1],
+                        z: row[finalize.HIGH + 2],
+                    ),
+                )
+                // With nothing fixed near the way there is nothing to stop at.
+                if !static_world.is_empty || !broadphase.clears_fixed(broad, i, now) {
+                    bodies.sweeps[
+                        sweep_count
+                    ] = body.Sweep(
+                        k: int.truncate(k),
+                        bounds: bodies.metas.aabb[i],
+                        center: bodies.sims.center[i],
+                        rotation: bodies.sims.transform[i].q,
+                    )
+                    sweep_count += 1
+                }
+            }
+            bodies.sims.flags[i] = next_flags
             bodies.sims.center[
                 i
             ] = math3d.Vec3(
@@ -782,32 +824,9 @@ pkg fn finalize_bodies_with_joints(
                 yz: row[finalize.LOWER + 1],
                 zz: row[finalize.LOWER + 2],
             )
-            let sleep_velocity = row[finalize.SLEEP]
-            bodies.metas.sleep_velocity[i] = sleep_velocity
             inline.set_lanes(mut bodies.states.pose[i].row, 0u64, rest)
             bodies.sims.force[i] = math.VEC3_ZERO
             bodies.sims.torque[i] = math.VEC3_ZERO
-            let flags = bodies.sims.flags[i]
-            let mut next_flags = flags & ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
-            let mut is_fast = cfg.enable_continuous
-                && (
-                    (flags & body.BODY_FLAG_IS_BULLET) != 0u32
-                        || ((move.fast >> lane) & 1u64) != 0u64
-                )
-            let enable_sleep = cfg.enable_sleep && (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32
-            if !enable_sleep || float.gt(sleep_velocity, bodies.metas.sleep_threshold[i]) {
-                body.set_sleep_time(mut bodies, i, 0.0)
-            } else {
-                is_fast = false
-                body.set_sleep_time(mut bodies, i, body.sleep_time(bodies, i) + ctx.dt)
-            }
-            if is_fast {
-                next_flags = next_flags | body.BODY_FLAG_IS_FAST
-                bodies.sweeps[
-                    sweep_count
-                ] = body.Sweep(k: int.truncate(k), start: bodies.metas.aabb[i])
-            }
-            bodies.sims.flags[i] = next_flags
             bodies.metas.aabb[
                 i
             ] = math3d.Aabb(
@@ -822,30 +841,6 @@ pkg fn finalize_bodies_with_joints(
                     z: row[finalize.HIGH + 2],
                 ),
             )
-            // With nothing fixed near the way there is nothing to stop at.
-            if is_fast
-                && (
-                    !static_world.is_empty
-                        || !broadphase.clears_fixed(broad, i, bodies.metas.aabb[i])
-                ) {
-                sweep_count += 1
-                continue
-            }
-            bodies.sims.center0[
-                i
-            ] = math3d.Vec3(
-                x: row[finalize.CENTER_X],
-                y: row[finalize.CENTER_Y],
-                z: row[finalize.CENTER_Z],
-            )
-            bodies.sims.rotation0[
-                i
-            ] = math3d.Quat(
-                x: row[finalize.ROTATION],
-                y: row[finalize.ROTATION + 1],
-                z: row[finalize.ROTATION + 2],
-                w: row[finalize.ROTATION + 3],
-            )
         }
         at = end
     }
@@ -856,7 +851,7 @@ pkg fn finalize_bodies_with_joints(
         if stop_at_impact(
             mut bodies,
             i,
-            bodies.sweeps[at].start,
+            bodies.sweeps[at],
             spherical,
             filtered,
             mut broad,
@@ -866,9 +861,6 @@ pkg fn finalize_bodies_with_joints(
         ) {
             finalize.stop_mover(mut bodies, k)
             bodies.sims.flags[i] = bodies.sims.flags[i] | body.BODY_FLAG_HAD_TOI
-        } else {
-            bodies.sims.center0[i] = bodies.sims.center[i]
-            bodies.sims.rotation0[i] = bodies.sims.transform[i].q
         }
     }
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and
