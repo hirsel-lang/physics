@@ -5391,6 +5391,50 @@ fn spherical_sweep_partner(collide_connected: bool, use_toi: bool) -> (math.Tran
     (body.get_transform(w.bodies, b), hit)
 }
 
+// The same five pendulums solved with and without room for a packed row.
+// Share a fixed body, alternate which end moves and leave a scalar tail.
+@test
+fn law_spherical_batches_restore_the_same_impulses_as_single_joints() -> Result[(), ()] {
+    let mut cfg = default_world_config(0.25)
+    cfg.body_capacity = 6u32
+    cfg.contact_capacity = 8u32
+    let mut w = new_world(cfg)
+    let ball = shape.make_sphere(0.15, shape.default_material())
+    let pivot = create_body(mut w, body.default_body_def(Static, ball))
+    let mut last = pivot
+    for i in 1u32 .. 6u32 {
+        let x: f32 = float.from_int(i)
+        let mut def = body.default_body_def(Dynamic, ball)
+        def.position = v3(x, -1.0, 0.0)
+        def.linear_velocity = v3(0.0, 0.0, x * 0.25)
+        def.angular_velocity = v3(0.2, x, -0.5)
+        last = create_body(mut w, def)
+        let a = v3(x, 0.0, 0.0)
+        let b = math.VEC3_AXIS_Y
+        if i % 2u32 == 0u32 {
+            let _ = add_spherical_joint(mut w, last, pivot, spherical_def(b, a, false))
+        } else {
+            let _ = add_spherical_joint(mut w, pivot, last, spherical_def(a, b, false))
+        }
+    }
+    let dt: f32 = 1.0 / 60.0
+    step_world(mut w, dt)
+    assert(w.spherical_batch_count == 1u64)
+    let snap = capture_world_snapshot(w)
+    let mut single = new_world(cfg)
+    restore_world_snapshot(mut single, snap)
+    list.truncate(mut single.spherical_batches, 0u64)
+    disable_body(mut w, last)
+    step_world(mut w, dt)
+    restore_world_snapshot(mut w, snap)
+    for _ in 0u32 .. 8u32 {
+        step_world(mut single, dt)
+        step_world(mut w, dt)
+        assert(hash_world_sha256(w) == hash_world_sha256(single))
+    }
+    Ok(())
+}
+
 @test
 fn law_spherical_collision_filter_applies_to_continuous_sweeps() -> Result[(), ()] {
     let (free, _) = spherical_sweep_partner(false, false)

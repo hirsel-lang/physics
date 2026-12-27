@@ -64,6 +64,9 @@ pub type World {
     spherical_joints: List[joint.SphericalSlot],
     // The live slots of `spherical_joints` in the order they are solved.
     spherical_order: List[u32],
+    // Step scratch, rebuilt from spherical_order and the restored slots.
+    spherical_batches: List[joint.SphericalBatch],
+    spherical_batch_count: u64,
 }
 
 pub fn new_world(cfg: WorldConfig) -> World {
@@ -100,6 +103,8 @@ pub fn new_world(cfg: WorldConfig) -> World {
         tire_joints: list.new(),
         spherical_joints: list.new(),
         spherical_order: list.new(),
+        spherical_batches: joint.spherical_scratch(cfg.body_capacity),
+        spherical_batch_count: 0u64,
     )
 }
 
@@ -368,25 +373,68 @@ fn wake_across_spherical_joints(mut w: World) -> bool noalloc {
 
 fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
     let warm = w.config.solver.enable_warm_starting
-    for i in 0u64 .. list.len(w.spherical_joints) {
+    for i in w.spherical_order {
         if let Some(mut j) = w.spherical_joints[i].joint {
             joint.prepare_spherical_joint(mut j, w.bodies, softness, warm)
         }
     }
+    let n = list.len(w.spherical_order)
+    let mut i = 0u64
+    let mut k = 0u64
+    while i < n {
+        if i + 4 <= n
+            && k < list.len(w.spherical_batches)
+            && joint.pack_spherical(
+                mut w.spherical_batches[k],
+                w.spherical_joints,
+                w.spherical_order,
+                i,
+                w.bodies,
+            ) {
+            k += 1
+            i += 4
+        } else {
+            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
+                if j.awake {
+                    joint.refresh_point_mass(mut j, w.bodies)
+                }
+            }
+            i += 1
+        }
+    }
+    w.spherical_batch_count = k
 }
 
 fn warm_start_spherical_joints(mut w: World) noalloc {
-    for i in w.spherical_order {
-        if let Some(mut j) = w.spherical_joints[i].joint {
-            joint.warm_start_spherical_joint(mut j, mut w.bodies)
+    let mut i = 0u64
+    let mut k = 0u64
+    while i < list.len(w.spherical_order) {
+        if k < w.spherical_batch_count && w.spherical_batches[k].start == i {
+            joint.warm_spherical_batch(w.spherical_batches[k], mut w.bodies.states)
+            k += 1
+            i += 4
+        } else {
+            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
+                joint.warm_start_spherical_joint(mut j, mut w.bodies)
+            }
+            i += 1
         }
     }
 }
 
 fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
-    for i in w.spherical_order {
-        if let Some(mut j) = w.spherical_joints[i].joint {
-            joint.solve_spherical_joint(mut j, mut w.bodies, inv_h, use_bias)
+    let mut i = 0u64
+    let mut k = 0u64
+    while i < list.len(w.spherical_order) {
+        if k < w.spherical_batch_count && w.spherical_batches[k].start == i {
+            joint.solve_spherical_batch(mut w.spherical_batches[k], mut w.bodies.states, use_bias)
+            k += 1
+            i += 4
+        } else {
+            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
+                joint.solve_spherical_joint(mut j, mut w.bodies, inv_h, use_bias)
+            }
+            i += 1
         }
     }
 }
@@ -966,6 +1014,7 @@ fn step_after_characters(
         )
         rji += 1u64
     }
+    w.spherical_batch_count = 0u64
     prepare_spherical(mut w, ctx.contact_softness)
     contact.pack_wide4_bundles(mut w.contacts, mut w.bodies)
     let no_joints = w.veh_count == 0u32
@@ -1075,6 +1124,13 @@ fn step_after_characters(
             use_bias = false
         }
         sub += 1u32
+    }
+    for k in 0u64 .. w.spherical_batch_count {
+        joint.store_spherical_batch(
+            w.spherical_batches[k],
+            mut w.spherical_joints,
+            w.spherical_order,
+        )
     }
     // Post-substep Restitution
     if ctx.any_restitution {

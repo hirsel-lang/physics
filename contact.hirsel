@@ -151,9 +151,9 @@ pub type ContactWide4 {
     points: Inline[WidePoint, 4],
 }
 
-const ZERO3: Wide3 = Wide3(x: simd.splat(0.0f32), y: simd.splat(0.0f32), z: simd.splat(0.0f32))
+pkg const ZERO3: Wide3 = Wide3(x: simd.splat(0.0f32), y: simd.splat(0.0f32), z: simd.splat(0.0f32))
 
-const NO_INERTIA: WideInertia = WideInertia(
+pkg const NO_INERTIA: WideInertia = WideInertia(
     xx: simd.splat(0.0f32),
     xy: simd.splat(0.0f32),
     xz: simd.splat(0.0f32),
@@ -846,7 +846,7 @@ pub fn sort_contacts(mut pool: ContactPool) noalloc {
     shell_sort_by_key(mut pool)
 }
 
-fn pack3(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Wide3 noalloc {
+pkg fn pack3(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Wide3 noalloc {
     Wide3(
         x: simd.from([a.x, b.x, c.x, d.x]),
         y: simd.from([a.y, b.y, c.y, d.y]),
@@ -854,7 +854,7 @@ fn pack3(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Wide3 noallo
     )
 }
 
-fn pack_inertia(
+pkg fn pack_inertia(
     a: math.SymMat3,
     b: math.SymMat3,
     c: math.SymMat3,
@@ -1229,18 +1229,18 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
     n
 }
 
-type Motion {
+pkg type Motion {
     v: Wide3,
     w: Wide3,
 }
 
-type Pose {
+pkg type Pose {
     p: Wide3,
     q: Wide3,
     qw: Lane,
 }
 
-fn motion(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Motion noalloc {
+pkg fn motion(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Motion noalloc {
     let i = ids[0]
     if ids[1] == i && ids[2] == i && ids[3] == i {
         let v = states.linear_velocity[i]
@@ -1300,7 +1300,7 @@ fn motion(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Motion noallo
     )
 }
 
-fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noalloc {
+pkg fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noalloc {
     let i = ids[0]
     if ids[1] == i && ids[2] == i && ids[3] == i {
         let p = states.delta_position[i]
@@ -1368,7 +1368,7 @@ fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noalloc {
     )
 }
 
-fn scatter(
+pkg fn scatter(
     mut states: Columns[body.BodyState],
     ids: Inline[u32, 4],
     writes: u32,
@@ -2347,7 +2347,7 @@ pkg fn apply_restitution(
     }
 }
 
-fn lanes(x: Lane) -> Inline[f32, 4] noalloc {
+pkg fn lanes(x: Lane) -> Inline[f32, 4] noalloc {
     let mut out = [0.0f32; 4]
     inline.set_lanes(mut out, 0u64, x)
     out
