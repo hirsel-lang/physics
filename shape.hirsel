@@ -85,6 +85,9 @@ pub type SmallHull {
     min_extent: f32,
     // Per-axis largest distance from `center` to a vertex.
     max_extent: math.Vec3,
+    // How far a direction between the normals of two neighbouring faces can misjudge the hull, for each
+    // unit of distance: from corners off their planes, sharp edges and rounding.
+    looseness: f32,
     points: HullPoints,
     vertex_edges: Inline[u8, 16],
     planes: HullPlanes,
@@ -246,6 +249,12 @@ const BOX_HULL_ZERO_FACE: HullFace = HullFace(edge: 0u8, count: 0u8, pairs: 0u64
 
 const BOX_HULL_ZERO_EDGE: HullHalfEdge = HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
 
+// The rounding that `edge_looseness` allows for.
+const LEAST_LOOSENESS: f32 = 1.0e-5
+
+// `edge_looseness` of a box: its corners lie on its planes, and its faces meet at right angles.
+const BOX_LOOSENESS: f32 = 1.5e-5
+
 const BOX_HULL_TOPOLOGY: SmallHull = SmallHull(
     vertex_count: 8u8,
     face_count: 6u8,
@@ -255,6 +264,7 @@ const BOX_HULL_TOPOLOGY: SmallHull = SmallHull(
     central_inertia: math.MAT3_ZERO,
     min_extent: 0.0,
     max_extent: math.VEC3_ZERO,
+    looseness: BOX_LOOSENESS,
     points: NO_POINTS,
     vertex_edges: [
         8u8,
@@ -1564,6 +1574,83 @@ fn set_bulk(mut h: SmallHull, mut loops: HullLoops) noalloc {
     h.max_extent = ext
 }
 
+// The `looseness` of a hull with its planes and edges, before `set_bulk` moves the loops.
+fn edge_looseness(h: SmallHull, loops: HullLoops) -> f32 noalloc {
+    // The farthest a corner lies outside a plane, or off the plane of its face. `size` is a distance
+    // between two corners, so no more than the hull's.
+    let mut off: Four = simd.splat(0.0)
+    for v in 0u64 .. int.widen(h.vertex_count) {
+        let x: Four = simd.splat(h.points.x[v])
+        let y: Four = simd.splat(h.points.y[v])
+        let z: Four = simd.splat(h.points.z[v])
+        let mut f = 0u64
+        while f < int.widen(h.face_count) {
+            let nx: Four = inline.lanes(h.planes.x, f)
+            let ny: Four = inline.lanes(h.planes.y, f)
+            let nz: Four = inline.lanes(h.planes.z, f)
+            let offset: Four = inline.lanes(h.planes.offset, f)
+            let along = simd.add(simd.add(simd.mul(nx, x), simd.mul(ny, y)), simd.mul(nz, z))
+            let past = simd.sub(along, offset)
+            off = simd.select(simd.gt(past, off), past, off)
+            f += 4u64
+        }
+    }
+    let ranks: Four = simd.from([0.0f32, 1.0, 2.0, 3.0])
+    let zero: Four = simd.splat(0.0)
+    let mut size_sq = zero
+    let mut tilt_sq = zero
+    let mut i = 0u64
+    for f in 0u64 .. int.widen(h.face_count) {
+        let stop: u64 = int.widen(loops.ends[f] & 127u8)
+        let side = plane(h.planes, f)
+        let nx: Four = simd.splat(side.normal.x)
+        let ny: Four = simd.splat(side.normal.y)
+        let nz: Four = simd.splat(side.normal.z)
+        let offset: Four = simd.splat(side.offset)
+        while i < stop {
+            let used = simd.lt(ranks, simd.splat(float.from_int(stop - i)))
+            let px: Four = inline.lanes(loops.x, i)
+            let py: Four = inline.lanes(loops.y, i)
+            let pz: Four = inline.lanes(loops.z, i)
+            let qx: Four = inline.lanes(loops.x, i + 1u64)
+            let qy: Four = inline.lanes(loops.y, i + 1u64)
+            let qz: Four = inline.lanes(loops.z, i + 1u64)
+            let ex = simd.sub(qx, px)
+            let ey = simd.sub(qy, py)
+            let ez = simd.sub(qz, pz)
+            let level = simd.add(simd.add(simd.mul(nx, px), simd.mul(ny, py)), simd.mul(nz, pz))
+            let apart = simd.abs(simd.sub(level, offset))
+            let rise = simd.add(simd.add(simd.mul(nx, ex), simd.mul(ny, ey)), simd.mul(nz, ez))
+            let len_sq = simd.add(simd.add(simd.mul(ex, ex), simd.mul(ey, ey)), simd.mul(ez, ez))
+            let slope = simd.div(simd.mul(rise, rise), len_sq)
+            off = simd.select(used & simd.gt(apart, off), apart, off)
+            tilt_sq = simd.select(used & simd.gt(slope, tilt_sq), slope, tilt_sq)
+            size_sq = simd.select(used & simd.gt(len_sq, size_sq), len_sq, size_sq)
+            i += 4u64
+        }
+        i = stop + 1u64
+    }
+    let mut across: f32 = 1.0
+    let mut e = 0u32
+    while e < int.widen(h.edge_count) {
+        let a = plane(h.planes, int.widen(h.edges[e].face))
+        let b = plane(h.planes, int.widen(h.edges[e + 1u32].face))
+        across = math.min_f32(across, 0.5 + 0.5 * math.v3_dot(a.normal, b.normal))
+        e += 2u32
+    }
+    // The direction halfway between two normals is this long before it is normalized.
+    let middle = float.sqrt(math.max_f32(across, math.FLT_EPSILON))
+    let size = float.sqrt(most_lane(size_sq))
+    (most_lane(off) / size + float.sqrt(most_lane(tilt_sq)) + LEAST_LOOSENESS) / middle
+}
+
+fn most_lane(v: Four) -> f32 noalloc {
+    math.max_f32(
+        math.max_f32(simd.extract(v, 0), simd.extract(v, 1)),
+        math.max_f32(simd.extract(v, 2), simd.extract(v, 3)),
+    )
+}
+
 // Builds the convex hull of model-space points as a SmallHull with exact volume-integral mass.
 // Points within a scale-relative tolerance of the hull are treated as on it, and coplanar
 // triangles merge into polygon faces. Refuses hulls with more than MAX_SMALL_HULL_VERTS corners
@@ -1696,6 +1783,7 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         return Error(Degenerate)
     }
     face_planes(loops, mut hull)
+    hull.looseness = edge_looseness(hull, loops)
     set_bulk(mut hull, mut loops)
     if !float.gt(hull.volume, 0.0) || !float.gt(hull.min_extent, 0.0) {
         return Error(Degenerate)
@@ -1712,6 +1800,7 @@ const NO_HULL: SmallHull = SmallHull(
     central_inertia: math.MAT3_ZERO,
     min_extent: 0.0,
     max_extent: math.VEC3_ZERO,
+    looseness: 0.0,
     points: NO_POINTS,
     vertex_edges: [0xffu8; 16],
     planes: NO_PLANES,

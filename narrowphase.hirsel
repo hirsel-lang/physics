@@ -1156,6 +1156,7 @@ fn build_face_a_contact(
 // Where a hull pair is worked out. The next pair writes over it without clearing it, so slots past a
 // count hold what earlier pairs left.
 pub opaque type HullWork {
+    planes: shape.HullPlanes,
     edges: EdgeLanes,
     sides: SidePlanes,
     poly: ClipPolygon,
@@ -1165,6 +1166,7 @@ pub opaque type HullWork {
 }
 
 pkg const NO_WORK: HullWork = HullWork(
+    planes: shape.NO_PLANES,
     edges: NO_EDGES,
     sides: NO_SIDES,
     poly: NO_POLYGON,
@@ -1272,21 +1274,30 @@ fn build_face_b_contact(
     (sep, true)
 }
 
-// The separating-axis queries of two hulls: the deepest face of each against the other's support
-// vertex, and the deepest Gauss-map edge pair. None when any axis separates them by more than the
-// speculative distance.
-type HullSat {
+// The deepest face of each of two hulls against the other's support vertex.
+type HullFaces {
     face_a_sep: f32,
     face_a: u32,
     support_b: u32,
     face_b_sep: f32,
     face_b: u32,
     support_a: u32,
-    edge_sep: f32,
-    edge_a: u32,
-    edge_b: u32,
-    edge_normal: math.Vec3,
 }
+
+// The deepest Gauss-map edge pair of two hulls, or `NO_EDGE_PAIR`.
+type HullEdges {
+    sep: f32,
+    a: u32,
+    b: u32,
+    normal: math.Vec3,
+}
+
+const NO_EDGE_PAIR: HullEdges = HullEdges(
+    sep: -math.FLT_MAX,
+    a: 0xffff_ffffu32,
+    b: 0xffff_ffffu32,
+    normal: math.VEC3_AXIS_Y,
+)
 
 type Eight = Simd[f32, 8]
 
@@ -1449,6 +1460,27 @@ fn query_faces(
     (best, face, vertex)
 }
 
+// The twin pairs of a hull whose edge can separate it from another by more than `limit`, as bits, going
+// by two points of the other hull. The direction of an edge lies between the normals of its two faces.
+// Along it, a point is at most as far out as beyond the farther face, unless it is beyond both.
+fn edges_near(
+    hull: shape.SmallHull,
+    planes: shape.HullPlanes,
+    p: math.Vec3,
+    q: math.Vec3,
+    limit: f32,
+    slack: f32,
+) -> u64 noalloc {
+    let count: u32 = int.widen(hull.face_count)
+    let (near_p, near_q) = faces_near(planes, count, p, q, limit)
+    if float.le(limit, 0.0) {
+        return pairs_on(hull, near_p) & pairs_on(hull, near_q)
+    }
+    let (level_p, level_q) = faces_near(planes, count, p, q, -limit - 2.0 * slack)
+    (pairs_on(hull, near_p) | pairs_between(hull, level_p))
+        & (pairs_on(hull, near_q) | pairs_between(hull, level_q))
+}
+
 // One bit per face that has the point no deeper than `limit` below its plane, for two points.
 fn faces_near(
     planes: shape.HullPlanes,
@@ -1494,6 +1526,20 @@ fn pairs_on(hull: shape.SmallHull, faces: u64) -> u64 noalloc {
         left = left & (left - 1u64)
     }
     pairs
+}
+
+// The twin pairs with a bit in `faces` for both of their faces, as bits.
+fn pairs_between(hull: shape.SmallHull, faces: u64) -> u64 noalloc {
+    let mut left = faces
+    let mut once = 0u64
+    let mut twice = 0u64
+    while left != 0u64 {
+        let pairs = hull.faces[int.trailing_zeros(left)].pairs
+        twice = twice | (once & pairs)
+        once = once | pairs
+        left = left & (left - 1u64)
+    }
+    twice
 }
 
 // Twin pairs of B in A's frame: the normals of the two faces and the edge vector.
@@ -1569,17 +1615,18 @@ fn crossing_edges(edges: EdgeLanes, count: u32, hull: shape.SmallHull, index: u3
     found & ((1u64 << int.widen(count)) - 1u64)
 }
 
-fn hull_sat(
+// The face queries of two hulls. None when a face separates them by more than the speculative distance.
+// Leaves the planes of B in A's frame in `planes_b`.
+fn hull_faces(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     mut cache: SatCache,
-    mut edges: EdgeLanes,
-) -> Option[HullSat] noalloc {
+    mut planes_b: shape.HullPlanes,
+) -> Option[HullFaces] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
     let vc_a: u32 = int.widen(hull_a.vertex_count)
     let vc_b: u32 = int.widen(hull_b.vertex_count)
-    let mut planes_b = shape.NO_PLANES
     let (
         best_face_a_sep,
         best_face_a,
@@ -1608,11 +1655,67 @@ fn hull_sat(
         )
         return None
     }
-    // Edge-Edge Gauss map query (Box3D convex_manifold.c:1404-1435)
-    let mut best_edge_sep: f32 = -math.FLT_MAX
-    let mut best_edge_a: u32 = 0xffff_ffffu32
-    let mut best_edge_b: u32 = 0xffff_ffffu32
-    let mut best_edge_normal = math.VEC3_AXIS_Y
+    Some(HullFaces(
+        face_a_sep: best_face_a_sep,
+        face_a: best_face_a,
+        support_b: best_support_b,
+        face_b_sep: best_face_b_sep,
+        face_b: best_face_b,
+        support_a: best_support_a,
+    ))
+}
+
+// The edge pair that separates two hulls the most (Box3D convex_manifold.c:1404-1435), if one does by
+// more than `least`. None when one does by more than the speculative distance. `work` holds the planes
+// of B from `hull_faces`.
+fn hull_edges(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    faces: HullFaces,
+    clip: ClipMiddle,
+    least: f32,
+    mut cache: SatCache,
+    mut work: HullWork,
+) -> Option[HullEdges] noalloc {
+    let reach = math.v3_len(xf_b_to_a.p)
+        + math.v3_len(hull_a.center)
+        + math.v3_len(hull_a.max_extent)
+        + math.v3_len(hull_b.center)
+        + math.v3_len(hull_b.max_extent)
+    let slack = reach * (hull_a.looseness + hull_b.looseness)
+    let limit = math.min_f32(least, math.SPECULATIVE_DISTANCE) - slack
+    // Two points of each hull: the support vertex, and one that lies far behind the side faces a vertex
+    // can reach past.
+    let (inner_a, inner_b) = if clip.found {
+        (clip.on_a, clip.on_b)
+    } else {
+        (hull_a.center, math.tf_point(xf_b_to_a, hull_b.center))
+    }
+    let mut pairs_a = edges_near(
+        hull_a,
+        hull_a.planes,
+        math.tf_point(xf_b_to_a, shape.corner(hull_b.points, int.widen(faces.support_b))),
+        inner_b,
+        limit,
+        slack,
+    )
+    if pairs_a == 0u64 {
+        return Some(NO_EDGE_PAIR)
+    }
+    let mut pairs_b = edges_near(
+        hull_b,
+        work.planes,
+        shape.corner(hull_a.points, int.widen(faces.support_a)),
+        inner_a,
+        limit,
+        slack,
+    )
+    if pairs_b == 0u64 {
+        return Some(NO_EDGE_PAIR)
+    }
+    let mut best = NO_EDGE_PAIR
+    let vc_b: u32 = int.widen(hull_b.vertex_count)
     let mut px: Inline[f32, 16] = [0.0; 16]
     let mut py: Inline[f32, 16] = [0.0; 16]
     let mut pz: Inline[f32, 16] = [0.0; 16]
@@ -1631,58 +1734,29 @@ fn hull_sat(
         inline.set_lanes(mut pz, at, simd.add(turned.z, shift.z))
         vb += 8u32
     }
-    // An axis on the arc between two faces of A separates the hulls by at most the larger
-    // separation of any one point of B from those faces, when both are negative. The best face axis
-    // comes with such a point on each hull, and the center is another: it lies far behind the side
-    // faces that a corner touches. An edge that cannot beat that axis changes nothing. The slack
-    // covers rounding and faces that are not quite flat.
-    let reach = math.v3_len(xf_b_to_a.p)
-        + math.v3_len(hull_a.center)
-        + math.v3_len(hull_a.max_extent)
-        + math.v3_len(hull_b.center)
-        + math.v3_len(hull_b.max_extent)
-    let deepest = math.min_f32(math.max_f32(best_face_a_sep, best_face_b_sep), 0.0)
-    let limit = deepest - math.LINEAR_SLOP - 0.001 * reach
-    let touch = math.v3(px[best_support_b], py[best_support_b], pz[best_support_b])
-    let fc_a: u32 = int.widen(hull_a.face_count)
-    let fc_b: u32 = int.widen(hull_b.face_count)
-    let center_b = math.tf_point(xf_b_to_a, hull_b.center)
-    let (near_a, inner_a) = faces_near(hull_a.planes, fc_a, touch, center_b, limit)
-    let (
-        near_b,
-        inner_b,
-    ) = faces_near(
-        planes_b,
-        fc_b,
-        shape.corner(hull_a.points, int.widen(best_support_a)),
-        hull_a.center,
-        limit,
-    )
     let mut edges_b: Inline[u32, 48] = [0u32; 48]
     let mut count_b = 0u32
-    let mut pairs_b = pairs_on(hull_b, near_b) & pairs_on(hull_b, inner_b)
     while pairs_b != 0u64 {
         let k: u32 = int.trailing_zeros(pairs_b)
         pairs_b = pairs_b & (pairs_b - 1u64)
         let e = hull_b.edges[2u32 * k]
         let t = hull_b.edges[2u32 * k + 1u32]
-        edges.ux[count_b] = planes_b.x[e.face]
-        edges.uy[count_b] = planes_b.y[e.face]
-        edges.uz[count_b] = planes_b.z[e.face]
-        edges.vx[count_b] = planes_b.x[t.face]
-        edges.vy[count_b] = planes_b.y[t.face]
-        edges.vz[count_b] = planes_b.z[t.face]
-        edges.ex[count_b] = px[t.origin] - px[e.origin]
-        edges.ey[count_b] = py[t.origin] - py[e.origin]
-        edges.ez[count_b] = pz[t.origin] - pz[e.origin]
+        work.edges.ux[count_b] = work.planes.x[e.face]
+        work.edges.uy[count_b] = work.planes.y[e.face]
+        work.edges.uz[count_b] = work.planes.z[e.face]
+        work.edges.vx[count_b] = work.planes.x[t.face]
+        work.edges.vy[count_b] = work.planes.y[t.face]
+        work.edges.vz[count_b] = work.planes.z[t.face]
+        work.edges.ex[count_b] = px[t.origin] - px[e.origin]
+        work.edges.ey[count_b] = py[t.origin] - py[e.origin]
+        work.edges.ez[count_b] = pz[t.origin] - pz[e.origin]
         edges_b[count_b] = 2u32 * k
         count_b += 1u32
     }
-    let mut pairs_a = pairs_on(hull_a, near_a) & pairs_on(hull_a, inner_a)
     while pairs_a != 0u64 {
         let j: u32 = int.trailing_zeros(pairs_a)
         pairs_a = pairs_a & (pairs_a - 1u64)
-        let mut found = crossing_edges(edges, count_b, hull_a, 2u32 * j)
+        let mut found = crossing_edges(work.edges, count_b, hull_a, 2u32 * j)
         if found == 0u64 {
             continue
         }
@@ -1693,62 +1767,68 @@ fn hull_sat(
         while found != 0u64 {
             let slot: u32 = int.trailing_zeros(found)
             found = found & (found - 1u64)
-            let u = math.v3(edges.ux[slot], edges.uy[slot], edges.uz[slot])
-            let v = math.v3(edges.vx[slot], edges.vy[slot], edges.vz[slot])
+            let u = math.v3(work.edges.ux[slot], work.edges.uy[slot], work.edges.uz[slot])
+            let v = math.v3(work.edges.vx[slot], work.edges.vy[slot], work.edges.vz[slot])
             let toward = math.v3_dot(u, vec_a)
             let frac = toward / (toward - math.v3_dot(v, vec_a))
             let axis = math.v3_normalize(math.v3_lerp(u, v, frac))
             let ib = edges_b[slot]
             let tip = hull_b.edges[ib + 1u32].origin
             let sep = math.v3_dot(axis, math.v3_sub(q_a, math.v3(px[tip], py[tip], pz[tip])))
-            if float.gt(sep, spec) {
+            if float.gt(sep, math.SPECULATIVE_DISTANCE) {
                 cache = SatCache(kind: EDGE_PAIR, index_a: 2u32 * j, index_b: ib, separation: sep)
                 return None
             }
-            if float.gt(sep, best_edge_sep) {
-                best_edge_sep = sep
-                best_edge_a = 2u32 * j
-                best_edge_b = ib
-                best_edge_normal = math.v3_neg(axis)
+            if float.gt(sep, best.sep) {
+                best = HullEdges(sep, a: 2u32 * j, b: ib, normal: math.v3_neg(axis))
             }
         }
     }
-    Some(HullSat(
-        face_a_sep: best_face_a_sep,
-        face_a: best_face_a,
-        support_b: best_support_b,
-        face_b_sep: best_face_b_sep,
-        face_b: best_face_b,
-        support_a: best_support_a,
-        edge_sep: best_edge_sep,
-        edge_a: best_edge_a,
-        edge_b: best_edge_b,
-        edge_normal: best_edge_normal,
-    ))
+    Some(best)
 }
 
-// The edge-pair contact that replaces the face contact when the face clip found nothing and the
-// edge axis separates more, or when the edge axis beats the clipped face by more than the linear
-// slop (Box3D convex_manifold.c:1570-1595).
+// The middle of the contact points of two faces, on each hull. Nothing without points.
+type ClipMiddle {
+    found: bool,
+    on_a: math.Vec3,
+    on_b: math.Vec3,
+}
+
+// Each contact point lies halfway between the two faces, along the normal. `sum` and `sep` add up the
+// points and separations of `count` of them.
+fn clip_middle(count: u32, sum: math.Vec3, sep: f32, normal: math.Vec3) -> ClipMiddle noalloc {
+    if count == 0u32 {
+        return ClipMiddle(found: false, on_a: math.VEC3_ZERO, on_b: math.VEC3_ZERO)
+    }
+    let share: f32 = 1.0 / float.from_int(count)
+    let middle = math.v3_scale(share, sum)
+    let half = math.v3_scale(0.5 * share * sep, normal)
+    ClipMiddle(found: true, on_a: math.v3_sub(middle, half), on_b: math.v3_add(middle, half))
+}
+
+// What an edge pair has to separate the hulls by to replace the face contact: more than the faces when
+// the face clip found nothing, or more than the clipped face by the linear slop (Box3D
+// convex_manifold.c:1570-1595).
+fn least_edge_sep(faces: HullFaces, face_point_count: u32, clip_sep: f32) -> f32 noalloc {
+    let past_clip = clip_sep + math.LINEAR_SLOP
+    if face_point_count == 0u32 {
+        return math.min_f32(math.max_f32(faces.face_a_sep, faces.face_b_sep), past_clip)
+    }
+    past_clip
+}
+
+// The contact of an edge pair that separates the hulls by more than `least`.
 fn hull_edge_contact(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
-    sat: HullSat,
-    face_point_count: u32,
-    clip_sep: f32,
+    edges: HullEdges,
+    least: f32,
 ) -> Option[LocalManifoldPoint] noalloc {
-    if sat.edge_a == 0xffff_ffffu32 {
+    if edges.a == 0xffff_ffffu32 || !float.gt(edges.sep, least) {
         return None
     }
-    let face_sep = math.max_f32(sat.face_a_sep, sat.face_b_sep)
-    if !(
-        (face_point_count == 0u32 && float.gt(sat.edge_sep, face_sep))
-            || float.gt(sat.edge_sep, clip_sep + math.LINEAR_SLOP)
-    ) {
-        return None
-    }
-    edge_point(hull_a, hull_b, xf_b_to_a, sat.edge_a, sat.edge_b, sat.edge_normal)
+    edge_point(hull_a, hull_b, xf_b_to_a, edges.a, edges.b, edges.normal)
 }
 
 fn edge_point(
@@ -1895,18 +1975,18 @@ pkg fn collide_hulls_cached(
         out = LOCAL_MANIFOLD_EMPTY
         cache = EMPTY_AXIS
     }
-    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache, mut work.edges) else {
+    let Some(faces) = hull_faces(hull_a, hull_b, xf_b_to_a, mut cache, mut work.planes) else {
         return
     }
-    let face_a = float.gt(sat.face_a_sep, sat.face_b_sep)
+    let face_a = float.gt(faces.face_a_sep, faces.face_b_sep)
     let (clip_sep, ok) = if face_a {
         build_face_a_contact(
             mut out,
             hull_a,
             hull_b,
             xf_b_to_a,
-            sat.face_a,
-            sat.support_b,
+            faces.face_a,
+            faces.support_b,
             mut work,
         )
     } else {
@@ -1915,8 +1995,8 @@ pkg fn collide_hulls_cached(
             hull_a,
             hull_b,
             xf_b_to_a,
-            sat.face_b,
-            sat.support_a,
+            faces.face_b,
+            faces.support_a,
             mut work,
         )
     }
@@ -1924,28 +2004,42 @@ pkg fn collide_hulls_cached(
         cache = if face_a {
             SatCache(
                 kind: FACE_A,
-                index_a: sat.face_a,
-                index_b: sat.support_b,
+                index_a: faces.face_a,
+                index_b: faces.support_b,
                 separation: clip_sep,
             )
         } else {
             SatCache(
                 kind: FACE_B,
-                index_a: sat.support_a,
-                index_b: sat.face_b,
+                index_a: faces.support_a,
+                index_b: faces.face_b,
                 separation: clip_sep,
             )
         }
     }
-    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, out.point_count, clip_sep) {
+    let mut sum = math.VEC3_ZERO
+    let mut sep: f32 = 0.0
+    for k in 0u32 .. out.point_count {
+        sum = math.v3_add(sum, out.points[k].point)
+        sep += out.points[k].separation
+    }
+    let clip = clip_middle(out.point_count, sum, sep, out.normal)
+    let least = least_edge_sep(faces, out.point_count, clip_sep)
+    let Some(
+        edges,
+    ) = hull_edges(hull_a, hull_b, xf_b_to_a, faces, clip, least, mut cache, mut work) else {
         out = LOCAL_MANIFOLD_EMPTY
-        out.normal = sat.edge_normal
+        return
+    }
+    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, edges, least) {
+        out = LOCAL_MANIFOLD_EMPTY
+        out.normal = edges.normal
         out.point_count = 1u32
         out.points[0] = ep
         cache = SatCache(
             kind: EDGE_PAIR,
-            index_a: sat.edge_a,
-            index_b: sat.edge_b,
+            index_a: edges.a,
+            index_b: edges.b,
             separation: ep.separation,
         )
     }
@@ -1973,20 +2067,20 @@ pub fn collide_hulls_unreduced(
 ) -> ClipManifold noalloc {
     let mut cache = EMPTY_AXIS
     let mut work = NO_WORK
-    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache, mut work.edges) else {
+    let Some(faces) = hull_faces(hull_a, hull_b, xf_b_to_a, mut cache, mut work.planes) else {
         return CLIP_MANIFOLD_EMPTY
     }
     let mut out = CLIP_MANIFOLD_EMPTY
-    let face_a = float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep)
+    let face_a = float.ge(faces.face_a_sep + 1.0e-5, faces.face_b_sep)
     let (count, clip_sep) = if face_a {
-        face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b, mut work)
+        face_clip_points(hull_a, hull_b, xf_b_to_a, faces.face_a, faces.support_b, mut work)
     } else {
         face_clip_points(
             hull_b,
             hull_a,
             math.tf_invert(xf_b_to_a),
-            sat.face_b,
-            sat.support_a,
+            faces.face_b,
+            faces.support_a,
             mut work,
         )
     }
@@ -1994,12 +2088,12 @@ pub fn collide_hulls_unreduced(
         out.point_count = count
         let mat = math.m3_from_quat(xf_b_to_a.q)
         out.normal = if face_a {
-            shape.plane(hull_a.planes, int.widen(sat.face_a)).normal
+            shape.plane(hull_a.planes, int.widen(faces.face_a)).normal
         } else {
             math
                 .v3_neg(math.m3_mul_v(
                 mat,
-                shape.plane(hull_b.planes, int.widen(sat.face_b)).normal,
+                shape.plane(hull_b.planes, int.widen(faces.face_b)).normal,
             ))
         }
         for k in 0u32 .. count {
@@ -2017,9 +2111,22 @@ pub fn collide_hulls_unreduced(
             }
         }
     }
-    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, out.point_count, clip_sep) {
+    let mut sum = math.VEC3_ZERO
+    let mut sep: f32 = 0.0
+    for k in 0u32 .. out.point_count {
+        sum = math.v3_add(sum, out.points[k].point)
+        sep += out.points[k].separation
+    }
+    let clip = clip_middle(out.point_count, sum, sep, out.normal)
+    let least = least_edge_sep(faces, out.point_count, clip_sep)
+    let Some(
+        edges,
+    ) = hull_edges(hull_a, hull_b, xf_b_to_a, faces, clip, least, mut cache, mut work) else {
+        return CLIP_MANIFOLD_EMPTY
+    }
+    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, edges, least) {
         out = CLIP_MANIFOLD_EMPTY
-        out.normal = sat.edge_normal
+        out.normal = edges.normal
         out.point_count = 1u32
         out.points[0] = ep
     }
