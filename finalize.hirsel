@@ -46,10 +46,10 @@ const IS_BOX: f32 = -math.FLT_MAX
 
 // The box around a hull in its own frame.
 fn local_bounds(hull: shape.SmallHull) -> math.Aabb noalloc {
-    let mut box = math3d.Aabb(min: hull.points[0], max: hull.points[0])
+    let mut box = math3d.Aabb(min: shape.corner(hull.points, 0), max: shape.corner(hull.points, 0))
     for k in 1u64 .. int.widen::[u8, u64](hull.vertex_count) {
-        box.min = math.v3_min(box.min, hull.points[k])
-        box.max = math.v3_max(box.max, hull.points[k])
+        box.min = math.v3_min(box.min, shape.corner(hull.points, k))
+        box.max = math.v3_max(box.max, shape.corner(hull.points, k))
     }
     box
 }

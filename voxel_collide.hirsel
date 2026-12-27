@@ -439,7 +439,7 @@ fn reduce_group_points(
         work[wi] = pts[wi]
         wi += 1u32
     }
-    let mut reduced = narrowphase.reduce_manifold_points(normal, mut work, cnt)
+    let mut reduced = narrowphase.reduce_manifold_points(normal, work, cnt)
     if reduced.point_count == 0u32 {
         return reduced
     }

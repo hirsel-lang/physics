@@ -104,132 +104,353 @@ fn flip_feature(f: u32) -> u32 noalloc {
     (no1 << 24u32) | (i2 << 16u32) | (no2 << 8u32) | i1
 }
 
-// Exact Box3D b3ReduceManifoldPoints (convex_manifold.c:792-952).
-pub fn reduce_manifold_points(
-    normal: math.Vec3,
-    mut pts: Inline[LocalManifoldPoint, 32],
-    in_count: u32,
-) -> LocalManifold noalloc {
-    let mut out = LOCAL_MANIFOLD_EMPTY
-    out.normal = normal
-    if in_count == 0u32 {
-        return out
-    }
-    if in_count <= 4u32 {
-        let mut i: u32 = 0u32
-        while i < in_count {
-            out.points[i] = pts[i]
-            i += 1u32
+// The points a reduction kept.
+type KeptPoints {
+    count: u32,
+    x: Inline[f32, 4],
+    y: Inline[f32, 4],
+    z: Inline[f32, 4],
+    separation: Inline[f32, 4],
+    feature: Inline[u32, 4],
+}
+
+const NO_KEPT: KeptPoints = KeptPoints(
+    count: 0u32,
+    x: [0.0; 4],
+    y: [0.0; 4],
+    z: [0.0; 4],
+    separation: [0.0; 4],
+    feature: [0u32; 4],
+)
+
+// Move a point of `poly` to the kept ones, and the last of the `count` points into its slot.
+fn keep_point(
+    mut poly: ClipPolygon,
+    i: u32,
+    count: u32,
+    mut kept: KeptPoints,
+) -> math.Vec3 noalloc {
+    let at = i & 31u32
+    let last = (count - 1u32) & 31u32
+    let to = kept.count & 3u32
+    let p = math.v3(poly.x[at], poly.y[at], poly.z[at])
+    kept.x[to] = p.x
+    kept.y[to] = p.y
+    kept.z[to] = p.z
+    kept.separation[to] = poly.separation[at]
+    kept.feature[to] = poly.feature[at]
+    kept.count += 1u32
+    poly.x[at] = poly.x[last]
+    poly.y[at] = poly.y[last]
+    poly.z[at] = poly.z[last]
+    poly.separation[at] = poly.separation[last]
+    poly.feature[at] = poly.feature[last]
+    p
+}
+
+// A score for each point of a polygon, and the biased score that a later point needs to win.
+type PointScores {
+    score: Inline[f32, 32],
+    biased: Inline[f32, 32],
+}
+
+const NO_SCORES: PointScores = PointScores(score: [0.0; 32], biased: [0.0; 32])
+
+const NO_POINT: u32 = 0xffff_ffffu32
+
+const REDUCE_BIAS: f32 = 0.95
+
+// The first point whose biased score beats every score before it and `least`.
+fn best_point(scores: PointScores, count: u32, least: f32) -> u32 noalloc {
+    let mut best = least
+    let mut pick = NO_POINT
+    for i in 0u32 .. count {
+        if float.gt(scores.biased[i & 31u32], best) {
+            best = scores.score[i & 31u32]
+            pick = i
         }
-        out.point_count = in_count
-        return out
     }
-    let mut count: u32 = in_count
-    let spec = math.SPECULATIVE_DISTANCE
-    let tol_sqr = spec * spec
-    let bias: f32 = 0.95
-    // Extreme touching point along arbitrary perp direction
-    let search_dir = math.b3_arbitrary_perp(normal)
-    let mut best_idx: u32 = 0xffff_ffffu32
-    let mut best_score: f32 = -math.FLT_MAX
-    let mut i: u32 = 0u32
-    while i < count {
-        let pt = pts[i]
-        if float.le(pt.separation, spec) {
-            let score = -pt.separation + math.v3_dot(search_dir, pt.point)
-            if float.gt(bias * score, best_score) {
-                best_idx = i
-                best_score = score
+    pick
+}
+
+// The touching point farthest along `dir`, deeper points first.
+fn farthest_along(
+    poly: ClipPolygon,
+    count: u32,
+    dir: math.Vec3,
+    mut scores: PointScores,
+) -> u32 noalloc {
+    let dx: Eight = simd.splat(dir.x)
+    let dy: Eight = simd.splat(dir.y)
+    let dz: Eight = simd.splat(dir.z)
+    let bias: Eight = simd.splat(REDUCE_BIAS)
+    let spec: Eight = simd.splat(math.SPECULATIVE_DISTANCE)
+    let never: Eight = simd.splat(-math.FLT_MAX)
+    let mut at = 0u64
+    while at < int.widen(count) {
+        let x: Eight = inline.lanes(poly.x, at)
+        let y: Eight = inline.lanes(poly.y, at)
+        let z: Eight = inline.lanes(poly.z, at)
+        let separation: Eight = inline.lanes(poly.separation, at)
+        let dot = simd.add(simd.add(simd.mul(dx, x), simd.mul(dy, y)), simd.mul(dz, z))
+        let score = simd.add(simd.neg(separation), dot)
+        inline.set_lanes(mut scores.score, at, score)
+        inline.set_lanes(
+            mut scores.biased,
+            at,
+            simd.select(simd.le(separation, spec), simd.mul(bias, score), never),
+        )
+        at += 8u64
+    }
+    best_point(scores, count, -math.FLT_MAX)
+}
+
+// The point farthest from `a` in the plane with the unit `normal`, deeper points first. No point
+// when the best one is within the speculative distance.
+fn farthest_from(
+    poly: ClipPolygon,
+    count: u32,
+    a: math.Vec3,
+    normal: math.Vec3,
+    mut scores: PointScores,
+) -> u32 noalloc {
+    let ax: Eight = simd.splat(a.x)
+    let ay: Eight = simd.splat(a.y)
+    let az: Eight = simd.splat(a.z)
+    let nx: Eight = simd.splat(normal.x)
+    let ny: Eight = simd.splat(normal.y)
+    let nz: Eight = simd.splat(normal.z)
+    let bias: Eight = simd.splat(REDUCE_BIAS)
+    let four: Eight = simd.splat(4.0f32)
+    let zero: Eight = simd.splat(0.0f32)
+    let mut at = 0u64
+    while at < int.widen(count) {
+        let x: Eight = inline.lanes(poly.x, at)
+        let y: Eight = inline.lanes(poly.y, at)
+        let z: Eight = inline.lanes(poly.z, at)
+        let separation: Eight = inline.lanes(poly.separation, at)
+        let dx = simd.sub(x, ax)
+        let dy = simd.sub(y, ay)
+        let dz = simd.sub(z, az)
+        let along = simd.add(simd.add(simd.mul(dx, nx), simd.mul(dy, ny)), simd.mul(dz, nz))
+        let vx = simd.sub(dx, simd.mul(along, nx))
+        let vy = simd.sub(dy, simd.mul(along, ny))
+        let vz = simd.sub(dz, simd.mul(along, nz))
+        let dist_sq = simd.add(simd.add(simd.mul(vx, vx), simd.mul(vy, vy)), simd.mul(vz, vz))
+        let deep = simd.neg(separation)
+        let depth = simd.select(simd.gt(zero, deep), zero, deep)
+        let score = simd.add(dist_sq, simd.mul(simd.mul(four, depth), depth))
+        inline.set_lanes(mut scores.score, at, score)
+        inline.set_lanes(mut scores.biased, at, simd.mul(bias, score))
+        at += 8u64
+    }
+    let pick = best_point(scores, count, 0.0)
+    let least = math.SPECULATIVE_DISTANCE * math.SPECULATIVE_DISTANCE
+    if pick != NO_POINT && float.lt(scores.score[pick & 31u32], least) {
+        return NO_POINT
+    }
+    pick
+}
+
+// The point with the largest triangle over the edge from `a` to `b`, and 1 or -1 by the side it is
+// on. No point when that area is too small.
+fn largest_triangle(
+    poly: ClipPolygon,
+    count: u32,
+    normal: math.Vec3,
+    a: math.Vec3,
+    b: math.Vec3,
+    mut scores: PointScores,
+) -> (u32, f32) noalloc {
+    let ba = math.v3_sub(b, a)
+    let ax: Eight = simd.splat(a.x)
+    let ay: Eight = simd.splat(a.y)
+    let az: Eight = simd.splat(a.z)
+    let bx: Eight = simd.splat(ba.x)
+    let by: Eight = simd.splat(ba.y)
+    let bz: Eight = simd.splat(ba.z)
+    let nx: Eight = simd.splat(normal.x)
+    let ny: Eight = simd.splat(normal.y)
+    let nz: Eight = simd.splat(normal.z)
+    let bias: Eight = simd.splat(REDUCE_BIAS)
+    let mut at = 0u64
+    while at < int.widen(count) {
+        let x: Eight = inline.lanes(poly.x, at)
+        let y: Eight = inline.lanes(poly.y, at)
+        let z: Eight = inline.lanes(poly.z, at)
+        let dx = simd.sub(x, ax)
+        let dy = simd.sub(y, ay)
+        let dz = simd.sub(z, az)
+        let cx = simd.sub(simd.mul(by, dz), simd.mul(bz, dy))
+        let cy = simd.sub(simd.mul(bz, dx), simd.mul(bx, dz))
+        let cz = simd.sub(simd.mul(bx, dy), simd.mul(by, dx))
+        let area = simd.add(simd.add(simd.mul(nx, cx), simd.mul(ny, cy)), simd.mul(nz, cz))
+        inline.set_lanes(mut scores.score, at, area)
+        inline.set_lanes(mut scores.biased, at, simd.mul(bias, simd.abs(area)))
+        at += 8u64
+    }
+    let mut best = math.SPECULATIVE_DISTANCE * math.SPECULATIVE_DISTANCE
+    let mut pick = NO_POINT
+    let mut side: f32 = 1.0
+    for i in 0u32 .. count {
+        if float.ge(scores.biased[i & 31u32], best) {
+            let area = scores.score[i & 31u32]
+            best = math.abs_f32(area)
+            pick = i
+            side = if float.lt(area, 0.0) {
+                -1.0
+            } else {
+                1.0
             }
         }
-        i += 1u32
     }
-    if best_idx == 0xffff_ffffu32 {
-        return out
+    (pick, side)
+}
+
+// The point that adds the most area outside the triangle, whose turn about `normal` is `side`.
+fn farthest_outside(
+    poly: ClipPolygon,
+    count: u32,
+    normal: math.Vec3,
+    side: f32,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+    mut scores: PointScores,
+) -> u32 noalloc {
+    let ab = math.v3_sub(b, a)
+    let bc = math.v3_sub(c, b)
+    let ca = math.v3_sub(a, c)
+    let nx: Eight = simd.splat(normal.x)
+    let ny: Eight = simd.splat(normal.y)
+    let nz: Eight = simd.splat(normal.z)
+    let sign: Eight = simd.splat(side)
+    let bias: Eight = simd.splat(REDUCE_BIAS)
+    let ax: Eight = simd.splat(a.x)
+    let abx: Eight = simd.splat(ab.x)
+    let ay: Eight = simd.splat(a.y)
+    let aby: Eight = simd.splat(ab.y)
+    let az: Eight = simd.splat(a.z)
+    let abz: Eight = simd.splat(ab.z)
+    let bx: Eight = simd.splat(b.x)
+    let bcx: Eight = simd.splat(bc.x)
+    let by: Eight = simd.splat(b.y)
+    let bcy: Eight = simd.splat(bc.y)
+    let bz: Eight = simd.splat(b.z)
+    let bcz: Eight = simd.splat(bc.z)
+    let cx: Eight = simd.splat(c.x)
+    let cax: Eight = simd.splat(ca.x)
+    let cy: Eight = simd.splat(c.y)
+    let cay: Eight = simd.splat(ca.y)
+    let cz: Eight = simd.splat(c.z)
+    let caz: Eight = simd.splat(ca.z)
+    let mut at = 0u64
+    while at < int.widen(count) {
+        let x: Eight = inline.lanes(poly.x, at)
+        let y: Eight = inline.lanes(poly.y, at)
+        let z: Eight = inline.lanes(poly.z, at)
+        let adx = simd.sub(x, ax)
+        let ady = simd.sub(y, ay)
+        let adz = simd.sub(z, az)
+        let anx = simd.sub(simd.mul(ady, abz), simd.mul(adz, aby))
+        let any = simd.sub(simd.mul(adz, abx), simd.mul(adx, abz))
+        let anz = simd.sub(simd.mul(adx, aby), simd.mul(ady, abx))
+        let a_dot = simd.add(simd.add(simd.mul(nx, anx), simd.mul(ny, any)), simd.mul(nz, anz))
+        let a_out = simd.mul(sign, a_dot)
+        let bdx = simd.sub(x, bx)
+        let bdy = simd.sub(y, by)
+        let bdz = simd.sub(z, bz)
+        let bnx = simd.sub(simd.mul(bdy, bcz), simd.mul(bdz, bcy))
+        let bny = simd.sub(simd.mul(bdz, bcx), simd.mul(bdx, bcz))
+        let bnz = simd.sub(simd.mul(bdx, bcy), simd.mul(bdy, bcx))
+        let b_dot = simd.add(simd.add(simd.mul(nx, bnx), simd.mul(ny, bny)), simd.mul(nz, bnz))
+        let b_out = simd.mul(sign, b_dot)
+        let cdx = simd.sub(x, cx)
+        let cdy = simd.sub(y, cy)
+        let cdz = simd.sub(z, cz)
+        let cnx = simd.sub(simd.mul(cdy, caz), simd.mul(cdz, cay))
+        let cny = simd.sub(simd.mul(cdz, cax), simd.mul(cdx, caz))
+        let cnz = simd.sub(simd.mul(cdx, cay), simd.mul(cdy, cax))
+        let c_dot = simd.add(simd.add(simd.mul(nx, cnx), simd.mul(ny, cny)), simd.mul(nz, cnz))
+        let c_out = simd.mul(sign, c_dot)
+        let bc_out = simd.select(simd.gt(b_out, c_out), b_out, c_out)
+        let score = simd.select(simd.gt(a_out, bc_out), a_out, bc_out)
+        inline.set_lanes(mut scores.score, at, score)
+        inline.set_lanes(mut scores.biased, at, simd.mul(bias, score))
+        at += 8u64
     }
-    out.points[0] = pts[best_idx]
-    out.point_count = 1u32
-    count = count - 1u32
-    pts[best_idx] = pts[count]
-    let a = out.points[0].point
-    // Farthest point in tangent plane
-    best_score = 0.0
-    best_idx = 0xffff_ffffu32
-    i = 0u32
-    while i < count {
-        let p = pts[i].point
-        let d = math.v3_sub(p, a)
-        let v = math.v3_mul_sub(d, math.v3_dot(d, normal), normal)
-        let dist_sq = math.v3_len_sq(v)
-        let sep = math.max_f32(0.0, -pts[i].separation)
-        let score = dist_sq + 4.0 * sep * sep
-        if float.gt(bias * score, best_score) {
-            best_score = score
-            best_idx = i
+    best_point(scores, count, math.SPECULATIVE_DISTANCE * math.SPECULATIVE_DISTANCE)
+}
+
+// Exact Box3D b3ReduceManifoldPoints (convex_manifold.c:792-952). Uses up the points of `poly`.
+fn reduce_polygon(normal: math.Vec3, mut poly: ClipPolygon, in_count: u32) -> KeptPoints noalloc {
+    let mut kept = NO_KEPT
+    if in_count <= 4u32 {
+        for i in 0u32 .. in_count {
+            kept.x[i] = poly.x[i]
+            kept.y[i] = poly.y[i]
+            kept.z[i] = poly.z[i]
+            kept.separation[i] = poly.separation[i]
+            kept.feature[i] = poly.feature[i]
         }
-        i += 1u32
+        kept.count = in_count
+        return kept
     }
-    if float.lt(best_score, tol_sqr) || best_idx == 0xffff_ffffu32 {
-        return out
+    let mut scores = NO_SCORES
+    let first = farthest_along(poly, in_count, math.b3_arbitrary_perp(normal), mut scores)
+    if first == NO_POINT {
+        return kept
     }
-    out.points[1] = pts[best_idx]
-    out.point_count = 2u32
-    count = count - 1u32
-    pts[best_idx] = pts[count]
-    let b = out.points[1].point
-    // Point maximizing triangle area
-    best_score = tol_sqr
-    best_idx = 0xffff_ffffu32
-    let mut best_signed_area: f32 = 0.0
-    let ba = math.v3_sub(b, a)
-    i = 0u32
-    while i < count {
-        let p = pts[i].point
-        let signed_area = math.v3_dot(normal, math.v3_cross(ba, math.v3_sub(p, a)))
-        let score = math.abs_f32(signed_area)
-        if float.ge(bias * score, best_score) {
-            best_score = score
-            best_idx = i
-            best_signed_area = signed_area
-        }
-        i += 1u32
+    let a = keep_point(mut poly, first, in_count, mut kept)
+    let second = farthest_from(poly, in_count - 1u32, a, normal, mut scores)
+    if second == NO_POINT {
+        return kept
     }
-    if best_idx == 0xffff_ffffu32 {
-        return out
+    let b = keep_point(mut poly, second, in_count - 1u32, mut kept)
+    let (third, side) = largest_triangle(poly, in_count - 2u32, normal, a, b, mut scores)
+    if third == NO_POINT {
+        return kept
     }
-    out.points[2] = pts[best_idx]
-    out.point_count = 3u32
-    count = count - 1u32
-    pts[best_idx] = pts[count]
-    let c = out.points[2].point
-    // Point adding most area outside triangle (a, b, c)
-    best_score = tol_sqr
-    best_idx = 0xffff_ffffu32
-    let sign: f32 = if float.lt(best_signed_area, 0.0) {
-        -1.0
-    } else {
-        1.0
+    let c = keep_point(mut poly, third, in_count - 2u32, mut kept)
+    let fourth = farthest_outside(poly, in_count - 3u32, normal, side, a, b, c, mut scores)
+    if fourth != NO_POINT {
+        let _ = keep_point(mut poly, fourth, in_count - 3u32, mut kept)
     }
-    let cb = math.v3_sub(c, b)
-    let ac = math.v3_sub(a, c)
-    i = 0u32
-    while i < count {
-        let p = pts[i].point
-        let u1 = sign * math.v3_dot(normal, math.v3_cross(math.v3_sub(p, a), ba))
-        let u2 = sign * math.v3_dot(normal, math.v3_cross(math.v3_sub(p, b), cb))
-        let u3 = sign * math.v3_dot(normal, math.v3_cross(math.v3_sub(p, c), ac))
-        let score = math.max_f32(u1, math.max_f32(u2, u3))
-        if float.gt(bias * score, best_score) {
-            best_score = score
-            best_idx = i
-        }
-        i += 1u32
-    }
-    if best_idx != 0xffff_ffffu32 {
-        out.points[3] = pts[best_idx]
-        out.point_count = 4u32
+    kept
+}
+
+fn kept_manifold(normal: math.Vec3, kept: KeptPoints) -> LocalManifold noalloc {
+    let mut out = LOCAL_MANIFOLD_EMPTY
+    out.normal = normal
+    out.point_count = kept.count
+    for i in 0u32 .. kept.count {
+        out.points[
+            i
+        ] = LocalManifoldPoint(
+            point: math.v3(kept.x[i], kept.y[i], kept.z[i]),
+            separation: kept.separation[i],
+            feature_id: kept.feature[i],
+        )
     }
     out
+}
+
+// At most four of the points: Box3D's reduction, which keeps the outline of the patch.
+pub fn reduce_manifold_points(
+    normal: math.Vec3,
+    pts: Inline[LocalManifoldPoint, 32],
+    in_count: u32,
+) -> LocalManifold noalloc {
+    let mut poly = NO_POLYGON
+    for i in 0u32 .. in_count {
+        let p = pts[i]
+        poly.x[i] = p.point.x
+        poly.y[i] = p.point.y
+        poly.z[i] = p.point.z
+        poly.separation[i] = p.separation
+        poly.feature[i] = p.feature_id
+    }
+    kept_manifold(normal, reduce_polygon(normal, mut poly, in_count))
 }
 
 // Sphere vs Sphere in frame A (exact Box3D convex_manifold.c:208-251).
@@ -492,8 +713,8 @@ pub fn collide_hull_sphere(
                 let mut guard: u32 = 0u32
                 while guard < 32u32 {
                     let e = hull_a.edges[e_idx]
-                    let v1 = hull_a.points[e.origin]
-                    let v2 = hull_a.points[hull_a.edges[e.next].origin]
+                    let v1 = shape.corner(hull_a.points, int.widen(e.origin))
+                    let v2 = shape.corner(hull_a.points, int.widen(hull_a.edges[e.next].origin))
                     let side = math.v3_cross(math.v3_sub(v2, v1), plane.normal)
                     if float.gt(math.v3_dot(side, math.v3_sub(q, v1)), 0.0) {
                         inside = false
@@ -515,8 +736,8 @@ pub fn collide_hull_sphere(
         let ec: u32 = int.widen(hull_a.edge_count)
         let mut ei: u32 = 0u32
         while ei < ec {
-            let p1 = hull_a.points[hull_a.edges[ei].origin]
-            let p2 = hull_a.points[hull_a.edges[ei + 1u32].origin]
+            let p1 = shape.corner(hull_a.points, int.widen(hull_a.edges[ei].origin))
+            let p2 = shape.corner(hull_a.points, int.widen(hull_a.edges[ei + 1u32].origin))
             let d = math.v3_sub(p2, p1)
             let t = math.clamp(math.v3_dot(math.v3_sub(c, p1), d) / math.v3_dot(d, d), 0.0, 1.0)
             let q = math.v3_mul_add(p1, t, d)
@@ -572,12 +793,12 @@ fn find_incident_face(
     let mut edge_idx: u8 = start_edge
     let mut min_edge_idx: u8 = start_edge
     let mut min_edge_proj: f32 = math.FLT_MAX
-    let edge_origin = hull.points[vertex_idx]
+    let edge_origin = shape.corner(hull.points, int.widen(vertex_idx))
     let mut guard: u32 = 0u32
     while guard < 16u32 {
         let e = hull.edges[edge_idx]
         let twin = hull.edges[e.twin]
-        let twin_origin = hull.points[twin.origin]
+        let twin_origin = shape.corner(hull.points, int.widen(twin.origin))
         let axis = math.v3_normalize(math.v3_sub(twin_origin, edge_origin))
         let proj = math.abs_f32(math.v3_dot(axis, ref_normal))
         if float.lt(proj, min_edge_proj) {
@@ -710,7 +931,7 @@ fn side_planes(hull: shape.SmallHull, face: u32, mut sides: SidePlanes) -> u32 n
     let mut count = 0u32
     while count < 16u32 {
         let e = hull.edges[edge]
-        let p = hull.points[e.origin]
+        let p = shape.corner(hull.points, int.widen(e.origin))
         sides.x[count] = p.x
         sides.y[count] = p.y
         sides.z[count] = p.z
@@ -774,7 +995,7 @@ fn face_polygon(
     let mut count = 0u32
     while count < 16u32 {
         let next = hull.edges[edge].next
-        let p = hull.points[hull.edges[next].origin]
+        let p = shape.corner(hull.points, int.widen(hull.edges[next].origin))
         poly.x[count] = p.x
         poly.y[count] = p.y
         poly.z[count] = p.z
@@ -832,12 +1053,11 @@ fn face_clip_points(
     xf_b_to_a: math.Transform,
     ref_face: u32,
     support_b: u32,
-    mut pts: Inline[LocalManifoldPoint, 32],
+    mut poly: ClipPolygon,
 ) -> (u32, f32) noalloc {
     let ref_plane = hull_a.planes[ref_face]
     let ref_normal_in_b = math.q_inv_rotate(xf_b_to_a.q, ref_plane.normal)
     let inc_face = find_incident_face(hull_b, ref_normal_in_b, support_b)
-    let mut poly = NO_POLYGON
     let mut other = NO_POLYGON
     let mut in_other = false
     let mut count = face_polygon(hull_b, inc_face, xf_b_to_a, ref_plane, mut poly)
@@ -869,18 +1089,8 @@ fn face_clip_points(
         }
     }
     if in_other {
-        clip_midpoints(other, count, ref_plane.normal, mut pts)
-    } else {
-        clip_midpoints(poly, count, ref_plane.normal, mut pts)
+        poly = other
     }
-}
-
-fn clip_midpoints(
-    poly: ClipPolygon,
-    count: u32,
-    ref_normal: math.Vec3,
-    mut pts: Inline[LocalManifoldPoint, 32],
-) -> (u32, f32) noalloc {
     let mut min_sep: f32 = math.FLT_MAX
     for i in 0u32 .. count {
         min_sep = math.min_f32(min_sep, poly.separation[i])
@@ -888,16 +1098,22 @@ fn clip_midpoints(
     if float.ge(min_sep, math.SPECULATIVE_DISTANCE) {
         return (0u32, min_sep)
     }
-    for i in 0u32 .. count {
-        let separation = poly.separation[i]
-        let at = math.v3(poly.x[i], poly.y[i], poly.z[i])
-        pts[
-            i
-        ] = LocalManifoldPoint(
-            point: math.v3_mul_sub(at, 0.5 * separation, ref_normal),
-            separation,
-            feature_id: poly.feature[i],
-        )
+    // The contact points lie midway between the clipped points and the reference plane.
+    let nx: Eight = simd.splat(ref_plane.normal.x)
+    let ny: Eight = simd.splat(ref_plane.normal.y)
+    let nz: Eight = simd.splat(ref_plane.normal.z)
+    let half: Eight = simd.splat(0.5f32)
+    let mut at = 0u64
+    while at < int.widen(count) {
+        let x: Eight = inline.lanes(poly.x, at)
+        let y: Eight = inline.lanes(poly.y, at)
+        let z: Eight = inline.lanes(poly.z, at)
+        let separation: Eight = inline.lanes(poly.separation, at)
+        let back = simd.mul(half, separation)
+        inline.set_lanes(mut poly.x, at, simd.sub(x, simd.mul(back, nx)))
+        inline.set_lanes(mut poly.y, at, simd.sub(y, simd.mul(back, ny)))
+        inline.set_lanes(mut poly.z, at, simd.sub(z, simd.mul(back, nz)))
+        at += 8u64
     }
     (count, min_sep)
 }
@@ -909,16 +1125,14 @@ fn build_face_a_contact(
     ref_face: u32,
     support_b: u32,
 ) -> (LocalManifold, f32, bool) noalloc {
-    let mut pts: Inline[LocalManifoldPoint, 32] = [LOCAL_MANIFOLD_POINT_ZERO; 32]
-    let (
-        poly_count,
-        min_sep,
-    ) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b, mut pts)
-    if poly_count == 0u32 {
-        return (LOCAL_MANIFOLD_EMPTY, min_sep, false)
+    let mut poly = NO_POLYGON
+    let (count, sep) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b, mut poly)
+    if count == 0u32 {
+        return (LOCAL_MANIFOLD_EMPTY, sep, false)
     }
-    let m = reduce_manifold_points(hull_a.planes[ref_face].normal, mut pts, poly_count)
-    (m, min_sep, m.point_count > 0u32)
+    let normal = hull_a.planes[ref_face].normal
+    let kept = reduce_polygon(normal, mut poly, count)
+    (kept_manifold(normal, kept), sep, kept.count > 0u32)
 }
 
 // A face index and its support vertex, or a pair of half-edge indices.
@@ -945,29 +1159,46 @@ fn build_face_b_contact(
     ref_face: u32,
     support_a: u32,
 ) -> (LocalManifold, f32, bool) noalloc {
+    let mut poly = NO_POLYGON
     let (
-        m,
+        count,
         sep,
-        ok,
-    ) = build_face_a_contact(hull_b, hull_a, math.tf_invert(xf_b_to_a), ref_face, support_a)
-    if !ok {
+    ) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), ref_face, support_a, mut poly)
+    if count == 0u32 {
         return (LOCAL_MANIFOLD_EMPTY, sep, false)
     }
-    let mat = math.m3_from_quat(xf_b_to_a.q)
-    let mut out = LOCAL_MANIFOLD_EMPTY
-    out.normal = math.v3_neg(math.m3_mul_v(mat, m.normal))
-    out.point_count = m.point_count
-    for k in 0u32 .. m.point_count {
-        let pt = m.points[k]
-        out.points[
-            k
-        ] = LocalManifoldPoint(
-            point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
-            separation: pt.separation,
-            feature_id: flip_feature(pt.feature_id),
-        )
+    let normal = hull_b.planes[ref_face].normal
+    let mut kept = reduce_polygon(normal, mut poly, count)
+    if kept.count == 0u32 {
+        return (LOCAL_MANIFOLD_EMPTY, sep, false)
     }
-    (out, sep, true)
+    // Back to A's frame.
+    let mat = math.m3_from_quat(xf_b_to_a.q)
+    let x: Four = inline.lanes(kept.x, 0u64)
+    let y: Four = inline.lanes(kept.y, 0u64)
+    let z: Four = inline.lanes(kept.z, 0u64)
+    let xx: Four = simd.splat(mat.cx.x)
+    let yx: Four = simd.splat(mat.cy.x)
+    let zx: Four = simd.splat(mat.cz.x)
+    let px: Four = simd.splat(xf_b_to_a.p.x)
+    let xy: Four = simd.splat(mat.cx.y)
+    let yy: Four = simd.splat(mat.cy.y)
+    let zy: Four = simd.splat(mat.cz.y)
+    let py: Four = simd.splat(xf_b_to_a.p.y)
+    let xz: Four = simd.splat(mat.cx.z)
+    let yz: Four = simd.splat(mat.cy.z)
+    let zz: Four = simd.splat(mat.cz.z)
+    let pz: Four = simd.splat(xf_b_to_a.p.z)
+    let turned_x = simd.add(simd.add(simd.mul(xx, x), simd.mul(yx, y)), simd.mul(zx, z))
+    let turned_y = simd.add(simd.add(simd.mul(xy, x), simd.mul(yy, y)), simd.mul(zy, z))
+    let turned_z = simd.add(simd.add(simd.mul(xz, x), simd.mul(yz, y)), simd.mul(zz, z))
+    inline.set_lanes(mut kept.x, 0u64, simd.add(turned_x, px))
+    inline.set_lanes(mut kept.y, 0u64, simd.add(turned_y, py))
+    inline.set_lanes(mut kept.z, 0u64, simd.add(turned_z, pz))
+    for i in 0u32 .. kept.count {
+        kept.feature[i] = flip_feature(kept.feature[i])
+    }
+    (kept_manifold(math.v3_neg(math.m3_mul_v(mat, normal)), kept), sep, true)
 }
 
 // The separating-axis queries of two hulls: the deepest face of each against the other's support
@@ -987,6 +1218,8 @@ type HullSat {
 }
 
 type Eight = Simd[f32, 8]
+
+type Four = Simd[f32, 4]
 
 type EightVectors {
     x: Eight,
@@ -1012,25 +1245,6 @@ fn eight_splat(v: math.Vec3) -> EightVectors noalloc {
     EightVectors(x: simd.splat(v.x), y: simd.splat(v.y), z: simd.splat(v.z))
 }
 
-type HullPoints {
-    x: Inline[f32, 16],
-    y: Inline[f32, 16],
-    z: Inline[f32, 16],
-}
-
-const NO_POINTS: HullPoints = HullPoints(x: [0.0; 16], y: [0.0; 16], z: [0.0; 16])
-
-fn hull_points(hull: shape.SmallHull) -> HullPoints noalloc {
-    let mut out = NO_POINTS
-    for i in 0u32 .. int.widen(hull.vertex_count) {
-        let p = hull.points[i]
-        out.x[i] = p.x
-        out.y[i] = p.y
-        out.z[i] = p.z
-    }
-    out
-}
-
 // `math.q_rotate`, or `math.q_inv_rotate` when `q.w` is negated.
 fn eight_rotate(q: math.Quat, v: EightVectors) -> EightVectors noalloc {
     let x: Eight = simd.splat(q.x)
@@ -1051,7 +1265,7 @@ fn eight_rotate(q: math.Quat, v: EightVectors) -> EightVectors noalloc {
 // Minimizing each dot is equivalent to maximizing the dot with the negated normal.
 // Keep the first vertex on ties (including signed zeros) and on unordered comparisons.
 fn support_eight(
-    points: HullPoints,
+    points: shape.HullPoints,
     count: u32,
     normals: EightVectors,
     mut vertices: Inline[f32, 8],
@@ -1088,7 +1302,7 @@ fn support_eight(
 
 fn query_faces(
     faces: shape.SmallHull,
-    points: HullPoints,
+    points: shape.HullPoints,
     point_count: u32,
     transform: math.Transform,
     inverse: bool,
@@ -1229,7 +1443,18 @@ fn faces_near(planes: FaceLanes, count: u32, point: math.Vec3, limit: f32) -> u6
         near = near | (simd.bitmask(simd.ge(simd.add(dot, w), least)) << at)
         next += 8u32
     }
-    near
+    near & ((1u64 << int.widen(count)) - 1u64)
+}
+
+// The twin pairs on the faces with a bit in `faces`, as bits.
+fn pairs_on(hull: shape.SmallHull, faces: u64) -> u64 noalloc {
+    let mut left = faces
+    let mut pairs = 0u64
+    while left != 0u64 {
+        pairs = pairs | hull.faces[int.trailing_zeros(left)].pairs
+        left = left & (left - 1u64)
+    }
+    pairs
 }
 
 // Twin pairs of B in A's frame: the normals of the two faces and the edge vector. Unused slots are
@@ -1314,15 +1539,13 @@ fn hull_sat(
     let spec = math.SPECULATIVE_DISTANCE
     let vc_a: u32 = int.widen(hull_a.vertex_count)
     let vc_b: u32 = int.widen(hull_b.vertex_count)
-    let points_a = hull_points(hull_a)
-    let points_b = hull_points(hull_b)
     let mut planes_a = NO_FACES
     let mut planes_b = NO_FACES
     let (
         best_face_a_sep,
         best_face_a,
         best_support_b,
-    ) = query_faces(hull_a, points_b, vc_b, xf_b_to_a, true, mut planes_a)
+    ) = query_faces(hull_a, hull_b.points, vc_b, xf_b_to_a, true, mut planes_a)
     if float.gt(best_face_a_sep, spec) {
         cache = SatCache(
             kind: FACE_A,
@@ -1336,7 +1559,7 @@ fn hull_sat(
         best_face_b_sep,
         best_face_b,
         best_support_a,
-    ) = query_faces(hull_b, points_a, vc_a, xf_b_to_a, false, mut planes_b)
+    ) = query_faces(hull_b, hull_a.points, vc_a, xf_b_to_a, false, mut planes_b)
     if float.gt(best_face_b_sep, spec) {
         cache = SatCache(
             kind: FACE_B,
@@ -1351,8 +1574,6 @@ fn hull_sat(
     let mut best_edge_a: u32 = 0xffff_ffffu32
     let mut best_edge_b: u32 = 0xffff_ffffu32
     let mut best_edge_normal = math.VEC3_AXIS_Y
-    let ec_a: u32 = int.widen(hull_a.edge_count)
-    let ec_b: u32 = int.widen(hull_b.edge_count)
     let mut px: Inline[f32, 16] = [0.0; 16]
     let mut py: Inline[f32, 16] = [0.0; 16]
     let mut pz: Inline[f32, 16] = [0.0; 16]
@@ -1361,9 +1582,9 @@ fn hull_sat(
     while vb < vc_b {
         let at: u64 = int.widen(vb)
         let local = EightVectors(
-            x: inline.lanes(points_b.x, at),
-            y: inline.lanes(points_b.y, at),
-            z: inline.lanes(points_b.z, at),
+            x: inline.lanes(hull_b.points.x, at),
+            y: inline.lanes(hull_b.points.y, at),
+            z: inline.lanes(hull_b.points.z, at),
         )
         let turned = eight_rotate(xf_b_to_a.q, local)
         inline.set_lanes(mut px, at, simd.add(turned.x, shift.x))
@@ -1373,49 +1594,56 @@ fn hull_sat(
     }
     // An axis on the arc between two faces of A separates the hulls by at most the larger
     // separation of any one point of B from those faces, when both are negative. The best face axis
-    // comes with such a point on each hull. An edge that cannot beat that axis changes nothing. The
-    // slack covers rounding and faces that are not quite flat.
+    // comes with such a point on each hull, and the center is another: it lies far behind the side
+    // faces that a corner touches. An edge that cannot beat that axis changes nothing. The slack
+    // covers rounding and faces that are not quite flat.
     let size_a = math.v3_add(math.v3_abs(hull_a.center), hull_a.max_extent)
     let size_b = math.v3_add(math.v3_abs(hull_b.center), hull_b.max_extent)
     let reach = math.v3_len(xf_b_to_a.p) + math.v3_len(math.v3_add(size_a, size_b))
     let deepest = math.min_f32(math.max_f32(best_face_a_sep, best_face_b_sep), 0.0)
     let limit = deepest - math.LINEAR_SLOP - 0.001 * reach
     let touch = math.v3(px[best_support_b], py[best_support_b], pz[best_support_b])
-    let near_a = faces_near(planes_a, int.widen(hull_a.face_count), touch, limit)
+    let fc_a: u32 = int.widen(hull_a.face_count)
+    let fc_b: u32 = int.widen(hull_b.face_count)
+    let near_a = faces_near(planes_a, fc_a, touch, limit)
     let near_b = faces_near(
         planes_b,
-        int.widen(hull_b.face_count),
-        hull_a.points[best_support_a],
+        fc_b,
+        shape.corner(hull_a.points, int.widen(best_support_a)),
         limit,
     )
+    let center_b = math.tf_point(xf_b_to_a, hull_b.center)
+    let inner_a = faces_near(planes_a, fc_a, center_b, limit)
+    let inner_b = faces_near(planes_b, fc_b, hull_a.center, limit)
     let mut lanes_b = NO_EDGES
     let mut edges_b: Inline[u32, 48] = [0u32; 48]
     let mut count_b = 0u32
-    for k in 0u32 .. ec_b / 2u32 {
+    let mut pairs_b = pairs_on(hull_b, near_b) & pairs_on(hull_b, inner_b)
+    while pairs_b != 0u64 {
+        let k: u32 = int.trailing_zeros(pairs_b)
+        pairs_b = pairs_b & (pairs_b - 1u64)
         let e = hull_b.edges[2u32 * k]
         let t = hull_b.edges[2u32 * k + 1u32]
-        if ((near_b >> int.widen(e.face)) | (near_b >> int.widen(t.face))) & 1u64 != 0u64 {
-            lanes_b.ux[count_b] = planes_b.x[e.face]
-            lanes_b.uy[count_b] = planes_b.y[e.face]
-            lanes_b.uz[count_b] = planes_b.z[e.face]
-            lanes_b.vx[count_b] = planes_b.x[t.face]
-            lanes_b.vy[count_b] = planes_b.y[t.face]
-            lanes_b.vz[count_b] = planes_b.z[t.face]
-            lanes_b.ex[count_b] = px[t.origin] - px[e.origin]
-            lanes_b.ey[count_b] = py[t.origin] - py[e.origin]
-            lanes_b.ez[count_b] = pz[t.origin] - pz[e.origin]
-            edges_b[count_b] = 2u32 * k
-            count_b += 1u32
-        }
+        lanes_b.ux[count_b] = planes_b.x[e.face]
+        lanes_b.uy[count_b] = planes_b.y[e.face]
+        lanes_b.uz[count_b] = planes_b.z[e.face]
+        lanes_b.vx[count_b] = planes_b.x[t.face]
+        lanes_b.vy[count_b] = planes_b.y[t.face]
+        lanes_b.vz[count_b] = planes_b.z[t.face]
+        lanes_b.ex[count_b] = px[t.origin] - px[e.origin]
+        lanes_b.ey[count_b] = py[t.origin] - py[e.origin]
+        lanes_b.ez[count_b] = pz[t.origin] - pz[e.origin]
+        edges_b[count_b] = 2u32 * k
+        count_b += 1u32
     }
-    for j in 0u32 .. ec_a / 2u32 {
+    let mut pairs_a = pairs_on(hull_a, near_a) & pairs_on(hull_a, inner_a)
+    while pairs_a != 0u64 {
+        let j: u32 = int.trailing_zeros(pairs_a)
+        pairs_a = pairs_a & (pairs_a - 1u64)
         let e = hull_a.edges[2u32 * j]
         let t = hull_a.edges[2u32 * j + 1u32]
-        if ((near_a >> int.widen(e.face)) | (near_a >> int.widen(t.face))) & 1u64 == 0u64 {
-            continue
-        }
-        let q_a = hull_a.points[t.origin]
-        let vec_a = math.v3_sub(q_a, hull_a.points[e.origin])
+        let q_a = shape.corner(hull_a.points, int.widen(t.origin))
+        let vec_a = math.v3_sub(q_a, shape.corner(hull_a.points, int.widen(e.origin)))
         let mut found = crossing_edges(
             lanes_b,
             count_b,
@@ -1494,12 +1722,15 @@ fn edge_point(
 ) -> Option[LocalManifoldPoint] noalloc {
     let e1 = hull_a.edges[index_a]
     let t1 = hull_a.edges[e1.twin]
-    let p_a = hull_a.points[e1.origin]
-    let vec_a = math.v3_sub(hull_a.points[t1.origin], p_a)
+    let p_a = shape.corner(hull_a.points, int.widen(e1.origin))
+    let vec_a = math.v3_sub(shape.corner(hull_a.points, int.widen(t1.origin)), p_a)
     let e2 = hull_b.edges[index_b]
     let t2 = hull_b.edges[e2.twin]
-    let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
-    let vec_b = math.v3_sub(math.tf_point(xf_b_to_a, hull_b.points[t2.origin]), p_b)
+    let p_b = math.tf_point(xf_b_to_a, shape.corner(hull_b.points, int.widen(e2.origin)))
+    let vec_b = math.v3_sub(
+        math.tf_point(xf_b_to_a, shape.corner(hull_b.points, int.widen(t2.origin))),
+        p_b,
+    )
     let res = math.line_distance(p_a, vec_a, p_b, vec_b)
     if float.ge(res.fraction1, 0.0)
         && float.le(res.fraction1, 1.0)
@@ -1523,12 +1754,12 @@ fn cached_edge(
 ) -> Option[LocalManifold] noalloc {
     let a = hull_a.edges[cache.index_a]
     let ta = hull_a.edges[cache.index_a + 1u32]
-    let qa = hull_a.points[ta.origin]
-    let ea = math.v3_sub(qa, hull_a.points[a.origin])
+    let qa = shape.corner(hull_a.points, int.widen(ta.origin))
+    let ea = math.v3_sub(qa, shape.corner(hull_a.points, int.widen(a.origin)))
     let b = hull_b.edges[cache.index_b]
     let tb = hull_b.edges[cache.index_b + 1u32]
-    let qb = math.tf_point(xf, hull_b.points[tb.origin])
-    let eb = math.v3_sub(qb, math.tf_point(xf, hull_b.points[b.origin]))
+    let qb = math.tf_point(xf, shape.corner(hull_b.points, int.widen(tb.origin)))
+    let eb = math.v3_sub(qb, math.tf_point(xf, shape.corner(hull_b.points, int.widen(b.origin))))
     let u = math.q_rotate(xf.q, hull_b.planes[b.face].normal)
     let v = math.q_rotate(xf.q, hull_b.planes[tb.face].normal)
     let cba = math.v3_dot(u, ea)
@@ -1574,7 +1805,7 @@ fn cached_axis(
         let plane = hull_a.planes[cache.index_a]
         let dir = math.v3_neg(math.q_inv_rotate(xf.q, plane.normal))
         let vertex = shape.hull_support_index(hull_b, dir)
-        let support = math.tf_point(xf, hull_b.points[vertex])
+        let support = math.tf_point(xf, shape.corner(hull_b.points, int.widen(vertex)))
         if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
             return Some(LOCAL_MANIFOLD_EMPTY)
         }
@@ -1583,7 +1814,7 @@ fn cached_axis(
         let plane = hull_b.planes[cache.index_b]
         let dir = math.v3_neg(math.q_rotate(xf.q, plane.normal))
         let vertex = shape.hull_support_index(hull_a, dir)
-        let support = math.tf_inv_point(xf, hull_a.points[vertex])
+        let support = math.tf_inv_point(xf, shape.corner(hull_a.points, int.widen(vertex)))
         if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
             return Some(LOCAL_MANIFOLD_EMPTY)
         }
@@ -1687,45 +1918,40 @@ pub fn collide_hulls_unreduced(
         return CLIP_MANIFOLD_EMPTY
     }
     let mut out = CLIP_MANIFOLD_EMPTY
-    let mut clip_sep: f32 = -math.FLT_MAX
-    if float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep) {
-        let (
-            n,
-            ms,
-        ) = face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b, mut out.points)
-        clip_sep = ms
-        if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
-            out.normal = hull_a.planes[sat.face_a].normal
-            out.point_count = n
-        }
+    let mut poly = NO_POLYGON
+    let face_a = float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep)
+    let (count, clip_sep) = if face_a {
+        face_clip_points(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b, mut poly)
     } else {
-        let (
-            n,
-            ms,
-        ) = face_clip_points(
+        face_clip_points(
             hull_b,
             hull_a,
             math.tf_invert(xf_b_to_a),
             sat.face_b,
             sat.support_a,
-            mut out.points,
+            mut poly,
         )
-        clip_sep = ms
-        if n > 0u32 && float.lt(ms, math.SPECULATIVE_DISTANCE) {
-            let mat = math.m3_from_quat(xf_b_to_a.q)
-            out.normal = math.v3_neg(math.m3_mul_v(mat, hull_b.planes[sat.face_b].normal))
-            out.point_count = n
-            let mut k: u32 = 0u32
-            while k < n {
-                let pt = out.points[k]
-                out.points[
-                    k
-                ] = LocalManifoldPoint(
-                    point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
-                    separation: pt.separation,
-                    feature_id: flip_feature(pt.feature_id),
+    }
+    if count > 0u32 {
+        out.point_count = count
+        let mat = math.m3_from_quat(xf_b_to_a.q)
+        out.normal = if face_a {
+            hull_a.planes[sat.face_a].normal
+        } else {
+            math.v3_neg(math.m3_mul_v(mat, hull_b.planes[sat.face_b].normal))
+        }
+        for k in 0u32 .. count {
+            let point = math.v3(poly.x[k], poly.y[k], poly.z[k])
+            let separation = poly.separation[k]
+            let feature_id = poly.feature[k]
+            out.points[k] = if face_a {
+                LocalManifoldPoint(point, separation, feature_id)
+            } else {
+                LocalManifoldPoint(
+                    point: math.v3_add(math.m3_mul_v(mat, point), xf_b_to_a.p),
+                    separation,
+                    feature_id: flip_feature(feature_id),
                 )
-                k += 1u32
             }
         }
     }
@@ -1871,9 +2097,9 @@ pub fn collide_hull_capsule(
     let p2 = math.tf_point(xf_b_to_a, cap_b.b)
     let r = cap_b.radius
     let reach = r + math.SPECULATIVE_DISTANCE
-    let mut ends: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
-    ends[0] = p1
-    ends[1] = p2
+    let mut ends = shape.NO_POINTS
+    shape.set_corner(mut ends, 0, p1)
+    shape.set_corner(mut ends, 1, p2)
     let mut cache = SIMPLEX_CACHE_EMPTY
     let near = proxy_distance(
         PointProxy(points: hull_a.points, count: int.widen(hull_a.vertex_count), radius: 0.0),
@@ -1964,8 +2190,8 @@ fn clip_segment_to_face(
     let mut at = first
     loop {
         let edge = hull.edges[at]
-        let v1 = hull.points[edge.origin]
-        let v2 = hull.points[hull.edges[edge.next].origin]
+        let v1 = shape.corner(hull.points, int.widen(edge.origin))
+        let v2 = shape.corner(hull.points, int.widen(hull.edges[edge.next].origin))
         let side = math.v3_cross(math.v3_normalize(math.v3_sub(v2, v1)), normal)
         if !clip_segment(mut segment, math.plane_from_normal_point(side, v1)) {
             return false
@@ -2067,7 +2293,10 @@ fn hull_capsule_deep_into(
         let cv = math.v3_dot(v, along)
         if float.lt(cu * cv, 0.0) && float.ge(math.max_f32(cu * cu, cv * cv), parallel) {
             let n = math.v3_normalize(math.v3_lerp(u, v, cu / (cu - cv)))
-            let separation = math.v3_dot(n, math.v3_sub(p2, hull.points[twin.origin]))
+            let separation = math.v3_dot(
+                n,
+                math.v3_sub(p2, shape.corner(hull.points, int.widen(twin.origin))),
+            )
             if float.gt(separation, edge_separation) {
                 axis = n
                 edge_separation = separation
@@ -2092,8 +2321,8 @@ fn hull_capsule_deep_into(
         && float.le(edge_separation - r, clipped_separation + math.LINEAR_SLOP) {
         return
     }
-    let from = hull.points[hull.edges[e].origin]
-    let to = hull.points[hull.edges[hull.edges[e].twin].origin]
+    let from = shape.corner(hull.points, int.widen(hull.edges[e].origin))
+    let to = shape.corner(hull.points, int.widen(hull.edges[hull.edges[e].twin].origin))
     let near = math.line_distance(from, math.v3_sub(to, from), p1, along)
     if float.lt(near.fraction1, 0.0)
         || float.gt(near.fraction1, 1.0)
@@ -2269,35 +2498,35 @@ pkg fn collide_relative(
 // The points whose hull, grown by `radius`, is a convex shape in its body frame. Distance queries run
 // on the points alone: they are exact on polytopes, where a curved support only converges.
 type PointProxy {
-    points: Inline[math.Vec3, 16],
+    points: shape.HullPoints,
     count: u32,
     radius: f32,
 }
 
 fn point_proxy(kind: shape.ShapeKind) -> PointProxy noalloc {
-    let mut points: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut points = shape.NO_POINTS
     let mut count: u32 = 1u32
     let mut radius: f32 = 0.0
     match kind {
         Sphere(center, radius: r) => {
-            points[0] = center
+            shape.set_corner(mut points, 0, center)
             radius = r
         },
         Capsule(cap) => {
-            points[0] = cap.a
-            points[1] = cap.b
+            shape.set_corner(mut points, 0, cap.a)
+            shape.set_corner(mut points, 1, cap.b)
             count = 2u32
             radius = cap.radius
         },
         Box(half_extents: h) => {
-            points[0] = math3d.Vec3(x: h.x, y: h.y, z: h.z)
-            points[1] = math3d.Vec3(x: -h.x, y: h.y, z: h.z)
-            points[2] = math3d.Vec3(x: -h.x, y: -h.y, z: h.z)
-            points[3] = math3d.Vec3(x: h.x, y: -h.y, z: h.z)
-            points[4] = math3d.Vec3(x: h.x, y: h.y, z: -h.z)
-            points[5] = math3d.Vec3(x: -h.x, y: h.y, z: -h.z)
-            points[6] = math3d.Vec3(x: -h.x, y: -h.y, z: -h.z)
-            points[7] = math3d.Vec3(x: h.x, y: -h.y, z: -h.z)
+            shape.set_corner(mut points, 0, math3d.Vec3(x: h.x, y: h.y, z: h.z))
+            shape.set_corner(mut points, 1, math3d.Vec3(x: -h.x, y: h.y, z: h.z))
+            shape.set_corner(mut points, 2, math3d.Vec3(x: -h.x, y: -h.y, z: h.z))
+            shape.set_corner(mut points, 3, math3d.Vec3(x: h.x, y: -h.y, z: h.z))
+            shape.set_corner(mut points, 4, math3d.Vec3(x: h.x, y: h.y, z: -h.z))
+            shape.set_corner(mut points, 5, math3d.Vec3(x: -h.x, y: h.y, z: -h.z))
+            shape.set_corner(mut points, 6, math3d.Vec3(x: -h.x, y: -h.y, z: -h.z))
+            shape.set_corner(mut points, 7, math3d.Vec3(x: h.x, y: -h.y, z: -h.z))
             count = 8u32
         },
         Hull(hull) => {
@@ -2309,11 +2538,11 @@ fn point_proxy(kind: shape.ShapeKind) -> PointProxy noalloc {
 }
 
 fn proxy_support(proxy: PointProxy, axis: math.Vec3) -> u32 noalloc {
-    let origin = proxy.points[0]
+    let origin = shape.corner(proxy.points, 0)
     let mut best: u32 = 0u32
     let mut most: f32 = 0.0
     for i in 1u32 .. proxy.count {
-        let d = math.v3_dot(axis, math.v3_sub(proxy.points[i], origin))
+        let d = math.v3_dot(axis, math.v3_sub(shape.corner(proxy.points, int.widen(i)), origin))
         if float.gt(d, most) {
             best = i
             most = d
@@ -2368,8 +2597,8 @@ fn simplex_vertex(
     index_a: u32,
     index_b: u32,
 ) -> SimplexVertex noalloc {
-    let pa = a.points[index_a]
-    let pb = math.tf_point(b_in_a, b.points[index_b])
+    let pa = shape.corner(a.points, int.widen(index_a))
+    let pb = math.tf_point(b_in_a, shape.corner(b.points, int.widen(index_b)))
     SimplexVertex(a: pa, b: pb, w: math.v3_sub(pb, pa), weight: 0.0, index_a, index_b)
 }
 
@@ -2796,7 +3025,7 @@ fn separation_along(
 }
 
 fn point_toward(proxy: PointProxy, q: math.Quat, n: math.Vec3) -> math.Vec3 noalloc {
-    proxy.points[proxy_support(proxy, math.q_inv_rotate(q, n))]
+    shape.corner(proxy.points, int.widen(proxy_support(proxy, math.q_inv_rotate(q, n))))
 }
 
 fn edges_axis(
@@ -2855,10 +3084,10 @@ fn separation_axis(
             return Fixed(axis: normal)
         }
         return edges_axis(
-            a.points[ia[0]],
-            a.points[ia[1]],
-            b.points[ib[0]],
-            b.points[ib[1]],
+            shape.corner(a.points, int.widen(ia[0])),
+            shape.corner(a.points, int.widen(ia[1])),
+            shape.corner(b.points, int.widen(ib[0])),
+            shape.corner(b.points, int.widen(ib[1])),
             xf_a,
             sweep,
             t,
@@ -2868,8 +3097,21 @@ fn separation_axis(
     }
     let xf_b = sweep_at(sweep, t)
     if ia[0] != ia[1] && ia[0] != ia[2] && ia[1] != ia[2] {
-        let (n, point) = face_axis(a.points[ia[0]], a.points[ia[1]], a.points[ia[2]])
-        let s = separation_along(math.q_rotate(xf_a.q, n), xf_a, point, xf_b, b.points[ib[0]])
+        let (
+            n,
+            point,
+        ) = face_axis(
+            shape.corner(a.points, int.widen(ia[0])),
+            shape.corner(a.points, int.widen(ia[1])),
+            shape.corner(a.points, int.widen(ia[2])),
+        )
+        let s = separation_along(
+            math.q_rotate(xf_a.q, n),
+            xf_a,
+            point,
+            xf_b,
+            shape.corner(b.points, int.widen(ib[0])),
+        )
         return FaceA(
             normal: if float.lt(s, 0.0) {
                 math.v3_neg(n)
@@ -2880,8 +3122,21 @@ fn separation_axis(
         )
     }
     if ib[0] != ib[1] && ib[0] != ib[2] && ib[1] != ib[2] {
-        let (n, point) = face_axis(b.points[ib[0]], b.points[ib[1]], b.points[ib[2]])
-        let s = separation_along(math.q_rotate(xf_b.q, n), xf_a, a.points[ia[0]], xf_b, point)
+        let (
+            n,
+            point,
+        ) = face_axis(
+            shape.corner(b.points, int.widen(ib[0])),
+            shape.corner(b.points, int.widen(ib[1])),
+            shape.corner(b.points, int.widen(ib[2])),
+        )
+        let s = separation_along(
+            math.q_rotate(xf_b.q, n),
+            xf_a,
+            shape.corner(a.points, int.widen(ia[0])),
+            xf_b,
+            point,
+        )
         return FaceB(
             normal: if float.lt(s, 0.0) {
                 math.v3_neg(n)
@@ -2902,10 +3157,10 @@ fn separation_axis(
         ib[1]
     }
     edges_axis(
-        a.points[ia[0]],
-        a.points[a1],
-        b.points[ib[0]],
-        b.points[b1],
+        shape.corner(a.points, int.widen(ia[0])),
+        shape.corner(a.points, int.widen(a1)),
+        shape.corner(b.points, int.widen(ib[0])),
+        shape.corner(b.points, int.widen(b1)),
         xf_a,
         sweep,
         t,
@@ -2938,15 +3193,21 @@ fn passes_clear(
 ) -> bool noalloc {
     let mut reach: f32 = 0.0
     for i in 0u32 .. b.count {
-        reach = math.max_f32(reach, math.v3_len_sq(math.v3_sub(b.points[i], sweep.local_center)))
+        reach = math.max_f32(
+            reach,
+            math.v3_len_sq(math.v3_sub(shape.corner(b.points, int.widen(i)), sweep.local_center)),
+        )
     }
-    let mut path = PointProxy(points: [math.VEC3_ZERO; 16], count: 2u32, radius: 0.0)
-    path.points[0] = math.tf_inv_point(xf_a, sweep.c0)
-    path.points[1] = math.tf_inv_point(xf_a, sweep.c1)
+    let mut path = PointProxy(points: shape.NO_POINTS, count: 2u32, radius: 0.0)
+    shape.set_corner(mut path.points, 0, math.tf_inv_point(xf_a, sweep.c0))
+    shape.set_corner(mut path.points, 1, math.tf_inv_point(xf_a, sweep.c1))
     let mut cache = SIMPLEX_CACHE_EMPTY
     let n = proxy_distance(a, path, math.TRANSFORM_IDENTITY, mut cache).normal
-    let nearest = math.min_f32(math.v3_dot(path.points[0], n), math.v3_dot(path.points[1], n))
-    let gap = nearest - math.v3_dot(a.points[proxy_support(a, n)], n)
+    let nearest = math.min_f32(
+        math.v3_dot(shape.corner(path.points, 0), n),
+        math.v3_dot(shape.corner(path.points, 1), n),
+    )
+    let gap = nearest - math.v3_dot(shape.corner(a.points, int.widen(proxy_support(a, n))), n)
     float.gt(gap, float.sqrt(reach) + target)
 }
 
