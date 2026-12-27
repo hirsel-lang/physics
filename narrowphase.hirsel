@@ -1194,12 +1194,13 @@ fn query_faces(
             let lane: u32 = int.trailing_zeros(apart)
             return (seps[lane], base + lane, float.to_bits32(supports[lane]) & 15u32)
         }
-        let top = simd.reduce_max(ranked)
-        if float.gt(top, best) {
-            let lane: u32 = int.trailing_zeros(simd.bitmask(simd.eq(ranked, simd.splat(top))))
+        let mut above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
+        while above != 0u64 {
+            let lane: u32 = int.trailing_zeros(above)
             best = seps[lane]
             face = base + lane
             vertex = float.to_bits32(supports[lane]) & 15u32
+            above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
         }
         next += 8u32
     }
