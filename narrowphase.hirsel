@@ -871,10 +871,18 @@ fn hull_sat(
     let ec_b: u32 = int.widen(hull_b.edge_count)
     let vc_b: u32 = int.widen(hull_b.vertex_count)
     let mut points_b: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut edge_vectors_b: Inline[math.Vec3, 42] = [math.VEC3_ZERO; 42]
     let mut vb: u32 = 0u32
     while vb < vc_b {
         points_b[vb] = math.tf_point(xf_b_to_a, hull_b.points[vb])
         vb += 1u32
+    }
+    let mut eb: u32 = 0u32
+    while eb < ec_b {
+        let e = hull_b.edges[eb]
+        let t = hull_b.edges[eb + 1u32]
+        edge_vectors_b[eb / 2u32] = math.v3_sub(points_b[t.origin], points_b[e.origin])
+        eb += 2u32
     }
     // The edges of B around each of its faces, one bit per twin pair.
     let mut face_edges: Inline[u64, 28] = [0u64; 28]
@@ -923,7 +931,7 @@ fn hull_sat(
             let dba = along_a[t2.face]
             if float.lt(cba * dba, 0.0) {
                 let q_b = points_b[t2.origin]
-                let vec_b = math.v3_sub(q_b, points_b[e2.origin])
+                let vec_b = edge_vectors_b[ib / 2u32]
                 let adc = -math.v3_dot(u_a, vec_b)
                 let bdc = -math.v3_dot(v_a, vec_b)
                 if float.lt(adc * bdc, 0.0)
