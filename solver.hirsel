@@ -110,68 +110,6 @@ pkg fn prepare_integration(
     for k in 0u32 .. bodies.active_count {
         let i = bodies.active[int.widen(k)]
         let gyro = (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32
-        // Sparse worlds commonly have no force, torque, damping, contacts or joints. Advance their
-        // already-capped linear rows here so prepare does not construct an integration record for
-        // every body. The repeated add is the same operation order as drift below.
-        if no_joints && !have_contacts && !gyro {
-            let force = bodies.sims.force[i]
-            let torque = bodies.sims.torque[i]
-            let pose = bodies.states.pose[i]
-            let motion = bodies.states.motion[i]
-            let motion_row: Inline[f32, 8] = motion.row
-            let pose_row: Inline[f32, 8] = pose.row
-            let w: contact.Lane = simd
-                .from([motion_row[4u64], motion_row[5u64], motion_row[6u64], motion_row[7u64]])
-            let p: contact.Lane = simd
-                .from([pose_row[0u64], pose_row[1u64], pose_row[2u64], pose_row[3u64]])
-            let turned: contact.Lane = simd
-                .from([pose_row[4u64], pose_row[5u64], pose_row[6u64], pose_row[7u64]])
-            let gravity_zero = float.to_bits32(cfg.gravity.x) == 0u32
-                && float.to_bits32(cfg.gravity.y) == 0u32
-                && float.to_bits32(cfg.gravity.z) == 0u32
-            let no_force = float.to_bits32(force.x) == 0u32
-                && float.to_bits32(force.y) == 0u32
-                && float.to_bits32(force.z) == 0u32
-                && float.to_bits32(torque.x) == 0u32
-                && float.to_bits32(torque.y) == 0u32
-                && float.to_bits32(torque.z) == 0u32
-                && float.to_bits32(simd.extract(w, 0)) == 0u32
-                && float.to_bits32(simd.extract(w, 1)) == 0u32
-                && float.to_bits32(simd.extract(w, 2)) == 0u32
-            let identity: Simd[u32, 4] = simd.from([0u32, 0, 0, 0x3f80_0000])
-            let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
-            let v: contact.Lane = simd
-                .from([motion_row[0u64], motion_row[1u64], motion_row[2u64], motion_row[3u64]])
-            let speed_sq = simd.mul(v, v)
-            let speed_ok = float.le(
-                simd.extract(speed_sq, 0) + simd.extract(speed_sq, 1) + simd.extract(speed_sq, 2),
-                max_sq,
-            )
-            let no_damping = float.to_bits32(bodies.sims.linear_damping[i]) == 0u32
-                && float.to_bits32(bodies.sims.angular_damping[i]) == 0u32
-            let no_negative_zero = float.to_bits32(motion_row[0u64]) != 0x8000_0000u32
-                && float.to_bits32(motion_row[1u64]) != 0x8000_0000u32
-                && float.to_bits32(motion_row[2u64]) != 0x8000_0000u32
-                && float.to_bits32(pose_row[0u64]) != 0x8000_0000u32
-                && float.to_bits32(pose_row[1u64]) != 0x8000_0000u32
-                && float.to_bits32(pose_row[2u64]) != 0x8000_0000u32
-            if gravity_zero
-                && no_force
-                && no_damping
-                && no_negative_zero
-                && speed_ok
-                && (simd.bitmask(simd.eq(simd.to_bits(turned), identity)) == 15u64) {
-                let zero: contact.Lane = simd.splat(0.0)
-                let v = simd.add(zero, v)
-                let dp = simd.mul(step, v)
-                let mut next = p
-                for _ in 0u32 .. cfg.substep_count {
-                    next = simd.add(next, dp)
-                }
-                inline.set_lanes(mut bodies.states.pose[i].row, 0u64, next)
-                continue
-            }
-        }
         let lin_damp = 1.0 / (1.0 + h * bodies.sims.linear_damping[i])
         let ang_damp = 1.0 / (1.0 + h * bodies.sims.angular_damping[i])
         let inv_mass = bodies.sims.inv_mass[i]

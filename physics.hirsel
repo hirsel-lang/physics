@@ -1834,7 +1834,6 @@ fn solve_step(
         && ndj == 0u64
         && nwj == 0u64
         && nrj == 0u64
-        && list.len(w.spherical_joints) == 0u64
         && list.len(w.spherical_order) == 0u64
     solver.prepare_integration(mut w.bodies, cfg, ctx, no_joints, w.contacts.count != 0u32)
     // Nothing runs between the warm start and the push of a contact, so one walk does both.
