@@ -3615,17 +3615,6 @@ fn push_span(
             }
         }
     }
-    // Without rolling, `face` adds nothing to the turn.
-    let none: Lane8 = simd.splat(-0.0)
-    // The warm start sums each body's turn from zero and turns it once, as in Box3D. Otherwise the turn
-    // must leave a negative zero alone.
-    let start: Lane8 = simd.splat(
-        if warm {
-            0.0
-        } else {
-            -0.0
-        },
-    )
     let zero: Lane8 = simd.splat(0.0)
     if span.still_a {
         let zero: Lane8 = simd.splat(0.0)
@@ -3694,63 +3683,102 @@ fn push_span(
         let bv = across8(bp0, bp1, bp2, bp3)
         hold[k - at].b.v = bv
         hold[k - at].speed = dot8(row.normal, sub8(bv, hold[k - at].a.v))
-        hold[k - at].a.turn = Wide8(x: start, y: start, z: start)
-        hold[k - at].b.turn = Wide8(x: start, y: start, z: start)
-        hold[k - at].a.face = Wide8(x: none, y: none, z: none)
-        hold[k - at].b.face = Wide8(x: none, y: none, z: none)
         hold[k - at].sum = zero
-        hold[k - at].total = zero
-        hold[k - at].reach = zero
     }
+    // The warm start sums each body's turn from zero and turns it once, as in Box3D.
     if warm {
-        for j in 0u32 .. span.points {
+        if span.points == 4u32 && !span.rolling {
             for k in at .. end {
                 let row = view rows[k]
-                let work = view hold[k - at]
-                let impulse = rows[k].points[j].impulse
-                hold[k - at].total = simd.add(hold[k - at].total, impulse)
+                let mut turn = Wide8(x: zero, y: zero, z: zero)
+                turn = add8(turn, scale8(rows[k].points[0].impulse, rows[k].points[0].turn_a))
+                turn = add8(turn, scale8(rows[k].points[1].impulse, rows[k].points[1].turn_a))
+                turn = add8(turn, scale8(rows[k].points[2].impulse, rows[k].points[2].turn_a))
+                turn = add8(turn, scale8(rows[k].points[3].impulse, rows[k].points[3].turn_a))
+                turn = add8(turn, scale8(row.friction_x, row.grip_a.turn1))
+                turn = add8(turn, scale8(row.friction_y, row.grip_a.turn2))
+                turn = add8(turn, scale8(row.twist, row.grip_a.spin))
+                hold[k - at].a.w = sub8(hold[k - at].a.w, turn)
+                let mut total = zero
+                total = simd.add(total, rows[k].points[0].impulse)
+                total = simd.add(total, rows[k].points[1].impulse)
+                total = simd.add(total, rows[k].points[2].impulse)
+                total = simd.add(total, rows[k].points[3].impulse)
                 hold[k - at]
-                    .a
-                    .turn = add8(hold[k - at].a.turn, scale8(impulse, rows[k].points[j].turn_a))
-                hold[k - at]
-                    .b
-                    .turn = add8(hold[k - at].b.turn, scale8(impulse, rows[k].points[j].turn_b))
+                    .push = add8(
+                    add8(scale8(row.friction_x, row.t1), scale8(row.friction_y, row.t2)),
+                    scale8(total, row.normal),
+                )
             }
-        }
-        if span.rolling {
             for k in at .. end {
                 let row = view rows[k]
-                let roll = row.roll
-                let ax = Wide8(x: row.i_a.xx, y: row.i_a.xy, z: row.i_a.xz)
-                let ay = Wide8(x: row.i_a.xy, y: row.i_a.yy, z: row.i_a.yz)
-                let az = Wide8(x: row.i_a.xz, y: row.i_a.yz, z: row.i_a.zz)
-                hold[k - at].a.face = Wide8(x: dot8(ax, roll), y: dot8(ay, roll), z: dot8(az, roll))
-                let bx = Wide8(x: row.i_b.xx, y: row.i_b.xy, z: row.i_b.xz)
-                let by = Wide8(x: row.i_b.xy, y: row.i_b.yy, z: row.i_b.yz)
-                let bz = Wide8(x: row.i_b.xz, y: row.i_b.yz, z: row.i_b.zz)
-                hold[k - at].b.face = Wide8(x: dot8(bx, roll), y: dot8(by, roll), z: dot8(bz, roll))
+                let mut turn = Wide8(x: zero, y: zero, z: zero)
+                turn = add8(turn, scale8(rows[k].points[0].impulse, rows[k].points[0].turn_b))
+                turn = add8(turn, scale8(rows[k].points[1].impulse, rows[k].points[1].turn_b))
+                turn = add8(turn, scale8(rows[k].points[2].impulse, rows[k].points[2].turn_b))
+                turn = add8(turn, scale8(rows[k].points[3].impulse, rows[k].points[3].turn_b))
+                turn = add8(turn, scale8(row.friction_x, row.grip_b.turn1))
+                turn = add8(turn, scale8(row.friction_y, row.grip_b.turn2))
+                turn = add8(turn, scale8(row.twist, row.grip_b.spin))
+                hold[k - at].b.w = add8(hold[k - at].b.w, turn)
             }
-        }
-        if !push {
+        } else {
+            // Without rolling, `face` adds nothing to the turn.
+            let none: Lane8 = simd.splat(-0.0)
+            for k in at .. end {
+                let impulse = rows[k].points[0].impulse
+                hold[k - at].total = simd.add(zero, impulse)
+                let turn_a = scale8(impulse, rows[k].points[0].turn_a)
+                hold[k - at].a.turn = add8(Wide8(x: zero, y: zero, z: zero), turn_a)
+                let turn_b = scale8(impulse, rows[k].points[0].turn_b)
+                hold[k - at].b.turn = add8(Wide8(x: zero, y: zero, z: zero), turn_b)
+                hold[k - at].a.face = Wide8(x: none, y: none, z: none)
+                hold[k - at].b.face = Wide8(x: none, y: none, z: none)
+            }
+            for j in 1u32 .. span.points {
+                for k in at .. end {
+                    let impulse = rows[k].points[j].impulse
+                    hold[k - at].total = simd.add(hold[k - at].total, impulse)
+                    hold[k - at]
+                        .a
+                        .turn = add8(hold[k - at].a.turn, scale8(impulse, rows[k].points[j].turn_a))
+                    hold[k - at]
+                        .b
+                        .turn = add8(hold[k - at].b.turn, scale8(impulse, rows[k].points[j].turn_b))
+                }
+            }
+            if span.rolling {
+                for k in at .. end {
+                    let row = view rows[k]
+                    let roll = row.roll
+                    let ax = Wide8(x: row.i_a.xx, y: row.i_a.xy, z: row.i_a.xz)
+                    let ay = Wide8(x: row.i_a.xy, y: row.i_a.yy, z: row.i_a.yz)
+                    let az = Wide8(x: row.i_a.xz, y: row.i_a.yz, z: row.i_a.zz)
+                    hold[k - at]
+                        .a
+                        .face = Wide8(x: dot8(ax, roll), y: dot8(ay, roll), z: dot8(az, roll))
+                    let bx = Wide8(x: row.i_b.xx, y: row.i_b.xy, z: row.i_b.xz)
+                    let by = Wide8(x: row.i_b.xy, y: row.i_b.yy, z: row.i_b.yz)
+                    let bz = Wide8(x: row.i_b.xz, y: row.i_b.yz, z: row.i_b.zz)
+                    hold[k - at]
+                        .b
+                        .face = Wide8(x: dot8(bx, roll), y: dot8(by, roll), z: dot8(bz, roll))
+                }
+            }
             for k in at .. end {
                 let row = view rows[k]
                 let work = view hold[k - at]
                 let fx = row.friction_x
                 let fy = row.friction_y
                 let twist = row.twist
-                hold[k - at]
-                    .push = add8(
-                    add8(scale8(fx, row.t1), scale8(fy, row.t2)),
-                    scale8(hold[k - at].total, row.normal),
-                )
                 let turn_a = add8(
                     add8(
-                        add8(hold[k - at].a.turn, scale8(fx, row.grip_a.turn1)),
+                        add8(work.a.turn, scale8(fx, row.grip_a.turn1)),
                         scale8(fy, row.grip_a.turn2),
                     ),
                     scale8(twist, row.grip_a.spin),
                 )
-                hold[k - at].a.turn = neg8(add8(turn_a, hold[k - at].a.face))
+                hold[k - at].a.w = sub8(hold[k - at].a.w, add8(turn_a, hold[k - at].a.face))
                 let turn_b = add8(
                     add8(
                         add8(hold[k - at].b.turn, scale8(fx, row.grip_b.turn1)),
@@ -3758,41 +3786,24 @@ fn push_span(
                     ),
                     scale8(twist, row.grip_b.spin),
                 )
-                hold[k - at].b.turn = add8(turn_b, hold[k - at].b.face)
+                hold[k - at].b.w = add8(hold[k - at].b.w, add8(turn_b, hold[k - at].b.face))
+                hold[k - at]
+                    .push = add8(
+                    add8(scale8(fx, row.t1), scale8(fy, row.t2)),
+                    scale8(hold[k - at].total, row.normal),
+                )
             }
         }
-    }
-    if warm && push {
-        for k in at .. end {
-            let row = view rows[k]
-            let work = view hold[k - at]
-            let fx = row.friction_x
-            let fy = row.friction_y
-            let twist = row.twist
-            let turn_a = add8(
-                add8(add8(work.a.turn, scale8(fx, row.grip_a.turn1)), scale8(fy, row.grip_a.turn2)),
-                scale8(twist, row.grip_a.spin),
-            )
-            hold[k - at].a.w = sub8(hold[k - at].a.w, add8(turn_a, hold[k - at].a.face))
-            hold[k - at].a.turn = Wide8(x: none, y: none, z: none)
-            let turn_b = add8(
-                add8(
-                    add8(hold[k - at].b.turn, scale8(fx, row.grip_b.turn1)),
-                    scale8(fy, row.grip_b.turn2),
-                ),
-                scale8(twist, row.grip_b.spin),
-            )
-            hold[k - at].b.w = add8(hold[k - at].b.w, add8(turn_b, hold[k - at].b.face))
-            hold[k - at].b.turn = Wide8(x: none, y: none, z: none)
-            let push = add8(
-                add8(scale8(fx, row.t1), scale8(fy, row.t2)),
-                scale8(hold[k - at].total, row.normal),
-            )
-            let av = sub8(hold[k - at].a.v, scale8(row.m_a, push))
-            hold[k - at].a.v = av
-            let bv = add8(hold[k - at].b.v, scale8(row.m_b, push))
-            hold[k - at].b.v = bv
-            hold[k - at].speed = dot8(row.normal, sub8(bv, av))
+        if push {
+            for k in at .. end {
+                let row = view rows[k]
+                let work = view hold[k - at]
+                let av = sub8(work.a.v, scale8(row.m_a, work.push))
+                let bv = add8(work.b.v, scale8(row.m_b, work.push))
+                hold[k - at].speed = dot8(row.normal, sub8(bv, av))
+                hold[k - at].a.v = av
+                hold[k - at].b.v = bv
+            }
         }
     }
     if push {
@@ -3805,7 +3816,7 @@ fn push_span(
         // off the full width.
         if span.points == 4u32 {
             for k in at .. end {
-                let mut sum = hold[k - at].sum
+                let mut sum = zero
                 let mut speed = hold[k - at].speed
                 let row = view rows[k]
                 let work = view hold[k - at]
@@ -3972,7 +3983,7 @@ fn push_span(
             let row = view rows[k]
             let work = view hold[k - at]
             let v = down8(sub8(work.a.v, scale8(row.m_a, work.push)), zero)
-            let w = down8(add8(work.a.w, work.a.turn), zero)
+            let w = down8(work.a.w, zero)
             inline.set_lanes(
                 mut states.motion[row.out_a[0]].row,
                 0u64,
@@ -4021,7 +4032,7 @@ fn push_span(
             let row = view rows[k]
             let work = view hold[k - at]
             let v = down8(add8(work.b.v, scale8(row.m_b, work.push)), zero)
-            let w = down8(add8(work.b.w, work.b.turn), zero)
+            let w = down8(work.b.w, zero)
             inline.set_lanes(
                 mut states.motion[row.out_b[0]].row,
                 0u64,
@@ -4229,10 +4240,10 @@ fn relax_span(
     // As in `push_span`, but a loop at full width holds only two of these points.
     if span.points == 4u32 {
         for k in at .. end {
-            let mut sum = hold[k - at].sum
+            let mut sum = zero
             let mut speed = hold[k - at].speed
-            let mut reach = hold[k - at].reach
-            let mut total = hold[k - at].total
+            let mut reach = zero
+            let mut total = zero
             let row = view rows[k]
             let work = view hold[k - at]
             let apart = simd.sub(
@@ -4512,20 +4523,23 @@ fn relax_span(
         )
         hold[k - at]
             .a
-            .turn = neg8(add8(
-            scale8(slip_x, rows[k].grip_a.turn1),
-            scale8(slip_y, rows[k].grip_a.turn2),
-        ))
+            .w = sub8(
+            hold[k - at].a.w,
+            add8(scale8(slip_x, rows[k].grip_a.turn1), scale8(slip_y, rows[k].grip_a.turn2)),
+        )
         hold[k - at]
             .b
-            .turn = add8(scale8(slip_x, rows[k].grip_b.turn1), scale8(slip_y, rows[k].grip_b.turn2))
+            .w = add8(
+            hold[k - at].b.w,
+            add8(scale8(slip_x, rows[k].grip_b.turn1), scale8(slip_y, rows[k].grip_b.turn2)),
+        )
     }
     if span.moves_a {
         for k in at .. end {
             let row = view rows[k]
             let work = view hold[k - at]
             let v = down8(sub8(work.a.v, scale8(row.m_a, work.push)), zero)
-            let w = down8(add8(work.a.w, work.a.turn), zero)
+            let w = down8(work.a.w, zero)
             inline.set_lanes(
                 mut states.motion[row.out_a[0]].row,
                 0u64,
@@ -4573,7 +4587,7 @@ fn relax_span(
             let row = view rows[k]
             let work = view hold[k - at]
             let v = down8(add8(work.b.v, scale8(row.m_b, work.push)), zero)
-            let w = down8(add8(work.b.w, work.b.turn), zero)
+            let w = down8(work.b.w, zero)
             inline.set_lanes(
                 mut states.motion[row.out_b[0]].row,
                 0u64,
