@@ -86,10 +86,10 @@ pub type BodyPose {
     row: Inline[f32, 8],
 }
 
+// The solver reads and writes these rows at random, so a row is 64 bytes, the size of a cache line.
 pub type BodyState {
     motion: BodyMotion,
     pose: BodyPose,
-    flags: u32,
 }
 
 pub type BodyMeta {
@@ -288,11 +288,7 @@ pkg fn motion_row(v: contact.Lane, w: contact.Lane) -> BodyMotion noalloc {
 pkg const REST_POSE: BodyPose = BodyPose(row: [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 
 fn empty_state() -> BodyState noalloc {
-    BodyState(
-        motion: motion_row(vector(math.VEC3_ZERO), vector(math.VEC3_ZERO)),
-        pose: REST_POSE,
-        flags: 0u32,
-    )
+    BodyState(motion: motion_row(vector(math.VEC3_ZERO), vector(math.VEC3_ZERO)), pose: REST_POSE)
 }
 
 fn empty_meta() -> BodyMeta noalloc {
@@ -518,11 +514,6 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     let state = BodyState(
         motion: motion_row(vector(def.linear_velocity), vector(def.angular_velocity)),
         pose: REST_POSE,
-        flags: if is_dyn {
-            BODY_FLAG_DYNAMIC
-        } else {
-            0u32
-        },
     )
     let aabb = math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
     let meta = BodyMeta(
@@ -633,7 +624,6 @@ pub fn set_delta_rotation(mut states: Columns[BodyState], idx: u32, q: math.Quat
 pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) noalloc {
     states.motion[idx] = st.motion
     states.pose[idx] = st.pose
-    states.flags[idx] = st.flags
 }
 
 pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {
@@ -781,14 +771,15 @@ pkg fn is_moving(store: BodyStore, idx: u32) -> bool noalloc {
         )
 }
 
-// The body's flags with its lifecycle, as the state hash covers them.
+// The body's flags with its lifecycle, as the state hash covers them. No step reads whether a limit
+// ever capped the speed.
 pkg fn state_word(store: BodyStore, idx: u32) -> u32 noalloc {
     let life_bits: u32 = match store.life.state[int.widen(idx)] {
         Awake => STATE_WORD_ENABLED,
         Sleeping => STATE_WORD_ENABLED | STATE_WORD_SLEEPING,
         Free | Disabled => 0u32,
     }
-    store.sims.flags[idx] | life_bits
+    (store.sims.flags[idx] & ~BODY_FLAG_SPEED_CAPPED) | life_bits
 }
 
 pkg fn sleep_time(store: BodyStore, idx: u32) -> f32 noalloc {

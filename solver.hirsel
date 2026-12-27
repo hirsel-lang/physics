@@ -168,7 +168,7 @@ pkg fn prepare_integration(
                             let ratio = cfg.max_linear_speed / float.sqrt(speed_sq)
                             let shrink: contact.Lane = simd.splat(ratio)
                             v = simd.mul(shrink, v)
-                            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+                            bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
                         }
                         p = simd.add(p, simd.mul(step, v))
                     }
@@ -279,13 +279,13 @@ fn cap_speed(
     if float.gt(math.v3_dot(v, v), max_linear_speed * max_linear_speed) {
         let ratio = max_linear_speed / math.v3_len(v)
         body.set_linear_velocity(mut bodies.states, i, math.v3_scale(ratio, v))
-        bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+        bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
     }
     if float.gt(math.v3_dot(w, w), max_ang_speed * max_ang_speed)
-        && (bodies.states.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+        && (bodies.sims.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
         let ratio = max_ang_speed / math.v3_len(w)
         body.set_angular_velocity(mut bodies.states, i, math.v3_scale(ratio, w))
-        bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+        bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
     }
 }
 

@@ -514,7 +514,7 @@ fn law_speed_caps_apply_each_substep_and_only_to_their_own_body() -> Result[(), 
             }
             let _ = body.add_body(mut bodies, def)
         }
-        bodies.states.flags[1] = bodies.states.flags[1] | body.BODY_FLAG_ALLOW_FAST_ROT
+        bodies.sims.flags[1] = bodies.sims.flags[1] | body.BODY_FLAG_ALLOW_FAST_ROT
         result.unwrap(
             bound bytes 0 {
                 solver.prepare_integration(mut bodies, cfg, ctx, independent, false)
@@ -534,7 +534,7 @@ fn law_speed_caps_apply_each_substep_and_only_to_their_own_body() -> Result[(), 
         assert(float.eq(body.angular_velocity(bodies.states, 2).z, math.MAX_ROTATION))
         assert(float.eq(body.delta_rotation(bodies.states, 3).w, 1.0))
         for i in 0u32 .. 4u32 {
-            let capped = (bodies.states.flags[i] & body.BODY_FLAG_SPEED_CAPPED) != 0u32
+            let capped = (bodies.sims.flags[i] & body.BODY_FLAG_SPEED_CAPPED) != 0u32
             assert(capped == (i == 0u32 || i == 2u32))
         }
     }
