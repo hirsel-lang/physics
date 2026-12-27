@@ -13,8 +13,10 @@ pub type PhysicsSnapshot {
     config: physics.WorldConfig,
     bodies: List[BodySnapshot],
     body_life: body.BodyLife,
+    // Each contact's pair indexes `pairs` followed by `loose`.
     contacts: List[contact.ActiveContact],
     pairs: List[contact.CachedPair],
+    loose: List[contact.CachedPair],
     // The entries of the last stored generation. Nothing reads an older one.
     warm_entries: List[contact.WarmStartEntry],
     characters: List[character.Character],
@@ -76,8 +78,23 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         }
     }
     let mut pairs: List[contact.CachedPair] = list.with_capacity(w.contacts.pairs.count)
+    let rows = list.len(w.contacts.pairs.rows)
+    let mut place: List[u32] = list.with_capacity(rows)
+    list.fill(mut place, rows, 0u32)
     for i in 0u64 .. w.contacts.pairs.count {
-        list.push(mut pairs, w.contacts.pairs.rows[w.contacts.pairs.order[i]])
+        let slot = w.contacts.pairs.order[i]
+        place[slot] = int.truncate(i)
+        list.push(mut pairs, w.contacts.pairs.rows[slot])
+    }
+    let mut loose: List[contact.CachedPair] = list.with_capacity(w.contacts.pairs.loose_count)
+    for i in 0u64 .. w.contacts.pairs.loose_count {
+        let slot = w.contacts.pairs.loose[i]
+        place[slot] = int.truncate(w.contacts.pairs.count + i)
+        list.push(mut loose, w.contacts.pairs.rows[slot])
+    }
+    let mut contacts = copy_rows(w.contacts.contacts, w.contacts.count)
+    for i in 0u64 .. list.len(contacts) {
+        contacts[i].pair = place[int.widen(contacts[i].pair)]
     }
     PhysicsSnapshot(
         pairs,
@@ -85,7 +102,8 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         config: w.config,
         bodies,
         body_life: body.capture_life(w.bodies),
-        contacts: copy_rows(w.contacts.contacts, w.contacts.count),
+        contacts,
+        loose,
         warm_entries,
         characters: copy_rows(w.characters, w.char_count),
         vehicles: copy_rows(w.vehicles, w.veh_count),
@@ -138,7 +156,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
         w.bodies.metas.contact_revision[i] = snap.bodies[at].meta.contact_revision
     }
     body.restore_life(mut w.bodies, snap.body_life)
-    contact.restore_pairs(mut w.contacts.pairs, snap.pairs)
+    contact.restore_pairs(mut w.contacts.pairs, snap.pairs, snap.loose)
     contact.reserve_contacts(mut w.contacts, int.narrow(list.len(snap.contacts)))
     w.contacts.count = int.narrow(list.len(snap.contacts))
     for i in 0u32 .. w.contacts.count {

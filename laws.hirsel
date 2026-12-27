@@ -108,20 +108,18 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
     cfg.contact_capacity = 1u32
     let mut w = new_world(cfg)
     contact.reserve_warm_start(mut w.contacts.warm_start, n)
-    let mut row = contact.ACTIVE_CONTACT_ZERO
-    row.point_count = 1u32
+    let mut pair = contact.EMPTY_PAIR
+    pair.manifold.point_count = 1u32
     for i in 1u32 .. n + 1u32 {
-        row.body_a = i
-        row.body_b = n + 1u32
-        row.sort_key = contact.make_contact_key(i, row.body_b, 0u32, false)
+        let mut body_b = n + 1u32
+        let mut key = contact.make_contact_key(i, body_b, 0u32, false)
         // Give the first 33 pairs the same home slot in the empty table.
-        while i <= 33u32
-            && contact.warm_start_destination(w.contacts.warm_start, row.sort_key) != 0u32 {
-            row.body_b += 1u32
-            row.sort_key = contact.make_contact_key(i, row.body_b, 0u32, false)
+        while i <= 33u32 && contact.warm_start_destination(w.contacts.warm_start, key) != 0u32 {
+            body_b += 1u32
+            key = contact.make_contact_key(i, body_b, 0u32, false)
         }
-        row.points[0].normal_impulse = float.from_int(i)
-        contact.push_contact(mut w.contacts, row)
+        pair.impulses.normal[0] = float.from_int(i)
+        contact.push_contact(mut w.contacts, i, body_b, key, false, pair)
     }
     result.unwrap(
         bound bytes 0 {
@@ -134,13 +132,13 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
     for i in 0u32 .. n {
         let key = w.contacts.contacts.sort_key[i]
         let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, key))
-        assert(float.eq(entry.normal_impulses[0], float.from_int(i + 1u32)))
+        assert(float.eq(entry.impulses.normal[0], float.from_int(i + 1u32)))
     }
     // Forgetting the first body must not break the rest of the chain.
     let last = w.contacts.contacts.sort_key[32]
     contact.forget_body(mut w.contacts, 1u32)
     let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, last))
-    assert(float.eq(entry.normal_impulses[0], 33.0))
+    assert(float.eq(entry.impulses.normal[0], 33.0))
     Ok(())
 }
 
@@ -201,15 +199,13 @@ fn law_high_body_slots_do_not_share_impulses_or_terrain_keys() -> Result[(), ()]
     assert(contact.key_names_body(plane, terrain))
     assert(!contact.key_names_body(plane, 0u32))
     let mut pool = contact.new_contact_pool(6u32)
-    let mut row = contact.ACTIVE_CONTACT_ZERO
-    row.point_count = 1u32
+    let mut pair = contact.EMPTY_PAIR
+    pair.manifold.point_count = 1u32
     let ids = [0u32, 32767u32, 32768u32, 65535u32, 65536u32, terrain]
     for i in 0u32 .. 6u32 {
-        row.body_a = ids[i]
-        row.body_b = 1u32
-        row.sort_key = contact.make_contact_key(ids[i], 1u32, 0u32, true)
-        row.points[0].normal_impulse = float.from_int(i + 1u32)
-        contact.push_contact(mut pool, row)
+        let key = contact.make_contact_key(ids[i], 1u32, 0u32, true)
+        pair.impulses.normal[0] = float.from_int(i + 1u32)
+        contact.push_contact(mut pool, ids[i], 1u32, key, true, pair)
     }
     solver.store_impulses(mut pool)
     contact.forget_body(mut pool, 32767u32)
@@ -218,7 +214,7 @@ fn law_high_body_slots_do_not_share_impulses_or_terrain_keys() -> Result[(), ()]
         let cached = contact.warm_start_lookup(pool.warm_start, key)
         if let Some(entry) = cached {
             assert(i != 1u32)
-            assert(float.eq(entry.normal_impulses[0], float.from_int(i + 1u32)))
+            assert(float.eq(entry.impulses.normal[0], float.from_int(i + 1u32)))
         } else {
             assert(i == 1u32)
         }
@@ -235,35 +231,36 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
         let _ = body.add_body(mut bodies, body.default_body_def(Dynamic, ball))
     }
     let mut pool = contact.new_contact_pool(7u32)
-    let mut row = contact.ACTIVE_CONTACT_ZERO
-    row.normal = math.VEC3_AXIS_X
-    row.point_count = 1u32
+    let mut pair = contact.EMPTY_PAIR
+    pair.manifold.normal = math.VEC3_AXIS_X
+    pair.manifold.point_count = 1u32
     for i in 0u32 .. 6u32 {
         bodies.sims.inv_mass[i] = 1.0
         bodies.sims.inv_inertia_world[i] = math.SYM_MAT3_ZERO
     }
     body.touch(mut bodies)
     // At 2^24 adding one rounds back down. The subtraction must happen first.
-    row.points[0].normal_impulse = 16777216.0
-    row.body_a = 0u32
-    row.body_b = 1u32
-    contact.push_contact(mut pool, row)
-    row.body_a = 1u32
-    row.body_b = 0u32
-    contact.push_contact(mut pool, row)
+    pair.impulses.normal[0] = 16777216.0
+    contact.push_contact(mut pool, 0u32, 1u32, 0u64, false, pair)
+    contact.push_contact(mut pool, 1u32, 0u32, 0u64, false, pair)
     for i in 1u32 .. 6u32 {
-        row.body_a = if i == 1u32 {
+        let body_a = if i == 1u32 {
             contact.BODY_INDEX_STATIC
         } else {
             0u32
         }
-        row.body_b = i
-        row.points[0].normal_impulse = float.from_int(i)
-        contact.push_contact(mut pool, row)
+        pair.impulses.normal[0] = float.from_int(i)
+        contact.push_contact(mut pool, body_a, i, 0u64, false, pair)
     }
     result.unwrap(
         bound bytes 0 {
-            contact.pack_wide4_bundles(mut pool, mut bodies)
+            contact.pack_wide4_bundles(
+                mut pool,
+                mut bodies,
+                math.SOFTNESS_ZERO,
+                math.SOFTNESS_ZERO,
+                true,
+            )
             contact.warm_start_contacts(pool, mut bodies)
         },
     )
@@ -287,16 +284,19 @@ fn law_restitution_keeps_unarmed_corrections_in_color_order() -> Result[(), ()] 
     body.touch(mut bodies)
     let mut pool = contact.new_contact_pool(2u32)
     for i in 0u32 .. 2u32 {
-        let mut row = contact.ACTIVE_CONTACT_ZERO
-        row.body_a = i
-        row.body_b = i + 1u32
-        row.normal = math.VEC3_AXIS_X
-        row.restitution = 0.5
-        row.point_count = 1u32
-        row.points[0].friction_weight = 1.0
-        contact.push_contact(mut pool, row)
+        let mut pair = contact.EMPTY_PAIR
+        pair.manifold.normal = math.VEC3_AXIS_X
+        pair.manifold.point_count = 1u32
+        pair.restitution = 0.5
+        contact.push_contact(mut pool, i, i + 1u32, 0u64, false, pair)
     }
-    let _ = contact.pack_wide4_bundles(mut pool, mut bodies)
+    let _ = contact.pack_wide4_bundles(
+        mut pool,
+        mut bodies,
+        math.SOFTNESS_ZERO,
+        math.SOFTNESS_ZERO,
+        true,
+    )
     contact.apply_restitution(mut pool, mut bodies, 60.0, 5.0, 2u32)
     // Each pass averages neighboring velocities. (4,0,0) becomes (2,1,1),
     // then (1.5,1.25,1.25).
@@ -313,15 +313,10 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
     let mut pool = contact.new_contact_pool(2u32)
     for i in 0u32 .. 2u32 {
         let _ = body.add_body(mut bodies, body.default_body_def(Dynamic, ball))
-        let mut row = contact.ACTIVE_CONTACT_ZERO
-        row.body_a = i
-        row.body_b = contact.BODY_INDEX_STATIC
-        row.normal = math.VEC3_AXIS_X
-        row.tangent1 = math.VEC3_AXIS_Y
-        row.tangent2 = math.VEC3_AXIS_Z
-        row.point_count = 1u32
-        row.points[0].r_a = math3d.Vec3(x: 0.0, y: 1.0, z: 1.0)
-        row.points[0].friction_weight = 1.0
+        let mut pair = contact.EMPTY_PAIR
+        pair.manifold.normal = math.VEC3_AXIS_X
+        pair.manifold.point_count = 1u32
+        pair.manifold.points[0].anchor_a = math3d.Vec3(x: 0.0, y: 1.0, z: -1.0)
         if i == 0u32 {
             bodies.sims.inv_mass[i] = 1.0
             bodies.sims.inv_inertia_world[
@@ -331,12 +326,18 @@ fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()
             bodies.sims.inv_mass[i] = 0.0
             bodies.sims.inv_inertia_world[i] = math.SYM_MAT3_ZERO
         }
-        contact.push_contact(mut pool, row)
+        contact.push_contact(mut pool, i, contact.BODY_INDEX_STATIC, 0u64, false, pair)
     }
     body.touch(mut bodies)
-    let _ = contact.pack_wide4_bundles(mut pool, mut bodies)
+    let _ = contact.pack_wide4_bundles(
+        mut pool,
+        mut bodies,
+        math.SOFTNESS_ZERO,
+        math.SOFTNESS_ZERO,
+        true,
+    )
     let batch = pool.wide4[0]
-    // Unit mass and inertia at (0,1,1) give the tangent matrix [[2,-1],[-1,2]].
+    // The tangents are -y and z. Unit mass and inertia at (0,1,-1) give the tangent matrix [[2,-1],[-1,2]].
     assert(float.eq(simd.extract(batch.tangent_xx, 0), 2.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_xy, 0), 1.0 / 3.0))
     assert(float.eq(simd.extract(batch.tangent_yy, 0), 2.0 / 3.0))
@@ -406,13 +407,11 @@ fn law_speed_caps_apply_each_substep_and_only_to_their_own_body() -> Result[(), 
 fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     let mut pool = contact.new_contact_pool(769u32)
     for i in 0u32 .. 769u32 {
-        let mut row = contact.ACTIVE_CONTACT_ZERO
         let key = (i * 313u32) % 769u32
-        row.sort_key = int.widen(key)
-        row.body_a = i
-        row.points[3].feature_id = key
-        row.normal.x = float.from_int(i)
-        contact.push_contact(mut pool, row)
+        let mut pair = contact.EMPTY_PAIR
+        pair.manifold.points[3].feature_id = key
+        pair.manifold.normal.x = float.from_int(i)
+        contact.push_contact(mut pool, i, contact.BODY_INDEX_STATIC, int.widen(key), false, pair)
     }
     result.unwrap(
         bound bytes 0 {
@@ -426,9 +425,10 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
             continue
         }
         let row = contact.get_contact(pool.contacts, at)
-        assert(row.sort_key == int.widen(key) && row.points[3].feature_id == key)
+        let manifold = pool.pairs.rows[int.widen(row.pair)].manifold
+        assert(row.sort_key == int.widen(key) && manifold.points[3].feature_id == key)
         assert((row.body_a * 313u32) % 769u32 == key)
-        assert(float.eq(row.normal.x, float.from_int(row.body_a)))
+        assert(float.eq(manifold.normal.x, float.from_int(row.body_a)))
         at += 1u32
     }
     assert(pool.count == at)
@@ -437,22 +437,30 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
     for i in 0u32 .. 5u32 {
         let _ = body.add_body(mut bodies, def)
-        let mut row = contact.ACTIVE_CONTACT_ZERO
-        row.point_count = 1u32
-        row.body_a = i
-        row.sort_key = if i == 4u32 {
+        let mut pair = contact.EMPTY_PAIR
+        pair.manifold.point_count = 1u32
+        let key = if i == 4u32 {
             1u64
         } else {
             2u64
         }
-        contact.push_contact(mut pool, row)
+        contact.push_contact(mut pool, i, contact.BODY_INDEX_STATIC, key, false, pair)
     }
     contact.sort_contacts(mut pool)
     let expected: Inline[u32, 5] = [4, 1, 2, 3, 0]
     for i in 0u32 .. 5u32 {
         assert(pool.contacts.body_a[i] == expected[i])
     }
-    assert(contact.pack_wide4_bundles(mut pool, mut bodies) == 2u32)
+    assert(
+        contact.pack_wide4_bundles(
+            mut pool,
+            mut bodies,
+            math.SOFTNESS_ZERO,
+            math.SOFTNESS_ZERO,
+            true,
+        )
+            == 2u32,
+    )
     assert(pool.wide4[0].lane_count == 4u32 && pool.wide4[1].lane_count == 1u32)
     Ok(())
 }
@@ -2036,7 +2044,7 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     step_world(mut restored, dt)
     assert(restored.contacts.count == 1u32)
-    assert(near_f32(restored.contacts.contacts.points[0u32][0u32].base_separation, 1.03, 1.0e-6))
+    assert(near_f32(simd.extract(restored.contacts.wide4[0].points[0].base, 0), 1.03, 1.0e-6))
     assert(hash_world_sha256(restored) == hash_world_sha256(w))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)

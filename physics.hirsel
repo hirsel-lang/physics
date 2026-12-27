@@ -628,6 +628,7 @@ fn can_recycle(
 // the solver must update separations from the saved reference pose.
 fn pair_manifold(
     mut pair: contact.CachedPair,
+    warm: contact.WarmStartTable,
     key: u64,
     bodies: body.BodyStore,
     i: u32,
@@ -645,6 +646,13 @@ fn pair_manifold(
         }
         axis = pair.axis
     }
+    let known = pair.key == key
+    let old_count = if known {
+        pair.manifold.point_count
+    } else {
+        0u32
+    }
+    let old_ids = contact.feature_ids(pair.manifold)
     narrowphase.collide_relative(
         mut pair.manifold,
         bodies.metas.shape[i].kind,
@@ -662,8 +670,36 @@ fn pair_manifold(
     pair.rotation_b = b.q
     pair.relative = relative
     pair.axis = axis
+    pair
+        .friction = mix_friction(
+        bodies.metas.shape[i].material.friction,
+        bodies.metas.shape[j].material.friction,
+    )
+    pair
+        .restitution = mix_restitution(
+        bodies.metas.shape[i].material.restitution,
+        bodies.metas.shape[j].material.restitution,
+    )
+    pair
+        .rolling_resistance = mix_rolling(
+        bodies.metas.shape[i].material.rolling_resistance,
+        bodies.metas.shape[j].material.rolling_resistance,
+        bodies.metas.shape[i].kind,
+        bodies.metas.shape[j].kind,
+    )
     if pair.manifold.point_count > 0u32 {
-        pair.frame = contact.contact_frame(pair.manifold)
+        pair.impulses = if old_count > 0u32 {
+            contact.match_impulses(pair.manifold, old_count, old_ids, pair.impulses)
+        } else if known {
+            contact.NO_IMPULSES
+        } else {
+            // The pair may have found the cache full in the last step.
+            contact.stored_impulses(
+                warm,
+                contact.make_contact_key(i, j, 0u32, false),
+                pair.manifold,
+            )
+        }
     }
     false
 }
@@ -678,7 +714,14 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
     }
     let key = broadphase.pair_key(i, j)
     let at = contact.pair_slot(mut w.contacts.pairs, key)
-    let recycled = pair_manifold(mut w.contacts.pairs.rows[at], key, w.bodies, i, j)
+    let recycled = pair_manifold(
+        mut w.contacts.pairs.rows[at],
+        w.contacts.warm_start,
+        key,
+        w.bodies,
+        i,
+        j,
+    )
     if w.contacts.pairs.rows[at].manifold.point_count > 0u32 {
         // Wake sleeping dynamic partner on awake impact
         if dyn_i && sleep_i {
@@ -688,46 +731,17 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             body.wake_index(mut w.bodies, j)
         }
         let is_stat = !dyn_i || !dyn_j
-        let fric = mix_friction(
-            w.bodies.metas.shape[i].material.friction,
-            w.bodies.metas.shape[j].material.friction,
-        )
-        let rest = mix_restitution(
-            w.bodies.metas.shape[i].material.restitution,
-            w.bodies.metas.shape[j].material.restitution,
-        )
-        let roll = mix_rolling(
-            w.bodies.metas.shape[i].material.rolling_resistance,
-            w.bodies.metas.shape[j].material.rolling_resistance,
-            w.bodies.metas.shape[i].kind,
-            w.bodies.metas.shape[j].kind,
-        )
-        if float.gt(rest, 0.0) {
+        if float.gt(w.contacts.pairs.rows[at].restitution, 0.0) {
             ctx.any_restitution = true
         }
-        let rotations = if recycled {
-            Some((w.contacts.pairs.rows[at].rotation_a, w.contacts.pairs.rows[at].rotation_b))
-        } else {
-            None
-        }
-        contact.reserve_row(mut w.contacts)
-        solver.prepare_manifold(
-            mut w.contacts.contacts,
-            mut w.contacts.count,
-            w.bodies,
-            w.contacts.warm_start,
+        contact.list_contact(
+            mut w.contacts,
+            at,
+            contact.make_contact_key(i, j, 0u32, is_stat),
             i,
             j,
-            contact.make_contact_key(i, j, 0u32, is_stat),
             is_stat,
-            fric,
-            rest,
-            roll,
-            w.contacts.pairs.rows[at].manifold,
-            w.contacts.pairs.rows[at].frame,
-            rotations,
-            ctx,
-            w.config.solver.enable_warm_starting,
+            recycled,
         )
     }
 }
@@ -810,7 +824,6 @@ fn generate_contacts(
 ) -> solver.StepContext {
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
-    let enable_ws = w.config.solver.enable_warm_starting
     joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
     contact.begin_pairs(mut w.contacts.pairs)
     generate_body_contacts(mut w, mut ctx)
@@ -841,7 +854,6 @@ fn generate_contacts(
                     }
                     solver.prepare_single_contact(
                         mut w.contacts,
-                        w.bodies,
                         contact.BODY_INDEX_STATIC,
                         bi,
                         mm.sub_key,
@@ -850,8 +862,6 @@ fn generate_contacts(
                         rest,
                         roll,
                         mm.manifold,
-                        ctx,
-                        enable_ws,
                     )
                     mi += 1u32
                 }
@@ -860,8 +870,8 @@ fn generate_contacts(
         }
     }
     contact.sort_contacts(mut w.contacts)
-    // This tick's contacts replace the entries they were just matched with.
-    contact.reserve_warm_start(mut w.contacts.warm_start, w.contacts.count)
+    // This tick's loose contacts replace the entries they were just matched with.
+    contact.reserve_warm_start(mut w.contacts.warm_start, int.narrow(w.contacts.pairs.loose_count))
     ctx
 }
 
@@ -1132,7 +1142,13 @@ fn solve_step(
     }
     w.spherical_batch_count = 0u64
     prepare_spherical(mut w, ctx.contact_softness)
-    contact.pack_wide4_bundles(mut w.contacts, mut w.bodies)
+    contact.pack_wide4_bundles(
+        mut w.contacts,
+        mut w.bodies,
+        ctx.contact_softness,
+        ctx.static_softness,
+        cfg.enable_warm_starting,
+    )
     let no_joints = w.veh_count == 0u32
         && ntj == 0u64
         && ndj == 0u64

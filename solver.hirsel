@@ -62,10 +62,10 @@ pub fn make_step_context(cfg: SolverConfig, dt: f32) -> StepContext noalloc {
     StepContext(dt, inv_dt, h, inv_h, contact_softness, static_softness, any_restitution: false)
 }
 
-// Prepare one contact constraint from a WorldManifold (exact Box3D contact_solver.c:50-276).
+/// List one contact for the next solve. Its impulses continue from the last contact with
+/// the same key.
 pub fn prepare_single_contact(
     mut pool: contact.ContactPool,
-    bodies: body.BodyStore,
     body_a: u32,
     body_b: u32,
     sub_key: u32,
@@ -74,156 +74,15 @@ pub fn prepare_single_contact(
     restitution: f32,
     rolling_resistance: f32,
     manifold: narrowphase.WorldManifold,
-    ctx: StepContext,
-    enable_warm_start: bool,
 ) {
-    contact.reserve_row(mut pool)
-    prepare_manifold(
-        mut pool.contacts,
-        mut pool.count,
-        bodies,
-        pool.warm_start,
-        body_a,
-        body_b,
-        contact.make_contact_key(body_a, body_b, sub_key, is_static),
-        is_static,
-        friction,
-        restitution,
-        rolling_resistance,
-        manifold,
-        contact.contact_frame(manifold),
-        None,
-        ctx,
-        enable_warm_start,
-    )
-}
-
-// Box3D b3UpdateRecycledManifolds. Keep the original anchors and frame.
-// Only separation uses the rotations accumulated since the full collision.
-pkg fn prepare_manifold(
-    mut rows: Columns[contact.ActiveContact],
-    mut count: u32,
-    bodies: body.BodyStore,
-    warm_tbl: contact.WarmStartTable,
-    body_a: u32,
-    body_b: u32,
-    sort_key: u64,
-    is_static: bool,
-    friction: f32,
-    restitution: f32,
-    rolling_resistance: f32,
-    manifold: narrowphase.WorldManifold,
-    frame: contact.ContactFrame,
-    rotations: Option[(math.Quat, math.Quat)],
-    ctx: StepContext,
-    enable_warm_start: bool,
-) noalloc {
-    let row = count
-    count += 1u32
-    rows.sort_key[row] = sort_key
-    rows.body_a[row] = body_a
-    rows.body_b[row] = body_b
-    rows.is_static[row] = is_static
-    rows.friction[row] = friction
-    rows.restitution[row] = restitution
-    rows.rolling_resistance[row] = rolling_resistance
-    let mut v_a = math.VEC3_ZERO
-    let mut w_a = math.VEC3_ZERO
-    let mut sim_flags: u32 = 0u32
-    if body_a != contact.BODY_INDEX_STATIC {
-        v_a = bodies.states.linear_velocity[body_a]
-        w_a = bodies.states.angular_velocity[body_a]
-        sim_flags = sim_flags | bodies.sims.flags[body_a]
-    }
-    let mut v_b = math.VEC3_ZERO
-    let mut w_b = math.VEC3_ZERO
-    if body_b != contact.BODY_INDEX_STATIC {
-        v_b = bodies.states.linear_velocity[body_b]
-        w_b = bodies.states.angular_velocity[body_b]
-        sim_flags = sim_flags | bodies.sims.flags[body_b]
-    }
-    let sep_limit = if body_a == contact.BODY_INDEX_STATIC || body_b == contact.BODY_INDEX_STATIC {
-        -math.VOXEL_REST_OFFSET - math.LINEAR_SLOP
-    } else {
-        math.TOI_RIGID_SEPARATION_LIMIT
-    }
-    let sep_floor: f32 = if (sim_flags & body.BODY_FLAG_HAD_TOI) != 0u32 {
-        math.TOI_RIGID_SEPARATION
-    } else {
-        -math.FLT_MAX
-    }
-    rows.softness[row] = if is_static {
-        ctx.static_softness
-    } else {
-        ctx.contact_softness
-    }
-    let normal = manifold.normal
-    rows.normal[row] = normal
-    rows.tangent1[row] = frame.tangent1
-    rows.tangent2[row] = frame.tangent2
-    let mut a = math.MAT3_IDENTITY
-    let mut b = math.MAT3_IDENTITY
-    let mut dc = math.VEC3_ZERO
-    let mut refresh = false
-    if let Some((qa, qb)) = rotations {
-        a = math.m3_from_quat(math.q_mul(bodies.sims.transform[body_a].q, math.q_conj(qa)))
-        b = math.m3_from_quat(math.q_mul(bodies.sims.transform[body_b].q, math.q_conj(qb)))
-        dc = math.v3_sub(bodies.sims.center[body_b], bodies.sims.center[body_a])
-        refresh = true
-    }
-    rows.point_count[row] = manifold.point_count
-    let inv_tau: f32 = 1.0 / math.SPECULATIVE_DISTANCE
-    let have_rest = float.gt(restitution, 0.0)
-    let mut pi: u32 = 0u32
-    while pi < manifold.point_count {
-        let mp = manifold.points[pi]
-        let r_a = mp.anchor_a
-        let r_b = mp.anchor_b
-        let mut s = mp.separation
-        if refresh {
-            let dp = math.v3_add(dc, math.v3_sub(math.m3_mul_v(b, r_b), math.m3_mul_v(a, r_a)))
-            s = s + math.v3_dot(dp, normal)
-        }
-        if float.gt(s, sep_limit) {
-            s = math.max_f32(s, sep_floor)
-        }
-        let base_sep = s - frame.projection[pi]
-        let rel_vel: f32 = if have_rest {
-            let vr_a = math.v3_add(v_a, math.v3_cross(w_a, r_a))
-            let vr_b = math.v3_add(v_b, math.v3_cross(w_b, r_b))
-            math.v3_dot(normal, math.v3_sub(vr_b, vr_a))
-        } else {
-            0.0
-        }
-        rows.points[row][
-            pi
-        ] = contact.ContactPointState(
-            r_a,
-            r_b,
-            base_separation: base_sep,
-            normal_impulse: 0.0,
-            total_normal_impulse: 0.0,
-            restitution_impulse: 0.0,
-            relative_velocity: rel_vel,
-            friction_weight: math.clamp(2.0 - s * inv_tau, math.MIN_FRICTION_WEIGHT, 1.0),
-            feature_id: mp.feature_id,
-        )
-        pi += 1u32
-    }
-    // The previous contact in this row may have had more points.
-    while pi < 4u32 {
-        rows.points[row][pi] = contact.CONTACT_POINT_STATE_ZERO
-        pi += 1u32
-    }
-    if enable_warm_start {
-        if let Some(slot) = contact.warm_start_slot(warm_tbl, sort_key) {
-            contact.match_warm_start(mut rows, row, warm_tbl.entries, slot)
-            return
-        }
-    }
-    rows.friction_impulse[row] = math3d.Vec2(x: 0.0, y: 0.0)
-    rows.twist_impulse[row] = 0.0
-    rows.rolling_impulse[row] = math.VEC3_ZERO
+    let key = contact.make_contact_key(body_a, body_b, sub_key, is_static)
+    let at = contact.loose_row(mut pool.pairs)
+    pool.pairs.rows[at].friction = friction
+    pool.pairs.rows[at].restitution = restitution
+    pool.pairs.rows[at].rolling_resistance = rolling_resistance
+    pool.pairs.rows[at].manifold = manifold
+    pool.pairs.rows[at].impulses = contact.stored_impulses(pool.warm_start, key, manifold)
+    contact.list_contact(mut pool, at, key, body_a, body_b, is_static, false)
 }
 
 // Forces, damping and world inertia remain constant throughout the substeps.
@@ -415,36 +274,32 @@ pkg fn integrate_positions(
     }
 }
 
-// Store solved impulses back into persistent warm-start cache (world-space friction impulse).
+// Leave the solved impulses in the pair rows. A row that lasts one step also puts them
+// in the warm-start table.
 pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     contact.unpack_impulses(mut pool)
     contact.warm_start_advance_stamp(mut pool.warm_start)
+    if pool.pairs.loose_count == 0u64 {
+        return
+    }
     for ci in 0u32 .. pool.count {
+        let at: u64 = int.widen(pool.contacts.pair[ci])
+        if pool.pairs.rows[at].key != 0u64 {
+            continue
+        }
         let key = pool.contacts.sort_key[ci] & contact.WARM_KEY_MASK
         let slot = contact.warm_start_destination(pool.warm_start, key)
-        let count = pool.contacts.point_count[ci]
-        pool.warm_start.entries.key[slot] = key
-        pool.warm_start.entries.stamp[slot] = pool.warm_start.stamp
-        pool.warm_start.entries.point_count[slot] = count
-        let mut ids: Inline[u32, 4] = [0xffff_ffffu32; 4]
-        let mut impulses: Inline[f32, 4] = [0.0; 4]
-        for j in 0u32 .. count {
-            ids[j] = pool.contacts.points[ci][j].feature_id
-            impulses[j] = pool.contacts.points[ci][j].normal_impulse
-        }
-        pool.warm_start.entries.feature_ids[slot] = ids
-        pool.warm_start.entries.normal_impulses[slot] = impulses
-        let friction = pool.contacts.friction_impulse[ci]
-        pool.warm_start.entries.friction_impulse[
-            slot
-        ] = math.v3_blend2(
-            friction.x,
-            pool.contacts.tangent1[ci],
-            friction.y,
-            pool.contacts.tangent2[ci],
+        contact.set_warm_start_entry(
+            mut pool.warm_start.entries,
+            slot,
+            contact.WarmStartEntry(
+                key,
+                stamp: pool.warm_start.stamp,
+                point_count: pool.contacts.point_count[ci],
+                feature_ids: contact.feature_ids(pool.pairs.rows[at].manifold),
+                impulses: pool.pairs.rows[at].impulses,
+            ),
         )
-        pool.warm_start.entries.twist_impulse[slot] = pool.contacts.twist_impulse[ci]
-        pool.warm_start.entries.rolling_impulse[slot] = pool.contacts.rolling_impulse[ci]
     }
 }
 

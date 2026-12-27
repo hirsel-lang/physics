@@ -12,47 +12,17 @@ const LARGE_TERRAIN: u64 = 1u64 << 61u64
 
 pub const BODY_INDEX_STATIC: u32 = 0xffff_ffffu32
 
-pub type ContactPointState {
-    r_a: math.Vec3,
-    r_b: math.Vec3,
-    base_separation: f32,
-    normal_impulse: f32,
-    total_normal_impulse: f32,
-    restitution_impulse: f32,
-    relative_velocity: f32,
-    friction_weight: f32,
-    feature_id: u32,
-}
-
-pub const CONTACT_POINT_STATE_ZERO: ContactPointState = ContactPointState(
-    r_a: math.VEC3_ZERO,
-    r_b: math.VEC3_ZERO,
-    base_separation: 0.0,
-    normal_impulse: 0.0,
-    total_normal_impulse: 0.0,
-    restitution_impulse: 0.0,
-    relative_velocity: 0.0,
-    friction_weight: 0.0,
-    feature_id: 0u32,
-)
-
+// One touching pair in solver order. The manifold, materials and impulses stay in
+// the pair row, which the solver reads and writes directly.
 pub type ActiveContact {
     sort_key: u64,
     body_a: u32,
     body_b: u32,
     is_static: bool,
-    friction: f32,
-    restitution: f32,
-    rolling_resistance: f32,
-    normal: math.Vec3,
-    tangent1: math.Vec3,
-    tangent2: math.Vec3,
-    friction_impulse: math.Vec2,
-    twist_impulse: f32,
-    rolling_impulse: math.Vec3,
-    softness: math.Softness,
+    // The manifold is from an earlier step, so the solver refreshes its separations.
+    recycled: bool,
     point_count: u32,
-    points: Inline[ContactPointState, 4],
+    pair: u32,
 }
 
 pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
@@ -60,23 +30,9 @@ pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
     body_a: BODY_INDEX_STATIC,
     body_b: BODY_INDEX_STATIC,
     is_static: false,
-    friction: 0.6,
-    restitution: 0.0,
-    rolling_resistance: 0.0,
-    normal: math.VEC3_AXIS_Y,
-    tangent1: math.VEC3_AXIS_X,
-    tangent2: math.VEC3_AXIS_Z,
-    friction_impulse: math.VEC2_ZERO,
-    twist_impulse: 0.0,
-    rolling_impulse: math.VEC3_ZERO,
-    softness: math.SOFTNESS_ZERO,
+    recycled: false,
     point_count: 0u32,
-    points: [
-        CONTACT_POINT_STATE_ZERO,
-        CONTACT_POINT_STATE_ZERO,
-        CONTACT_POINT_STATE_ZERO,
-        CONTACT_POINT_STATE_ZERO,
-    ],
+    pair: 0u32,
 )
 
 pub type Lane = Simd[f32, 4]
@@ -232,16 +188,30 @@ pub const CONTACT_WIDE4_ZERO: ContactWide4 = ContactWide4(
     points: [NO_POINT; 4],
 )
 
-// Persistent warm-start cache entry (64 bytes logical, fixed capacity open-addressing map).
+// The impulses of the last solve. Friction is in world space because the tangents
+// follow the normal.
+pub type ContactImpulses {
+    normal: Inline[f32, 4],
+    friction: math.Vec3,
+    twist: f32,
+    rolling: math.Vec3,
+}
+
+pub const NO_IMPULSES: ContactImpulses = ContactImpulses(
+    normal: [0.0; 4],
+    friction: math.VEC3_ZERO,
+    twist: 0.0,
+    rolling: math.VEC3_ZERO,
+)
+
+// Impulses of the contacts without a persistent pair, terrain above all, in a fixed
+// capacity open-addressing map.
 pub type WarmStartEntry {
     key: u64,
     stamp: u32,
     point_count: u32,
     feature_ids: Inline[u32, 4],
-    normal_impulses: Inline[f32, 4],
-    friction_impulse: math.Vec3,
-    twist_impulse: f32,
-    rolling_impulse: math.Vec3,
+    impulses: ContactImpulses,
 }
 
 pub const WARM_START_ENTRY_EMPTY: WarmStartEntry = WarmStartEntry(
@@ -249,10 +219,7 @@ pub const WARM_START_ENTRY_EMPTY: WarmStartEntry = WarmStartEntry(
     stamp: 0u32,
     point_count: 0u32,
     feature_ids: [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32],
-    normal_impulses: [0.0, 0.0, 0.0, 0.0],
-    friction_impulse: math.VEC3_ZERO,
-    twist_impulse: 0.0,
-    rolling_impulse: math.VEC3_ZERO,
+    impulses: NO_IMPULSES,
 )
 
 pub type WarmStartTable {
@@ -359,10 +326,7 @@ pub fn get_warm_start_entry(entries: Columns[WarmStartEntry], slot: u32) -> Warm
         stamp: entries.stamp[slot],
         point_count: entries.point_count[slot],
         feature_ids: entries.feature_ids[slot],
-        normal_impulses: entries.normal_impulses[slot],
-        friction_impulse: entries.friction_impulse[slot],
-        twist_impulse: entries.twist_impulse[slot],
-        rolling_impulse: entries.rolling_impulse[slot],
+        impulses: entries.impulses[slot],
     )
 }
 
@@ -375,10 +339,7 @@ pub fn set_warm_start_entry(
     entries.stamp[slot] = e.stamp
     entries.point_count[slot] = e.point_count
     entries.feature_ids[slot] = e.feature_ids
-    entries.normal_impulses[slot] = e.normal_impulses
-    entries.friction_impulse[slot] = e.friction_impulse
-    entries.twist_impulse[slot] = e.twist_impulse
-    entries.rolling_impulse[slot] = e.rolling_impulse
+    entries.impulses[slot] = e.impulses
 }
 
 pub fn get_contact(contacts: Columns[ActiveContact], idx: u32) -> ActiveContact noalloc {
@@ -387,19 +348,9 @@ pub fn get_contact(contacts: Columns[ActiveContact], idx: u32) -> ActiveContact 
         body_a: contacts.body_a[idx],
         body_b: contacts.body_b[idx],
         is_static: contacts.is_static[idx],
-        friction: contacts.friction[idx],
-        restitution: contacts.restitution[idx],
-        rolling_resistance: contacts.rolling_resistance[idx],
-        normal: contacts.normal[idx],
-        tangent1: contacts.tangent1[idx],
-        tangent2: contacts.tangent2[idx],
-
-        friction_impulse: contacts.friction_impulse[idx],
-        twist_impulse: contacts.twist_impulse[idx],
-        rolling_impulse: contacts.rolling_impulse[idx],
-        softness: contacts.softness[idx],
+        recycled: contacts.recycled[idx],
         point_count: contacts.point_count[idx],
-        points: contacts.points[idx],
+        pair: contacts.pair[idx],
     )
 }
 
@@ -408,19 +359,9 @@ pub fn set_contact(mut contacts: Columns[ActiveContact], idx: u32, c: ActiveCont
     contacts.body_a[idx] = c.body_a
     contacts.body_b[idx] = c.body_b
     contacts.is_static[idx] = c.is_static
-    contacts.friction[idx] = c.friction
-    contacts.restitution[idx] = c.restitution
-    contacts.rolling_resistance[idx] = c.rolling_resistance
-    contacts.normal[idx] = c.normal
-    contacts.tangent1[idx] = c.tangent1
-    contacts.tangent2[idx] = c.tangent2
-
-    contacts.friction_impulse[idx] = c.friction_impulse
-    contacts.twist_impulse[idx] = c.twist_impulse
-    contacts.rolling_impulse[idx] = c.rolling_impulse
-    contacts.softness[idx] = c.softness
+    contacts.recycled[idx] = c.recycled
     contacts.point_count[idx] = c.point_count
-    contacts.points[idx] = c.points
+    contacts.pair[idx] = c.pair
 }
 
 pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartEntry] noalloc {
@@ -482,91 +423,66 @@ pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
     }
 }
 
-// A recycled manifold has the same feature order. Claim that prefix
-// directly, then search the unmatched suffix in the original order.
-fn match_features(
-    mut points: Inline[ContactPointState, 4],
-    point_count: u32,
+// Carry solved impulses to the points that kept their features. The points usually
+// keep their order, so take the common prefix before searching.
+pkg fn match_impulses(
+    manifold: narrowphase.WorldManifold,
     count: u32,
     ids: Inline[u32, 4],
-    impulses: Inline[f32, 4],
-) noalloc {
+    old: ContactImpulses,
+) -> ContactImpulses noalloc {
+    let mut out = old
+    out.normal = [0.0; 4]
     let mut matched = 0u32
-    while matched < point_count && matched < count && ids[matched] == points[matched].feature_id {
-        points[matched].normal_impulse = impulses[matched]
+    while matched < manifold.point_count
+        && matched < count
+        && ids[matched] == manifold.points[matched].feature_id {
+        out.normal[matched] = old.normal[matched]
         matched += 1u32
     }
-    if matched < count && matched < point_count {
+    if matched < count && matched < manifold.point_count {
         let mut used: Inline[bool, 4] = [false; 4]
-        for i in matched .. point_count {
-            let fid = points[i].feature_id
+        for i in matched .. manifold.point_count {
+            let fid = manifold.points[i].feature_id
             for j in matched .. count {
                 if !used[j] && ids[j] == fid {
-                    points[i].normal_impulse = impulses[j]
+                    out.normal[i] = old.normal[j]
                     used[j] = true
                     break
                 }
             }
         }
     }
+    out
 }
 
-pkg fn match_warm_start(
-    mut rows: Columns[ActiveContact],
-    row: u32,
-    entries: Columns[WarmStartEntry],
-    slot: u32,
-) noalloc {
-    if rows.point_count[row] == 1u32 && entries.point_count[slot] == 1u32 {
-        if rows.points[row][0].feature_id == entries.feature_ids[slot][0] {
-            rows.points[row][0].normal_impulse = entries.normal_impulses[slot][0]
-        }
-    } else {
-        match_features(
-            mut rows.points[row],
-            rows.point_count[row],
-            entries.point_count[slot],
-            entries.feature_ids[slot],
-            entries.normal_impulses[slot],
+pkg fn feature_ids(manifold: narrowphase.WorldManifold) -> Inline[u32, 4] noalloc {
+    let mut ids: Inline[u32, 4] = [0xffff_ffffu32; 4]
+    for k in 0u32 .. manifold.point_count {
+        ids[k] = manifold.points[k].feature_id
+    }
+    ids
+}
+
+pkg fn stored_impulses(
+    tbl: WarmStartTable,
+    key: u64,
+    manifold: narrowphase.WorldManifold,
+) -> ContactImpulses noalloc {
+    if let Some(slot) = warm_start_slot(tbl, key) {
+        return match_impulses(
+            manifold,
+            tbl.entries.point_count[slot],
+            tbl.entries.feature_ids[slot],
+            tbl.entries.impulses[slot],
         )
     }
-    let friction = entries.friction_impulse[slot]
-    rows.friction_impulse[
-        row
-    ] = math3d.Vec2(
-        x: math.v3_dot(friction, rows.tangent1[row]),
-        y: math.v3_dot(friction, rows.tangent2[row]),
-    )
-    rows.twist_impulse[row] = entries.twist_impulse[slot]
-    rows.rolling_impulse[row] = entries.rolling_impulse[slot]
-}
-
-// These quantities depend only on the saved manifold. Restore derives
-// them from the same hashed anchors and normal as a full collision.
-pub type ContactFrame {
-    tangent1: math.Vec3,
-    tangent2: math.Vec3,
-    projection: Inline[f32, 4],
-}
-
-const EMPTY_FRAME: ContactFrame = ContactFrame(
-    tangent1: math.VEC3_ZERO,
-    tangent2: math.VEC3_ZERO,
-    projection: [0.0; 4],
-)
-
-pkg fn contact_frame(m: narrowphase.WorldManifold) -> ContactFrame noalloc {
-    let t = math.b3_perp(m.normal)
-    let mut projection: Inline[f32, 4] = [0.0; 4]
-    for k in 0u32 .. m.point_count {
-        let d = math.v3_sub(m.points[k].anchor_b, m.points[k].anchor_a)
-        projection[k] = math.v3_dot(d, m.normal)
-    }
-    ContactFrame(tangent1: t, tangent2: math.v3_cross(t, m.normal), projection)
+    NO_IMPULSES
 }
 
 // The reference pose and manifold are from the last full collision, never the last refresh.
-// As in Box3D, a pair with zero points has a valid reference pose too.
+// As in Box3D, a pair with zero points has a valid reference pose too. The materials
+// are mixed at the same collision; the revisions cover the shapes they come from.
 pub type CachedPair {
     key: u64,
     revision_a: u64,
@@ -575,11 +491,14 @@ pub type CachedPair {
     rotation_b: math.Quat,
     relative: math.Transform,
     manifold: narrowphase.WorldManifold,
-    frame: ContactFrame,
+    friction: f32,
+    restitution: f32,
+    rolling_resistance: f32,
+    impulses: ContactImpulses,
     axis: narrowphase.SatCache,
 }
 
-const EMPTY_PAIR: CachedPair = CachedPair(
+pub const EMPTY_PAIR: CachedPair = CachedPair(
     key: 0u64,
     revision_a: 0u64,
     revision_b: 0u64,
@@ -587,12 +506,16 @@ const EMPTY_PAIR: CachedPair = CachedPair(
     rotation_b: math.QUAT_IDENTITY,
     relative: math.TRANSFORM_IDENTITY,
     manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
-    frame: EMPTY_FRAME,
+    friction: 0.6,
+    restitution: 0.0,
+    rolling_resistance: 0.0,
+    impulses: NO_IMPULSES,
     axis: narrowphase.EMPTY_AXIS,
 )
 
 // Both broad phases visit pairs in key order. Merge their stream with the previous
-// step's indices, leaving the much larger manifolds in place.
+// step's indices, leaving the much larger manifolds in place. A loose row holds a contact
+// of one step, on terrain. It has key 0 and returns to the free rows before the next.
 pub type PairCache {
     rows: List[CachedPair],
     order: List[u64],
@@ -602,6 +525,8 @@ pub type PairCache {
     end: u64,
     free: List[u64],
     available: u64,
+    loose: List[u64],
+    loose_count: u64,
 }
 
 fn new_pair_cache(cap: u64) -> PairCache {
@@ -615,7 +540,20 @@ fn new_pair_cache(cap: u64) -> PairCache {
     for i in 0u64 .. cap {
         list.push(mut free, cap - i - 1u64)
     }
-    PairCache(rows, order, count: 0u64, previous, cursor: 0u64, end: 0u64, free, available: cap)
+    let mut loose: List[u64] = list.with_capacity(cap)
+    list.fill(mut loose, cap, 0u64)
+    PairCache(
+        rows,
+        order,
+        count: 0u64,
+        previous,
+        cursor: 0u64,
+        end: 0u64,
+        free,
+        available: cap,
+        loose,
+        loose_count: 0u64,
+    )
 }
 
 // Extend a full cache to `cap` rows. The kept pairs stay in their rows and in order.
@@ -625,6 +563,7 @@ fn grow_pairs(mut cache: PairCache, cap: u64) {
     list.fill(mut cache.order, cap - old, 0u64)
     list.fill(mut cache.previous, cap - old, 0u64)
     list.fill(mut cache.free, cap - old, 0u64)
+    list.fill(mut cache.loose, cap - old, 0u64)
     for i in old .. cap {
         release_pair(mut cache, old + cap - i - 1u64)
     }
@@ -665,15 +604,35 @@ pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 {
         }
         release_pair(mut cache, slot)
     }
+    let slot = free_row(mut cache)
+    cache.order[cache.count] = slot
+    cache.count += 1u64
+    slot
+}
+
+fn free_row(mut cache: PairCache) -> u64 {
     if cache.available == 0u64 {
         grow_pairs(mut cache, larger(list.len(cache.rows)))
     }
     cache.available -= 1u64
     let slot = cache.free[cache.available]
     cache.rows[slot].key = 0u64
-    cache.order[cache.count] = slot
-    cache.count += 1u64
     slot
+}
+
+// A row for a contact of this step only.
+pkg fn loose_row(mut cache: PairCache) -> u64 {
+    let slot = free_row(mut cache)
+    cache.loose[cache.loose_count] = slot
+    cache.loose_count += 1u64
+    slot
+}
+
+fn release_loose(mut cache: PairCache) noalloc {
+    while cache.loose_count > 0u64 {
+        cache.loose_count -= 1u64
+        release_pair(mut cache, cache.loose[cache.loose_count])
+    }
 }
 
 fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
@@ -691,21 +650,24 @@ fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
     cache.count = kept
 }
 
-pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) {
-    if list.len(pairs) > list.len(cache.rows) {
+pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair], loose: List[CachedPair]) {
+    let used = list.len(pairs) + list.len(loose)
+    if used > list.len(cache.rows) {
         cache.available = 0u64
-        grow_pairs(mut cache, list.len(pairs))
+        grow_pairs(mut cache, used)
     }
     cache.count = list.len(pairs)
     list.copy_from_slice(mut cache.rows, 0u64, pairs)
     for i in 0u64 .. cache.count {
         cache.order[i] = i
-        if pairs[i].manifold.point_count > 0u32 {
-            cache.rows[i].frame = contact_frame(pairs[i].manifold)
-        }
+    }
+    list.copy_from_slice(mut cache.rows, cache.count, loose)
+    cache.loose_count = list.len(loose)
+    for i in 0u64 .. cache.loose_count {
+        cache.loose[i] = cache.count + i
     }
     let cap = list.len(cache.free)
-    cache.available = cap - cache.count
+    cache.available = cap - used
     for i in 0u64 .. cache.available {
         cache.free[i] = cap - i - 1u64
     }
@@ -802,6 +764,7 @@ pkg fn reserve_row(mut pool: ContactPool) {
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
     pool.count = 0u32
+    release_loose(mut pool.pairs)
 }
 
 fn key_bodies(key: u64) -> (u32, u32) noalloc {
@@ -894,11 +857,41 @@ pkg fn forget_body_and_wake(
     forget_warm_start(mut pool.warm_start, body_index)
 }
 
-pub fn push_contact(mut pool: ContactPool, c: ActiveContact) {
+// List the touching pair in row `at`.
+pkg fn list_contact(
+    mut pool: ContactPool,
+    at: u64,
+    sort_key: u64,
+    body_a: u32,
+    body_b: u32,
+    is_static: bool,
+    recycled: bool,
+) {
     reserve_row(mut pool)
     let idx = pool.count
-    set_contact(mut pool.contacts, idx, c)
+    pool.contacts.sort_key[idx] = sort_key
+    pool.contacts.body_a[idx] = body_a
+    pool.contacts.body_b[idx] = body_b
+    pool.contacts.is_static[idx] = is_static
+    pool.contacts.recycled[idx] = recycled
+    pool.contacts.point_count[idx] = pool.pairs.rows[at].manifold.point_count
+    pool.contacts.pair[idx] = int.truncate(at)
     pool.count = idx + 1u32
+}
+
+/// Add a contact for one step, with `pair` as its manifold, materials and impulses.
+pub fn push_contact(
+    mut pool: ContactPool,
+    body_a: u32,
+    body_b: u32,
+    sort_key: u64,
+    is_static: bool,
+    pair: CachedPair,
+) {
+    let at = loose_row(mut pool.pairs)
+    pool.pairs.rows[at] = pair
+    pool.pairs.rows[at].key = 0u64
+    list_contact(mut pool, at, sort_key, body_a, body_b, is_static, false)
 }
 
 fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {
@@ -906,19 +899,9 @@ fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {
     rows.body_a[dst] = rows.body_a[src]
     rows.body_b[dst] = rows.body_b[src]
     rows.is_static[dst] = rows.is_static[src]
-    rows.friction[dst] = rows.friction[src]
-    rows.restitution[dst] = rows.restitution[src]
-    rows.rolling_resistance[dst] = rows.rolling_resistance[src]
-    rows.normal[dst] = rows.normal[src]
-    rows.tangent1[dst] = rows.tangent1[src]
-    rows.tangent2[dst] = rows.tangent2[src]
-
-    rows.friction_impulse[dst] = rows.friction_impulse[src]
-    rows.twist_impulse[dst] = rows.twist_impulse[src]
-    rows.rolling_impulse[dst] = rows.rolling_impulse[src]
-    rows.softness[dst] = rows.softness[src]
+    rows.recycled[dst] = rows.recycled[src]
     rows.point_count[dst] = rows.point_count[src]
-    rows.points[dst] = rows.points[src]
+    rows.pair[dst] = rows.pair[src]
 }
 
 pkg fn shell_sort[T: plain](
@@ -1241,219 +1224,885 @@ fn prepare_masses(mut batch: ContactWide4) noalloc {
     batch.neg_twist_mass = simd.select(simd.gt(twist, zero), simd.div(minus, twist), neg_zero)
 }
 
-fn pack_batch(
+// Box3D b3UpdateRecycledManifolds. Keep the original anchors and normal. Only the
+// separation uses the motion since the full collision.
+fn refresh_manifolds(
     mut batch: ContactWide4,
-    rows: Columns[ActiveContact],
+    pairs: List[CachedPair],
+    at: Inline[u64, 4],
     sims: Columns[body.BodySim],
-    terrain: u32,
+    moved: Simd[u32, 4],
 ) noalloc {
-    let ids = batch.rows
-    for lane in 0u32 .. 4u32 {
-        let i = ids[lane]
-        let ia = rows.body_a[i]
-        let ib = rows.body_b[i]
-        batch.body_a[lane] = if ia == BODY_INDEX_STATIC {
-            terrain
-        } else {
-            ia
-        }
-        batch.body_b[lane] = if ib == BODY_INDEX_STATIC {
-            terrain
-        } else {
-            ib
-        }
-    }
-    let a = ids[0]
-    let b = ids[1]
-    let c = ids[2]
-    let d = ids[3]
-    batch.point_count = rows.point_count[a]
-    batch.normal = pack3(rows.normal[a], rows.normal[b], rows.normal[c], rows.normal[d])
-    batch.t1 = pack3(rows.tangent1[a], rows.tangent1[b], rows.tangent1[c], rows.tangent1[d])
-    batch.t2 = pack3(rows.tangent2[a], rows.tangent2[b], rows.tangent2[c], rows.tangent2[d])
-
-    batch
-        .roll = pack3(
-        rows.rolling_impulse[a],
-        rows.rolling_impulse[b],
-        rows.rolling_impulse[c],
-        rows.rolling_impulse[d],
-    )
-    // Mass and world inertia remain constant from collision through packing.
+    let pa = at[0]
+    let pb = at[1]
+    let pc = at[2]
+    let pd = at[3]
     let ia = batch.body_a
     let ib = batch.body_b
-    batch
-        .i_a = pack_inertia(
-        sims.inv_inertia_world[ia[0]],
-        sims.inv_inertia_world[ia[1]],
-        sims.inv_inertia_world[ia[2]],
-        sims.inv_inertia_world[ia[3]],
-    )
-    batch
-        .i_b = pack_inertia(
-        sims.inv_inertia_world[ib[0]],
-        sims.inv_inertia_world[ib[1]],
-        sims.inv_inertia_world[ib[2]],
-        sims.inv_inertia_world[ib[3]],
-    )
-    batch
-        .m_a = inline.lanes(
-        [sims.inv_mass[ia[0]], sims.inv_mass[ia[1]], sims.inv_mass[ia[2]], sims.inv_mass[ia[3]]],
-        0u64,
-    )
-    batch
-        .m_b = inline.lanes(
-        [sims.inv_mass[ib[0]], sims.inv_mass[ib[1]], sims.inv_mass[ib[2]], sims.inv_mass[ib[3]]],
-        0u64,
-    )
-    batch
-        .bias_rate = inline.lanes(
+    let a0 = ia[0]
+    let a1 = ia[1]
+    let a2 = ia[2]
+    let a3 = ia[3]
+    let b0 = ib[0]
+    let b1 = ib[1]
+    let b2 = ib[2]
+    let b3 = ib[3]
+    let one: Lane = simd.splat(1.0)
+    let two: Lane = simd.splat(2.0)
+    let qxa: Lane = inline.lanes(
         [
-            rows.softness[a].bias_rate,
-            rows.softness[b].bias_rate,
-            rows.softness[c].bias_rate,
-            rows.softness[d].bias_rate,
+            sims.transform[a0].q.x,
+            sims.transform[a1].q.x,
+            sims.transform[a2].q.x,
+            sims.transform[a3].q.x,
         ],
         0u64,
     )
-    batch
-        .mass_scale = inline.lanes(
+    let sxa: Lane = inline.lanes(
         [
-            rows.softness[a].mass_scale,
-            rows.softness[b].mass_scale,
-            rows.softness[c].mass_scale,
-            rows.softness[d].mass_scale,
+            pairs[pa].rotation_a.x,
+            pairs[pb].rotation_a.x,
+            pairs[pc].rotation_a.x,
+            pairs[pd].rotation_a.x,
         ],
         0u64,
     )
-    batch
-        .impulse_scale = inline.lanes(
+    let qya: Lane = inline.lanes(
         [
-            rows.softness[a].impulse_scale,
-            rows.softness[b].impulse_scale,
-            rows.softness[c].impulse_scale,
-            rows.softness[d].impulse_scale,
+            sims.transform[a0].q.y,
+            sims.transform[a1].q.y,
+            sims.transform[a2].q.y,
+            sims.transform[a3].q.y,
         ],
         0u64,
+    )
+    let sya: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_a.y,
+            pairs[pb].rotation_a.y,
+            pairs[pc].rotation_a.y,
+            pairs[pd].rotation_a.y,
+        ],
+        0u64,
+    )
+    let qza: Lane = inline.lanes(
+        [
+            sims.transform[a0].q.z,
+            sims.transform[a1].q.z,
+            sims.transform[a2].q.z,
+            sims.transform[a3].q.z,
+        ],
+        0u64,
+    )
+    let sza: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_a.z,
+            pairs[pb].rotation_a.z,
+            pairs[pc].rotation_a.z,
+            pairs[pd].rotation_a.z,
+        ],
+        0u64,
+    )
+    let qwa: Lane = inline.lanes(
+        [
+            sims.transform[a0].q.w,
+            sims.transform[a1].q.w,
+            sims.transform[a2].q.w,
+            sims.transform[a3].q.w,
+        ],
+        0u64,
+    )
+    let swa: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_a.w,
+            pairs[pb].rotation_a.w,
+            pairs[pc].rotation_a.w,
+            pairs[pd].rotation_a.w,
+        ],
+        0u64,
+    )
+    let rxa = simd.add(
+        simd.sub(simd.sub(simd.mul(qza, sya), simd.mul(qya, sza)), simd.mul(qwa, sxa)),
+        simd.mul(swa, qxa),
+    )
+    let rya = simd.add(
+        simd.sub(simd.sub(simd.mul(qxa, sza), simd.mul(qza, sxa)), simd.mul(qwa, sya)),
+        simd.mul(swa, qya),
+    )
+    let rza = simd.add(
+        simd.sub(simd.sub(simd.mul(qya, sxa), simd.mul(qxa, sya)), simd.mul(qwa, sza)),
+        simd.mul(swa, qza),
+    )
+    let rwa = simd.add(
+        simd.mul(qwa, swa),
+        simd.add(simd.add(simd.mul(qxa, sxa), simd.mul(qya, sya)), simd.mul(qza, sza)),
+    )
+    let xxa = simd.mul(rxa, rxa)
+    let yya = simd.mul(rya, rya)
+    let zza = simd.mul(rza, rza)
+    let xya = simd.mul(rxa, rya)
+    let xza = simd.mul(rxa, rza)
+    let xwa = simd.mul(rxa, rwa)
+    let yza = simd.mul(rya, rza)
+    let ywa = simd.mul(rya, rwa)
+    let zwa = simd.mul(rza, rwa)
+    let m11a = simd.sub(one, simd.mul(two, simd.add(yya, zza)))
+    let m12a = simd.mul(two, simd.add(xya, zwa))
+    let m13a = simd.mul(two, simd.sub(xza, ywa))
+    let m21a = simd.mul(two, simd.sub(xya, zwa))
+    let m22a = simd.sub(one, simd.mul(two, simd.add(xxa, zza)))
+    let m23a = simd.mul(two, simd.add(yza, xwa))
+    let m31a = simd.mul(two, simd.add(xza, ywa))
+    let m32a = simd.mul(two, simd.sub(yza, xwa))
+    let m33a = simd.sub(one, simd.mul(two, simd.add(xxa, yya)))
+    let qxb: Lane = inline.lanes(
+        [
+            sims.transform[b0].q.x,
+            sims.transform[b1].q.x,
+            sims.transform[b2].q.x,
+            sims.transform[b3].q.x,
+        ],
+        0u64,
+    )
+    let sxb: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_b.x,
+            pairs[pb].rotation_b.x,
+            pairs[pc].rotation_b.x,
+            pairs[pd].rotation_b.x,
+        ],
+        0u64,
+    )
+    let qyb: Lane = inline.lanes(
+        [
+            sims.transform[b0].q.y,
+            sims.transform[b1].q.y,
+            sims.transform[b2].q.y,
+            sims.transform[b3].q.y,
+        ],
+        0u64,
+    )
+    let syb: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_b.y,
+            pairs[pb].rotation_b.y,
+            pairs[pc].rotation_b.y,
+            pairs[pd].rotation_b.y,
+        ],
+        0u64,
+    )
+    let qzb: Lane = inline.lanes(
+        [
+            sims.transform[b0].q.z,
+            sims.transform[b1].q.z,
+            sims.transform[b2].q.z,
+            sims.transform[b3].q.z,
+        ],
+        0u64,
+    )
+    let szb: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_b.z,
+            pairs[pb].rotation_b.z,
+            pairs[pc].rotation_b.z,
+            pairs[pd].rotation_b.z,
+        ],
+        0u64,
+    )
+    let qwb: Lane = inline.lanes(
+        [
+            sims.transform[b0].q.w,
+            sims.transform[b1].q.w,
+            sims.transform[b2].q.w,
+            sims.transform[b3].q.w,
+        ],
+        0u64,
+    )
+    let swb: Lane = inline.lanes(
+        [
+            pairs[pa].rotation_b.w,
+            pairs[pb].rotation_b.w,
+            pairs[pc].rotation_b.w,
+            pairs[pd].rotation_b.w,
+        ],
+        0u64,
+    )
+    let rxb = simd.add(
+        simd.sub(simd.sub(simd.mul(qzb, syb), simd.mul(qyb, szb)), simd.mul(qwb, sxb)),
+        simd.mul(swb, qxb),
+    )
+    let ryb = simd.add(
+        simd.sub(simd.sub(simd.mul(qxb, szb), simd.mul(qzb, sxb)), simd.mul(qwb, syb)),
+        simd.mul(swb, qyb),
+    )
+    let rzb = simd.add(
+        simd.sub(simd.sub(simd.mul(qyb, sxb), simd.mul(qxb, syb)), simd.mul(qwb, szb)),
+        simd.mul(swb, qzb),
+    )
+    let rwb = simd.add(
+        simd.mul(qwb, swb),
+        simd.add(simd.add(simd.mul(qxb, sxb), simd.mul(qyb, syb)), simd.mul(qzb, szb)),
+    )
+    let xxb = simd.mul(rxb, rxb)
+    let yyb = simd.mul(ryb, ryb)
+    let zzb = simd.mul(rzb, rzb)
+    let xyb = simd.mul(rxb, ryb)
+    let xzb = simd.mul(rxb, rzb)
+    let xwb = simd.mul(rxb, rwb)
+    let yzb = simd.mul(ryb, rzb)
+    let ywb = simd.mul(ryb, rwb)
+    let zwb = simd.mul(rzb, rwb)
+    let m11b = simd.sub(one, simd.mul(two, simd.add(yyb, zzb)))
+    let m12b = simd.mul(two, simd.add(xyb, zwb))
+    let m13b = simd.mul(two, simd.sub(xzb, ywb))
+    let m21b = simd.mul(two, simd.sub(xyb, zwb))
+    let m22b = simd.sub(one, simd.mul(two, simd.add(xxb, zzb)))
+    let m23b = simd.mul(two, simd.add(yzb, xwb))
+    let m31b = simd.mul(two, simd.add(xzb, ywb))
+    let m32b = simd.mul(two, simd.sub(yzb, xwb))
+    let m33b = simd.sub(one, simd.mul(two, simd.add(xxb, yyb)))
+    let cbx: Lane = inline.lanes(
+        [sims.center[b0].x, sims.center[b1].x, sims.center[b2].x, sims.center[b3].x],
+        0u64,
+    )
+    let cax: Lane = inline.lanes(
+        [sims.center[a0].x, sims.center[a1].x, sims.center[a2].x, sims.center[a3].x],
+        0u64,
+    )
+    let dx = simd.sub(cbx, cax)
+    let cby: Lane = inline.lanes(
+        [sims.center[b0].y, sims.center[b1].y, sims.center[b2].y, sims.center[b3].y],
+        0u64,
+    )
+    let cay: Lane = inline.lanes(
+        [sims.center[a0].y, sims.center[a1].y, sims.center[a2].y, sims.center[a3].y],
+        0u64,
+    )
+    let dy = simd.sub(cby, cay)
+    let cbz: Lane = inline.lanes(
+        [sims.center[b0].z, sims.center[b1].z, sims.center[b2].z, sims.center[b3].z],
+        0u64,
+    )
+    let caz: Lane = inline.lanes(
+        [sims.center[a0].z, sims.center[a1].z, sims.center[a2].z, sims.center[a3].z],
+        0u64,
+    )
+    let dz = simd.sub(cbz, caz)
+    let n = batch.normal
+    for j in 0u32 .. batch.point_count {
+        let ra = batch.points[j].r_a
+        let rb = batch.points[j].r_b
+        let px = simd.add(
+            dx,
+            simd.sub(
+                simd.add(
+                    simd.add(simd.mul(m11b, rb.x), simd.mul(m21b, rb.y)),
+                    simd.mul(m31b, rb.z),
+                ),
+                simd.add(
+                    simd.add(simd.mul(m11a, ra.x), simd.mul(m21a, ra.y)),
+                    simd.mul(m31a, ra.z),
+                ),
+            ),
+        )
+        let py = simd.add(
+            dy,
+            simd.sub(
+                simd.add(
+                    simd.add(simd.mul(m12b, rb.x), simd.mul(m22b, rb.y)),
+                    simd.mul(m32b, rb.z),
+                ),
+                simd.add(
+                    simd.add(simd.mul(m12a, ra.x), simd.mul(m22a, ra.y)),
+                    simd.mul(m32a, ra.z),
+                ),
+            ),
+        )
+        let pz = simd.add(
+            dz,
+            simd.sub(
+                simd.add(
+                    simd.add(simd.mul(m13b, rb.x), simd.mul(m23b, rb.y)),
+                    simd.mul(m33b, rb.z),
+                ),
+                simd.add(
+                    simd.add(simd.mul(m13a, ra.x), simd.mul(m23a, ra.y)),
+                    simd.mul(m33a, ra.z),
+                ),
+            ),
+        )
+        let s = batch.points[j].separation
+        let refreshed = simd.add(
+            s,
+            simd.add(simd.add(simd.mul(px, n.x), simd.mul(py, n.y)), simd.mul(pz, n.z)),
+        )
+        batch.points[j].separation = simd.select(moved, refreshed, s)
+    }
+}
+
+// Build one batch from the pair rows. Every lane has the same number of points.
+fn pack_batch(
+    mut batch: ContactWide4,
+    contacts: Columns[ActiveContact],
+    pairs: List[CachedPair],
+    bodies: body.BodyStore,
+    contact_softness: math.Softness,
+    static_softness: math.Softness,
+    enable_warm_start: bool,
+) noalloc {
+    let ids = batch.rows
+    let mut ia: Inline[u32, 4] = [0u32; 4]
+    let mut ib: Inline[u32, 4] = [0u32; 4]
+    let mut fixed: Inline[u32, 4] = [0u32; 4]
+    let mut moved: Inline[u32, 4] = [0u32; 4]
+    let mut flags: Inline[u32, 4] = [0u32; 4]
+    let mut limits: Inline[f32, 4] = [math.TOI_RIGID_SEPARATION_LIMIT; 4]
+    let mut stale = 0u32
+    let mut hit = 0u32
+    for lane in 0u32 .. 4u32 {
+        let row = ids[lane]
+        let mut a = contacts.body_a[row]
+        let mut b = contacts.body_b[row]
+        if a == BODY_INDEX_STATIC {
+            a = bodies.capacity
+            limits[lane] = -math.VOXEL_REST_OFFSET - math.LINEAR_SLOP
+        }
+        if b == BODY_INDEX_STATIC {
+            b = bodies.capacity
+            limits[lane] = -math.VOXEL_REST_OFFSET - math.LINEAR_SLOP
+        }
+        ia[lane] = a
+        ib[lane] = b
+        if contacts.is_static[row] {
+            fixed[lane] = 0xffff_ffffu32
+        }
+        if contacts.recycled[row] {
+            moved[lane] = 0xffff_ffffu32
+            stale = 1u32
+        }
+        flags[lane] = bodies.sims.flags[a] | bodies.sims.flags[b]
+        hit |= flags[lane]
+    }
+    batch.body_a = ia
+    batch.body_b = ib
+    let a0 = ia[0]
+    let a1 = ia[1]
+    let a2 = ia[2]
+    let a3 = ia[3]
+    let b0 = ib[0]
+    let b1 = ib[1]
+    let b2 = ib[2]
+    let b3 = ib[3]
+    let pa: u64 = int.widen(contacts.pair[ids[0]])
+    let pb: u64 = int.widen(contacts.pair[ids[1]])
+    let pc: u64 = int.widen(contacts.pair[ids[2]])
+    let pd: u64 = int.widen(contacts.pair[ids[3]])
+    let count = contacts.point_count[ids[0]]
+    batch.point_count = count
+    let zero: Lane = simd.splat(0.0)
+    let one: Lane = simd.splat(1.0)
+    let two: Lane = simd.splat(2.0)
+    let neg_zero: Lane = simd.splat(-0.0)
+    let nx: Lane = inline.lanes(
+        [
+            pairs[pa].manifold.normal.x,
+            pairs[pb].manifold.normal.x,
+            pairs[pc].manifold.normal.x,
+            pairs[pd].manifold.normal.x,
+        ],
+        0u64,
+    )
+    let ny: Lane = inline.lanes(
+        [
+            pairs[pa].manifold.normal.y,
+            pairs[pb].manifold.normal.y,
+            pairs[pc].manifold.normal.y,
+            pairs[pd].manifold.normal.y,
+        ],
+        0u64,
+    )
+    let nz: Lane = inline.lanes(
+        [
+            pairs[pa].manifold.normal.z,
+            pairs[pb].manifold.normal.z,
+            pairs[pc].manifold.normal.z,
+            pairs[pd].manifold.normal.z,
+        ],
+        0u64,
+    )
+    batch.normal = Wide3(x: nx, y: ny, z: nz)
+    // The tangents are math.b3_perp of the normal and its cross product with the normal.
+    let side = simd.lt(nx, simd.splat(-0.5f32)) | simd.lt(simd.splat(0.5f32), nx)
+    let px = simd.select(side, ny, zero)
+    let py = simd.select(side, simd.sub(neg_zero, nx), nz)
+    let pz = simd.select(side, zero, simd.sub(neg_zero, ny))
+    let len_sq = simd.add(simd.add(simd.mul(px, px), simd.mul(py, py)), simd.mul(pz, pz))
+    let long = simd.gt(len_sq, simd.splat(1000.0 * math.FLT_MIN))
+    let scale = simd.div(one, simd.sqrt(len_sq))
+    let ux = simd.select(long, simd.mul(scale, px), zero)
+    let uy = simd.select(long, simd.mul(scale, py), zero)
+    let uz = simd.select(long, simd.mul(scale, pz), zero)
+    let vx = simd.sub(simd.mul(uy, nz), simd.mul(uz, ny))
+    let vy = simd.sub(simd.mul(uz, nx), simd.mul(ux, nz))
+    let vz = simd.sub(simd.mul(ux, ny), simd.mul(uy, nx))
+    batch.t1 = Wide3(x: ux, y: uy, z: uz)
+    batch.t2 = Wide3(x: vx, y: vy, z: vz)
+    let soft: Simd[u32, 4] = inline.lanes(fixed, 0u64)
+    batch
+        .bias_rate = simd.select(
+        soft,
+        simd.splat(static_softness.bias_rate),
+        simd.splat(contact_softness.bias_rate),
+    )
+    batch
+        .mass_scale = simd.select(
+        soft,
+        simd.splat(static_softness.mass_scale),
+        simd.splat(contact_softness.mass_scale),
+    )
+    batch
+        .impulse_scale = simd.select(
+        soft,
+        simd.splat(static_softness.impulse_scale),
+        simd.splat(contact_softness.impulse_scale),
     )
     batch
         .friction = inline.lanes(
-        [rows.friction[a], rows.friction[b], rows.friction[c], rows.friction[d]],
+        [pairs[pa].friction, pairs[pb].friction, pairs[pc].friction, pairs[pd].friction],
         0u64,
     )
     batch
         .restitution = inline.lanes(
-        [rows.restitution[a], rows.restitution[b], rows.restitution[c], rows.restitution[d]],
+        [
+            pairs[pa].restitution,
+            pairs[pb].restitution,
+            pairs[pc].restitution,
+            pairs[pd].restitution,
+        ],
         0u64,
     )
     batch
         .rolling = inline.lanes(
         [
-            rows.rolling_resistance[a],
-            rows.rolling_resistance[b],
-            rows.rolling_resistance[c],
-            rows.rolling_resistance[d],
+            pairs[pa].rolling_resistance,
+            pairs[pb].rolling_resistance,
+            pairs[pc].rolling_resistance,
+            pairs[pd].rolling_resistance,
         ],
         0u64,
     )
     batch
-        .friction_x = inline.lanes(
+        .i_a
+        .xx = inline.lanes(
         [
-            rows.friction_impulse[a].x,
-            rows.friction_impulse[b].x,
-            rows.friction_impulse[c].x,
-            rows.friction_impulse[d].x,
+            bodies.sims.inv_inertia_world[a0].xx,
+            bodies.sims.inv_inertia_world[a1].xx,
+            bodies.sims.inv_inertia_world[a2].xx,
+            bodies.sims.inv_inertia_world[a3].xx,
         ],
         0u64,
     )
     batch
-        .friction_y = inline.lanes(
+        .i_a
+        .xy = inline.lanes(
         [
-            rows.friction_impulse[a].y,
-            rows.friction_impulse[b].y,
-            rows.friction_impulse[c].y,
-            rows.friction_impulse[d].y,
+            bodies.sims.inv_inertia_world[a0].xy,
+            bodies.sims.inv_inertia_world[a1].xy,
+            bodies.sims.inv_inertia_world[a2].xy,
+            bodies.sims.inv_inertia_world[a3].xy,
         ],
         0u64,
     )
     batch
-        .twist = inline.lanes(
+        .i_a
+        .xz = inline.lanes(
         [
-            rows.twist_impulse[a],
-            rows.twist_impulse[b],
-            rows.twist_impulse[c],
-            rows.twist_impulse[d],
+            bodies.sims.inv_inertia_world[a0].xz,
+            bodies.sims.inv_inertia_world[a1].xz,
+            bodies.sims.inv_inertia_world[a2].xz,
+            bodies.sims.inv_inertia_world[a3].xz,
         ],
         0u64,
     )
-    if simd.any(simd.gt(batch.rolling, simd.splat(0.0f32))) {
-        let ra = rolling_mass(sims, ia[0], ib[0])
-        let rb = rolling_mass(sims, ia[1], ib[1])
-        let rc = rolling_mass(sims, ia[2], ib[2])
-        let rd = rolling_mass(sims, ia[3], ib[3])
+    batch
+        .i_a
+        .yy = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[a0].yy,
+            bodies.sims.inv_inertia_world[a1].yy,
+            bodies.sims.inv_inertia_world[a2].yy,
+            bodies.sims.inv_inertia_world[a3].yy,
+        ],
+        0u64,
+    )
+    batch
+        .i_a
+        .yz = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[a0].yz,
+            bodies.sims.inv_inertia_world[a1].yz,
+            bodies.sims.inv_inertia_world[a2].yz,
+            bodies.sims.inv_inertia_world[a3].yz,
+        ],
+        0u64,
+    )
+    batch
+        .i_a
+        .zz = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[a0].zz,
+            bodies.sims.inv_inertia_world[a1].zz,
+            bodies.sims.inv_inertia_world[a2].zz,
+            bodies.sims.inv_inertia_world[a3].zz,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .xx = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].xx,
+            bodies.sims.inv_inertia_world[b1].xx,
+            bodies.sims.inv_inertia_world[b2].xx,
+            bodies.sims.inv_inertia_world[b3].xx,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .xy = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].xy,
+            bodies.sims.inv_inertia_world[b1].xy,
+            bodies.sims.inv_inertia_world[b2].xy,
+            bodies.sims.inv_inertia_world[b3].xy,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .xz = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].xz,
+            bodies.sims.inv_inertia_world[b1].xz,
+            bodies.sims.inv_inertia_world[b2].xz,
+            bodies.sims.inv_inertia_world[b3].xz,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .yy = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].yy,
+            bodies.sims.inv_inertia_world[b1].yy,
+            bodies.sims.inv_inertia_world[b2].yy,
+            bodies.sims.inv_inertia_world[b3].yy,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .yz = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].yz,
+            bodies.sims.inv_inertia_world[b1].yz,
+            bodies.sims.inv_inertia_world[b2].yz,
+            bodies.sims.inv_inertia_world[b3].yz,
+        ],
+        0u64,
+    )
+    batch
+        .i_b
+        .zz = inline.lanes(
+        [
+            bodies.sims.inv_inertia_world[b0].zz,
+            bodies.sims.inv_inertia_world[b1].zz,
+            bodies.sims.inv_inertia_world[b2].zz,
+            bodies.sims.inv_inertia_world[b3].zz,
+        ],
+        0u64,
+    )
+    batch
+        .m_a = inline.lanes(
+        [
+            bodies.sims.inv_mass[a0],
+            bodies.sims.inv_mass[a1],
+            bodies.sims.inv_mass[a2],
+            bodies.sims.inv_mass[a3],
+        ],
+        0u64,
+    )
+    batch
+        .m_b = inline.lanes(
+        [
+            bodies.sims.inv_mass[b0],
+            bodies.sims.inv_mass[b1],
+            bodies.sims.inv_mass[b2],
+            bodies.sims.inv_mass[b3],
+        ],
+        0u64,
+    )
+    if enable_warm_start {
+        let fx: Lane = inline.lanes(
+            [
+                pairs[pa].impulses.friction.x,
+                pairs[pb].impulses.friction.x,
+                pairs[pc].impulses.friction.x,
+                pairs[pd].impulses.friction.x,
+            ],
+            0u64,
+        )
+        let fy: Lane = inline.lanes(
+            [
+                pairs[pa].impulses.friction.y,
+                pairs[pb].impulses.friction.y,
+                pairs[pc].impulses.friction.y,
+                pairs[pd].impulses.friction.y,
+            ],
+            0u64,
+        )
+        let fz: Lane = inline.lanes(
+            [
+                pairs[pa].impulses.friction.z,
+                pairs[pb].impulses.friction.z,
+                pairs[pc].impulses.friction.z,
+                pairs[pd].impulses.friction.z,
+            ],
+            0u64,
+        )
+        batch.friction_x = simd.add(simd.add(simd.mul(fx, ux), simd.mul(fy, uy)), simd.mul(fz, uz))
+        batch.friction_y = simd.add(simd.add(simd.mul(fx, vx), simd.mul(fy, vy)), simd.mul(fz, vz))
+        batch
+            .twist = inline.lanes(
+            [
+                pairs[pa].impulses.twist,
+                pairs[pb].impulses.twist,
+                pairs[pc].impulses.twist,
+                pairs[pd].impulses.twist,
+            ],
+            0u64,
+        )
+        batch
+            .roll
+            .x = inline.lanes(
+            [
+                pairs[pa].impulses.rolling.x,
+                pairs[pb].impulses.rolling.x,
+                pairs[pc].impulses.rolling.x,
+                pairs[pd].impulses.rolling.x,
+            ],
+            0u64,
+        )
+        batch
+            .roll
+            .y = inline.lanes(
+            [
+                pairs[pa].impulses.rolling.y,
+                pairs[pb].impulses.rolling.y,
+                pairs[pc].impulses.rolling.y,
+                pairs[pd].impulses.rolling.y,
+            ],
+            0u64,
+        )
+        batch
+            .roll
+            .z = inline.lanes(
+            [
+                pairs[pa].impulses.rolling.z,
+                pairs[pb].impulses.rolling.z,
+                pairs[pc].impulses.rolling.z,
+                pairs[pd].impulses.rolling.z,
+            ],
+            0u64,
+        )
+        for j in 0u32 .. count {
+            batch.points[j]
+                .impulse = inline.lanes(
+                [
+                    pairs[pa].impulses.normal[j],
+                    pairs[pb].impulses.normal[j],
+                    pairs[pc].impulses.normal[j],
+                    pairs[pd].impulses.normal[j],
+                ],
+                0u64,
+            )
+        }
+    } else {
+        batch.friction_x = zero
+        batch.friction_y = zero
+        batch.twist = zero
+        batch.roll = ZERO3
+        for j in 0u32 .. count {
+            batch.points[j].impulse = zero
+        }
+    }
+    if simd.any(simd.gt(batch.rolling, zero)) {
+        let ra = rolling_mass(bodies.sims, ia[0], ib[0])
+        let rb = rolling_mass(bodies.sims, ia[1], ib[1])
+        let rc = rolling_mass(bodies.sims, ia[2], ib[2])
+        let rd = rolling_mass(bodies.sims, ia[3], ib[3])
         batch.rolling_x = pack3(ra.cx, rb.cx, rc.cx, rd.cx)
         batch.rolling_y = pack3(ra.cy, rb.cy, rc.cy, rd.cy)
         batch.rolling_z = pack3(ra.cz, rb.cz, rc.cz, rd.cz)
     }
-    let mut total: Lane = simd.splat(0.0)
+    for j in 0u32 .. count {
+        batch.points[j]
+            .r_a
+            .x = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_a.x,
+                pairs[pb].manifold.points[j].anchor_a.x,
+                pairs[pc].manifold.points[j].anchor_a.x,
+                pairs[pd].manifold.points[j].anchor_a.x,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .r_a
+            .y = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_a.y,
+                pairs[pb].manifold.points[j].anchor_a.y,
+                pairs[pc].manifold.points[j].anchor_a.y,
+                pairs[pd].manifold.points[j].anchor_a.y,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .r_a
+            .z = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_a.z,
+                pairs[pb].manifold.points[j].anchor_a.z,
+                pairs[pc].manifold.points[j].anchor_a.z,
+                pairs[pd].manifold.points[j].anchor_a.z,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .r_b
+            .x = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_b.x,
+                pairs[pb].manifold.points[j].anchor_b.x,
+                pairs[pc].manifold.points[j].anchor_b.x,
+                pairs[pd].manifold.points[j].anchor_b.x,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .r_b
+            .y = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_b.y,
+                pairs[pb].manifold.points[j].anchor_b.y,
+                pairs[pc].manifold.points[j].anchor_b.y,
+                pairs[pd].manifold.points[j].anchor_b.y,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .r_b
+            .z = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].anchor_b.z,
+                pairs[pb].manifold.points[j].anchor_b.z,
+                pairs[pc].manifold.points[j].anchor_b.z,
+                pairs[pd].manifold.points[j].anchor_b.z,
+            ],
+            0u64,
+        )
+        batch.points[j]
+            .separation = inline.lanes(
+            [
+                pairs[pa].manifold.points[j].separation,
+                pairs[pb].manifold.points[j].separation,
+                pairs[pc].manifold.points[j].separation,
+                pairs[pd].manifold.points[j].separation,
+            ],
+            0u64,
+        )
+    }
+    if stale != 0u32 {
+        refresh_manifolds(
+            mut batch,
+            pairs,
+            [pa, pb, pc, pd],
+            bodies.sims,
+            inline.lanes(moved, 0u64),
+        )
+    }
+    if (hit & body.BODY_FLAG_HAD_TOI) != 0u32 {
+        // A body stopped at an impact keeps the gap it stopped at.
+        let mut floors: Inline[f32, 4] = [-math.FLT_MAX; 4]
+        for lane in 0u32 .. 4u32 {
+            if (flags[lane] & body.BODY_FLAG_HAD_TOI) != 0u32 {
+                floors[lane] = math.TOI_RIGID_SEPARATION
+            }
+        }
+        let limit: Lane = inline.lanes(limits, 0u64)
+        let floor: Lane = inline.lanes(floors, 0u64)
+        for j in 0u32 .. count {
+            let s = batch.points[j].separation
+            batch.points[j]
+                .separation = simd.select(
+                simd.gt(s, limit),
+                simd.select(simd.gt(s, floor), s, floor),
+                s,
+            )
+        }
+    }
+    for j in count .. 4u32 {
+        batch.points[j].impulse = zero
+    }
+    let bouncy = simd.gt(batch.restitution, zero)
+    if simd.any(bouncy) {
+        let a = motion(bodies.states, ia)
+        let b = motion(bodies.states, ib)
+        for j in 0u32 .. count {
+            let ra = batch.points[j].r_a
+            let rb = batch.points[j].r_b
+            let dx = simd.sub(
+                simd.add(b.v.x, simd.sub(simd.mul(b.w.y, rb.z), simd.mul(b.w.z, rb.y))),
+                simd.add(a.v.x, simd.sub(simd.mul(a.w.y, ra.z), simd.mul(a.w.z, ra.y))),
+            )
+            let dy = simd.sub(
+                simd.add(b.v.y, simd.sub(simd.mul(b.w.z, rb.x), simd.mul(b.w.x, rb.z))),
+                simd.add(a.v.y, simd.sub(simd.mul(a.w.z, ra.x), simd.mul(a.w.x, ra.z))),
+            )
+            let dz = simd.sub(
+                simd.add(b.v.z, simd.sub(simd.mul(b.w.x, rb.y), simd.mul(b.w.y, rb.x))),
+                simd.add(a.v.z, simd.sub(simd.mul(a.w.x, ra.y), simd.mul(a.w.y, ra.x))),
+            )
+            let speed = simd.add(simd.add(simd.mul(nx, dx), simd.mul(ny, dy)), simd.mul(nz, dz))
+            batch.points[j].relative = simd.select(bouncy, speed, zero)
+        }
+    } else {
+        for j in 0u32 .. count {
+            batch.points[j].relative = zero
+        }
+    }
+    let inv_tau: Lane = simd.splat(1.0 / math.SPECULATIVE_DISTANCE)
+    let least: Lane = simd.splat(math.MIN_FRICTION_WEIGHT)
+    let mut total = zero
     let mut ca = ZERO3
     let mut cb = ZERO3
-    for j in 0u32 .. batch.point_count {
-        batch.points[j]
-            .r_a = pack3(
-            rows.points[a][j].r_a,
-            rows.points[b][j].r_a,
-            rows.points[c][j].r_a,
-            rows.points[d][j].r_a,
-        )
-        batch.points[j]
-            .r_b = pack3(
-            rows.points[a][j].r_b,
-            rows.points[b][j].r_b,
-            rows.points[c][j].r_b,
-            rows.points[d][j].r_b,
-        )
-        batch.points[j]
-            .base = inline.lanes(
-            [
-                rows.points[a][j].base_separation,
-                rows.points[b][j].base_separation,
-                rows.points[c][j].base_separation,
-                rows.points[d][j].base_separation,
-            ],
-            0u64,
-        )
-        batch.points[j]
-            .impulse = inline.lanes(
-            [
-                rows.points[a][j].normal_impulse,
-                rows.points[b][j].normal_impulse,
-                rows.points[c][j].normal_impulse,
-                rows.points[d][j].normal_impulse,
-            ],
-            0u64,
-        )
-        batch.points[j]
-            .relative = inline.lanes(
-            [
-                rows.points[a][j].relative_velocity,
-                rows.points[b][j].relative_velocity,
-                rows.points[c][j].relative_velocity,
-                rows.points[d][j].relative_velocity,
-            ],
-            0u64,
-        )
-        let weight: Lane = inline.lanes(
-            [
-                rows.points[a][j].friction_weight,
-                rows.points[b][j].friction_weight,
-                rows.points[c][j].friction_weight,
-                rows.points[d][j].friction_weight,
-            ],
-            0u64,
-        )
+    for j in 0u32 .. count {
         let ra = batch.points[j].r_a
         let rb = batch.points[j].r_b
+        let s = batch.points[j].separation
+        let gap = simd.add(
+            simd.add(simd.mul(simd.sub(rb.x, ra.x), nx), simd.mul(simd.sub(rb.y, ra.y), ny)),
+            simd.mul(simd.sub(rb.z, ra.z), nz),
+        )
+        batch.points[j].base = simd.sub(s, gap)
+        let near = simd.sub(two, simd.mul(s, inv_tau))
+        let weight = simd.select(
+            simd.lt(near, least),
+            least,
+            simd.select(simd.lt(one, near), one, near),
+        )
         ca.x = simd.add(ca.x, simd.mul(weight, ra.x))
         ca.y = simd.add(ca.y, simd.mul(weight, ra.y))
         ca.z = simd.add(ca.z, simd.mul(weight, ra.z))
@@ -1461,12 +2110,10 @@ fn pack_batch(
         cb.y = simd.add(cb.y, simd.mul(weight, rb.y))
         cb.z = simd.add(cb.z, simd.mul(weight, rb.z))
         total = simd.add(total, weight)
-        batch.points[j].total = simd.splat(0.0f32)
-        batch.points[j].restitution = simd.splat(0.0f32)
-        batch.points[j].separation = simd.splat(0.0f32)
+        batch.points[j].total = zero
+        batch.points[j].restitution = zero
     }
-    let one: Lane = simd.splat(1.0)
-    let inv = simd.select(simd.gt(total, simd.splat(0.0f32)), simd.div(one, total), one)
+    let inv = simd.select(simd.gt(total, zero), simd.div(one, total), one)
     batch.center_a = Wide3(x: simd.mul(inv, ca.x), y: simd.mul(inv, ca.y), z: simd.mul(inv, ca.z))
     batch.center_b = Wide3(x: simd.mul(inv, cb.x), y: simd.mul(inv, cb.y), z: simd.mul(inv, cb.z))
     prepare_masses(mut batch)
@@ -1597,10 +2244,24 @@ fn schedule_wide4(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noal
 }
 
 // Choose the batches for the current contacts, then load their rows.
-pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
+pkg fn pack_wide4_bundles(
+    mut pool: ContactPool,
+    mut bodies: body.BodyStore,
+    contact_softness: math.Softness,
+    static_softness: math.Softness,
+    enable_warm_start: bool,
+) -> u32 noalloc {
     let n = schedule_wide4(mut pool, mut bodies)
     for k in 0u64 .. int.widen(n) {
-        pack_batch(mut pool.wide4[k], pool.contacts, bodies.sims, bodies.capacity)
+        pack_batch(
+            mut pool.wide4[k],
+            pool.contacts,
+            pool.pairs.rows,
+            bodies,
+            contact_softness,
+            static_softness,
+            enable_warm_start,
+        )
     }
     n
 }
@@ -2873,34 +3534,39 @@ pkg fn lanes(x: Lane) -> Inline[f32, 4] noalloc {
     out
 }
 
-fn unpack(row: ContactWide4, mut rows: Columns[ActiveContact]) noalloc {
-    let tx = lanes(row.friction_x)
-    let ty = lanes(row.friction_y)
+// Write the solved impulses to the pair rows. The next step starts from them.
+fn unpack(
+    row: ContactWide4,
+    contacts: Columns[ActiveContact],
+    mut pairs: List[CachedPair],
+) noalloc {
+    let tx = row.friction_x
+    let ty = row.friction_y
+    let fx = lanes(simd.add(simd.mul(tx, row.t1.x), simd.mul(ty, row.t2.x)))
+    let fy = lanes(simd.add(simd.mul(tx, row.t1.y), simd.mul(ty, row.t2.y)))
+    let fz = lanes(simd.add(simd.mul(tx, row.t1.z), simd.mul(ty, row.t2.z)))
     let twist = lanes(row.twist)
     let rx = lanes(row.roll.x)
     let ry = lanes(row.roll.y)
     let rz = lanes(row.roll.z)
+    let p0 = lanes(row.points[0].impulse)
+    let p1 = lanes(row.points[1].impulse)
+    let p2 = lanes(row.points[2].impulse)
+    let p3 = lanes(row.points[3].impulse)
     for j in 0u32 .. row.lane_count {
-        let i = row.rows[j]
-        rows.twist_impulse[i] = twist[j]
-        rows.friction_impulse[i] = math3d.Vec2(x: tx[j], y: ty[j])
-        rows.rolling_impulse[i] = math3d.Vec3(x: rx[j], y: ry[j], z: rz[j])
-    }
-    for p in 0u32 .. row.point_count {
-        let impulse = lanes(row.points[p].impulse)
-        let total = lanes(row.points[p].total)
-        let restitution = lanes(row.points[p].restitution)
-        for j in 0u32 .. row.lane_count {
-            let i = row.rows[j]
-            rows.points[i][p].normal_impulse = impulse[j]
-            rows.points[i][p].total_normal_impulse = total[j]
-            rows.points[i][p].restitution_impulse = restitution[j]
-        }
+        let at: u64 = int.widen(contacts.pair[row.rows[j]])
+        pairs[at]
+            .impulses = ContactImpulses(
+            normal: [p0[j], p1[j], p2[j], p3[j]],
+            friction: math3d.Vec3(x: fx[j], y: fy[j], z: fz[j]),
+            twist: twist[j],
+            rolling: math3d.Vec3(x: rx[j], y: ry[j], z: rz[j]),
+        )
     }
 }
 
 pkg fn unpack_impulses(mut pool: ContactPool) noalloc {
     for k in 0u64 .. int.widen(pool.batch_count) {
-        unpack(pool.wide4[k], mut pool.contacts)
+        unpack(pool.wide4[k], pool.contacts, mut pool.pairs.rows)
     }
 }

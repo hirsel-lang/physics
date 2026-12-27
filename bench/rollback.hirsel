@@ -4,7 +4,7 @@
 const TICKS: u32 = 180u32
 
 // The digest of the uninterrupted run after its last tick, on every target and shard count.
-const END: u64 = 10831002157579360578
+const END: u64 = 12762760721138700177
 
 const DETOUR_TICKS: u32 = 9u32
 

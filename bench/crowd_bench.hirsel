@@ -519,19 +519,19 @@ pub fn mix_world(mut h: u64, w: physics.World) noalloc {
         mix(mut h, c.body_b)
         mix(mut h, int.truncate(c.sort_key))
         mix(mut h, int.truncate(c.sort_key >> 32))
-        mix_v(mut h, c.normal)
-        mix_f(mut h, c.friction)
-        mix_f(mut h, c.restitution)
-        mix_f(mut h, c.friction_impulse.x)
-        mix_f(mut h, c.friction_impulse.y)
-        mix_f(mut h, c.twist_impulse)
-        mix_v(mut h, c.rolling_impulse)
+        let pair = w.contacts.pairs.rows[int.widen(c.pair)]
+        mix_v(mut h, pair.manifold.normal)
+        mix_f(mut h, pair.friction)
+        mix_f(mut h, pair.restitution)
+        mix_v(mut h, pair.impulses.friction)
+        mix_f(mut h, pair.impulses.twist)
+        mix_v(mut h, pair.impulses.rolling)
         for k in 0u32 .. c.point_count {
-            mix_v(mut h, c.points[k].r_a)
-            mix_v(mut h, c.points[k].r_b)
-            mix_f(mut h, c.points[k].base_separation)
-            mix_f(mut h, c.points[k].total_normal_impulse)
-            mix(mut h, c.points[k].feature_id)
+            mix_v(mut h, pair.manifold.points[k].anchor_a)
+            mix_v(mut h, pair.manifold.points[k].anchor_b)
+            mix_f(mut h, pair.manifold.points[k].separation)
+            mix_f(mut h, pair.impulses.normal[k])
+            mix(mut h, pair.manifold.points[k].feature_id)
         }
     }
     for i in 0u32 .. w.char_count {
@@ -625,11 +625,11 @@ fn mix_warm(mut h: u64, w: physics.World) noalloc {
         mix(mut h, e.stamp)
         for k in 0u32 .. e.point_count {
             mix(mut h, e.feature_ids[k])
-            mix_f(mut h, e.normal_impulses[k])
+            mix_f(mut h, e.impulses.normal[k])
         }
-        mix_v(mut h, e.friction_impulse)
-        mix_f(mut h, e.twist_impulse)
-        mix_v(mut h, e.rolling_impulse)
+        mix_v(mut h, e.impulses.friction)
+        mix_f(mut h, e.impulses.twist)
+        mix_v(mut h, e.impulses.rolling)
     }
 }
 
