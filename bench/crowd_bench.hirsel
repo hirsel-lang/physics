@@ -503,8 +503,8 @@ pub fn mix_world(mut h: u64, w: physics.World) noalloc {
     for i in 0u32 .. w.bodies.count {
         mix_t(mut h, w.bodies.sims.transform[i])
         mix_v(mut h, w.bodies.sims.center[i])
-        mix_v(mut h, w.bodies.states.linear_velocity[i])
-        mix_v(mut h, w.bodies.states.angular_velocity[i])
+        mix_v(mut h, physics.body.linear_velocity(w.bodies.states, i))
+        mix_v(mut h, physics.body.angular_velocity(w.bodies.states, i))
         mix_v(mut h, w.bodies.metas.aabb[i].min)
         mix_v(mut h, w.bodies.metas.aabb[i].max)
         mix_f(mut h, w.bodies.metas.sleep_velocity[i])

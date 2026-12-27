@@ -134,8 +134,8 @@ fn checkpoint(w: physics.World) -> Bytes {
         list.put_word_le(mut b, float.to_bits32(t.q.y))
         list.put_word_le(mut b, float.to_bits32(t.q.z))
         list.put_word_le(mut b, float.to_bits32(t.q.w))
-        put_vec(mut b, w.bodies.states.linear_velocity[i])
-        put_vec(mut b, w.bodies.states.angular_velocity[i])
+        put_vec(mut b, physics.body.linear_velocity(w.bodies.states, i))
+        put_vec(mut b, physics.body.angular_velocity(w.bodies.states, i))
         list.put_word_le(
             mut b,
             if physics.body.is_dynamic(w.bodies, i) && !physics.body.is_sleeping(w.bodies, i) {

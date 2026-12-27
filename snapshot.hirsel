@@ -263,8 +263,8 @@ pub fn hash_state_sha256(
         let xf = bodies.sims.transform[bi]
         sha_add_v3(mut h, xf.p)
         sha_add_quat(mut h, xf.q)
-        sha_add_v3(mut h, bodies.states.linear_velocity[bi])
-        sha_add_v3(mut h, bodies.states.angular_velocity[bi])
+        sha_add_v3(mut h, body.linear_velocity(bodies.states, bi))
+        sha_add_v3(mut h, body.angular_velocity(bodies.states, bi))
         sha_add_u32(mut h, body.state_word(bodies, bi))
         sha_add_u64(mut h, body.contact_revision(bodies, bi))
         bi += 1u32

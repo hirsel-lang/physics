@@ -542,8 +542,8 @@ pub fn pre_step_vehicle(
     }
     let bid = veh.body_id
     let xf = bodies.sims.transform[bid]
-    let lin_vel = bodies.states.linear_velocity[bid]
-    let ang_vel = bodies.states.angular_velocity[bid]
+    let lin_vel = body.linear_velocity(bodies.states, bid)
+    let ang_vel = body.angular_velocity(bodies.states, bid)
     // Helicopter 6-DOF flight model
     match veh.kind {
         Helicopter => {

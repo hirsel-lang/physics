@@ -75,11 +75,22 @@ pub type BodySim {
     flags: u32,
 }
 
+// A body's linear and angular velocity. The last lane of each is unused. The solver loads four of
+// these rows and transposes them, so a row is two whole vectors.
+pub type BodyMotion {
+    v: contact.Lane,
+    w: contact.Lane,
+}
+
+// How far a body has moved and turned since the step began.
+pub type BodyPose {
+    p: contact.Lane,
+    q: contact.Lane,
+}
+
 pub type BodyState {
-    linear_velocity: math.Vec3,
-    angular_velocity: math.Vec3,
-    delta_position: math.Vec3,
-    delta_rotation: math.Quat,
+    motion: BodyMotion,
+    pose: BodyPose,
     flags: u32,
 }
 
@@ -111,10 +122,10 @@ pub opaque type BodyLife {
 pub type Integration {
     index: u32,
     gyro: bool,
-    linear_damping: f32,
-    angular_damping: f32,
-    dv: math.Vec3,
-    dw: math.Vec3,
+    linear_damping: contact.Lane,
+    angular_damping: contact.Lane,
+    dv: contact.Lane,
+    dw: contact.Lane,
 }
 
 // A body to sweep at the end of the step: its place in `active` and the bounds it started from.
@@ -220,13 +231,17 @@ const EMPTY_SIM: BodySim = BodySim(
     flags: 0u32,
 )
 
-const EMPTY_STATE: BodyState = BodyState(
-    linear_velocity: math.VEC3_ZERO,
-    angular_velocity: math.VEC3_ZERO,
-    delta_position: math.VEC3_ZERO,
-    delta_rotation: math.QUAT_IDENTITY,
-    flags: 0u32,
-)
+pkg fn rest_pose() -> BodyPose noalloc {
+    BodyPose(p: vector(math.VEC3_ZERO), q: simd.from([0.0f32, 0.0, 0.0, 1.0]))
+}
+
+fn empty_state() -> BodyState noalloc {
+    BodyState(
+        motion: BodyMotion(v: vector(math.VEC3_ZERO), w: vector(math.VEC3_ZERO)),
+        pose: rest_pose(),
+        flags: 0u32,
+    )
+}
 
 fn empty_meta() -> BodyMeta noalloc {
     BodyMeta(
@@ -277,7 +292,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
     // The last rows supply zero inverse mass, inertia and motion for terrain.
     columns.fill(mut sims, cap64 + 1u64, EMPTY_SIM)
-    columns.fill(mut states, cap64 + 1u64, EMPTY_STATE)
+    columns.fill(mut states, cap64 + 1u64, empty_state())
     columns.fill(mut metas, cap64, empty_meta())
     let mut state: List[LifeState] = list.with_capacity(cap64)
     list.fill(mut state, cap64, Free)
@@ -304,10 +319,10 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         Integration(
             index: 0u32,
             gyro: false,
-            linear_damping: 0.0,
-            angular_damping: 0.0,
-            dv: math.VEC3_ZERO,
-            dw: math.VEC3_ZERO,
+            linear_damping: simd.splat(0.0f32),
+            angular_damping: simd.splat(0.0f32),
+            dv: simd.splat(0.0f32),
+            dw: simd.splat(0.0f32),
         ),
     )
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
@@ -438,10 +453,8 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         flags,
     )
     let state = BodyState(
-        linear_velocity: def.linear_velocity,
-        angular_velocity: def.angular_velocity,
-        delta_position: math.VEC3_ZERO,
-        delta_rotation: math.QUAT_IDENTITY,
+        motion: BodyMotion(v: vector(def.linear_velocity), w: vector(def.angular_velocity)),
+        pose: rest_pose(),
         flags: if is_dyn {
             BODY_FLAG_DYNAMIC
         } else {
@@ -496,11 +509,65 @@ pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc 
     sims.flags[idx] = sim.flags
 }
 
+pkg fn vector(v: math.Vec3) -> contact.Lane noalloc {
+    simd.from([v.x, v.y, v.z, 0.0])
+}
+
+// Whether a pose is exactly the one the step began with, without a negative zero.
+pkg fn at_rest_pose(pose: BodyPose) -> bool noalloc {
+    let zero: Simd[u32, 4] = simd.splat(0u32)
+    (simd.bitmask(simd.eq(simd.to_bits(pose.p), zero)) & 7u64) == 7u64 && is_unturned(pose)
+}
+
+pkg fn is_unturned(pose: BodyPose) -> bool noalloc {
+    let identity: Simd[u32, 4] = simd.from([0u32, 0, 0, 0x3f80_0000])
+    simd.bitmask(simd.eq(simd.to_bits(pose.q), identity)) == 15u64
+}
+
+pub fn linear_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v = states.motion[idx].v
+    math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
+}
+
+pub fn set_linear_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
+    states.motion[idx].v = vector(v)
+}
+
+pub fn angular_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v = states.motion[idx].w
+    math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
+}
+
+pub fn set_angular_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
+    states.motion[idx].w = vector(v)
+}
+
+pub fn delta_position(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v = states.pose[idx].p
+    math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
+}
+
+pub fn set_delta_position(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
+    states.pose[idx].p = vector(v)
+}
+
+pub fn delta_rotation(states: Columns[BodyState], idx: u32) -> math.Quat noalloc {
+    let q = states.pose[idx].q
+    math3d.Quat(
+        x: simd.extract(q, 0),
+        y: simd.extract(q, 1),
+        z: simd.extract(q, 2),
+        w: simd.extract(q, 3),
+    )
+}
+
+pub fn set_delta_rotation(mut states: Columns[BodyState], idx: u32, q: math.Quat) noalloc {
+    states.pose[idx].q = simd.from([q.x, q.y, q.z, q.w])
+}
+
 pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) noalloc {
-    states.linear_velocity[idx] = st.linear_velocity
-    states.angular_velocity[idx] = st.angular_velocity
-    states.delta_position[idx] = st.delta_position
-    states.delta_rotation[idx] = st.delta_rotation
+    states.motion[idx] = st.motion
+    states.pose[idx] = st.pose
     states.flags[idx] = st.flags
 }
 
@@ -620,8 +687,8 @@ pkg fn is_moving(store: BodyStore, idx: u32) -> bool noalloc {
     }
     is_enabled(store, idx)
         && (
-            float.gt(math.v3_len_sq(store.states.linear_velocity[idx]), 0.0)
-                || float.gt(math.v3_len_sq(store.states.angular_velocity[idx]), 0.0)
+            float.gt(math.v3_len_sq(linear_velocity(store.states, idx)), 0.0)
+                || float.gt(math.v3_len_sq(angular_velocity(store.states, idx)), 0.0)
         )
 }
 
@@ -660,8 +727,8 @@ pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
             store.slept = true
             touch(mut store)
             store.life.state[i64] = Sleeping
-            store.states.linear_velocity[idx] = math.VEC3_ZERO
-            store.states.angular_velocity[idx] = math.VEC3_ZERO
+            set_linear_velocity(mut store.states, idx, math.VEC3_ZERO)
+            set_angular_velocity(mut store.states, idx, math.VEC3_ZERO)
         },
         _ => {},
     }
@@ -746,7 +813,7 @@ pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
         leave_island(mut store, idx)
     }
     set_body_sim(mut store.sims, idx, EMPTY_SIM)
-    set_body_state(mut store.states, idx, EMPTY_STATE)
+    set_body_state(mut store.states, idx, empty_state())
     set_body_meta(mut store.metas, idx, empty_meta())
     let i64: u64 = int.widen(idx)
     store.life.state[i64] = Free
@@ -834,9 +901,8 @@ pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noall
     }
     wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
-    store.states.linear_velocity[
-        idx
-    ] = math.v3_mul_add(store.states.linear_velocity[idx], m, impulse)
+    let new_v = math.v3_mul_add(linear_velocity(store.states, idx), m, impulse)
+    set_linear_velocity(mut store.states, idx, new_v)
 }
 
 pub fn apply_impulse_at_point(
@@ -851,17 +917,15 @@ pub fn apply_impulse_at_point(
     }
     wake_index(mut store, idx)
     let m = store.sims.inv_mass[idx]
-    store.states.linear_velocity[
-        idx
-    ] = math.v3_mul_add(store.states.linear_velocity[idx], m, impulse)
+    let new_v = math.v3_mul_add(linear_velocity(store.states, idx), m, impulse)
+    set_linear_velocity(mut store.states, idx, new_v)
     let r = math.v3_sub(world_point, store.sims.center[idx])
     let i_world = store.sims.inv_inertia_world[idx]
-    store.states.angular_velocity[
-        idx
-    ] = math.v3_add(
-        store.states.angular_velocity[idx],
+    let new_w = math.v3_add(
+        angular_velocity(store.states, idx),
         math.sym3_mul_v(i_world, math.v3_cross(r, impulse)),
     )
+    set_angular_velocity(mut store.states, idx, new_w)
 }
 
 pub fn set_velocity(
@@ -872,8 +936,8 @@ pub fn set_velocity(
 ) noalloc {
     let idx = id.index
     wake_index(mut store, idx)
-    store.states.linear_velocity[idx] = linear
-    store.states.angular_velocity[idx] = angular
+    set_linear_velocity(mut store.states, idx, linear)
+    set_angular_velocity(mut store.states, idx, angular)
 }
 
 pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math.Quat) noalloc {
@@ -927,9 +991,9 @@ pub fn get_transform(store: BodyStore, id: BodyId) -> math.Transform noalloc {
 }
 
 pub fn get_linear_velocity(store: BodyStore, id: BodyId) -> math.Vec3 noalloc {
-    store.states.linear_velocity[id.index]
+    linear_velocity(store.states, id.index)
 }
 
 pub fn get_angular_velocity(store: BodyStore, id: BodyId) -> math.Vec3 noalloc {
-    store.states.angular_velocity[id.index]
+    angular_velocity(store.states, id.index)
 }

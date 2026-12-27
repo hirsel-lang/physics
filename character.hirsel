@@ -860,7 +860,7 @@ pub fn step_character(
         let veh_xf = bodies.sims.transform[ch.seated_body_id]
         let world_seat = math.tf_mul(veh_xf, ch.seat_local_pose)
         ch.position = world_seat.p
-        ch.velocity = bodies.states.linear_velocity[ch.seated_body_id]
+        ch.velocity = body.linear_velocity(bodies.states, ch.seated_body_id)
         ch.ground_state = Seated
         return ch
     }
@@ -908,8 +908,8 @@ pub fn step_character(
     if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
         let bid = ch.ground_body_id
         if body.is_enabled(bodies, bid) {
-            let v_body = bodies.states.linear_velocity[bid]
-            let w_body = bodies.states.angular_velocity[bid]
+            let v_body = body.linear_velocity(bodies.states, bid)
+            let w_body = body.angular_velocity(bodies.states, bid)
             let c_body = bodies.sims.center[bid]
             let r_feet = math.v3_sub(ch.position, c_body)
             let v_ground = math.v3_add(v_body, math.v3_cross(w_body, r_feet))

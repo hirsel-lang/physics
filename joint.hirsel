@@ -277,20 +277,30 @@ pub fn warm_start_tire_joint(j: TireJoint, mut bodies: body.BodyStore) noalloc {
         math.v3_cross(j.friction_anchor_b, fric_imp),
     )
     if j.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, j.body_a) {
-        bodies.states.linear_velocity[
-            j.body_a
-        ] = math.v3_mul_sub(bodies.states.linear_velocity[j.body_a], j.inv_mass_a, lin_imp)
-        bodies.states.angular_velocity[
-            j.body_a
-        ] = math.v3_sub(bodies.states.angular_velocity[j.body_a], math.m3_mul_v(j.inv_i_a, ang_a))
+        let new_v = math.v3_mul_sub(
+            body.linear_velocity(bodies.states, j.body_a),
+            j.inv_mass_a,
+            lin_imp,
+        )
+        body.set_linear_velocity(mut bodies.states, j.body_a, new_v)
+        let new_w = math.v3_sub(
+            body.angular_velocity(bodies.states, j.body_a),
+            math.m3_mul_v(j.inv_i_a, ang_a),
+        )
+        body.set_angular_velocity(mut bodies.states, j.body_a, new_w)
     }
     if body.is_dynamic(bodies, j.body_b) {
-        bodies.states.linear_velocity[
-            j.body_b
-        ] = math.v3_mul_add(bodies.states.linear_velocity[j.body_b], j.inv_mass_b, lin_imp)
-        bodies.states.angular_velocity[
-            j.body_b
-        ] = math.v3_add(bodies.states.angular_velocity[j.body_b], math.m3_mul_v(j.inv_i_b, ang_b))
+        let new_v = math.v3_mul_add(
+            body.linear_velocity(bodies.states, j.body_b),
+            j.inv_mass_b,
+            lin_imp,
+        )
+        body.set_linear_velocity(mut bodies.states, j.body_b, new_v)
+        let new_w = math.v3_add(
+            body.angular_velocity(bodies.states, j.body_b),
+            math.m3_mul_v(j.inv_i_b, ang_b),
+        )
+        body.set_angular_velocity(mut bodies.states, j.body_b, new_w)
     }
 }
 
@@ -341,15 +351,15 @@ pkg fn solve_tire_joint_in_place(
     let mut dq_a = math.QUAT_IDENTITY
     let dyn_a = j.body_a != contact.BODY_INDEX_STATIC && body.is_dynamic(bodies, j.body_a)
     if j.body_a != contact.BODY_INDEX_STATIC {
-        v_a = bodies.states.linear_velocity[j.body_a]
-        w_a = bodies.states.angular_velocity[j.body_a]
-        dp_a = bodies.states.delta_position[j.body_a]
-        dq_a = bodies.states.delta_rotation[j.body_a]
+        v_a = body.linear_velocity(bodies.states, j.body_a)
+        w_a = body.angular_velocity(bodies.states, j.body_a)
+        dp_a = body.delta_position(bodies.states, j.body_a)
+        dq_a = body.delta_rotation(bodies.states, j.body_a)
     }
-    let mut v_b = bodies.states.linear_velocity[j.body_b]
-    let mut w_b = bodies.states.angular_velocity[j.body_b]
-    let dp_b = bodies.states.delta_position[j.body_b]
-    let dq_b = bodies.states.delta_rotation[j.body_b]
+    let mut v_b = body.linear_velocity(bodies.states, j.body_b)
+    let mut w_b = body.angular_velocity(bodies.states, j.body_b)
+    let dp_b = body.delta_position(bodies.states, j.body_b)
+    let dq_b = body.delta_rotation(bodies.states, j.body_b)
     let dyn_b = body.is_dynamic(bodies, j.body_b)
     let normal = j.normal
     let anchor_a = j.anchor_a
@@ -509,12 +519,12 @@ pkg fn solve_tire_joint_in_place(
     v_b = math.v3_mul_add(v_b, m_b, p_fric)
     w_b = math.v3_add(w_b, math.m3_mul_v(i_b, math.v3_cross(fric_anchor_b, p_fric)))
     if dyn_a {
-        bodies.states.linear_velocity[j.body_a] = v_a
-        bodies.states.angular_velocity[j.body_a] = w_a
+        body.set_linear_velocity(mut bodies.states, j.body_a, v_a)
+        body.set_angular_velocity(mut bodies.states, j.body_a, w_a)
     }
     if dyn_b {
-        bodies.states.linear_velocity[j.body_b] = v_b
-        bodies.states.angular_velocity[j.body_b] = w_b
+        body.set_linear_velocity(mut bodies.states, j.body_b, v_b)
+        body.set_angular_velocity(mut bodies.states, j.body_b, w_b)
     }
 }
 
@@ -571,21 +581,23 @@ fn warm_start_pair(
 ) noalloc {
     if body.is_dynamic(bodies, a) {
         let turn = math.v3_add(math.v3_cross(r_a, linear), angular)
-        bodies.states.linear_velocity[
-            a
-        ] = math.v3_mul_sub(bodies.states.linear_velocity[a], inv_mass_a, linear)
-        bodies.states.angular_velocity[
-            a
-        ] = math.v3_sub(bodies.states.angular_velocity[a], math.m3_mul_v(inv_i_a, turn))
+        let new_v = math.v3_mul_sub(body.linear_velocity(bodies.states, a), inv_mass_a, linear)
+        body.set_linear_velocity(mut bodies.states, a, new_v)
+        let new_w = math.v3_sub(
+            body.angular_velocity(bodies.states, a),
+            math.m3_mul_v(inv_i_a, turn),
+        )
+        body.set_angular_velocity(mut bodies.states, a, new_w)
     }
     if body.is_dynamic(bodies, b) {
         let turn = math.v3_add(math.v3_cross(r_b, linear), angular)
-        bodies.states.linear_velocity[
-            b
-        ] = math.v3_mul_add(bodies.states.linear_velocity[b], inv_mass_b, linear)
-        bodies.states.angular_velocity[
-            b
-        ] = math.v3_add(bodies.states.angular_velocity[b], math.m3_mul_v(inv_i_b, turn))
+        let new_v = math.v3_mul_add(body.linear_velocity(bodies.states, b), inv_mass_b, linear)
+        body.set_linear_velocity(mut bodies.states, b, new_v)
+        let new_w = math.v3_add(
+            body.angular_velocity(bodies.states, b),
+            math.m3_mul_v(inv_i_b, turn),
+        )
+        body.set_angular_velocity(mut bodies.states, b, new_w)
     }
 }
 
@@ -687,7 +699,10 @@ fn distance_separation(
     r_b: math.Vec3,
 ) -> math.Vec3 noalloc {
     let ds = math.v3_add(
-        math.v3_sub(bodies.states.delta_position[j.body_b], bodies.states.delta_position[j.body_a]),
+        math.v3_sub(
+            body.delta_position(bodies.states, j.body_b),
+            body.delta_position(bodies.states, j.body_a),
+        ),
         math.v3_sub(r_b, r_a),
     )
     math.v3_add(j.delta_center, ds)
@@ -698,8 +713,8 @@ pkg fn warm_start_distance_joint(j: DistanceJoint, mut bodies: body.BodyStore) n
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    let r_a = math.q_rotate(bodies.states.delta_rotation[j.body_a], j.anchor_a)
-    let r_b = math.q_rotate(bodies.states.delta_rotation[j.body_b], j.anchor_b)
+    let r_a = math.q_rotate(body.delta_rotation(bodies.states, j.body_a), j.anchor_a)
+    let r_b = math.q_rotate(body.delta_rotation(bodies.states, j.body_b), j.anchor_b)
     let axis = math.v3_normalize(distance_separation(j, bodies, r_a, r_b))
     warm_start_pair(
         mut bodies,
@@ -735,12 +750,12 @@ pkg fn solve_distance_joint_in_place(
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    let mut v_a = bodies.states.linear_velocity[j.body_a]
-    let mut w_a = bodies.states.angular_velocity[j.body_a]
-    let mut v_b = bodies.states.linear_velocity[j.body_b]
-    let mut w_b = bodies.states.angular_velocity[j.body_b]
-    let r_a = math.q_rotate(bodies.states.delta_rotation[j.body_a], j.anchor_a)
-    let r_b = math.q_rotate(bodies.states.delta_rotation[j.body_b], j.anchor_b)
+    let mut v_a = body.linear_velocity(bodies.states, j.body_a)
+    let mut w_a = body.angular_velocity(bodies.states, j.body_a)
+    let mut v_b = body.linear_velocity(bodies.states, j.body_b)
+    let mut w_b = body.angular_velocity(bodies.states, j.body_b)
+    let r_a = math.q_rotate(body.delta_rotation(bodies.states, j.body_a), j.anchor_a)
+    let r_b = math.q_rotate(body.delta_rotation(bodies.states, j.body_b), j.anchor_b)
     let sep = distance_separation(j, bodies, r_a, r_b)
     let len = math.v3_len(sep)
     let axis = math.v3_normalize(sep)
@@ -792,12 +807,12 @@ pkg fn solve_distance_joint_in_place(
         push_along(j, imp, axis, r_a, r_b, mut v_a, mut w_a, mut v_b, mut w_b)
     }
     if body.is_dynamic(bodies, j.body_a) {
-        bodies.states.linear_velocity[j.body_a] = v_a
-        bodies.states.angular_velocity[j.body_a] = w_a
+        body.set_linear_velocity(mut bodies.states, j.body_a, v_a)
+        body.set_angular_velocity(mut bodies.states, j.body_a, w_a)
     }
     if body.is_dynamic(bodies, j.body_b) {
-        bodies.states.linear_velocity[j.body_b] = v_b
-        bodies.states.angular_velocity[j.body_b] = w_b
+        body.set_linear_velocity(mut bodies.states, j.body_b, v_b)
+        body.set_angular_velocity(mut bodies.states, j.body_b, w_b)
     }
 }
 
@@ -941,8 +956,8 @@ pkg fn warm_start_weld_joint(j: WeldJoint, mut bodies: body.BodyStore) noalloc {
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    let r_a = math.q_rotate(bodies.states.delta_rotation[j.body_a], j.frame_a.p)
-    let r_b = math.q_rotate(bodies.states.delta_rotation[j.body_b], j.frame_b.p)
+    let r_a = math.q_rotate(body.delta_rotation(bodies.states, j.body_a), j.frame_a.p)
+    let r_b = math.q_rotate(body.delta_rotation(bodies.states, j.body_b), j.frame_b.p)
     warm_start_pair(
         mut bodies,
         j.body_a,
@@ -979,12 +994,12 @@ pkg fn solve_weld_joint_in_place(
     let m_b = j.inv_mass_b
     let i_a = j.inv_i_a
     let i_b = j.inv_i_b
-    let mut v_a = bodies.states.linear_velocity[j.body_a]
-    let mut w_a = bodies.states.angular_velocity[j.body_a]
-    let mut v_b = bodies.states.linear_velocity[j.body_b]
-    let mut w_b = bodies.states.angular_velocity[j.body_b]
-    let dq_a = bodies.states.delta_rotation[j.body_a]
-    let dq_b = bodies.states.delta_rotation[j.body_b]
+    let mut v_a = body.linear_velocity(bodies.states, j.body_a)
+    let mut w_a = body.angular_velocity(bodies.states, j.body_a)
+    let mut v_b = body.linear_velocity(bodies.states, j.body_b)
+    let mut w_b = body.angular_velocity(bodies.states, j.body_b)
+    let dq_a = body.delta_rotation(bodies.states, j.body_a)
+    let dq_b = body.delta_rotation(bodies.states, j.body_b)
     let quat_a = math.q_mul(dq_a, j.frame_a.q)
     let mut quat_b = math.q_mul(dq_b, j.frame_b.q)
     if float.lt(math.q_dot(quat_a, quat_b), 0.0) {
@@ -1025,8 +1040,8 @@ pkg fn solve_weld_joint_in_place(
         let sep = math.v3_add(
             math.v3_add(
                 math.v3_sub(
-                    bodies.states.delta_position[j.body_b],
-                    bodies.states.delta_position[j.body_a],
+                    body.delta_position(bodies.states, j.body_b),
+                    body.delta_position(bodies.states, j.body_a),
                 ),
                 math.v3_sub(r_b, r_a),
             ),
@@ -1052,12 +1067,12 @@ pkg fn solve_weld_joint_in_place(
     v_b = math.v3_mul_add(v_b, m_b, lin_imp)
     w_b = math.v3_add(w_b, math.m3_mul_v(i_b, math.v3_cross(r_b, lin_imp)))
     if body.is_dynamic(bodies, j.body_a) {
-        bodies.states.linear_velocity[j.body_a] = v_a
-        bodies.states.angular_velocity[j.body_a] = w_a
+        body.set_linear_velocity(mut bodies.states, j.body_a, v_a)
+        body.set_angular_velocity(mut bodies.states, j.body_a, w_a)
     }
     if body.is_dynamic(bodies, j.body_b) {
-        bodies.states.linear_velocity[j.body_b] = v_b
-        bodies.states.angular_velocity[j.body_b] = w_b
+        body.set_linear_velocity(mut bodies.states, j.body_b, v_b)
+        body.set_angular_velocity(mut bodies.states, j.body_b, w_b)
     }
 }
 
@@ -1183,8 +1198,8 @@ pkg fn warm_start_revolute_joint(j: RevoluteJoint, mut bodies: body.BodyStore) n
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    let dq_a = bodies.states.delta_rotation[j.body_a]
-    let dq_b = bodies.states.delta_rotation[j.body_b]
+    let dq_a = body.delta_rotation(bodies.states, j.body_a)
+    let dq_b = body.delta_rotation(bodies.states, j.body_b)
     let mut angular = math.VEC3_ZERO
     if !j.fixed_rotation {
         let quat_a = math.q_mul(dq_a, j.frame_a.q)
@@ -1242,12 +1257,12 @@ pkg fn solve_revolute_joint_in_place(
     let m_b = j.inv_mass_b
     let i_a = j.inv_i_a
     let i_b = j.inv_i_b
-    let mut v_a = bodies.states.linear_velocity[j.body_a]
-    let mut w_a = bodies.states.angular_velocity[j.body_a]
-    let mut v_b = bodies.states.linear_velocity[j.body_b]
-    let mut w_b = bodies.states.angular_velocity[j.body_b]
-    let dq_a = bodies.states.delta_rotation[j.body_a]
-    let dq_b = bodies.states.delta_rotation[j.body_b]
+    let mut v_a = body.linear_velocity(bodies.states, j.body_a)
+    let mut w_a = body.angular_velocity(bodies.states, j.body_a)
+    let mut v_b = body.linear_velocity(bodies.states, j.body_b)
+    let mut w_b = body.angular_velocity(bodies.states, j.body_b)
+    let dq_a = body.delta_rotation(bodies.states, j.body_a)
+    let dq_b = body.delta_rotation(bodies.states, j.body_b)
     let quat_a = math.q_mul(dq_a, j.frame_a.q)
     let mut quat_b = math.q_mul(dq_b, j.frame_b.q)
     if float.lt(math.q_dot(quat_a, quat_b), 0.0) {
@@ -1353,8 +1368,8 @@ pkg fn solve_revolute_joint_in_place(
         let sep = math.v3_add(
             math.v3_add(
                 math.v3_sub(
-                    bodies.states.delta_position[j.body_b],
-                    bodies.states.delta_position[j.body_a],
+                    body.delta_position(bodies.states, j.body_b),
+                    body.delta_position(bodies.states, j.body_a),
                 ),
                 math.v3_sub(r_b, r_a),
             ),
@@ -1380,12 +1395,12 @@ pkg fn solve_revolute_joint_in_place(
     v_b = math.v3_mul_add(v_b, m_b, lin_imp)
     w_b = math.v3_add(w_b, math.m3_mul_v(i_b, math.v3_cross(r_b, lin_imp)))
     if body.is_dynamic(bodies, j.body_a) {
-        bodies.states.linear_velocity[j.body_a] = v_a
-        bodies.states.angular_velocity[j.body_a] = w_a
+        body.set_linear_velocity(mut bodies.states, j.body_a, v_a)
+        body.set_angular_velocity(mut bodies.states, j.body_a, w_a)
     }
     if body.is_dynamic(bodies, j.body_b) {
-        bodies.states.linear_velocity[j.body_b] = v_b
-        bodies.states.angular_velocity[j.body_b] = w_b
+        body.set_linear_velocity(mut bodies.states, j.body_b, v_b)
+        body.set_angular_velocity(mut bodies.states, j.body_b, w_b)
     }
 }
 
@@ -1708,8 +1723,8 @@ pkg fn prepare_spherical_joint(
 // Relaxation is the first solve after positions change. Its anchors and point
 // mass also serve the next warm start and push, which only change velocities.
 pkg fn refresh_point_mass(mut j: SphericalJoint, bodies: body.BodyStore) noalloc {
-    j.anchor_a = math.q_rotate(bodies.states.delta_rotation[j.body_a], j.frame_a.p)
-    j.anchor_b = math.q_rotate(bodies.states.delta_rotation[j.body_b], j.frame_b.p)
+    j.anchor_a = math.q_rotate(body.delta_rotation(bodies.states, j.body_a), j.frame_a.p)
+    j.anchor_b = math.q_rotate(body.delta_rotation(bodies.states, j.body_b), j.frame_b.p)
     j
         .point_mass = math.point_mass(
         j.inv_mass_a,
@@ -1778,13 +1793,13 @@ pkg fn solve_spherical_joint(
     }
     let a = j.body_a
     let b = j.body_b
-    let va = bodies.states.linear_velocity[a]
-    let vb = bodies.states.linear_velocity[b]
-    let mut wa = bodies.states.angular_velocity[a]
-    let mut wb = bodies.states.angular_velocity[b]
+    let va = body.linear_velocity(bodies.states, a)
+    let vb = body.linear_velocity(bodies.states, b)
+    let mut wa = body.angular_velocity(bodies.states, a)
+    let mut wb = body.angular_velocity(bodies.states, b)
     if j.solve_limits {
-        let da = bodies.states.delta_rotation[a]
-        let db = bodies.states.delta_rotation[b]
+        let da = body.delta_rotation(bodies.states, a)
+        let db = body.delta_rotation(bodies.states, b)
         let rel = math.q_inv_mul(math.q_mul(da, j.frame_a.q), math.q_mul(db, j.frame_b.q))
         let inertia = math.m3_add(j.inv_i_a, j.inv_i_b)
         let mut dw = math.v3_sub(wb, wa)
@@ -1844,7 +1859,10 @@ pkg fn solve_spherical_joint(
         math.v3_add(va, math.v3_cross(wa, ra)),
     )
     let (bias, mass_scale, impulse_scale) = if use_bias {
-        let dp = math.v3_sub(bodies.states.delta_position[b], bodies.states.delta_position[a])
+        let dp = math.v3_sub(
+            body.delta_position(bodies.states, b),
+            body.delta_position(bodies.states, a),
+        )
         let error = math.v3_add(math.v3_add(dp, math.v3_sub(rb, ra)), j.delta_center)
         (
             math.v3_scale(j.softness.bias_rate, error),
@@ -1858,16 +1876,20 @@ pkg fn solve_spherical_joint(
     let impulse = math.v3_mul_sub(math.v3_scale(-mass_scale, point), impulse_scale, j.point_impulse)
     j.point_impulse = math.v3_add(j.point_impulse, impulse)
     if j.moves_a {
-        bodies.states.linear_velocity[a] = math.v3_mul_sub(va, j.inv_mass_a, impulse)
-        bodies.states.angular_velocity[
-            a
-        ] = math.v3_sub(wa, math.m3_mul_v(j.inv_i_a, math.v3_cross(ra, impulse)))
+        body.set_linear_velocity(mut bodies.states, a, math.v3_mul_sub(va, j.inv_mass_a, impulse))
+        body.set_angular_velocity(
+            mut bodies.states,
+            a,
+            math.v3_sub(wa, math.m3_mul_v(j.inv_i_a, math.v3_cross(ra, impulse))),
+        )
     }
     if j.moves_b {
-        bodies.states.linear_velocity[b] = math.v3_mul_add(vb, j.inv_mass_b, impulse)
-        bodies.states.angular_velocity[
-            b
-        ] = math.v3_add(wb, math.m3_mul_v(j.inv_i_b, math.v3_cross(rb, impulse)))
+        body.set_linear_velocity(mut bodies.states, b, math.v3_mul_add(vb, j.inv_mass_b, impulse))
+        body.set_angular_velocity(
+            mut bodies.states,
+            b,
+            math.v3_add(wb, math.m3_mul_v(j.inv_i_b, math.v3_cross(rb, impulse))),
+        )
     }
 }
 

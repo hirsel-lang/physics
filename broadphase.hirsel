@@ -599,7 +599,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             let size = math.v3_sub(box.max, box.min)
             let widest = math.max_f32(size.x, math.max_f32(size.y, size.z))
             let margin = math.min_f32(MARGIN, 0.5 * MARGIN_FRACTION * widest)
-            let ahead = math.v3_scale(LOOKAHEAD, bodies.states.linear_velocity[i])
+            let ahead = math.v3_scale(LOOKAHEAD, body.linear_velocity(bodies.states, i))
             b.records[i]
                 .min = math3d.Vec3(
                 x: reach_low(box.min.x, margin, ahead.x),

@@ -94,7 +94,11 @@ pkg fn prepare_integration(
     have_contacts: bool,
 ) noalloc {
     let h = ctx.h
-    let gravity = cfg.gravity
+    let step: contact.Lane = simd.splat(h)
+    let gravity = body.vector(cfg.gravity)
+    let zero: contact.Lane = simd.splat(0.0f32)
+    let no_bits: Simd[u32, 4] = simd.splat(0u32)
+    let unturned = simd.to_bits(body.rest_pose().q)
     let mut count = 0u32
     body.list_awake(mut bodies)
     for k in 0u32 .. bodies.active_count {
@@ -108,64 +112,69 @@ pkg fn prepare_integration(
         } else {
             0.0
         }
-        let dv = math.v3_blend2(h * inv_mass, bodies.sims.force[i], h * g_scale, gravity)
+        let linear_damping: contact.Lane = simd.splat(lin_damp)
+        let force = bodies.sims.force[i]
+        let push: contact.Lane = simd.splat(h * inv_mass)
+        let fall: contact.Lane = simd.splat(h * g_scale)
+        let dv = simd.add(
+            simd.mul(push, simd.from([force.x, force.y, force.z, 0.0f32])),
+            simd.mul(fall, gravity),
+        )
         let inv_iw = bodies.sims.inv_inertia_world[i]
-        let dw = math.v3_scale(h, math.sym3_mul_v(inv_iw, bodies.sims.torque[i]))
+        let turn = math.sym3_mul_v(inv_iw, bodies.sims.torque[i])
+        let dw: contact.Lane = simd.from([h * turn.x, h * turn.y, h * turn.z, 0.0f32])
         // Free bodies with no spin keep their velocity and displacement in
         // registers across substeps. Caps and rounding still apply at each step.
         if no_joints && !gyro && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
-            let w = bodies.states.angular_velocity[i]
-            let q = bodies.states.delta_rotation[i]
-            if (
-                float.to_bits32(w.x)
-                    | float.to_bits32(w.y)
-                    | float.to_bits32(w.z)
-                    | float.to_bits32(dw.x)
-                    | float.to_bits32(dw.y)
-                    | float.to_bits32(dw.z)
-                    | float.to_bits32(q.x)
-                    | float.to_bits32(q.y)
-                    | float.to_bits32(q.z)
-            )
-                == 0u32
-                && float.eq(q.w, 1.0)
+            let start = bodies.states.motion[i]
+            let spin = simd.eq(simd.to_bits(start.w) | simd.to_bits(dw), no_bits)
+            let mut pose = bodies.states.pose[i]
+            if (simd.bitmask(spin) & 7u64) == 7u64
+                && simd.bitmask(simd.eq(simd.to_bits(pose.q), unturned)) == 15u64
                 && math.is_finite(ang_damp) {
-                let mut v = bodies.states.linear_velocity[i]
-                let mut p = bodies.states.delta_position[i]
+                let mut v = start.v
+                let mut p = pose.p
                 let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
+                let square = simd.mul(v, v)
                 if cfg.substep_count != 0u32
                     && float.eq(lin_damp, 1.0)
-                    && (float.to_bits32(dv.x) | float.to_bits32(dv.y) | float.to_bits32(dv.z))
-                        == 0u32
-                    && float.le(math.v3_dot(v, v), max_sq) {
-                    v = math.v3_add(math.VEC3_ZERO, v)
-                    let dp = math.v3_scale(h, v)
+                    && (simd.bitmask(simd.eq(simd.to_bits(dv), no_bits)) & 7u64) == 7u64
+                    && float.le(
+                        simd.extract(square, 0) + simd.extract(square, 1) + simd.extract(square, 2),
+                        max_sq,
+                    ) {
+                    v = simd.add(zero, v)
+                    let dp = simd.mul(step, v)
                     for _ in 0u32 .. cfg.substep_count {
-                        p = math.v3_add(p, dp)
+                        p = simd.add(p, dp)
                     }
                 } else {
                     for _ in 0u32 .. cfg.substep_count {
-                        v = math.v3_mul_add(dv, lin_damp, v)
-                        let speed_sq = math.v3_dot(v, v)
+                        v = simd.add(dv, simd.mul(linear_damping, v))
+                        let square = simd.mul(v, v)
+                        let speed_sq = simd.extract(square, 0)
+                            + simd.extract(square, 1)
+                            + simd.extract(square, 2)
                         if float.gt(speed_sq, max_sq) {
-                            v = math.v3_scale(cfg.max_linear_speed / float.sqrt(speed_sq), v)
-                            bodies.states.flags[
-                                i
-                            ] = bodies.states.flags[i] | body.BODY_FLAG_SPEED_CAPPED
+                            let ratio = cfg.max_linear_speed / float.sqrt(speed_sq)
+                            let shrink: contact.Lane = simd.splat(ratio)
+                            v = simd.mul(shrink, v)
+                            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
                         }
-                        p = math.v3_mul_add(p, h, v)
+                        p = simd.add(p, simd.mul(step, v))
                     }
                 }
-                bodies.states.linear_velocity[i] = v
-                bodies.states.delta_position[i] = p
+                bodies.states.motion[i].v = v
+                pose.p = p
+                bodies.states.pose[i] = pose
                 continue
             }
         }
         let row = body.Integration(
             index: i,
             gyro,
-            linear_damping: lin_damp,
-            angular_damping: ang_damp,
+            linear_damping,
+            angular_damping: simd.splat(ang_damp),
             dv,
             dw,
         )
@@ -179,12 +188,17 @@ pkg fn integrate_velocities(mut bodies: body.BodyStore, h: f32) noalloc {
     for k in 0u32 .. bodies.awake_count {
         let row = bodies.integration[int.widen(k)]
         let i = row.index
-        let v = math.v3_mul_add(row.dv, row.linear_damping, bodies.states.linear_velocity[i])
-        bodies.states.linear_velocity[i] = v
-        let mut w = math.v3_mul_add(row.dw, row.angular_damping, bodies.states.angular_velocity[i])
+        let old = bodies.states.motion[i]
+        bodies.states.motion[
+            i
+        ] = body.BodyMotion(
+            v: simd.add(row.dv, simd.mul(row.linear_damping, old.v)),
+            w: simd.add(row.dw, simd.mul(row.angular_damping, old.w)),
+        )
         if row.gyro {
+            let w = body.angular_velocity(bodies.states, i)
             let q0 = bodies.sims.transform[i].q
-            let q = math.q_mul(bodies.states.delta_rotation[i], q0)
+            let q = math.q_mul(body.delta_rotation(bodies.states, i), q0)
             let omega1 = math.q_inv_rotate(q, w)
             let mut omega2 = omega1
             let il = bodies.sims.inertia_local[i]
@@ -224,13 +238,33 @@ pkg fn integrate_velocities(mut bodies: body.BodyStore, h: f32) noalloc {
                 ),
             )
             omega2 = math.v3_sub(omega2, math.b3_solve3(jac, res))
-            w = math.q_rotate(q, omega2)
+            body.set_angular_velocity(mut bodies.states, i, math.q_rotate(q, omega2))
         }
-        bodies.states.angular_velocity[i] = w
     }
 }
 
-// Integrate positions into delta_position / delta_rotation (exact Box3D solver.c:166-209).
+fn cap_speed(
+    mut bodies: body.BodyStore,
+    i: u32,
+    max_linear_speed: f32,
+    max_ang_speed: f32,
+) noalloc {
+    let v = body.linear_velocity(bodies.states, i)
+    let w = body.angular_velocity(bodies.states, i)
+    if float.gt(math.v3_dot(v, v), max_linear_speed * max_linear_speed) {
+        let ratio = max_linear_speed / math.v3_len(v)
+        body.set_linear_velocity(mut bodies.states, i, math.v3_scale(ratio, v))
+        bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+    }
+    if float.gt(math.v3_dot(w, w), max_ang_speed * max_ang_speed)
+        && (bodies.states.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
+        let ratio = max_ang_speed / math.v3_len(w)
+        body.set_angular_velocity(mut bodies.states, i, math.v3_scale(ratio, w))
+        bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+    }
+}
+
+// Integrate the poses of four bodies at a time, in the operation order of Box3D solver.c:166-209.
 pkg fn integrate_positions(
     mut bodies: body.BodyStore,
     h: f32,
@@ -238,39 +272,92 @@ pkg fn integrate_positions(
     max_linear_speed: f32,
 ) noalloc {
     let max_ang_speed = math.MAX_ROTATION * inv_dt
-    let max_lin_sq = max_linear_speed * max_linear_speed
-    let max_ang_sq = max_ang_speed * max_ang_speed
-    for k in 0u32 .. bodies.awake_count {
-        let i = bodies.integration[int.widen(k)].index
-        let mut v = bodies.states.linear_velocity[i]
-        let mut w = bodies.states.angular_velocity[i]
-        if float.gt(math.v3_dot(v, v), max_lin_sq) {
-            let ratio = max_linear_speed / math.v3_len(v)
-            v = math.v3_scale(ratio, v)
-            bodies.states.linear_velocity[i] = v
-            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+    let max_lin_sq: contact.Lane = simd.splat(max_linear_speed * max_linear_speed)
+    let max_ang_sq: contact.Lane = simd.splat(max_ang_speed * max_ang_speed)
+    let step: contact.Lane = simd.splat(h)
+    let half: contact.Lane = simd.splat(0.5f32)
+    let zero: contact.Lane = simd.splat(0.0f32)
+    let one: contact.Lane = simd.splat(1.0f32)
+    let tiny: contact.Lane = simd.splat(1000.0 * math.FLT_MIN)
+    let no_bits: Simd[u32, 4] = simd.splat(0u32)
+    let mut first = 0u32
+    while first < bodies.awake_count {
+        let left = bodies.awake_count - first
+        let mut ids: Inline[u32, 4] = [bodies.integration[int.widen(first)].index; 4]
+        let mut lanes = 1u32
+        while lanes < 4u32 && lanes < left {
+            ids[lanes] = bodies.integration[int.widen(first + lanes)].index
+            lanes += 1u32
         }
-        if float.gt(math.v3_dot(w, w), max_ang_sq)
-            && (bodies.states.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
-            let ratio = max_ang_speed / math.v3_len(w)
-            w = math.v3_scale(ratio, w)
-            bodies.states.angular_velocity[i] = w
-            bodies.states.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
-        }
-        bodies.states.delta_position[i] = math.v3_mul_add(bodies.states.delta_position[i], h, v)
-        let q = bodies.states.delta_rotation[i]
-        if (
-            float.to_bits32(w.x)
-                | float.to_bits32(w.y)
-                | float.to_bits32(w.z)
-                | float.to_bits32(q.x)
-                | float.to_bits32(q.y)
-                | float.to_bits32(q.z)
+        first += 4u32
+        let mut m = contact.motion(bodies.states, ids)
+        let speed = simd.add(
+            simd.add(simd.mul(m.v.x, m.v.x), simd.mul(m.v.y, m.v.y)),
+            simd.mul(m.v.z, m.v.z),
         )
-            != 0u32
-            || !float.eq(q.w, 1.0) {
-            bodies.states.delta_rotation[i] = math.b3_integrate_rotation(q, math.v3_scale(h, w))
+        let spin = simd.add(
+            simd.add(simd.mul(m.w.x, m.w.x), simd.mul(m.w.y, m.w.y)),
+            simd.mul(m.w.z, m.w.z),
+        )
+        if simd.any(simd.gt(speed, max_lin_sq) | simd.gt(spin, max_ang_sq)) {
+            for lane in 0u32 .. lanes {
+                cap_speed(mut bodies, ids[lane], max_linear_speed, max_ang_speed)
+            }
+            m = contact.motion(bodies.states, ids)
         }
+        let mut pose = contact.pose(bodies.states, ids)
+        pose
+            .p = contact.Wide3(
+            x: simd.add(pose.p.x, simd.mul(step, m.v.x)),
+            y: simd.add(pose.p.y, simd.mul(step, m.v.y)),
+            z: simd.add(pose.p.z, simd.mul(step, m.v.z)),
+        )
+        let turning = simd.to_bits(m.w.x)
+            | simd.to_bits(m.w.y)
+            | simd.to_bits(m.w.z)
+            | simd.to_bits(pose.q.x)
+            | simd.to_bits(pose.q.y)
+            | simd.to_bits(pose.q.z)
+        // A body that has no spin and has not turned keeps its rotation to the bit.
+        let still = simd.eq(turning, no_bits) & simd.eq(pose.qw, one)
+        if simd.bitmask(still) != 15u64 {
+            let q = pose.q
+            let dx = simd.mul(half, simd.mul(step, m.w.x))
+            let dy = simd.mul(half, simd.mul(step, m.w.y))
+            let dz = simd.mul(half, simd.mul(step, m.w.z))
+            let cross_x = simd.sub(simd.mul(dy, q.z), simd.mul(dz, q.y))
+            let cross_y = simd.sub(simd.mul(dz, q.x), simd.mul(dx, q.z))
+            let cross_z = simd.sub(simd.mul(dx, q.y), simd.mul(dy, q.x))
+            let dot = simd.add(simd.add(simd.mul(dx, q.x), simd.mul(dy, q.y)), simd.mul(dz, q.z))
+            // The turn has no scalar part. Its zero products still decide the sign of a zero.
+            let x = simd.add(
+                q.x,
+                simd.add(simd.add(cross_x, simd.mul(zero, q.x)), simd.mul(pose.qw, dx)),
+            )
+            let y = simd.add(
+                q.y,
+                simd.add(simd.add(cross_y, simd.mul(zero, q.y)), simd.mul(pose.qw, dy)),
+            )
+            let z = simd.add(
+                q.z,
+                simd.add(simd.add(cross_z, simd.mul(zero, q.z)), simd.mul(pose.qw, dz)),
+            )
+            let w = simd.add(simd.sub(simd.mul(zero, pose.qw), dot), pose.qw)
+            let length = simd.add(
+                simd.add(simd.add(simd.mul(x, x), simd.mul(y, y)), simd.mul(z, z)),
+                simd.mul(w, w),
+            )
+            let sound = simd.gt(length, tiny)
+            let scale = simd.div(one, simd.sqrt(length))
+            pose
+                .q = contact.Wide3(
+                x: simd.select(still, q.x, simd.select(sound, simd.mul(scale, x), zero)),
+                y: simd.select(still, q.y, simd.select(sound, simd.mul(scale, y), zero)),
+                z: simd.select(still, q.z, simd.select(sound, simd.mul(scale, z), zero)),
+            )
+            pose.qw = simd.select(still, pose.qw, simd.select(sound, simd.mul(scale, w), one))
+        }
+        contact.scatter_pose(mut bodies.states, ids, (1u32 << lanes) - 1u32, pose)
     }
 }
 
@@ -511,7 +598,7 @@ fn stop_at_impact(
     // Compensate lost gravity (Box3D solver.c:582-584)
     let time_loss = (1.0 - best_frac) * ctx.dt
     let mut v_toi = math.v3_mul_add(
-        bodies.states.linear_velocity[i],
+        body.linear_velocity(bodies.states, i),
         -time_loss * bodies.sims.gravity_scale[i],
         cfg.gravity,
     )
@@ -524,7 +611,7 @@ fn stop_at_impact(
             v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
         }
     }
-    bodies.states.linear_velocity[i] = v_toi
+    body.set_linear_velocity(mut bodies.states, i, v_toi)
     bodies.sims.inv_inertia_world[i] = math.sym3_rotate(q_toi, bodies.sims.inv_inertia_local[i])
     bodies.metas.aabb[
         i
@@ -550,6 +637,7 @@ pkg fn finalize_bodies_with_joints(
     cfg: SolverConfig,
     ctx: StepContext,
 ) noalloc {
+    let rest = body.rest_pose()
     let n = bodies.count
     let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt
@@ -574,8 +662,7 @@ pkg fn finalize_bodies_with_joints(
         }
         for lane in 0u32 .. lanes {
             let i = ids[int.widen(lane)]
-            bodies.states.delta_position[i] = math.VEC3_ZERO
-            bodies.states.delta_rotation[i] = math.QUAT_IDENTITY
+            bodies.states.pose[i] = rest
             bodies.sims.force[i] = math.VEC3_ZERO
             bodies.sims.torque[i] = math.VEC3_ZERO
             let flags = bodies.sims.flags[i]
