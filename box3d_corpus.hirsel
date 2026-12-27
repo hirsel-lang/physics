@@ -179,7 +179,7 @@ pub const ORACLE_TIRE_SETTLED_Y: f32 = 0.9308341
 
 pub const ORACLE_DISTANCE_AT_60: Inline[
     f32,
-    18,
+    24,
 ] = [
     0.0000000,
     8.9997272,
@@ -199,11 +199,17 @@ pub const ORACLE_DISTANCE_AT_60: Inline[
     0.0403423,
     9.5966902,
     25.5044804,
+    0.0000000,
+    10.0000000,
+    30.0000000,
+    0.0000000,
+    9.0000000,
+    30.0000000,
 ]
 
 pub const ORACLE_DISTANCE_AT_300: Inline[
     f32,
-    18,
+    24,
 ] = [
     0.0000000,
     8.9997272,
@@ -223,9 +229,18 @@ pub const ORACLE_DISTANCE_AT_300: Inline[
     0.0682115,
     12.3812943,
     26.5775089,
+    0.0000000,
+    10.0000000,
+    30.0000000,
+    0.0000000,
+    9.0000000,
+    30.0000000,
 ]
 
-pub const ORACLE_DISTANCE_SLEEP_STEP: Inline[u32, 6] = [30u32, 0u32, 50u32, 40u32, 42u32, 0u32]
+pub const ORACLE_DISTANCE_SLEEP_STEP: Inline[
+    u32,
+    8,
+] = [30u32, 0u32, 50u32, 40u32, 42u32, 0u32, 0u32, 0u32]
 
 pub const ORACLE_WELD_AT_60: Inline[
     f32,

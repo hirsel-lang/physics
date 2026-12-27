@@ -623,6 +623,22 @@ static void emit_joint_scenes( FILE* f )
 	add_distance( &d, false, below, zero, true, 1.0f, true, 0.9f, 1.1f );
 	add_distance( &d, false, (b3Vec3){ 0.0f, 11.0f, 0.0f }, zero, true, 0.0f, true, 0.8f, 1.5f );
 	add_distance( &d, true, below, (b3Vec3){ 0.1f, 0.0f, 0.0f }, false, 0.0f, false, 0.0f, 0.0f );
+	// A still box and its spinning partner, with the entire island above slot 512.
+	for ( int i = 0; i < 512; ++i )
+	{
+		b3BodyDef pad = b3DefaultBodyDef();
+		pad.position = (b3Pos){ (float)i, -10.0f, 0.0f };
+		b3CreateBody( d.world, &pad );
+	}
+	b3DistanceJointDef spin = b3DefaultDistanceJointDef();
+	spin.base.bodyIdA = joint_box( &d, (b3Vec3){ 0.0f, 10.0f, 0.0f }, true, zero, zero );
+	spin.base.bodyIdB = joint_box( &d, below, true, zero, (b3Vec3){ 1.0f, 0.0f, 0.0f } );
+	spin.base.constraintHertz = 30.0f;
+	spin.base.constraintDampingRatio = 10.0f;
+	spin.length = 1.0f;
+	b3CreateDistanceJoint( d.world, &spin );
+	d.b[d.count++] = spin.base.bodyIdA;
+	d.b[d.count++] = spin.base.bodyIdB;
 	emit_joint_scene( f, &d, "DISTANCE" );
 
 	// A rigid cantilever, one with a soft angle, and a tumbling pair with a soft point.

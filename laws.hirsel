@@ -1398,10 +1398,13 @@ fn assert_rig_follows(
 }
 
 /// P0 scene — distance joints: a hung box, a pendulum held off centre, a rope at full length, a
-/// spring against its upper limit, a box on the lower limit and a tumbling pair.
+/// spring against its upper limit, a box on the lower limit, a tumbling pair and a still box held
+/// awake by its spinning partner above slot 512.
 @test
 fn p0_box3d_distance_joint_scene() -> Result[(), ()] {
-    let mut rig = new_joint_rig()
+    let mut cfg = default_world_config(0.25)
+    cfg.body_capacity += 512u32
+    let mut rig = JointRig(world: new_world(cfg), b: list.new())
     let below = math3d.Vec3(x: 0.0, y: 9.0, z: 0.0)
     let (a0, b0) = rig_bodies(mut rig, false, below)
     let _ = add_distance_joint(mut rig.world, distance_joint(a0, b0))
@@ -1428,6 +1431,15 @@ fn p0_box3d_distance_joint_scene() -> Result[(), ()] {
     let mut pair = distance_joint(a5, b5)
     pair.local_anchor_b = math3d.Vec3(x: 0.1, y: 0.0, z: 0.0)
     let _ = add_distance_joint(mut rig.world, pair)
+    let zero = math.VEC3_ZERO
+    for i in 0u32 .. 512u32 {
+        let _ = rig_box(mut rig, Static, false, v3(float.from_int(i), -10.0, -30.0), zero, zero)
+    }
+    let still = rig_box(mut rig, Dynamic, true, v3(0.0, 10.0, 0.0), zero, zero)
+    let spinning = rig_box(mut rig, Dynamic, true, below, zero, v3(1.0, 0.0, 0.0))
+    let _ = add_distance_joint(mut rig.world, distance_joint(still.index, spinning.index))
+    list.push(mut rig.b, still)
+    list.push(mut rig.b, spinning)
     assert_rig_follows(
         mut rig,
         fn(i) noalloc {

@@ -788,10 +788,12 @@ pkg fn finalize_bodies_with_joints(
             }
             bodies.settled = true
         }
-        // Reset awake bodies to their own roots before unioning this tick's active edges.
+        // Contact packing and integration are done. Reuse their per-body scratch as a veto
+        // at each root: one member still moving or short of rest keeps the whole island awake.
         for k in 0u32 .. bodies.active_count {
             let i = bodies.active[int.widen(k)]
             body.set_island_link(mut bodies, i, i)
+            bodies.contact_depth[int.widen(i)] = 0u32
         }
         let cc = pool.count
         let mut ci: u32 = 0u32
@@ -835,14 +837,14 @@ pkg fn finalize_bodies_with_joints(
             }
             vi += 1u32
         }
-        // Each island's least rest margin: the minimum over its bodies of sleep time minus the
-        // body's own time to sleep, without mutating per-body sleep_time.
-        let mut island_min_slack: Inline[f32, 512] = [math.FLT_MAX; 512]
         // An edge to a sleeping body can join islands no awake body is listed under.
         let listed = bodies.settled
         let end = if listed {
             bodies.active_count
         } else {
+            for i in 0u32 .. n {
+                bodies.contact_depth[int.widen(i)] = 0u32
+            }
             n
         }
         for k in 0u32 .. end {
@@ -853,11 +855,8 @@ pkg fn finalize_bodies_with_joints(
             if body.is_dynamic(bodies, i) {
                 let r = body.island_of(bodies, i)
                 body.set_island_link(mut bodies, i, r)
-                if r < 512u32 {
-                    let slack = body.sleep_time(bodies, i) - bodies.metas.time_to_sleep[i]
-                    if float.lt(slack, island_min_slack[r]) {
-                        island_min_slack[r] = slack
-                    }
+                if float.lt(body.sleep_time(bodies, i), bodies.metas.time_to_sleep[i]) {
+                    bodies.contact_depth[int.widen(r)] = 1u32
                 }
             }
         }
@@ -870,12 +869,7 @@ pkg fn finalize_bodies_with_joints(
             if body.is_dynamic(bodies, i)
                 && (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
                 let r = body.island_link(bodies, i)
-                let min_slack: f32 = if r < 512u32 {
-                    island_min_slack[r]
-                } else {
-                    body.sleep_time(bodies, i) - bodies.metas.time_to_sleep[i]
-                }
-                if float.ge(min_slack, 0.0) {
+                if bodies.contact_depth[int.widen(r)] == 0u32 {
                     body.put_to_sleep(mut bodies, i)
                 }
             }
