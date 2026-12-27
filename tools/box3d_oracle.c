@@ -599,6 +599,131 @@ static void emit_joint_scenes( FILE* f )
 	emit_joint_scene( f, &r, "REVOLUTE" );
 }
 
+// The random draws of `eq_rand` in laws.hirsel, so both sides build the same shapes and motions.
+static float draw( uint32_t* k, float lo, float hi )
+{
+	uint32_t h = ( 71u + *k * 0x9e3779b1u ) * 0x85ebca6bu;
+	h += h >> 15;
+	h *= 0xc2b2ae35u;
+	h = ( h + ( h >> 13 ) ) >> 4;
+	*k += 1;
+	return lo + ( hi - lo ) * (float)( h % 4096u ) / 4096.0f;
+}
+
+static b3Vec3 draw_vec( uint32_t* k, float reach )
+{
+	float x = draw( k, -reach, reach );
+	float y = draw( k, -reach, reach );
+	float z = draw( k, -reach, reach );
+	return (b3Vec3){ x, y, z };
+}
+
+static b3Quat draw_rotation( uint32_t* k )
+{
+	b3Vec3 v = draw_vec( k, 1.0f );
+	return b3NormalizeQuat( (b3Quat){ v, draw( k, 0.1f, 1.0f ) } );
+}
+
+// Distance at the start and time of impact of one shape thrown past another while it turns, for
+// every ordered pair of a sphere, a capsule and a box.
+static void emit_sweeps( FILE* f )
+{
+	const b3Vec3 ball[] = { { 0.1f, 0.0f, 0.0f } };
+	const b3Vec3 capsule[] = { { -0.4f, 0.0f, 0.0f }, { 0.4f, 0.1f, 0.0f } };
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.3f, 0.2f );
+	const b3ShapeProxy proxies[] = { { ball, 1, 0.3f }, { capsule, 2, 0.15f }, { box.boxPoints, 8, 0.0f } };
+	float distance[72], fraction[72];
+	uint32_t k = 0;
+	for ( int i = 0; i < 72; ++i )
+	{
+		b3TOIInput input = { 0 };
+		input.proxyA = proxies[i % 3];
+		input.proxyB = proxies[i / 3 % 3];
+		b3Vec3 at = draw_vec( &k, 1.0f );
+		input.sweepA.c1 = input.sweepA.c2 = at;
+		input.sweepA.q1 = input.sweepA.q2 = draw_rotation( &k );
+		input.sweepB.localCenter = draw_vec( &k, 0.1f );
+		input.sweepB.c1 = b3Add( b3Add( at, (b3Vec3){ 2.0f, 0.0f, 0.0f } ), draw_vec( &k, 0.9f ) );
+		input.sweepB.c2 = b3Add( b3Sub( at, (b3Vec3){ 2.0f, 0.0f, 0.0f } ), draw_vec( &k, 0.9f ) );
+		input.sweepB.q1 = draw_rotation( &k );
+		input.sweepB.q2 = draw_rotation( &k );
+		input.maxFraction = 1.0f;
+		b3TOIOutput hit = b3TimeOfImpact( &input );
+		fraction[i] = hit.fraction;
+		b3DistanceInput query = { 0 };
+		query.proxyA = input.proxyA;
+		query.proxyB = input.proxyB;
+		query.transform = b3InvMulTransforms( b3GetSweepTransform( &input.sweepA, 0.0f ), b3GetSweepTransform( &input.sweepB, 0.0f ) );
+		query.useRadii = true;
+		b3SimplexCache cache = { 0 };
+		distance[i] = b3ShapeDistance( &query, &cache, NULL, 0 ).distance;
+	}
+	fprintf( f, "// Start distance and fraction at impact; 1 is a miss.\n" );
+	fprintf( f, "pub const ORACLE_SWEEPS: Inline[(f32, f32), 72] = [" );
+	for ( int i = 0; i < 72; ++i )
+	{
+		fprintf( f, "%s(%.7f, %.7f)", i ? ", " : "", distance[i], fraction[i] );
+	}
+	fprintf( f, "]\n\n" );
+}
+
+// Bodies that cross their own size in a step, each onto the same wide floor and 5 m from the next.
+static void emit_impact_scene( FILE* f )
+{
+	JointScene s = joint_scene();
+	b3BodyDef gdef = b3DefaultBodyDef();
+	gdef.position = (b3Pos){ 0.0f, -1.0f, 0.0f };
+	b3BodyId ground = b3CreateBody( s.world, &gdef );
+	b3ShapeDef sdef = b3DefaultShapeDef();
+	sdef.density = 1.0f;
+	b3BoxHull floor = b3MakeBoxHull( 40.0f, 1.0f, 40.0f );
+	b3CreateHullShape( ground, &sdef, &floor.base );
+
+	b3BoxHull box = b3MakeBoxHull( 0.3f, 0.2f, 0.25f );
+	const struct
+	{
+		b3Vec3 at, v, w;
+		float radius;
+	} cases[] = {
+		{ { 0.0f, 6.2f, 0.0f }, { 0.0f, -60.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.18f },
+		{ { -16.0f, 7.72f, 0.0f }, { 0.0f, -60.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.18f },
+		{ { -10.0f, 9.0f, 0.0f }, { 5.0f, -119.8f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.2f },
+		{ { 0.0f, 5.0f, 0.0f }, { 0.0f, -45.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f },
+		{ { 0.0f, 7.0f, 0.0f }, { 1.0f, -100.0f, 0.0f }, { 0.0f, 3.0f, 0.0f }, 0.0f },
+	};
+	for ( int i = 0; i < 5; ++i )
+	{
+		b3BodyDef def = b3DefaultBodyDef();
+		def.type = b3_dynamicBody;
+		def.position = (b3Pos){ cases[i].at.x, cases[i].at.y, 5.0f * (float)i };
+		def.linearVelocity = cases[i].v;
+		def.angularVelocity = cases[i].w;
+		s.b[i] = b3CreateBody( s.world, &def );
+		if ( cases[i].radius > 0.0f )
+		{
+			b3Sphere ball = { { 0.0f, 0.0f, 0.0f }, cases[i].radius };
+			b3CreateSphereShape( s.b[i], &sdef, &ball );
+		}
+		else
+		{
+			b3CreateHullShape( s.b[i], &sdef, &box.base );
+		}
+	}
+	// Long enough for every body to land, too short for a tumble to amplify rounding.
+	for ( int step = 1; step <= 14; ++step )
+	{
+		b3World_Step( s.world, 1.0f / 60.0f, 4 );
+	}
+	fprintf( f, "pub const ORACLE_IMPACT_AT_14: Inline[f32, 15] = [" );
+	for ( int i = 0; i < 5; ++i )
+	{
+		b3Pos p = b3Body_GetPosition( s.b[i] );
+		fprintf( f, "%s%.7f, %.7f, %.7f", i ? ", " : "", (float)p.x, (float)p.y, (float)p.z );
+	}
+	fprintf( f, "]\n\n" );
+	b3DestroyWorld( s.world );
+}
+
 int main( int argc, char** argv )
 {
 	const char* out_path = argc > 1 ? argv[1] : NULL;
@@ -612,6 +737,8 @@ int main( int argc, char** argv )
 	emit_primitives( f );
 	emit_scenes( f );
 	emit_joint_scenes( f );
+	emit_impact_scene( f );
+	emit_sweeps( f );
 	if ( out_path )
 	{
 		fclose( f );

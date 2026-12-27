@@ -1510,358 +1510,785 @@ pub fn collide_shapes(
     to_world_manifold(local, xf_a, center_a, center_b)
 }
 
-// GJK distance between two convex shapes in world space (for Conservative Advancement TOI).
+// The points whose hull, grown by `radius`, is a convex shape in its body frame. Distance queries run
+// on the points alone: they are exact on polytopes, where a curved support only converges.
+type PointProxy {
+    points: Inline[math.Vec3, 16],
+    count: u32,
+    radius: f32,
+}
+
+fn point_proxy(kind: shape.ShapeKind) -> PointProxy noalloc {
+    let mut points: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
+    let mut count: u32 = 1u32
+    let mut radius: f32 = 0.0
+    match kind {
+        Sphere(center, radius: r) => {
+            points[0] = center
+            radius = r
+        },
+        Capsule(cap) => {
+            points[0] = cap.a
+            points[1] = cap.b
+            count = 2u32
+            radius = cap.radius
+        },
+        Box(half_extents: h) => {
+            points[0] = math3d.Vec3(x: h.x, y: h.y, z: h.z)
+            points[1] = math3d.Vec3(x: -h.x, y: h.y, z: h.z)
+            points[2] = math3d.Vec3(x: -h.x, y: -h.y, z: h.z)
+            points[3] = math3d.Vec3(x: h.x, y: -h.y, z: h.z)
+            points[4] = math3d.Vec3(x: h.x, y: h.y, z: -h.z)
+            points[5] = math3d.Vec3(x: -h.x, y: h.y, z: -h.z)
+            points[6] = math3d.Vec3(x: -h.x, y: -h.y, z: -h.z)
+            points[7] = math3d.Vec3(x: h.x, y: -h.y, z: -h.z)
+            count = 8u32
+        },
+        Hull(hull) => {
+            points = hull.points
+            count = int.widen(hull.vertex_count)
+        },
+    }
+    PointProxy(points, count, radius)
+}
+
+fn proxy_support(proxy: PointProxy, axis: math.Vec3) -> u32 noalloc {
+    let origin = proxy.points[0]
+    let mut best: u32 = 0u32
+    let mut most: f32 = 0.0
+    for i in 1u32 .. proxy.count {
+        let d = math.v3_dot(axis, math.v3_sub(proxy.points[i], origin))
+        if float.gt(d, most) {
+            best = i
+            most = d
+        }
+    }
+    best
+}
+
+type SimplexVertex {
+    a: math.Vec3,
+    b: math.Vec3,
+    // b - a
+    w: math.Vec3,
+    weight: f32,
+    index_a: u32,
+    index_b: u32,
+}
+
+const SIMPLEX_VERTEX_ZERO: SimplexVertex = SimplexVertex(
+    a: math.VEC3_ZERO,
+    b: math.VEC3_ZERO,
+    w: math.VEC3_ZERO,
+    weight: 0.0,
+    index_a: 0u32,
+    index_b: 0u32,
+)
+
+type Simplex {
+    v: Inline[SimplexVertex, 4],
+    count: u32,
+}
+
+// The support points of the last simplex, to start the next query of the same pair from.
+type SimplexCache {
+    metric: f32,
+    count: u32,
+    index_a: Inline[u32, 3],
+    index_b: Inline[u32, 3],
+}
+
+const SIMPLEX_CACHE_EMPTY: SimplexCache = SimplexCache(
+    metric: 0.0,
+    count: 0u32,
+    index_a: [0u32, 0u32, 0u32],
+    index_b: [0u32, 0u32, 0u32],
+)
+
+fn simplex_vertex(
+    a: PointProxy,
+    b: PointProxy,
+    b_in_a: math.Transform,
+    index_a: u32,
+    index_b: u32,
+) -> SimplexVertex noalloc {
+    let pa = a.points[index_a]
+    let pb = math.tf_point(b_in_a, b.points[index_b])
+    SimplexVertex(a: pa, b: pb, w: math.v3_sub(pb, pa), weight: 0.0, index_a, index_b)
+}
+
+// Length, area or volume. A simplex whose metric changed much since it was cached is not reused.
+fn simplex_metric(s: Simplex) -> f32 noalloc {
+    let a = s.v[0].w
+    match s.count {
+        2u32 => math.v3_dist(a, s.v[1].w),
+        3u32 => 0.5
+            * math.v3_len(math.v3_cross(math.v3_sub(s.v[1].w, a), math.v3_sub(s.v[2].w, a))),
+        _ => 0.0,
+    }
+}
+
+// Unnormalized barycentric coordinates of the origin on edge ab: weight of a, weight of b, divisor.
+fn edge_weights(a: math.Vec3, b: math.Vec3) -> (f32, f32, f32) noalloc {
+    let ab = math.v3_sub(b, a)
+    (math.v3_dot(b, ab), -math.v3_dot(a, ab), math.v3_dot(ab, ab))
+}
+
+// The same on triangle abc.
+fn triangle_weights(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32, f32) noalloc {
+    let n = math.v3_cross(math.v3_sub(b, a), math.v3_sub(c, a))
+    (
+        math.v3_dot(math.v3_cross(b, c), n),
+        math.v3_dot(math.v3_cross(c, a), n),
+        math.v3_dot(math.v3_cross(a, b), n),
+        math.v3_dot(n, n),
+    )
+}
+
+fn triple(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 noalloc {
+    math.v3_dot(a, math.v3_cross(b, c))
+}
+
+// The reduced simplexes. `None` when the feature has no extent, so the weights mean nothing.
+fn keep_vertex(a: SimplexVertex) -> Option[Simplex] noalloc {
+    let mut va = a
+    va.weight = 1.0
+    Some(Simplex(
+        v: [va, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO],
+        count: 1u32,
+    ))
+}
+
+fn keep_edge(
+    a: SimplexVertex,
+    b: SimplexVertex,
+    weights: (f32, f32, f32),
+) -> Option[Simplex] noalloc {
+    let (wa, wb, divisor) = weights
+    if float.le(divisor, 0.0) {
+        return None
+    }
+    let mut va = a
+    let mut vb = b
+    va.weight = wa / divisor
+    vb.weight = wb / divisor
+    Some(Simplex(v: [va, vb, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO], count: 2u32))
+}
+
+fn keep_triangle(
+    a: SimplexVertex,
+    b: SimplexVertex,
+    c: SimplexVertex,
+    weights: (f32, f32, f32, f32),
+) -> Option[Simplex] noalloc {
+    let (wa, wb, wc, divisor) = weights
+    if float.le(divisor, 0.0) {
+        return None
+    }
+    let mut va = a
+    let mut vb = b
+    let mut vc = c
+    va.weight = wa / divisor
+    vb.weight = wb / divisor
+    vc.weight = wc / divisor
+    Some(Simplex(v: [va, vb, vc, SIMPLEX_VERTEX_ZERO], count: 3u32))
+}
+
+fn solve_edge(s: Simplex) -> Option[Simplex] noalloc {
+    let a = s.v[0]
+    let b = s.v[1]
+    let ab = edge_weights(a.w, b.w)
+    let (u, v, _) = ab
+    if float.le(v, 0.0) {
+        return keep_vertex(a)
+    }
+    if float.le(u, 0.0) {
+        return keep_vertex(b)
+    }
+    keep_edge(a, b, ab)
+}
+
+fn solve_triangle(s: Simplex) -> Option[Simplex] noalloc {
+    let a = s.v[0]
+    let b = s.v[1]
+    let c = s.v[2]
+    let ab = edge_weights(a.w, b.w)
+    let bc = edge_weights(b.w, c.w)
+    let ca = edge_weights(c.w, a.w)
+    let (ab_a, ab_b, _) = ab
+    let (bc_b, bc_c, _) = bc
+    let (ca_c, ca_a, _) = ca
+    if float.le(ab_b, 0.0) && float.le(ca_c, 0.0) {
+        return keep_vertex(a)
+    }
+    if float.le(bc_c, 0.0) && float.le(ab_a, 0.0) {
+        return keep_vertex(b)
+    }
+    if float.le(ca_a, 0.0) && float.le(bc_b, 0.0) {
+        return keep_vertex(c)
+    }
+    let abc = triangle_weights(a.w, b.w, c.w)
+    let (abc_a, abc_b, abc_c, _) = abc
+    if float.le(abc_c, 0.0) && float.gt(ab_a, 0.0) && float.gt(ab_b, 0.0) {
+        return keep_edge(a, b, ab)
+    }
+    if float.le(abc_a, 0.0) && float.gt(bc_b, 0.0) && float.gt(bc_c, 0.0) {
+        return keep_edge(b, c, bc)
+    }
+    if float.le(abc_b, 0.0) && float.gt(ca_c, 0.0) && float.gt(ca_a, 0.0) {
+        return keep_edge(c, a, ca)
+    }
+    keep_triangle(a, b, c, abc)
+}
+
+fn solve_tetrahedron(s: Simplex) -> Option[Simplex] noalloc {
+    let a = s.v[0]
+    let b = s.v[1]
+    let c = s.v[2]
+    let d = s.v[3]
+    let ab = edge_weights(a.w, b.w)
+    let ac = edge_weights(a.w, c.w)
+    let ad = edge_weights(a.w, d.w)
+    let bc = edge_weights(b.w, c.w)
+    let cd = edge_weights(c.w, d.w)
+    let db = edge_weights(d.w, b.w)
+    let (ab_a, ab_b, _) = ab
+    let (ac_a, ac_c, _) = ac
+    let (ad_a, ad_d, _) = ad
+    let (bc_b, bc_c, _) = bc
+    let (cd_c, cd_d, _) = cd
+    let (db_d, db_b, _) = db
+    if float.le(ab_b, 0.0) && float.le(ac_c, 0.0) && float.le(ad_d, 0.0) {
+        return keep_vertex(a)
+    }
+    if float.le(ab_a, 0.0) && float.le(db_d, 0.0) && float.le(bc_c, 0.0) {
+        return keep_vertex(b)
+    }
+    if float.le(ac_a, 0.0) && float.le(bc_b, 0.0) && float.le(cd_d, 0.0) {
+        return keep_vertex(c)
+    }
+    if float.le(ad_a, 0.0) && float.le(cd_c, 0.0) && float.le(db_b, 0.0) {
+        return keep_vertex(d)
+    }
+    let acb = triangle_weights(a.w, c.w, b.w)
+    let abd = triangle_weights(a.w, b.w, d.w)
+    let adc = triangle_weights(a.w, d.w, c.w)
+    let bcd = triangle_weights(b.w, c.w, d.w)
+    let (acb_a, acb_c, acb_b, _) = acb
+    let (abd_a, abd_b, abd_d, _) = abd
+    let (adc_a, adc_d, adc_c, _) = adc
+    let (bcd_b, bcd_c, bcd_d, _) = bcd
+    if float.le(abd_d, 0.0) && float.le(acb_c, 0.0) && float.gt(ab_a, 0.0) && float.gt(ab_b, 0.0) {
+        return keep_edge(a, b, ab)
+    }
+    if float.le(acb_b, 0.0) && float.le(adc_d, 0.0) && float.gt(ac_a, 0.0) && float.gt(ac_c, 0.0) {
+        return keep_edge(a, c, ac)
+    }
+    if float.le(adc_c, 0.0) && float.le(abd_b, 0.0) && float.gt(ad_a, 0.0) && float.gt(ad_d, 0.0) {
+        return keep_edge(a, d, ad)
+    }
+    if float.le(acb_a, 0.0) && float.le(bcd_d, 0.0) && float.gt(bc_b, 0.0) && float.gt(bc_c, 0.0) {
+        return keep_edge(b, c, bc)
+    }
+    if float.le(adc_a, 0.0) && float.le(bcd_b, 0.0) && float.gt(cd_c, 0.0) && float.gt(cd_d, 0.0) {
+        return keep_edge(c, d, cd)
+    }
+    if float.le(abd_a, 0.0) && float.le(bcd_c, 0.0) && float.gt(db_d, 0.0) && float.gt(db_b, 0.0) {
+        return keep_edge(d, b, db)
+    }
+    let volume = triple(math.v3_sub(b.w, a.w), math.v3_sub(c.w, a.w), math.v3_sub(d.w, a.w))
+    let sign: f32 = if float.lt(volume, 0.0) {
+        -1.0
+    } else {
+        1.0
+    }
+    let wa = sign * triple(b.w, c.w, d.w)
+    let wb = sign * triple(a.w, d.w, c.w)
+    let wc = sign * triple(a.w, b.w, d.w)
+    let wd = sign * triple(a.w, c.w, b.w)
+    if float.lt(wd, 0.0) && float.gt(acb_a, 0.0) && float.gt(acb_c, 0.0) && float.gt(acb_b, 0.0) {
+        return keep_triangle(a, c, b, acb)
+    }
+    if float.lt(wc, 0.0) && float.gt(abd_a, 0.0) && float.gt(abd_b, 0.0) && float.gt(abd_d, 0.0) {
+        return keep_triangle(a, b, d, abd)
+    }
+    if float.lt(wb, 0.0) && float.gt(adc_a, 0.0) && float.gt(adc_d, 0.0) && float.gt(adc_c, 0.0) {
+        return keep_triangle(a, d, c, adc)
+    }
+    if float.lt(wa, 0.0) && float.gt(bcd_b, 0.0) && float.gt(bcd_c, 0.0) && float.gt(bcd_d, 0.0) {
+        return keep_triangle(b, c, d, bcd)
+    }
+    let divisor = sign * volume
+    if float.le(divisor, 0.0) {
+        return None
+    }
+    let mut inside = s
+    inside.v[0].weight = wa / divisor
+    inside.v[1].weight = wb / divisor
+    inside.v[2].weight = wc / divisor
+    inside.v[3].weight = wd / divisor
+    Some(inside)
+}
+
+fn solve_simplex(s: Simplex) -> Option[Simplex] noalloc {
+    match s.count {
+        1u32 => keep_vertex(s.v[0]),
+        2u32 => solve_edge(s),
+        3u32 => solve_triangle(s),
+        _ => solve_tetrahedron(s),
+    }
+}
+
+fn simplex_witnesses(s: Simplex) -> (math.Vec3, math.Vec3) noalloc {
+    let mut pa = math.v3_scale(s.v[0].weight, s.v[0].a)
+    let mut pb = math.v3_scale(s.v[0].weight, s.v[0].b)
+    for i in 1u32 .. s.count {
+        pa = math.v3_mul_add(pa, s.v[i].weight, s.v[i].a)
+        pb = math.v3_mul_add(pb, s.v[i].weight, s.v[i].b)
+    }
+    if s.count == 4u32 {
+        return (pa, pa)
+    }
+    (pa, pb)
+}
+
 pub type DistanceOutput {
     distance: f32,
     point_a: math.Vec3,
     point_b: math.Vec3,
+    // From A to B. Zero when the shapes overlap with no usable direction between them.
     normal: math.Vec3,
     iterations: u32,
 }
 
-type GjkVertex {
-    a: math.Vec3,
-    b: math.Vec3,
-    w: math.Vec3,
+fn overlap(s: Simplex, iterations: u32) -> DistanceOutput noalloc {
+    let (point_a, point_b) = simplex_witnesses(s)
+    DistanceOutput(distance: 0.0, point_a, point_b, normal: math.VEC3_ZERO, iterations)
 }
 
-const GJK_VERTEX_ZERO: GjkVertex = GjkVertex(
-    a: math.VEC3_ZERO,
-    b: math.VEC3_ZERO,
-    w: math.VEC3_ZERO,
-)
-
-fn gjk_support(
-    kind_a: shape.ShapeKind,
-    xf_a: math.Transform,
-    kind_b: shape.ShapeKind,
-    xf_b: math.Transform,
-    dir: math.Vec3,
-) -> GjkVertex noalloc {
-    let pa = shape.shape_support(kind_a, xf_a, dir)
-    let pb = shape.shape_support(kind_b, xf_b, math.v3_neg(dir))
-    GjkVertex(a: pa, b: pb, w: math.v3_sub(pa, pb))
+// GJK between two point sets without their radii, in the frame of A. b3ShapeDistance.
+fn proxy_distance(
+    a: PointProxy,
+    b: PointProxy,
+    b_in_a: math.Transform,
+    mut cache: SimplexCache,
+) -> DistanceOutput noalloc {
+    let mut s = Simplex(
+        v: [SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO],
+        count: cache.count,
+    )
+    for i in 0u32 .. cache.count {
+        s.v[i] = simplex_vertex(a, b, b_in_a, cache.index_a[i], cache.index_b[i])
+    }
+    if s.count > 0u32 {
+        let metric = simplex_metric(s)
+        if float.lt(2.0 * cache.metric, metric)
+            || float.lt(metric, 0.5 * cache.metric)
+            || float.lt(metric, math.FLT_EPSILON) {
+            s.count = 0u32
+        }
+    }
+    if s.count == 0u32 {
+        s.v[0] = simplex_vertex(a, b, b_in_a, 0u32, 0u32)
+        s.count = 1u32
+    }
+    let mut backup = s
+    let mut distance_sq = math.FLT_MAX
+    let mut normal = math.VEC3_ZERO
+    let mut iterations: u32 = 0u32
+    while iterations < 32u32 {
+        let Some(solved) = solve_simplex(s) else {
+            s = backup
+            break
+        }
+        s = solved
+        if s.count == 4u32 {
+            return overlap(s, iterations)
+        }
+        let mut closest = math.v3_scale(s.v[0].weight, s.v[0].w)
+        for i in 1u32 .. s.count {
+            closest = math.v3_mul_add(closest, s.v[i].weight, s.v[i].w)
+        }
+        let previous_sq = distance_sq
+        distance_sq = math.v3_len_sq(closest)
+        if float.ge(distance_sq, previous_sq) {
+            s = backup
+            break
+        }
+        let p = s.v[0].w
+        let search = match s.count {
+            1u32 => math.v3_neg(p),
+            2u32 => {
+                let ab = math.v3_sub(s.v[1].w, p)
+                math.v3_cross(math.v3_cross(ab, math.v3_neg(p)), ab)
+            },
+            _ => {
+                let n = math.v3_cross(math.v3_sub(s.v[1].w, p), math.v3_sub(s.v[2].w, p))
+                if float.lt(math.v3_dot(n, p), 0.0) {
+                    n
+                } else {
+                    math.v3_neg(n)
+                }
+            },
+        }
+        if float.lt(math.v3_len_sq(search), 1000.0 * math.FLT_MIN) {
+            // The origin lies on the segment or triangle.
+            return overlap(s, iterations)
+        }
+        normal = math.v3_neg(search)
+        let index_a = proxy_support(a, normal)
+        let index_b = proxy_support(b, math.q_inv_rotate(b_in_a.q, search))
+        backup = s
+        let mut repeated = false
+        for i in 0u32 .. s.count {
+            if s.v[i].index_a == index_a && s.v[i].index_b == index_b {
+                repeated = true
+            }
+        }
+        if repeated {
+            break
+        }
+        s.v[s.count] = simplex_vertex(a, b, b_in_a, index_a, index_b)
+        s.count += 1u32
+        iterations += 1u32
+    }
+    if s.count == 4u32 {
+        // Out of iterations with a vertex just added.
+        s = backup
+    }
+    normal = math.v3_normalize(normal)
+    if float.eq(math.v3_len_sq(normal), 0.0) {
+        return overlap(s, iterations)
+    }
+    cache.metric = simplex_metric(s)
+    cache.count = s.count
+    for i in 0u32 .. s.count {
+        cache.index_a[i] = s.v[i].index_a
+        cache.index_b[i] = s.v[i].index_b
+    }
+    let (point_a, point_b) = simplex_witnesses(s)
+    DistanceOutput(distance: math.v3_dist(point_a, point_b), point_a, point_b, normal, iterations)
 }
 
-// Closest point on triangle (a, b, c) to origin with barycentric weights.
-fn closest_origin_triangle(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32) noalloc {
-    let ab = math.v3_sub(b, a)
-    let ac = math.v3_sub(c, a)
-    let ap = math.v3_neg(a)
-    let d1 = math.v3_dot(ab, ap)
-    let d2 = math.v3_dot(ac, ap)
-    if float.le(d1, 0.0) && float.le(d2, 0.0) {
-        return (1.0, 0.0, 0.0)
-    }
-    let bp = math.v3_neg(b)
-    let d3 = math.v3_dot(ab, bp)
-    let d4 = math.v3_dot(ac, bp)
-    if float.ge(d3, 0.0) && float.le(d4, d3) {
-        return (0.0, 1.0, 0.0)
-    }
-    let vc = d1 * d4 - d3 * d2
-    if float.le(vc, 0.0) && float.ge(d1, 0.0) && float.le(d3, 0.0) {
-        let v = d1 / (d1 - d3)
-        return (1.0 - v, v, 0.0)
-    }
-    let cp = math.v3_neg(c)
-    let d5 = math.v3_dot(ab, cp)
-    let d6 = math.v3_dot(ac, cp)
-    if float.ge(d6, 0.0) && float.le(d5, d6) {
-        return (0.0, 0.0, 1.0)
-    }
-    let vb = d5 * d2 - d1 * d6
-    if float.le(vb, 0.0) && float.ge(d2, 0.0) && float.le(d6, 0.0) {
-        let w = d2 / (d2 - d6)
-        return (1.0 - w, 0.0, w)
-    }
-    let va = d3 * d6 - d5 * d4
-    if float.le(va, 0.0) && float.ge(d4 - d3, 0.0) && float.ge(d5 - d6, 0.0) {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
-        return (0.0, 1.0 - w, w)
-    }
-    let denom = 1.0 / (va + vb + vc)
-    let v = vb * denom
-    let w = vc * denom
-    (1.0 - v - w, v, w)
-}
-
+/// Distance between two convex shapes in world space, with the closest points of each.
 pub fn shape_distance(
     kind_a: shape.ShapeKind,
     xf_a: math.Transform,
     kind_b: shape.ShapeKind,
     xf_b: math.Transform,
 ) -> DistanceOutput noalloc {
-    let mut simplex: Inline[
-        GjkVertex,
-        4,
-    ] = [GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO, GJK_VERTEX_ZERO]
-    let mut dir = math.v3_sub(xf_a.p, xf_b.p)
-    if float.le(math.v3_len_sq(dir), 1.0e-8) {
-        dir = math.VEC3_AXIS_X
-    }
-    simplex[0] = gjk_support(kind_a, xf_a, kind_b, xf_b, dir)
-    let mut count: u32 = 1u32
-    let mut best_a = simplex[0].a
-    let mut best_b = simplex[0].b
-    let mut best_w = simplex[0].w
-    let mut iter: u32 = 0u32
-    while iter < 24u32 {
-        iter += 1u32
-        let w_len_sq = math.v3_len_sq(best_w)
-        if float.le(w_len_sq, 1.0e-10) {
-            return DistanceOutput(
-                distance: 0.0,
-                point_a: best_a,
-                point_b: best_b,
-                normal: math.VEC3_AXIS_Y,
-                iterations: iter,
-            )
-        }
-        let search = math.v3_neg(best_w)
-        let v = gjk_support(kind_a, xf_a, kind_b, xf_b, search)
-        let progress = math.v3_dot(best_w, best_w) - math.v3_dot(best_w, v.w)
-        if float.le(progress, 1.0e-6 * w_len_sq + 1.0e-8) {
-            let d = float.sqrt(w_len_sq)
-            return DistanceOutput(
-                distance: d,
-                point_a: best_a,
-                point_b: best_b,
-                normal: math.v3_scale(-1.0 / d, best_w),
-                iterations: iter,
-            )
-        }
-        if count < 4u32 {
-            simplex[count] = v
-            count += 1u32
-        } else {
-            simplex[3] = v
-        }
-        // Reduce simplex to closest feature to origin
-        if count == 2u32 {
-            let a = simplex[0]
-            let b = simplex[1]
-            let ab = math.v3_sub(b.w, a.w)
-            let denom = math.v3_dot(ab, ab)
-            let t: f32 = if float.gt(denom, 1.0e-12) {
-                math.clamp(-math.v3_dot(a.w, ab) / denom, 0.0, 1.0)
-            } else {
-                0.0
-            }
-            best_a = math.v3_lerp(a.a, b.a, t)
-            best_b = math.v3_lerp(a.b, b.b, t)
-            best_w = math.v3_sub(best_a, best_b)
-            if float.eq(t, 0.0) {
-                count = 1u32
-            } else if float.eq(t, 1.0) {
-                simplex[0] = b
-                count = 1u32
-            }
-        } else if count == 3u32 {
-            let (u, v_w, w_w) = closest_origin_triangle(simplex[0].w, simplex[1].w, simplex[2].w)
-            best_a = math.v3_add(
-                math.v3_scale(u, simplex[0].a),
-                math.v3_add(math.v3_scale(v_w, simplex[1].a), math.v3_scale(w_w, simplex[2].a)),
-            )
-            best_b = math.v3_add(
-                math.v3_scale(u, simplex[0].b),
-                math.v3_add(math.v3_scale(v_w, simplex[1].b), math.v3_scale(w_w, simplex[2].b)),
-            )
-            best_w = math.v3_sub(best_a, best_b)
-        } else {
-            // 4-simplex: test all 4 faces, check if origin is inside tetrahedron
-            let w0 = simplex[0].w
-            let w1 = simplex[1].w
-            let w2 = simplex[2].w
-            let w3 = simplex[3].w
-            let vol = math.v3_dot(
-                math.v3_sub(w1, w0),
-                math.v3_cross(math.v3_sub(w2, w0), math.v3_sub(w3, w0)),
-            )
-            let sgn: f32 = if float.ge(vol, 0.0) {
-                1.0
-            } else {
-                -1.0
-            }
-            // Check each face outward normal against origin (-w_i)
-            let mut best_face_dist_sq: f32 = math.FLT_MAX
-            let mut best_drop: u32 = 4u32
-            let mut fa_best = best_a
-            let mut fb_best = best_b
-            let mut fw_best = best_w
-            // Face (1,2,3) opposite 0
-            let n0 = math.v3_scale(sgn, math.v3_cross(math.v3_sub(w2, w1), math.v3_sub(w3, w1)))
-            if float.gt(math.v3_dot(n0, math.v3_neg(w1)), 0.0) {
-                let (u, vv, ww) = closest_origin_triangle(w1, w2, w3)
-                let pa = math.v3_add(
-                    math.v3_scale(u, simplex[1].a),
-                    math.v3_add(math.v3_scale(vv, simplex[2].a), math.v3_scale(ww, simplex[3].a)),
-                )
-                let pb = math.v3_add(
-                    math.v3_scale(u, simplex[1].b),
-                    math.v3_add(math.v3_scale(vv, simplex[2].b), math.v3_scale(ww, simplex[3].b)),
-                )
-                let pw = math.v3_sub(pa, pb)
-                let dsq = math.v3_len_sq(pw)
-                if float.lt(dsq, best_face_dist_sq) {
-                    best_face_dist_sq = dsq
-                    best_drop = 0u32
-                    fa_best = pa
-                    fb_best = pb
-                    fw_best = pw
-                }
-            }
-            // Face (0,3,2) opposite 1
-            let n1 = math.v3_scale(sgn, math.v3_cross(math.v3_sub(w3, w0), math.v3_sub(w2, w0)))
-            if float.gt(math.v3_dot(n1, math.v3_neg(w0)), 0.0) {
-                let (u, vv, ww) = closest_origin_triangle(w0, w3, w2)
-                let pa = math.v3_add(
-                    math.v3_scale(u, simplex[0].a),
-                    math.v3_add(math.v3_scale(vv, simplex[3].a), math.v3_scale(ww, simplex[2].a)),
-                )
-                let pb = math.v3_add(
-                    math.v3_scale(u, simplex[0].b),
-                    math.v3_add(math.v3_scale(vv, simplex[3].b), math.v3_scale(ww, simplex[2].b)),
-                )
-                let pw = math.v3_sub(pa, pb)
-                let dsq = math.v3_len_sq(pw)
-                if float.lt(dsq, best_face_dist_sq) {
-                    best_face_dist_sq = dsq
-                    best_drop = 1u32
-                    fa_best = pa
-                    fb_best = pb
-                    fw_best = pw
-                }
-            }
-            // Face (0,1,3) opposite 2
-            let n2 = math.v3_scale(sgn, math.v3_cross(math.v3_sub(w1, w0), math.v3_sub(w3, w0)))
-            if float.gt(math.v3_dot(n2, math.v3_neg(w0)), 0.0) {
-                let (u, vv, ww) = closest_origin_triangle(w0, w1, w3)
-                let pa = math.v3_add(
-                    math.v3_scale(u, simplex[0].a),
-                    math.v3_add(math.v3_scale(vv, simplex[1].a), math.v3_scale(ww, simplex[3].a)),
-                )
-                let pb = math.v3_add(
-                    math.v3_scale(u, simplex[0].b),
-                    math.v3_add(math.v3_scale(vv, simplex[1].b), math.v3_scale(ww, simplex[3].b)),
-                )
-                let pw = math.v3_sub(pa, pb)
-                let dsq = math.v3_len_sq(pw)
-                if float.lt(dsq, best_face_dist_sq) {
-                    best_face_dist_sq = dsq
-                    best_drop = 2u32
-                    fa_best = pa
-                    fb_best = pb
-                    fw_best = pw
-                }
-            }
-            // Face (0,2,1) opposite 3
-            let n3 = math.v3_scale(sgn, math.v3_cross(math.v3_sub(w2, w0), math.v3_sub(w1, w0)))
-            if float.gt(math.v3_dot(n3, math.v3_neg(w0)), 0.0) {
-                let (u, vv, ww) = closest_origin_triangle(w0, w2, w1)
-                let pa = math.v3_add(
-                    math.v3_scale(u, simplex[0].a),
-                    math.v3_add(math.v3_scale(vv, simplex[2].a), math.v3_scale(ww, simplex[1].a)),
-                )
-                let pb = math.v3_add(
-                    math.v3_scale(u, simplex[0].b),
-                    math.v3_add(math.v3_scale(vv, simplex[2].b), math.v3_scale(ww, simplex[1].b)),
-                )
-                let pw = math.v3_sub(pa, pb)
-                let dsq = math.v3_len_sq(pw)
-                if float.lt(dsq, best_face_dist_sq) {
-                    best_face_dist_sq = dsq
-                    best_drop = 3u32
-                    fa_best = pa
-                    fb_best = pb
-                    fw_best = pw
-                }
-            }
-            if best_drop == 4u32 {
-                // Origin is inside tetrahedron -> overlapping!
-                return DistanceOutput(
-                    distance: 0.0,
-                    point_a: best_a,
-                    point_b: best_b,
-                    normal: math.VEC3_AXIS_Y,
-                    iterations: iter,
-                )
-            }
-            best_a = fa_best
-            best_b = fb_best
-            best_w = fw_best
-            simplex[best_drop] = simplex[3]
-            count = 3u32
-        }
-    }
-    let d = math.v3_len(best_w)
-    let n: math.Vec3 = if float.gt(d, 1.0e-6) {
-        math.v3_scale(-1.0 / d, best_w)
-    } else {
-        math.VEC3_AXIS_Y
-    }
-    DistanceOutput(distance: d, point_a: best_a, point_b: best_b, normal: n, iterations: iter)
+    let a = point_proxy(kind_a)
+    let b = point_proxy(kind_b)
+    let mut cache = SIMPLEX_CACHE_EMPTY
+    let local = proxy_distance(a, b, math.tf_inv_mul(xf_a, xf_b), mut cache)
+    let normal = math.q_rotate(xf_a.q, local.normal)
+    DistanceOutput(
+        distance: math.max_f32(0.0, local.distance - a.radius - b.radius),
+        point_a: math.v3_mul_add(math.tf_point(xf_a, local.point_a), a.radius, normal),
+        point_b: math.v3_mul_sub(math.tf_point(xf_a, local.point_b), b.radius, normal),
+        normal,
+        iterations: local.iterations,
+    )
 }
 
-// Conservative Advancement Time-of-Impact (TOI) sweep for a moving convex shape against a static shape.
+/// The motion of a body over a step, turning about its centre of mass.
+pub type Sweep {
+    local_center: math.Vec3,
+    c0: math.Vec3,
+    c1: math.Vec3,
+    q0: math.Quat,
+    q1: math.Quat,
+}
+
+fn sweep_at(s: Sweep, t: f32) -> math.Transform noalloc {
+    let q = math.q_nlerp(s.q0, s.q1, t)
+    math.Transform(p: math.v3_sub(math.v3_lerp(s.c0, s.c1, t), math.q_rotate(q, s.local_center)), q)
+}
+
+// A direction from A to B that separates them at some time, held in the frame it stays accurate in.
+type SeparationAxis =
+    Fixed(axis: math.Vec3)
+    |
+    // Normal to an edge of each, in their body frames.
+    Edges(a: math.Vec3, b: math.Vec3)
+    |
+    // A face normal and a point on the face, in the frame of the body that has it.
+    FaceA(normal: math.Vec3, point: math.Vec3)
+    | FaceB(normal: math.Vec3, point: math.Vec3)
+
+fn axis_at(axis: SeparationAxis, xf_a: math.Transform, xf_b: math.Transform) -> math.Vec3 noalloc {
+    match axis {
+        Fixed(axis: n) => n,
+        Edges(
+            a,
+            b,
+        ) => math.v3_normalize(math.v3_cross(math.q_rotate(xf_a.q, a), math.q_rotate(xf_b.q, b))),
+        FaceA(normal, ..) => math.q_rotate(xf_a.q, normal),
+        FaceB(normal, ..) => math.q_rotate(xf_b.q, normal),
+    }
+}
+
+fn separation_along(
+    n: math.Vec3,
+    xf_a: math.Transform,
+    point_a: math.Vec3,
+    xf_b: math.Transform,
+    point_b: math.Vec3,
+) -> f32 noalloc {
+    let arms = math.v3_sub(math.q_rotate(xf_b.q, point_b), math.q_rotate(xf_a.q, point_a))
+    math.v3_dot(math.v3_add(arms, math.v3_sub(xf_b.p, xf_a.p)), n)
+}
+
+fn point_toward(proxy: PointProxy, q: math.Quat, n: math.Vec3) -> math.Vec3 noalloc {
+    proxy.points[proxy_support(proxy, math.q_inv_rotate(q, n))]
+}
+
+fn edges_axis(
+    a0: math.Vec3,
+    a1: math.Vec3,
+    b0: math.Vec3,
+    b1: math.Vec3,
+    xf_a: math.Transform,
+    b: Sweep,
+    t: f32,
+    parallel_tolerance: f32,
+    fallback: math.Vec3,
+) -> SeparationAxis noalloc {
+    let xf_b = sweep_at(b, t)
+    let edge_a = math.v3_normalize(math.v3_sub(a1, a0))
+    let mut edge_b = math.v3_normalize(math.v3_sub(b1, b0))
+    let world_a = math.q_rotate(xf_a.q, edge_a)
+    let mut axis = math.v3_cross(world_a, math.q_rotate(xf_b.q, edge_b))
+    if float.lt(math.v3_len_sq(axis), parallel_tolerance * parallel_tolerance) {
+        return Fixed(axis: fallback)
+    }
+    if float.lt(separation_along(axis, xf_a, a0, xf_b, b0), 0.0) {
+        axis = math.v3_neg(axis)
+        edge_b = math.v3_neg(edge_b)
+    }
+    let last = math.v3_cross(world_a, math.q_rotate(b.q1, edge_b))
+    if float.lt(math.v3_dot(last, axis), 0.0) {
+        // The cross product turns over during the sweep.
+        return Fixed(axis: math.v3_normalize(axis))
+    }
+    Edges(a: edge_a, b: edge_b)
+}
+
+fn face_axis(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3) -> (math.Vec3, math.Vec3) noalloc {
+    let n = math.v3_normalize(math.v3_cross(math.v3_sub(p1, p0), math.v3_sub(p2, p0)))
+    (n, math.v3_scale(1.0 / 3.0, math.v3_add(math.v3_add(p0, p1), p2)))
+}
+
+// The separating axis of the closest features at time `t`. b3MakeSeparationFunction.
+fn separation_axis(
+    cache: SimplexCache,
+    a: PointProxy,
+    xf_a: math.Transform,
+    b: PointProxy,
+    sweep: Sweep,
+    normal: math.Vec3,
+    t: f32,
+) -> SeparationAxis noalloc {
+    let ia = cache.index_a
+    let ib = cache.index_b
+    if cache.count == 1u32 {
+        return Fixed(axis: normal)
+    }
+    if cache.count == 2u32 {
+        if ia[0] == ia[1] || ib[0] == ib[1] {
+            return Fixed(axis: normal)
+        }
+        return edges_axis(
+            a.points[ia[0]],
+            a.points[ia[1]],
+            b.points[ib[0]],
+            b.points[ib[1]],
+            xf_a,
+            sweep,
+            t,
+            0.05,
+            normal,
+        )
+    }
+    let xf_b = sweep_at(sweep, t)
+    if ia[0] != ia[1] && ia[0] != ia[2] && ia[1] != ia[2] {
+        let (n, point) = face_axis(a.points[ia[0]], a.points[ia[1]], a.points[ia[2]])
+        let s = separation_along(math.q_rotate(xf_a.q, n), xf_a, point, xf_b, b.points[ib[0]])
+        return FaceA(
+            normal: if float.lt(s, 0.0) {
+                math.v3_neg(n)
+            } else {
+                n
+            },
+            point,
+        )
+    }
+    if ib[0] != ib[1] && ib[0] != ib[2] && ib[1] != ib[2] {
+        let (n, point) = face_axis(b.points[ib[0]], b.points[ib[1]], b.points[ib[2]])
+        let s = separation_along(math.q_rotate(xf_b.q, n), xf_a, a.points[ia[0]], xf_b, point)
+        return FaceB(
+            normal: if float.lt(s, 0.0) {
+                math.v3_neg(n)
+            } else {
+                n
+            },
+            point,
+        )
+    }
+    let a1 = if ia[0] == ia[1] {
+        ia[2]
+    } else {
+        ia[1]
+    }
+    let b1 = if ib[0] == ib[1] {
+        ib[2]
+    } else {
+        ib[1]
+    }
+    edges_axis(
+        a.points[ia[0]],
+        a.points[a1],
+        b.points[ib[0]],
+        b.points[b1],
+        xf_a,
+        sweep,
+        t,
+        0.005,
+        normal,
+    )
+}
+
 pub type ToiOutput {
+    // False when the shapes stay apart or already overlap at the start; `fraction` is 0 for the
+    // latter.
     hit: bool,
     fraction: f32,
+    // From the static shape to the moving one, at the last time the two were measured.
     normal: math.Vec3,
     point: math.Vec3,
 }
 
-pub fn shape_cast_toi(
-    moving_kind: shape.ShapeKind,
-    xf0: math.Transform,
-    xf1: math.Transform,
-    max_radius: f32,
+const TOI_TOLERANCE: f32 = 0.25 * math.LINEAR_SLOP
+
+/// When a shape moving along `sweep` first touches a static one, in fractions of the sweep up to
+/// `max_fraction`. Shapes with a radius stop touching; polytopes stop a slop apart. b3TimeOfImpact.
+pub fn time_of_impact(
     static_kind: shape.ShapeKind,
     static_xf: math.Transform,
+    moving_kind: shape.ShapeKind,
+    sweep: Sweep,
     max_fraction: f32,
 ) -> ToiOutput noalloc {
-    let linear_disp = math.v3_sub(xf1.p, xf0.p)
-    let rel_q = math.q_inv_mul(xf0.q, xf1.q)
-    let rot_angle = 2.0 * math.v3_len(math.q_vec(rel_q))
-    let angular_bound = rot_angle * max_radius
-    let target_sep: f32 = math.TOI_RIGID_SEPARATION
-    let mut t: f32 = 0.0
-    let mut iter: u32 = 0u32
-    while iter < 32u32 {
-        let cur_xf = math.Transform(
-            p: math.v3_lerp(xf0.p, xf1.p, t),
-            q: math.q_nlerp(xf0.q, xf1.q, t),
-        )
-        let dist = shape_distance(moving_kind, cur_xf, static_kind, static_xf)
-        if float.le(dist.distance, target_sep) {
-            return ToiOutput(
-                hit: true,
-                fraction: t,
-                normal: math.v3_neg(dist.normal),
-                point: dist.point_b,
-            )
+    // Relative to the start of the sweep, so precision does not depend on where the world is.
+    let origin = sweep.c0
+    let xf_a = math.Transform(p: math.v3_sub(static_xf.p, origin), q: static_xf.q)
+    let motion = Sweep(
+        local_center: sweep.local_center,
+        c0: math.VEC3_ZERO,
+        c1: math.v3_sub(sweep.c1, origin),
+        q0: sweep.q0,
+        q1: sweep.q1,
+    )
+    let a = point_proxy(static_kind)
+    let b = point_proxy(moving_kind)
+    let target = math.max_f32(math.LINEAR_SLOP, a.radius + b.radius)
+    let mut cache = SIMPLEX_CACHE_EMPTY
+    let mut t1: f32 = 0.0
+    let mut result = ToiOutput(
+        hit: true,
+        fraction: 0.0,
+        normal: math.VEC3_ZERO,
+        point: math.VEC3_ZERO,
+    )
+    let mut queries: u32 = 0u32
+    loop {
+        let xf_b = sweep_at(motion, t1)
+        let d = proxy_distance(a, b, math.tf_inv_mul(xf_a, xf_b), mut cache)
+        let normal = math.q_rotate(xf_a.q, d.normal)
+        let surface_a = math.v3_mul_add(math.tf_point(xf_a, d.point_a), a.radius, normal)
+        let surface_b = math.v3_mul_sub(math.tf_point(xf_a, d.point_b), b.radius, normal)
+        result.fraction = t1
+        result.normal = normal
+        result.point = math.v3_add(math.v3_lerp(surface_a, surface_b, 0.5), origin)
+        queries += 1u32
+        if float.le(d.distance, 0.0) {
+            result.hit = false
+            result.fraction = 0.0
+            return result
         }
-        // Closing speed along separating normal (pointing from moving to static)
-        let closing = math.v3_dot(linear_disp, dist.normal) + angular_bound
-        if float.le(closing, 1.0e-6) {
-            return ToiOutput(
-                hit: false,
-                fraction: max_fraction,
-                normal: math.VEC3_AXIS_Y,
-                point: math.VEC3_ZERO,
-            )
+        // A sweep still short of the target after this many axes keeps the time it is known safe to.
+        if float.le(d.distance, target + TOI_TOLERANCE) || queries == 25u32 {
+            return result
         }
-        let dt = (dist.distance - target_sep) / closing
-        t = t + dt
-        if float.ge(t, max_fraction) {
-            return ToiOutput(
-                hit: false,
-                fraction: max_fraction,
-                normal: math.VEC3_AXIS_Y,
-                point: math.VEC3_ZERO,
+        let mut axis = separation_axis(cache, a, xf_a, b, motion, normal, t1)
+        // Pull the end of the interval back to where the deepest point along the axis just touches,
+        // until no other point is deeper.
+        let mut t2 = max_fraction
+        let mut pulls: u32 = 0u32
+        while pulls < a.count + b.count {
+            let end_b = sweep_at(motion, t2)
+            let n = axis_at(axis, xf_a, end_b)
+            let point_a = match axis {
+                FaceA(point, ..) => point,
+                _ => point_toward(a, xf_a.q, n),
+            }
+            let point_b = match axis {
+                FaceB(point, ..) => point,
+                _ => point_toward(b, end_b.q, math.v3_neg(n)),
+            }
+            let mut s2 = separation_along(n, xf_a, point_a, end_b, point_b)
+            if float.gt(s2 - target, TOI_TOLERANCE) {
+                result.hit = false
+                result.fraction = max_fraction
+                return result
+            }
+            if float.ge(s2, target - TOI_TOLERANCE) {
+                t1 = t2
+                break
+            }
+            let start_b = sweep_at(motion, t1)
+            let mut s1 = separation_along(
+                axis_at(axis, xf_a, start_b),
+                xf_a,
+                point_a,
+                start_b,
+                point_b,
             )
+            if float.le(s1, target + TOI_TOLERANCE) {
+                result.fraction = t1
+                return result
+            }
+            let mut lo = t1
+            let mut hi = t2
+            let mut roots: u32 = 0u32
+            let mut found = false
+            while !found && roots < 50u32 {
+                let t = if roots % 2u32 == 1u32 {
+                    lo + (target - s1) * (hi - lo) / (s2 - s1)
+                } else {
+                    0.5 * (lo + hi)
+                }
+                roots += 1u32
+                let at_b = sweep_at(motion, t)
+                let s = separation_along(axis_at(axis, xf_a, at_b), xf_a, point_a, at_b, point_b)
+                if float.le(math.abs_f32(s - target), TOI_TOLERANCE) {
+                    t2 = t
+                    found = true
+                } else if float.gt(s, target) {
+                    lo = t
+                    s1 = s
+                } else {
+                    hi = t
+                    s2 = s
+                }
+            }
+            if !found {
+                if let Edges(..) = axis {
+                    axis = Fixed(axis: axis_at(axis, xf_a, start_b))
+                    t2 = max_fraction
+                }
+            }
+            pulls += 1u32
         }
-        iter += 1u32
     }
-    ToiOutput(hit: true, fraction: t, normal: math.VEC3_AXIS_Y, point: xf0.p)
 }

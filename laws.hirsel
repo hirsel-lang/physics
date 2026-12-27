@@ -589,6 +589,107 @@ fn p0_box3d_box_drop_scene() -> Result[(), ()] {
     Ok(())
 }
 
+/// P0 scene — spheres and boxes that cross several times their own size in a step, up to 120 m/s, hit
+/// a wide floor and land, roll and tumble as in Box3D.
+@test
+fn p0_box3d_fast_impact_scene() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let mat = shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let mut floor = body.default_body_def(
+        Static,
+        shape.make_box(math3d.Vec3(x: 40.0, y: 1.0, z: 40.0), mat),
+    )
+    floor.position = math3d.Vec3(x: 0.0, y: -1.0, z: 0.0)
+    let _ = create_body(mut rig.world, floor)
+    let ball = fn(radius: f32) -> shape.Shape {
+        shape.make_sphere(radius, mat)
+    }
+    let brick = shape.make_box(math3d.Vec3(x: 0.3, y: 0.2, z: 0.25), mat)
+    let zero = math.VEC3_ZERO
+    let cases = [
+        (ball(0.18), v3(0.0, 6.2, 0.0), v3(0.0, -60.0, 0.0), zero),
+        (ball(0.18), v3(-16.0, 7.72, 0.0), v3(0.0, -60.0, 0.0), zero),
+        (ball(0.2), v3(-10.0, 9.0, 0.0), v3(5.0, -119.8, 0.0), zero),
+        (brick, v3(0.0, 5.0, 0.0), v3(0.0, -45.0, 0.0), zero),
+        (brick, v3(0.0, 7.0, 0.0), v3(1.0, -100.0, 0.0), v3(0.0, 3.0, 0.0)),
+    ]
+    for (thrown, at, v, w) in cases {
+        let mut def = body.default_body_def(Dynamic, thrown)
+        def.position = v3(at.x, at.y, 5.0 * float.from_int(list.len(rig.b)))
+        def.linear_velocity = v
+        def.angular_velocity = w
+        def.enable_gyroscopic_torque = true
+        list.push(mut rig.b, create_body(mut rig.world, def))
+    }
+    for _ in 0u32 .. 14u32 {
+        step_world(mut rig.world, 1.0 / 60.0)
+    }
+    assert_rig_at(
+        rig,
+        fn(i) noalloc {
+            ORACLE_IMPACT_AT_14[i]
+        },
+        1.0e-5,
+    )
+    Ok(())
+}
+
+/// P0 — the distance and the time of impact of a turning sphere, capsule or box thrown past another
+/// equal Box3D's for 72 random pairs.
+@test
+fn p0_box3d_sweeps() -> Result[(), ()] {
+    let mat = shape.default_material()
+    let shapes = [
+        shape.Sphere(center: v3(0.1, 0.0, 0.0), radius: 0.3),
+        shape.make_capsule(v3(-0.4, 0.0, 0.0), v3(0.4, 0.1, 0.0), 0.15, mat).kind,
+        shape.make_box(v3(0.5, 0.3, 0.2), mat).kind,
+    ]
+    let reach = v3(0.9, 0.9, 0.9)
+    let arm = v3(0.1, 0.1, 0.1)
+    let away = v3(2.0, 0.0, 0.0)
+    for i in 0u32 .. 72u32 {
+        let k = 24 * i
+        let still = shapes[i % 3u32]
+        let thrown = shapes[i / 3u32 % 3u32]
+        let at = math.Transform(
+            p: random_v3(71u32, k, math.v3_neg(math.VEC3_ONE), math.VEC3_ONE),
+            q: random_rotation(71u32, k + 3u32),
+        )
+        let sweep = narrowphase.Sweep(
+            local_center: random_v3(71u32, k + 7u32, math.v3_neg(arm), arm),
+            c0: math.v3_add(
+                math.v3_add(at.p, away),
+                random_v3(71u32, k + 10u32, math.v3_neg(reach), reach),
+            ),
+            c1: math.v3_add(
+                math.v3_sub(at.p, away),
+                random_v3(71u32, k + 13u32, math.v3_neg(reach), reach),
+            ),
+            q0: random_rotation(71u32, k + 16u32),
+            q1: random_rotation(71u32, k + 20u32),
+        )
+        let start = math.Transform(
+            p: math.v3_sub(sweep.c0, math.q_rotate(sweep.q0, sweep.local_center)),
+            q: sweep.q0,
+        )
+        let (distance, fraction) = ORACLE_SWEEPS[i]
+        assert(near_f32(
+            narrowphase.shape_distance(still, at, thrown, start).distance,
+            distance,
+            1.0e-5,
+        ))
+        let toi = narrowphase.time_of_impact(still, at, thrown, sweep, 1.0)
+        assert(near_f32(toi.fraction, fraction, 1.0e-5))
+        assert(toi.hit == float.lt(fraction, 1.0))
+    }
+    Ok(())
+}
+
 /// P0 scene — a box slides down a 20-degree ramp and sleeps on the same step as in Box3D, within
 /// 2 mm along and 1 mm down.
 @test

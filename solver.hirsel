@@ -1046,9 +1046,9 @@ pkg fn finalize_bodies_with_joints(
                 let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
                 let xf1 = bodies.sims.transform[i]
                 let sh = bodies.metas.shape[i]
-                let max_rad = math.v3_len(max_ext)
+                let sweep = narrowphase.Sweep(local_center: lc, c0, c1: new_center, q0, q1: new_q)
                 let mut best_frac: f32 = 1.0
-                let mut hit_normal = math.VEC3_AXIS_Y
+                let mut world_normal: Option[math.Vec3] = None
                 let swept_aabb = math.aabb_inflate(
                     math.aabb_union(shape.shape_aabb(sh.kind, xf0), shape.shape_aabb(sh.kind, xf1)),
                     math.SPECULATIVE_DISTANCE,
@@ -1063,7 +1063,6 @@ pkg fn finalize_bodies_with_joints(
                     at = first_overlap(entries, count, swept_aabb.min.x)
                     end = count
                 }
-                let mut best_sj = contact.BODY_INDEX_STATIC
                 while at < end {
                     let mut sj: u32 = int.truncate(at)
                     if let Some(_) = static_count {
@@ -1078,27 +1077,20 @@ pkg fn finalize_bodies_with_joints(
                     at += 1
                     if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
                         && joint.spherical_pair_collides(spherical, filtered, i, sj) {
-                        let toi = narrowphase.shape_cast_toi(
-                            sh.kind,
-                            xf0,
-                            xf1,
-                            max_rad,
+                        // Always over the whole step, so the earliest hit does not depend on the
+                        // order bodies are visited in.
+                        let toi = narrowphase.time_of_impact(
                             bodies.metas.shape[sj].kind,
                             bodies.sims.transform[sj],
-                            if sj < best_sj {
-                                1.0
-                            } else {
-                                best_frac
-                            },
+                            sh.kind,
+                            sweep,
+                            1.0,
                         )
+                        // Shapes that touch at the start are the contact solver's.
                         if toi.hit
-                            && (
-                                float.lt(toi.fraction, best_frac)
-                                    || (float.eq(toi.fraction, best_frac) && sj < best_sj)
-                            ) {
+                            && float.gt(toi.fraction, 0.0)
+                            && float.lt(toi.fraction, best_frac) {
                             best_frac = toi.fraction
-                            hit_normal = toi.normal
-                            best_sj = sj
                         }
                     }
                 }
@@ -1128,7 +1120,7 @@ pkg fn finalize_bodies_with_joints(
                         let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
                         if float.lt(frac, best_frac) {
                             best_frac = frac
-                            hit_normal = hit.normal
+                            world_normal = Some(hit.normal)
                         }
                     }
                 }
@@ -1148,11 +1140,14 @@ pkg fn finalize_bodies_with_joints(
                         -time_loss * bodies.sims.gravity_scale[i],
                         cfg.gravity,
                     )
-                    // Clamp normal velocity against hit_normal with restitution so fast objects cannot penetrate next step
-                    let vn = math.v3_dot(v_toi, hit_normal)
-                    if float.lt(vn, 0.0) {
-                        let e = math.clamp(sh.material.restitution, 0.0, 1.0)
-                        v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, hit_normal)
+                    // A body keeps its velocity for the contact it now touches to resolve next step.
+                    // The static world was hit by a ray, which promises no contact, so stop it here.
+                    if let Some(normal) = world_normal {
+                        let vn = math.v3_dot(v_toi, normal)
+                        if float.lt(vn, 0.0) {
+                            let e = math.clamp(sh.material.restitution, 0.0, 1.0)
+                            v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
+                        }
                     }
                     bodies.states.linear_velocity[i] = v_toi
                 } else {

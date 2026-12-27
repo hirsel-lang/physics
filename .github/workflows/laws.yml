@@ -74,10 +74,12 @@ jobs:
         hirsel.ai/physics@1/physics/law_wheel_stands_on_a_steep_face_and_droops_to_its_limit
         hirsel.ai/physics@1/physics/p0_box3d_box_drop_scene
         hirsel.ai/physics@1/physics/p0_box3d_distance_joint_scene
+        hirsel.ai/physics@1/physics/p0_box3d_fast_impact_scene
         hirsel.ai/physics@1/physics/p0_box3d_primitives
         hirsel.ai/physics@1/physics/p0_box3d_ramp_scene
         hirsel.ai/physics@1/physics/p0_box3d_revolute_joint_scene
         hirsel.ai/physics@1/physics/p0_box3d_rolling_sphere_scene
+        hirsel.ai/physics@1/physics/p0_box3d_sweeps
         hirsel.ai/physics@1/physics/p0_box3d_tire_scene
         hirsel.ai/physics@1/physics/p0_box3d_tower_scene
         hirsel.ai/physics@1/physics/p0_box3d_weld_joint_scene

@@ -850,9 +850,14 @@ fn bits_shape_pair_queries() -> Result[(), ()] {
             rec_v3(mut r, d.point_a)
             rec_v3(mut r, d.point_b)
             rec_v3(mut r, d.normal)
-            let from = math.Transform(p: math.v3_add(xb.p, v3(2.0, 0.3, -0.4)), q: xa.q)
-            let to = math.Transform(p: math.v3_add(xb.p, v3(-2.0, 0.0, 0.2)), q: xb.q)
-            let hit = narrowphase.shape_cast_toi(a.kind, from, to, 0.6, b.kind, xb, 1.0)
+            let sweep = narrowphase.Sweep(
+                local_center: shape.shape_mass_properties(a).center,
+                c0: math.v3_add(xb.p, v3(2.0, 0.3, -0.4)),
+                c1: math.v3_add(xb.p, v3(-2.0, 0.0, 0.2)),
+                q0: xa.q,
+                q1: xb.q,
+            )
+            let hit = narrowphase.time_of_impact(b.kind, xb, a.kind, sweep, 1.0)
             rec_bool(mut r, hit.hit)
             rec_f32(mut r, hit.fraction)
             if hit.hit {
@@ -873,22 +878,22 @@ fn bits_shape_pair_queries() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            8919375461044001789u64,
-            5313370013895149993u64,
-            3551453366591826417u64,
-            12760269322836246290u64,
-            5539948876750790438u64,
-            1933838239626633279u64,
-            3663520283212332963u64,
-            6569007088575485574u64,
-            464217917198942838u64,
-            16993566257600186613u64,
-            10519192681158708398u64,
-            14669774944372317820u64,
-            2976196012748400546u64,
-            17333320225778995719u64,
-            5184644178359547992u64,
-            9125833357602559061u64,
+            3914265072209966453u64,
+            4681035514471420790u64,
+            1259990543656309727u64,
+            13953394562736400786u64,
+            8570824823484949675u64,
+            17996049804137324569u64,
+            4674264988213046719u64,
+            14667461987384017886u64,
+            17674264748096735555u64,
+            8235821303177312835u64,
+            17449904694861650957u64,
+            16616491121194704275u64,
+            18035224577785421693u64,
+            14883188495571669607u64,
+            11596292475062534041u64,
+            15823466395803792833u64,
         ],
     )
     Ok(())
