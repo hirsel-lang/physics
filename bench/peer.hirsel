@@ -19,7 +19,11 @@ fn setup(b: Bytes) -> physics.World {
     let n = word(b, 0)
     let mut cfg = physics.default_world_config(1.0)
     cfg.body_capacity = n
-    cfg.contact_capacity = 2048
+    cfg.contact_capacity = if n > 512u32 {
+        8192u32
+    } else {
+        2048u32
+    }
     cfg.solver.enable_sleep = word(b, 5) != 0
     cfg.solver.enable_warm_starting = word(b, 6) != 0
     cfg.solver.enable_continuous = word(b, 7) != 0

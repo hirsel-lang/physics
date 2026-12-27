@@ -14,14 +14,28 @@ The C build uses the pinned tree's sources directly with validation and assertio
 
 ## Work and comparison
 
-[scenes.c](scenes.c) constructs each scene once. Both adapters read the same little-endian records from [scene.h](scene.h), including every initial pose (identity rotation), linear velocity, size, hull vertex and spherical joint anchor. Shapes have uniform dynamic density and zero rolling resistance. Both sides use a static box floor where needed. A sphere's size is its radius, a capsule uses radius and half the endpoint distance, and a box uses half extents. Joint anchors are opposite in the two local frames with identity rotation, no angular limits and connected collisions off. Contact and joint softness match. Each scene records the common settings. The Hirsel allocation uses one slot per body, 2,048 contacts and the engine's fixed warm-start table.
+[scenes.c](scenes.c) constructs each scene once. Both adapters read the same little-endian records from [scene.h](scene.h), including every initial pose (identity rotation), linear velocity, size, hull vertex and spherical joint anchor. Shapes have uniform dynamic density and zero rolling resistance. Both sides use a static box floor where needed. A sphere's size is its radius, a capsule uses radius and half the endpoint distance, and a box uses half extents. Joint anchors are opposite in the two local frames with identity rotation, no angular limits and connected collisions off. Contact and joint softness match. Each scene records the common settings. Hirsel reserves one slot per body and 2,048 contacts for up to 512 bodies, or 8,192 contacts for the larger scenes.
 
 - `pyramid` scales Box3D's CreateLargePyramid to a base of 12. `convex` uses CreateConvexPile's grid with two layers and 12-vertex hexagonal prisms within the 16-vertex hull limit.
 - `drop` drops five layers of spheres into a box enclosure. `sparse` moves 512 separated spheres. `flyby` sweeps fast spheres past staggered static obstacles, and `sweep` drops small spheres onto a wide floor at 60 m/s.
 - `pendulums` suspends independent spheres on spherical joints with warm starting off. `mixed` combines pendulums, resting boxes and bouncing spheres with warm starting on, and `capsules` adds an upright capsule to each group. `joint_grid` is a reduced CreateJointGrid that omits static-to-static joints and leaves unconnected collisions enabled.
 - `sleep` lets 225 spheres settle while four roll. Touching and point counts compare active constraints. Box3D also retains dormant manifolds, reported separately. Hirsel discards them.
 
-The replay and every timed round must repeat each engine's own FNV-1a digests over counts and body mass, pose, velocities and wake state at the end of warm-up, halfway and at the end. Body and joint counts, active touching contacts and points, and individual wake states must match at those checkpoints. Compare mass to 0.001% and Euclidean position to 1 cm. The active contact sum over all timed steps may differ by 1%. A divergent `drop` uses aggregate checks in place of individual positions and exact contacts. Contacts, points and the contact sum must agree within 10%, pile top within 15 cm and translational kinetic energy within 500 J plus 30% of the larger value. All centers must stay inside ±2.75 m horizontally and 0.4–6 m vertically. Nonfinite body state fails.
+### Large scenes
+
+These use the same adapters and settings as the small scenes. The dimensions scale the constructors in Box3D’s `shared/benchmarks.c`.
+
+| Scene | Bodies | Construction |
+|---|---:|---|
+| `large_pyramid` | 1,177 | CreateLargePyramid with 48 boxes across the base. |
+| `many_pyramids` | 1,376 | CreateManyPyramids with five rows and five columns of ten-wide pyramids on one floor. |
+| `convex_pile` | 1,025 | CreateConvexPile with 16 layers of the same 8 × 8 grid of hexagonal prisms as `convex`. |
+| `large_grid` | 1,024 | CreateJointGrid with 32 rows, 32 columns and 1,953 joints, with the same omissions as `joint_grid`. |
+| `large_world` | 3,748 | CreateLargeWorld with 48 × 48 ten-metre floor tiles. Drop 38 × 38 spheres together over the inner tiles during warm-up. Four have initial horizontal velocity. |
+
+### Checks
+
+The replay and every timed round must repeat each engine's own FNV-1a digests over counts and body mass, pose, velocities and wake state at the end of warm-up, halfway and at the end. Body and joint counts, active touching contacts and points, and individual wake states must match at those checkpoints. Compare mass to 0.001% and Euclidean position to 1 cm. The active contact sum over all timed steps may differ by 1%. Both sleeping scenes must have exactly four awake bodies. The piles in `drop` and `convex_pile` use aggregate checks in place of individual positions and exact contacts. Contacts, points and the contact sum must agree within 10%, pile top within 15 cm and translational kinetic energy within 500 J plus 30% of the larger value. In `drop` all dynamic centers must stay inside ±2.75 m horizontally and 0.4–6 m vertically. In `convex_pile` the outermost initial centers are 5 m from the origin. Allow two prism widths of lateral travel (±7 m), at most 10 cm of floor penetration (0.4 m minimum height) and no center above the initial 16 m stack. Nonfinite body state fails.
 
 Set `SCENE=name` for a single scene. Any failed comparison returns nonzero and suppresses all ratios for that scene.
 

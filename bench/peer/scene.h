@@ -2,7 +2,8 @@
 #include <stdint.h>
 
 enum { SPHERE, BOX, HULL, CAPSULE };
-enum { MAX_BODIES = 600, MAX_JOINTS = 256, MAX_POINTS = 16, CONTACT_CAP = 2048 };
+enum { MAX_BODIES = 5000, MAX_JOINTS = 10000, MAX_POINTS = 16 };
+static inline unsigned contact_cap(unsigned bodies) { return bodies > 512 ? 8192 : 2048; }
 typedef struct {
     uint32_t shape, dynamic;
     float p[3], v[3], size[3];

@@ -1,7 +1,9 @@
 #include "scene.h"
 #include <string.h>
+#include <stdlib.h>
 
 static int add(Scene *s, Body b) {
+    if (s->cfg.bodies == MAX_BODIES) abort();
     unsigned i = s->cfg.bodies++;
     s->body[i] = b;
     return i;
@@ -12,7 +14,14 @@ static void floor_box(Scene *s, float r) {
 }
 
 static void connect(Scene *s, int a, int b, float x, float y) {
+    if (s->cfg.joints == MAX_JOINTS) abort();
     s->joint[s->cfg.joints++] = (Joint){a,b,{x,y,0}};
+}
+
+static void pyramid(Scene *s, int n, float x, float z) {
+    for (int i = 0; i < n; i++)
+        for (int j = i; j < n; j++)
+            add(s, (Body){BOX,1,{x+(i+1-n)*.5f+j-i,i+.5f,z},{0},{.5f,.5f,.5f}});
 }
 
 void describe(Scene *s, const char *name) {
@@ -21,13 +30,23 @@ void describe(Scene *s, const char *name) {
         .dt = 1.f/60, .gravity = -10, .density = 1000, .friction = .6f,
         .hertz = 30, .damping = 10, .push = 3, .threshold = 1, .max_speed = 400, .iterations = 2,
     }};
-    if (!strcmp(name, "pyramid")) {
+    if (!strcmp(name, "pyramid") || !strcmp(name, "large_pyramid")) {
+        int large = !strcmp(name, "large_pyramid");
         floor_box(s, 400);
         s->cfg.density = 100;
-        int n = 12;
-        for (int i = 0; i < n; i++)
-            for (int j = i; j < n; j++)
-                add(s, (Body){BOX,1,{(i+1-n)*.5f+j-i,i+.5f,0},{0},{.5f,.5f,.5f}});
+        if (large) {
+            s->cfg.warmup = 12;
+            s->cfg.steps = 32;
+        }
+        pyramid(s, large ? 48 : 12, 0, 0);
+    } else if (!strcmp(name, "many_pyramids")) {
+        floor_box(s, 27.5f);
+        s->cfg.density = 100;
+        s->cfg.warmup = 12;
+        s->cfg.steps = 32;
+        for (int z = -2; z <= 2; z++)
+            for (int x = -2; x <= 2; x++)
+                pyramid(s, 10, 11*x, 13.25f*z);
     } else if (!strcmp(name, "drop")) {
         floor_box(s, 8);
         for (int d = -1; d <= 1; d += 2) {
@@ -39,9 +58,13 @@ void describe(Scene *s, const char *name) {
             for (int i = 0; i < 36; i++)
                 add(s, (Body){SPHERE,1,{i%6-2.5f+.06f*(k%2),1.2f+1.1f*k,i/6-2.5f},
                               {.13f*(i%3-1),0,.09f*(i%5-2)},{.46f}});
-    } else if (!strcmp(name, "joint_grid")) {
+    } else if (!strcmp(name, "joint_grid") || !strcmp(name, "large_grid")) {
         s->cfg.warm_start = 0;
-        int n = 10;
+        int n = !strcmp(name, "large_grid") ? 32 : 10;
+        if (n == 32) {
+            s->cfg.warmup = 12;
+            s->cfg.steps = 40;
+        }
         for (int x = 0; x < n; x++) {
             for (int i = 0; i < n; i++) {
                 int b = add(s, (Body){SPHERE,i>0,{x,-i,0},{0},{.4f}});
@@ -49,7 +72,7 @@ void describe(Scene *s, const char *name) {
                 if (i && x) connect(s, b-n, b, .5f, 0);
             }
         }
-    } else if (!strcmp(name, "convex")) {
+    } else if (!strcmp(name, "convex") || !strcmp(name, "convex_pile")) {
         floor_box(s, 250);
         float hex[][2] = {{.5f,0},{.25f,.433f},{-.25f,.433f},{-.5f,0},{-.25f,-.433f},{.25f,-.433f}};
         for (int i = 0; i < 12; i++) {
@@ -58,7 +81,9 @@ void describe(Scene *s, const char *name) {
             v[1] = i < 6 ? -.5f : .5f;
             v[2] = hex[i%6][1];
         }
-        for (int k = 0; k < 2; k++)
+        int layers = !strcmp(name, "convex_pile") ? 16 : 2;
+        if (layers == 16) s->cfg.steps = 60;
+        for (int k = 0; k < layers; k++)
             for (int i = 0; i < 64; i++)
                 add(s, (Body){HULL,1,{1.25f*(i%8-4),.5f+k,1.25f*(i/8-4)},{0},{0}});
     } else if (!strcmp(name, "sparse")) {
@@ -74,6 +99,14 @@ void describe(Scene *s, const char *name) {
             add(s, (Body){SPHERE,1,{2*(i%15-7),.5f,2*(i/15-7)},{0},{.5f}});
         for (int i = 0; i < 4; i++)
             add(s, (Body){SPHERE,1,{18,.5f,2*i},{1,0,0},{.5f}});
+    } else if (!strcmp(name, "large_world")) {
+        s->cfg.sleep = 1;
+        s->cfg.warmup = 90;
+        for (int i = 0; i < 48*48; i++)
+            add(s, (Body){BOX,0,{10*(i%48)-235,0,10*(i/48)-235},{0},{5,.25f,5}});
+        for (int i = 0; i < 38*38; i++)
+            add(s, (Body){SPHERE,1,{10*(i%38)-185,1.5f,10*(i/38)-185},
+                          {i<4 ? 1.f : 0,0,0},{.5f}});
     } else if (!strcmp(name, "flyby")) {
         s->cfg.warmup = 4;
         s->cfg.steps = 60;

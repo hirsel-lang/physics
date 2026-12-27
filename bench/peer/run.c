@@ -149,11 +149,13 @@ static int near(double a, double b, double fraction) {
     return fabs(a-b) <= fraction * fmax(a,b);
 }
 
-static Check inspect(const Scene *s, const Snapshot *p, const Snapshot *h, int pile) {
+typedef enum { POSITIONS, DROP, CONVEX_PILE } Comparison;
+
+static Check inspect(const Scene *s, const Snapshot *p, const Snapshot *h, Comparison pile) {
     Check x = {.top=-INFINITY, .bottom=INFINITY, .valid=1};
     Counts c = p->counts;
     x.valid = c.bodies == s->cfg.bodies && c.joints == s->cfg.joints &&
-              c.contacts < CONTACT_CAP && c.points >= c.contacts && c.points <= 4*c.contacts;
+              c.contacts < contact_cap(c.bodies) && c.points >= c.contacts && c.points <= 4*c.contacts;
     unsigned awake = 0;
     for (unsigned j = 0; j < s->cfg.bodies; j++) {
         const State *b = p->state+j, *a = h->state+j;
@@ -171,15 +173,20 @@ static Check inspect(const Scene *s, const Snapshot *p, const Snapshot *h, int p
         if (!s->body[j].dynamic) continue;
         x.top = fmax(x.top,b->p[1]);
         x.bottom = fmin(x.bottom,b->p[1]);
-        if (pile) x.valid &= fabs(b->p[0]) <= 2.75 && fabs(b->p[2]) <= 2.75 &&
-                             b->p[1] >= .40 && b->p[1] <= 6;
+        if (pile == DROP)
+            x.valid &= fabs(b->p[0]) <= 2.75 && fabs(b->p[2]) <= 2.75 &&
+                       b->p[1] >= .40 && b->p[1] <= 6;
+        if (pile == CONVEX_PILE)
+            x.valid &= fabs(b->p[0]) <= 7 && fabs(b->p[2]) <= 7 &&
+                       b->p[1] >= .40 && b->p[1] <= 16;
     }
     x.valid &= isfinite(x.bottom) && isfinite(x.top) && isfinite(x.kinetic) && isfinite(x.error);
     x.valid &= awake == c.awake && awake == h->counts.awake;
+    if (s->cfg.sleep) x.valid &= awake == 4;
     return x;
 }
 
-static int equivalent(const Scene *s, int m, int pile, Check checks[3]) {
+static int equivalent(const Scene *s, int m, Comparison pile, Check checks[3]) {
     const Results *r = results+m, *h = results;
     int pass = r->stable && near(r->contacts,h->contacts,pile ? .10 : .01);
     for (int i = 0; i < 3; i++) {
@@ -189,7 +196,7 @@ static int equivalent(const Scene *s, int m, int pile, Check checks[3]) {
         pass &= x.valid && near(a->counts.contacts,b->counts.contacts,pile ? .10 : 0) &&
                 near(a->counts.points,b->counts.points,pile ? .10 : 0);
         if (pile) {
-            Check y = inspect(s,a,a,1);
+            Check y = inspect(s,a,a,pile);
             pass &= fabs(x.top-y.top) <= .15 && fabs(x.kinetic-y.kinetic) <=
                     500 + .30*fmax(x.kinetic,y.kinetic);
         } else pass &= x.error <= .01;
@@ -226,7 +233,8 @@ static void number(FILE *out, const char *key, double value) {
 
 static int report(FILE *out, const Scene *s, const char *name, int n) {
     Settings c = s->cfg;
-    int pile = !strcmp(name,"drop");
+    Comparison pile = !strcmp(name,"convex_pile") ? CONVEX_PILE :
+                      !strcmp(name,"drop") ? DROP : POSITIONS;
     int pass[4], ok = 1;
     Check checks[4][3];
     for (int m=0;m<4;m++) ok &= pass[m] = equivalent(s,m,pile,checks[m]);
@@ -310,8 +318,11 @@ int main(int argc, char **argv) {
             "\"sse2\":\"b3SetSIMDWidth(4)\",\"avx2\":\"runtime detected 8\"},"
             "\"tolerance\":{\"position_m\":0.01,\"mass_fraction\":0.00001,\"contact_sum_fraction\":0.01,"
             "\"drop\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
-            "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":6,\"max_abs_xz\":2.75}},\"scenes\":[");
-    const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep","joint_grid","capsules"};
+            "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":6,\"max_abs_xz\":2.75},"
+            "\"convex_pile\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
+            "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":16,\"max_abs_xz\":7}},\"scenes\":[");
+    const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep","joint_grid","capsules",
+                          "large_pyramid","many_pyramids","convex_pile","large_grid","large_world"};
     int ok=1;
     for (unsigned i=0;i<(argc==5?1:LEN(scenes));i++) {
         const char *name=argc==5 ? argv[4] : scenes[i];
