@@ -654,6 +654,17 @@ pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) noalloc {
     }
 }
 
+// What the batches of `wide4` were last chosen from. The same rows and moving bodies give the same
+// batches. Not simulation state: a rebuilt schedule equals a kept one.
+type Schedule {
+    // The body revision, which covers every change of a body's kind.
+    revision: u32,
+    count: u32,
+    body_a: List[u32],
+    body_b: List[u32],
+    point_count: List[u32],
+}
+
 pub type ContactPool {
     pairs: PairCache,
     contacts: Columns[ActiveContact],
@@ -661,9 +672,20 @@ pub type ContactPool {
     batch_count: u32,
     independent: bool,
     order: List[u32],
+    schedule: Schedule,
     count: u32,
     capacity: u32,
     warm_start: WarmStartTable,
+}
+
+fn new_schedule(cap: u64) -> Schedule {
+    let mut body_a: List[u32] = list.with_capacity(cap)
+    list.fill(mut body_a, cap, 0u32)
+    let mut body_b: List[u32] = list.with_capacity(cap)
+    list.fill(mut body_b, cap, 0u32)
+    let mut point_count: List[u32] = list.with_capacity(cap)
+    list.fill(mut point_count, cap, 0u32)
+    Schedule(revision: 0u32, count: 0u32, body_a, body_b, point_count)
 }
 
 pub fn new_contact_pool(cap: u32) -> ContactPool {
@@ -681,6 +703,7 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         batch_count: 0u32,
         independent: false,
         order,
+        schedule: new_schedule(cap64),
         count: 0u32,
         capacity: cap,
         warm_start: warm_table_for(cap),
@@ -1303,24 +1326,45 @@ fn pack_batch(
     prepare_masses(mut batch)
 }
 
+// Whether the batches were chosen from these very rows and moving bodies.
+fn is_scheduled(pool: ContactPool, revision: u32) -> bool noalloc {
+    if pool.schedule.count != pool.count || pool.schedule.revision != revision {
+        return false
+    }
+    for i in 0u32 .. pool.count {
+        let at: u64 = int.widen(i)
+        if pool.schedule.body_a[at] != pool.contacts.body_a[i]
+            || pool.schedule.body_b[at] != pool.contacts.body_b[i]
+            || pool.schedule.point_count[at] != pool.contacts.point_count[i] {
+            return false
+        }
+    }
+    true
+}
+
 // Greedy colors in canonical pair order, as in Box3D's constraint graph. Dynamic
 // pairs go first, then static supports. A body can be written only once per color.
 // Color 31 keeps excess constraints in order, one per batch.
-pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
+fn schedule_wide4(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
+    let end = pool.count
+    if is_scheduled(pool, bodies.revision) {
+        return pool.batch_count
+    }
+    pool.schedule.revision = bodies.revision
+    pool.schedule.count = end
     pool.batch_count = 0u32
     pool.independent = false
-    let end = pool.count
     if end == 0u32 {
         return 0u32
     }
     body.list_awake(mut bodies)
     if bodies.active_count < bodies.count / 2u32 {
         for k in 0u32 .. bodies.active_count {
-            bodies.contact_depth[int.widen(bodies.active[int.widen(k)])] = 0u32
+            bodies.contact_colors[int.widen(bodies.active[int.widen(k)])] = 0u32
         }
     } else {
         for i in 0u32 .. bodies.count {
-            bodies.contact_depth[int.widen(i)] = 0u32
+            bodies.contact_colors[int.widen(i)] = 0u32
         }
     }
     let mut first: Inline[u32, 32] = [end; 32]
@@ -1329,14 +1373,18 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
     for i in 0u32 .. end {
         let a = pool.contacts.body_a[i]
         let b = pool.contacts.body_b[i]
+        let at: u64 = int.widen(i)
+        pool.schedule.body_a[at] = a
+        pool.schedule.body_b[at] = b
+        pool.schedule.point_count[at] = pool.contacts.point_count[i]
         let dyn_a = a != BODY_INDEX_STATIC && body.is_dynamic(bodies, a)
         let dyn_b = b != BODY_INDEX_STATIC && body.is_dynamic(bodies, b)
         let mut used = 0u32
         if dyn_a {
-            used = bodies.contact_depth[int.widen(a)]
+            used = bodies.contact_colors[int.widen(a)]
         }
         if dyn_b {
-            used |= bodies.contact_depth[int.widen(b)]
+            used |= bodies.contact_colors[int.widen(b)]
         }
         let allowed = if dyn_a && dyn_b {
             0x000f_ffffu32
@@ -1346,10 +1394,10 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
         let color = int.trailing_zeros((~used & allowed) | 0x8000_0000u32)
         let bit = 1u32 << color
         if dyn_a {
-            bodies.contact_depth[int.widen(a)] |= bit
+            bodies.contact_colors[int.widen(a)] |= bit
         }
         if dyn_b {
-            bodies.contact_depth[int.widen(b)] |= bit
+            bodies.contact_colors[int.widen(b)] |= bit
         }
         if (colors & bit) == 0u32 {
             first[color] = i
@@ -1398,10 +1446,16 @@ pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> 
             i = pool.order[int.widen(i)]
         }
     }
+    pool.batch_count = n
+    n
+}
+
+// Choose the batches for the current contacts, then load their rows.
+pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
+    let n = schedule_wide4(mut pool, mut bodies)
     for k in 0u64 .. int.widen(n) {
         pack_batch(mut pool.wide4[k], pool.contacts, bodies.sims, bodies.capacity)
     }
-    pool.batch_count = n
     n
 }
 

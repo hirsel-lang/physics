@@ -408,6 +408,36 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     Ok(())
 }
 
+// A kept contact schedule names the lanes each contact may move. Putting a movable body in the slot
+// of a support, touching the same body, leaves every contact row the same but must free that lane.
+@test
+fn law_a_support_replaced_by_a_movable_body_is_pushed() -> Result[(), ()] {
+    let mut cfg = default_world_config(0.25)
+    cfg.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(cfg)
+    let ball = shape.make_sphere(0.5, shape.default_material())
+    let support = create_body(mut w, body.default_body_def(Static, ball))
+    let mut def = body.default_body_def(Dynamic, ball)
+    def.position.x = 1.0
+    let other = create_body(mut w, def)
+    let toward = math3d.Vec3(x: -4.0, y: 0.0, z: 0.0)
+    body.set_velocity(mut w.bodies, other, toward, math.VEC3_ZERO)
+    step_world(mut w, 1.0 / 60.0)
+    assert(w.contacts.count == 1u32)
+    recycle_body(mut w, support)
+    def.position.x = 0.0
+    let moved = create_body(mut w, def)
+    assert(moved.index == support.index)
+    body.set_velocity(mut w.bodies, other, toward, math.VEC3_ZERO)
+    step_world(mut w, 1.0 / 60.0)
+    assert(w.contacts.count == 1u32)
+    let a = w.bodies.states.linear_velocity[moved.index].x
+    let b = w.bodies.states.linear_velocity[other.index].x
+    // Equal masses share the momentum of one body at speed 4.
+    assert(float.lt(a, -1.0) && float.lt(math.abs_f32(a + b + 4.0), 1e-4))
+    Ok(())
+}
+
 /// Every overlapping pair with a moving body is a candidate exactly once and in slot order, whatever
 /// moved, left, came back, changed kind or was restored since the candidates were last brought up to
 /// date.

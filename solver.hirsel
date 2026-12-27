@@ -256,7 +256,7 @@ pkg fn prepare_integration(
         let dw = math.v3_scale(h, math.sym3_mul_v(inv_iw, bodies.sims.torque[i]))
         // Free bodies with no spin keep their velocity and displacement in
         // registers across substeps. Caps and rounding still apply at each step.
-        if no_joints && !gyro && (!have_contacts || bodies.contact_depth[int.widen(i)] == 0u32) {
+        if no_joints && !gyro && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
             let w = bodies.states.angular_velocity[i]
             let q = bodies.states.delta_rotation[i]
             if (

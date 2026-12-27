@@ -125,6 +125,8 @@ pub type BodyStore {
     life: BodyLife,
     integration: List[Integration],
     contact_depth: List[u32],
+    // The colours of the contacts of each awake dynamic body, kept with the contact schedule.
+    contact_colors: List[u32],
     awake_count: u32,
     // The awake dynamic bodies in slot order, as of `listed`.
     active: List[u32],
@@ -245,6 +247,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     )
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
+    let mut contact_colors: List[u32] = list.with_capacity(cap64)
+    list.fill(mut contact_colors, cap64, 0u32)
     let mut active: List[u32] = list.with_capacity(cap64)
     list.fill(mut active, cap64, 0u32)
     BodyStore(
@@ -254,6 +258,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         life,
         integration,
         contact_depth,
+        contact_colors,
         awake_count: 0u32,
         active,
         active_count: 0u32,
