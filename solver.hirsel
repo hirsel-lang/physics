@@ -516,6 +516,34 @@ fn active_or_last(bodies: body.BodyStore, k: u32) -> u32 noalloc {
     bodies.active[int.widen(bodies.active_count - 1u32)]
 }
 
+// With no turn, the union of the endpoint bounds contains every intermediate
+// pose. Both boxes include a speculative margin. A time-of-impact query only
+// needs one slop plus a quarter slop of tolerance beyond the actual surfaces.
+// Keep another quarter slop and a scale-dependent allowance for roundoff.
+fn translation_clears(
+    a: math.Aabb,
+    b: math.Aabb,
+    motion: narrowphase.Sweep,
+    fixed: math.Transform,
+) -> bool noalloc {
+    let gap = math.v3_max_elem(math.v3_max(math.v3_sub(a.min, b.max), math.v3_sub(b.min, a.max)))
+    let inset = 2.0 * math.SPECULATIVE_DISTANCE - 1.5 * math.LINEAR_SLOP
+    if !float.gt(gap, -inset)
+        || !float.eq(motion.q0.x, motion.q1.x)
+        || !float.eq(motion.q0.y, motion.q1.y)
+        || !float.eq(motion.q0.z, motion.q1.z)
+        || !float.eq(motion.q0.w, motion.q1.w) {
+        return false
+    }
+    let edges = math.v3_max(
+        math.v3_abs(math.v3_min(a.min, b.min)),
+        math.v3_abs(math.v3_max(a.max, b.max)),
+    )
+    let origins = math.v3_max(math.v3_abs(motion.local_center), math.v3_abs(fixed.p))
+    let scale = math.v3_max_elem(math.v3_max(edges, origins))
+    float.gt(gap, 32.0 * math.FLT_EPSILON * scale - inset)
+}
+
 // Sweep body `i` from the start of the step, where its bounds were `start_aabb`, to where it is now.
 // If it hits something fixed on the way, leave it there and return true.
 fn stop_at_impact(
@@ -552,6 +580,14 @@ fn stop_at_impact(
         }
         if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
             && joint.spherical_pair_collides(spherical, filtered, i, sj) {
+            if translation_clears(
+                swept_aabb,
+                bodies.metas.aabb[sj],
+                sweep,
+                bodies.sims.transform[sj],
+            ) {
+                continue
+            }
             // Always over the whole step, so the earliest hit does not depend on the
             // order bodies are visited in.
             let toi = narrowphase.time_of_impact(
