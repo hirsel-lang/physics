@@ -858,6 +858,174 @@ type HullSat {
     edge_normal: math.Vec3,
 }
 
+type Four = Simd[f32, 4]
+
+type FourVectors {
+    x: Four,
+    y: Four,
+    z: Four,
+}
+
+type FaceNormals {
+    x: Inline[f32, 28],
+    y: Inline[f32, 28],
+    z: Inline[f32, 28],
+}
+
+fn face_normal(planes: FaceNormals, face: u8) -> math.Vec3 noalloc {
+    math.v3(planes.x[face], planes.y[face], planes.z[face])
+}
+
+// Minimizing each dot is equivalent to maximizing the dot with the negated normal.
+// Keep the first vertex on ties (including signed zeros) and on unordered comparisons.
+fn support_four(hull: shape.SmallHull, normals: FourVectors) -> Inline[u32, 4] noalloc {
+    let x = normals.x
+    let y = normals.y
+    let z = normals.z
+    let first = hull.points[0]
+    let mut best = simd.add(
+        simd.add(simd.mul(x, simd.splat(first.x)), simd.mul(y, simd.splat(first.y))),
+        simd.mul(z, simd.splat(first.z)),
+    )
+    // The mask selects f32 lanes. Carry the vertex indices as bits, never as arithmetic values.
+    let mut index: Four = simd.splat(0.0f32)
+    let n: u32 = int.widen(hull.vertex_count)
+    for i in 1u32 .. n {
+        let v = hull.points[i]
+        let d = simd.add(
+            simd.add(simd.mul(x, simd.splat(v.x)), simd.mul(y, simd.splat(v.y))),
+            simd.mul(z, simd.splat(v.z)),
+        )
+        let better = simd.lt(d, best)
+        best = simd.select(better, d, best)
+        index = simd.select(better, simd.splat(float.from_bits32(i)), index)
+    }
+    [
+        float.to_bits32(simd.extract(index, 0)),
+        float.to_bits32(simd.extract(index, 1)),
+        float.to_bits32(simd.extract(index, 2)),
+        float.to_bits32(simd.extract(index, 3)),
+    ]
+}
+
+fn query_faces(
+    faces: shape.SmallHull,
+    vertices: shape.SmallHull,
+    transform: math.Transform,
+    rotation: math.Quat,
+    inverse: bool,
+    mut normals_b: FaceNormals,
+) -> (f32, u32, u32) noalloc {
+    let mut best = -math.FLT_MAX
+    let mut face = 0u32
+    let mut vertex = 0u32
+    let n: u32 = int.widen(faces.face_count)
+    let mut base = 0u32
+    let x: Four = simd.splat(rotation.x)
+    let y: Four = simd.splat(rotation.y)
+    let z: Four = simd.splat(rotation.z)
+    // q_inv_rotate subtracts w*v in the inner cross. The support point below
+    // uses the forward rotation of transform, even for the inverse normal query.
+    let w: Four = simd.splat(
+        if inverse {
+            -rotation.w
+        } else {
+            rotation.w
+        },
+    )
+    let rw: Four = simd.splat(transform.q.w)
+    let rx: Four = simd.splat(transform.q.x)
+    let ry: Four = simd.splat(transform.q.y)
+    let rz: Four = simd.splat(transform.q.z)
+    let two: Four = simd.splat(2.0f32)
+    while base < n {
+        // The 28 plane slots are initialized. Ignore unused lanes in the last group.
+        let a = faces.planes[base]
+        let b = faces.planes[base + 1u32]
+        let c = faces.planes[base + 2u32]
+        let d = faces.planes[base + 3u32]
+        let local = FourVectors(
+            x: simd.from([a.normal.x, b.normal.x, c.normal.x, d.normal.x]),
+            y: simd.from([a.normal.y, b.normal.y, c.normal.y, d.normal.y]),
+            z: simd.from([a.normal.z, b.normal.z, c.normal.z, d.normal.z]),
+        )
+        let tx = simd.add(
+            simd.sub(simd.mul(y, local.z), simd.mul(z, local.y)),
+            simd.mul(w, local.x),
+        )
+        let ty = simd.add(
+            simd.sub(simd.mul(z, local.x), simd.mul(x, local.z)),
+            simd.mul(w, local.y),
+        )
+        let tz = simd.add(
+            simd.sub(simd.mul(x, local.y), simd.mul(y, local.x)),
+            simd.mul(w, local.z),
+        )
+        let normals = FourVectors(
+            x: simd.add(local.x, simd.mul(two, simd.sub(simd.mul(y, tz), simd.mul(z, ty)))),
+            y: simd.add(local.y, simd.mul(two, simd.sub(simd.mul(z, tx), simd.mul(x, tz)))),
+            z: simd.add(local.z, simd.mul(two, simd.sub(simd.mul(x, ty), simd.mul(y, tx)))),
+        )
+        if !inverse {
+            let at: u64 = int.widen(base)
+            inline.set_lanes(mut normals_b.x, at, normals.x)
+            inline.set_lanes(mut normals_b.y, at, normals.y)
+            inline.set_lanes(mut normals_b.z, at, normals.z)
+        }
+        let indices = support_four(vertices, normals)
+        let p0 = vertices.points[indices[0]]
+        let p1 = vertices.points[indices[1]]
+        let p2 = vertices.points[indices[2]]
+        let p3 = vertices.points[indices[3]]
+        let points = FourVectors(
+            x: simd.from([p0.x, p1.x, p2.x, p3.x]),
+            y: simd.from([p0.y, p1.y, p2.y, p3.y]),
+            z: simd.from([p0.z, p1.z, p2.z, p3.z]),
+        )
+        let sx = simd.add(
+            simd.sub(simd.mul(ry, points.z), simd.mul(rz, points.y)),
+            simd.mul(rw, points.x),
+        )
+        let sy = simd.add(
+            simd.sub(simd.mul(rz, points.x), simd.mul(rx, points.z)),
+            simd.mul(rw, points.y),
+        )
+        let sz = simd.add(
+            simd.sub(simd.mul(rx, points.y), simd.mul(ry, points.x)),
+            simd.mul(rw, points.z),
+        )
+        let r = FourVectors(
+            x: simd.add(points.x, simd.mul(two, simd.sub(simd.mul(ry, sz), simd.mul(rz, sy)))),
+            y: simd.add(points.y, simd.mul(two, simd.sub(simd.mul(rz, sx), simd.mul(rx, sz)))),
+            z: simd.add(points.z, simd.mul(two, simd.sub(simd.mul(rx, sy), simd.mul(ry, sx)))),
+        )
+        let dx = simd.mul(local.x, simd.add(r.x, simd.splat(transform.p.x)))
+        let dy = simd.mul(local.y, simd.add(r.y, simd.splat(transform.p.y)))
+        let dz = simd.mul(local.z, simd.add(r.z, simd.splat(transform.p.z)))
+        let offset: Four = simd.from([a.offset, b.offset, c.offset, d.offset])
+        let sep = simd.sub(simd.add(simd.add(dx, dy), dz), offset)
+        let values: Inline[
+            f32,
+            4,
+        ] = [simd.extract(sep, 0), simd.extract(sep, 1), simd.extract(sep, 2), simd.extract(sep, 3)]
+        // The first separating face becomes the next cached axis.
+        let mut lane = 0u32
+        while lane < 4u32 && base + lane < n {
+            if float.gt(values[lane], best) {
+                best = values[lane]
+                face = base + lane
+                vertex = indices[lane]
+                if float.gt(best, math.SPECULATIVE_DISTANCE) {
+                    return (best, face, vertex)
+                }
+            }
+            lane += 1u32
+        }
+        base += 4u32
+    }
+    (best, face, vertex)
+}
+
 fn hull_sat(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
@@ -865,54 +1033,36 @@ fn hull_sat(
     mut cache: SatCache,
 ) -> Option[HullSat] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
-    let mut best_face_a_sep: f32 = -math.FLT_MAX
-    let mut best_face_a: u32 = 0u32
-    let mut best_support_b: u32 = 0u32
-    let fc_a: u32 = int.widen(hull_a.face_count)
-    let mut fa: u32 = 0u32
-    while fa < fc_a {
-        let plane = hull_a.planes[fa]
-        let dir_in_b = math.v3_neg(math.q_inv_rotate(xf_b_to_a.q, plane.normal))
-        let v_idx = shape.hull_support_index(hull_b, dir_in_b)
-        let support = math.tf_point(xf_b_to_a, hull_b.points[v_idx])
-        let sep = math.plane_separation(plane, support)
-        if float.gt(sep, spec) {
-            cache = SatCache(kind: FACE_A, index_a: fa, index_b: v_idx, separation: sep)
-            return None
-        }
-        if float.gt(sep, best_face_a_sep) {
-            best_face_a_sep = sep
-            best_face_a = fa
-            best_support_b = v_idx
-        }
-        fa += 1u32
+    let mut normals_b = FaceNormals(x: [0.0; 28], y: [0.0; 28], z: [0.0; 28])
+    let (
+        best_face_a_sep,
+        best_face_a,
+        best_support_b,
+    ) = query_faces(hull_a, hull_b, xf_b_to_a, xf_b_to_a.q, true, mut normals_b)
+    if float.gt(best_face_a_sep, spec) {
+        cache = SatCache(
+            kind: FACE_A,
+            index_a: best_face_a,
+            index_b: best_support_b,
+            separation: best_face_a_sep,
+        )
+        return None
     }
-    let xf_a_to_b = math.tf_invert(xf_b_to_a)
-    let mut best_face_b_sep: f32 = -math.FLT_MAX
-    let mut best_face_b: u32 = 0u32
-    let mut best_support_a: u32 = 0u32
+    let (
+        best_face_b_sep,
+        best_face_b,
+        best_support_a,
+    ) = query_faces(hull_b, hull_a, math.tf_invert(xf_b_to_a), xf_b_to_a.q, false, mut normals_b)
+    if float.gt(best_face_b_sep, spec) {
+        cache = SatCache(
+            kind: FACE_B,
+            index_a: best_support_a,
+            index_b: best_face_b,
+            separation: best_face_b_sep,
+        )
+        return None
+    }
     let fc_b: u32 = int.widen(hull_b.face_count)
-    let mut normals_b: Inline[math.Vec3, 28] = [math.VEC3_ZERO; 28]
-    let mut fb: u32 = 0u32
-    while fb < fc_b {
-        let plane = hull_b.planes[fb]
-        let normal_in_a = math.q_rotate(xf_b_to_a.q, plane.normal)
-        normals_b[fb] = normal_in_a
-        let dir_in_a = math.v3_neg(normal_in_a)
-        let v_idx = shape.hull_support_index(hull_a, dir_in_a)
-        let support = math.tf_point(xf_a_to_b, hull_a.points[v_idx])
-        let sep = math.plane_separation(plane, support)
-        if float.gt(sep, spec) {
-            cache = SatCache(kind: FACE_B, index_a: v_idx, index_b: fb, separation: sep)
-            return None
-        }
-        if float.gt(sep, best_face_b_sep) {
-            best_face_b_sep = sep
-            best_face_b = fb
-            best_support_a = v_idx
-        }
-        fb += 1u32
-    }
     // Edge-Edge Gauss map query (Box3D convex_manifold.c:1404-1435)
     let mut best_edge_sep: f32 = -math.FLT_MAX
     let mut best_edge_a: u32 = 0xffff_ffffu32
@@ -929,23 +1079,17 @@ fn hull_sat(
         points_b[vb] = math.tf_point(xf_b_to_a, hull_b.points[vb])
         vb += 1u32
     }
-    let mut eb: u32 = 0u32
+    // The edges of B around each of its faces, one bit per twin pair.
+    let mut face_edges: Inline[u64, 28] = [0u64; 28]
+    let mut eb = 0u32
     while eb < ec_b {
         let e = hull_b.edges[eb]
         let t = hull_b.edges[eb + 1u32]
         edge_vectors_b[eb / 2u32] = math.v3_sub(points_b[t.origin], points_b[e.origin])
+        let bit: u64 = 1u64 << int.widen(eb / 2u32)
+        face_edges[e.face] = face_edges[e.face] | bit
+        face_edges[t.face] = face_edges[t.face] | bit
         eb += 2u32
-    }
-    // The edges of B around each of its faces, one bit per twin pair.
-    let mut face_edges: Inline[u64, 28] = [0u64; 28]
-    let mut ib: u32 = 0u32
-    while ib < ec_b {
-        let bit: u64 = 1u64 << int.widen(ib / 2u32)
-        let face = hull_b.edges[ib].face
-        let twin_face = hull_b.edges[ib + 1u32].face
-        face_edges[face] = face_edges[face] | bit
-        face_edges[twin_face] = face_edges[twin_face] | bit
-        ib += 2u32
     }
     // Each face normal of B along the current edge of A. An edge of B can pair with that edge only
     // if its two faces lie on opposite sides.
@@ -962,10 +1106,22 @@ fn hull_sat(
         let v_a = hull_a.planes[t1.face].normal
         let mut ahead: u64 = 0u64
         let mut behind: u64 = 0u64
-        fb = 0u32
+        let dx: Four = simd.splat(vec_a.x)
+        let dy: Four = simd.splat(vec_a.y)
+        let dz: Four = simd.splat(vec_a.z)
+        let mut base = 0u32
+        while base < fc_b {
+            let at: u64 = int.widen(base)
+            let x: Four = inline.lanes(normals_b.x, at)
+            let y: Four = inline.lanes(normals_b.y, at)
+            let z: Four = inline.lanes(normals_b.z, at)
+            let dots = simd.add(simd.add(simd.mul(x, dx), simd.mul(y, dy)), simd.mul(z, dz))
+            inline.set_lanes(mut along_a, at, dots)
+            base += 4u32
+        }
+        let mut fb = 0u32
         while fb < fc_b {
-            let along = math.v3_dot(normals_b[fb], vec_a)
-            along_a[fb] = along
+            let along = along_a[fb]
             if float.gt(along, 0.0) {
                 ahead = ahead | face_edges[fb]
             } else if float.lt(along, 0.0) {
@@ -975,7 +1131,7 @@ fn hull_sat(
         }
         let mut crossing = ahead & behind
         while crossing != 0u64 {
-            ib = 2u32 * int.trailing_zeros(crossing)
+            let ib = 2u32 * int.trailing_zeros(crossing)
             crossing = crossing & (crossing - 1u64)
             let e2 = hull_b.edges[ib]
             let t2 = hull_b.edges[ib + 1u32]
@@ -991,7 +1147,11 @@ fn hull_sat(
                     && float.ge(math.max_f32(cba * cba, dba * dba), sq_tol * len_sq_a) {
                     let frac = cba / (cba - dba)
                     let axis = math
-                        .v3_normalize(math.v3_lerp(normals_b[e2.face], normals_b[t2.face], frac))
+                        .v3_normalize(math.v3_lerp(
+                        face_normal(normals_b, e2.face),
+                        face_normal(normals_b, t2.face),
+                        frac,
+                    ))
                     let sep = math.v3_dot(axis, math.v3_sub(q_a, q_b))
                     if float.gt(sep, spec) {
                         cache = SatCache(kind: EDGE_PAIR, index_a: ia, index_b: ib, separation: sep)
