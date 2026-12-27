@@ -301,7 +301,7 @@ pub fn character_capsule(pos: math.Vec3, radius: f32, st: Stance) -> math.Capsul
         } else {
             radius
         },
-        _ => radius,
+        Stand | Crouch => radius,
     }
     let top_y = math.max_f32(r, h - r)
     math3d.Capsule(
@@ -487,7 +487,7 @@ type SweepHit {
 fn capsule_radius(kind: shape.ShapeKind) -> f32 noalloc {
     match kind {
         Capsule(cap) => cap.radius,
-        _ => 0.0,
+        shape.Sphere(..) | shape.Box(..) | shape.Hull(..) => 0.0,
     }
 }
 
@@ -898,12 +898,12 @@ pub fn step_character(
                 return ch
             }
         },
-        _ => {},
+        OnGround | OnSteepGround | InAir | Seated => {},
     }
     // Moving platform / vehicle deck velocity inheritance (Jolt CharacterVirtual.cpp:1501-1515)
     let was_on_ground = match ch.ground_state {
         OnGround => true,
-        _ => false,
+        OnSteepGround | InAir | Seated | Vaulting => false,
     }
     if was_on_ground && ch.ground_body_id != contact.BODY_INDEX_STATIC {
         let bid = ch.ground_body_id
@@ -1073,7 +1073,7 @@ pub fn step_character(
                     vel.z = vel.z - into * steep_horiz.z
                 }
             },
-            _ => {},
+            OnGround | InAir | Seated | Vaulting => {},
         }
         vel = math.v3_mul_add(vel, dt, gravity)
     }
@@ -1274,7 +1274,7 @@ pub fn step_character(
     if (
         match ch.ground_state {
             OnGround => true,
-            _ => false,
+            OnSteepGround | InAir | Seated | Vaulting => false,
         }
     ) {
         ch.time_since_grounded = 0.0

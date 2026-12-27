@@ -583,7 +583,7 @@ fn shape_rolling_radius(k: shape.ShapeKind) -> f32 noalloc {
     match k {
         Sphere(center: _, radius: r) => r,
         Capsule(cap) => cap.radius,
-        _ => 0.0,
+        shape.Box(..) | shape.Hull(..) => 0.0,
     }
 }
 
@@ -727,7 +727,7 @@ fn still_hold(four: contact.PairFour, poses: List[body.PoseRow]) -> Simd[u32, 4]
 fn moving_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
     match bodies.metas.kind[i] {
         Static => math.VEC3_ZERO,
-        _ => bodies.sims.max_extent[i],
+        body.Kinematic | body.Dynamic => bodies.sims.max_extent[i],
     }
 }
 

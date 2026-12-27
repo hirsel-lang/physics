@@ -2736,11 +2736,11 @@ pub fn time_of_impact(
             let n = axis_at(axis, xf_a, end_b)
             let point_a = match axis {
                 FaceA(point, ..) => point,
-                _ => point_toward(a, xf_a.q, n),
+                Fixed(..) | Edges(..) | FaceB(..) => point_toward(a, xf_a.q, n),
             }
             let point_b = match axis {
                 FaceB(point, ..) => point,
-                _ => point_toward(b, end_b.q, math.v3_neg(n)),
+                Fixed(..) | Edges(..) | FaceA(..) => point_toward(b, end_b.q, math.v3_neg(n)),
             }
             let mut s2 = separation_along(n, xf_a, point_a, end_b, point_b)
             if float.gt(s2 - target, TOI_TOLERANCE) {

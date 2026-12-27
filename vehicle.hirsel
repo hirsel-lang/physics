@@ -609,7 +609,7 @@ pub fn pre_step_vehicle(
             body.apply_torque(mut bodies, body.BodyId(index: bid, generation: 1u32), world_torque)
             return veh
         },
-        _ => {},
+        Wheeled | Tracked => {},
     }
     // Ground vehicles (Wheeled & Tracked)
     let chassis_up = math.q_rotate(xf.q, math.VEC3_AXIS_Y)
@@ -618,7 +618,7 @@ pub fn pre_step_vehicle(
     let abs_v_fwd = math.abs_f32(v_fwd)
     let is_tracked = match veh.kind {
         Tracked => true,
-        _ => false,
+        Wheeled | Helicopter => false,
     }
     // Speed-sensitive steering angle for wheeled vehicles: 35 deg at < 5 m/s -> 12 deg at >= 30 m/s
     let steer_deg: f32 = if float.le(abs_v_fwd, 5.0) {

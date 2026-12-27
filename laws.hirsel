@@ -1777,7 +1777,7 @@ fn rig_box(
     )
     let half = match kind {
         Static => math3d.Vec3(x: 0.01, y: 0.01, z: 0.01),
-        _ => math3d.Vec3(x: 0.3, y: 0.2, z: 0.25),
+        body.Kinematic | body.Dynamic => math3d.Vec3(x: 0.3, y: 0.2, z: 0.25),
     }
     let mut def = body.default_body_def(kind, shape.make_box(half, mat))
     let case: f32 = float.from_int(list.len(rig.b))
@@ -3110,7 +3110,7 @@ fn eq_oracle_contacts(
             eq_oracle_canonical(grid, cells, vox, size, h, kind, xf, center, mut out)
             return
         },
-        _ => {},
+        shape.Sphere(..) | shape.Capsule(..) => {},
     }
     let reach = math.aabb_inflate(shape.shape_aabb(kind, xf), margin)
     let half = 0.5 * size
@@ -3691,7 +3691,7 @@ fn buffer_landing_step(limit: u32) -> u32 {
                 if (
                     match ch.ground_state {
                         OnGround => true,
-                        _ => false
+                        OnSteepGround | InAir | Seated | Vaulting => false
                     }
                 ) {
                     // The next step is the first that starts on the ground.
@@ -4158,7 +4158,7 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
     // Standing up under 1.25 m lintel must be rejected (stays Crouch)!
     let stayed_crouch = match w_lintel.characters.stance[lc] {
         Crouch => true,
-        _ => false,
+        character.Stand | character.Prone => false,
     }
     assert(stayed_crouch)
     // Test climbing the 3-step 0.25 m voxel staircase at 60 Hz and 120 Hz
@@ -4655,7 +4655,7 @@ fn pose_frame_holds_caller_capacity() {
         assert(hp.active && hp.entity_id == 1000u32 + i && hp.zone == int.truncate(i % 4u32))
         let at_z = match hp.shape {
             HitCapsule(cap) => float.eq(cap.a.z, 0.5 * fi) && float.eq(cap.b.z, 0.5 * fi),
-            _ => false,
+            ballistics.HitObb(..) | ballistics.HitHull(..) => false,
         }
         assert(at_z)
         i += 1u32
@@ -5416,7 +5416,7 @@ fn p0_nonfinite_body_pose_refused() -> Result[(), ()] {
                     }
                     assert(matched)
                 },
-                _ => fail("body admitted a nonfinite position"),
+                Ok(..) => fail("body admitted a nonfinite position"),
             }
         }
     }
@@ -5918,7 +5918,7 @@ fn law_rewind_uses_ricochet_legs_and_retains_wall_contact() -> Result[(), ()] {
         HitVoxel(vx, vy, vz, material_id) => {
             assert(vx == 28i32 && vy == 2i32 && vz == 4i32 && material_id == 2u8)
         },
-        _ => return Error(()),
+        ballistics.HitBody(..) => return Error(()),
     }
     let mut reflected = ballistics.new_pose_frame(3u32)
     ballistics.push_hitbox(mut reflected, ricochet_target(7u32, 5.0, 0.55))
@@ -6885,7 +6885,7 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
     list.push(mut wide, v3(0.0, 1.0, 0.0))
     let too_many = match shape.make_convex_hull(wide) {
         Error(TooManyVertices) => true,
-        _ => false,
+        Ok(..) | Error(Degenerate) => false,
     }
     assert(too_many)
     let mut flat: List[math.Vec3] = list.with_capacity(5u64)
@@ -6896,7 +6896,7 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
     list.push(mut flat, v3(0.5, 0.0, 0.5))
     let degenerate = match shape.make_convex_hull(flat) {
         Error(Degenerate) => true,
-        _ => false,
+        Ok(..) | Error(TooManyVertices) => false,
     }
     holds(degenerate)
 }
@@ -7721,7 +7721,7 @@ fn wheel_support_ignores_one_body() -> Result[(), ()] {
 fn tested_tet_at(hit: ballistics.HistoricalSegmentHit, z: f32) -> bool noalloc {
     match hit.pose.shape {
         HitHull(xf, hull) => hull == 1u32 && v3_near(xf.p, v3(5.0, 0.0, z), 1.0e-6),
-        _ => false,
+        ballistics.HitCapsule(..) | ballistics.HitObb(..) => false,
     }
 }
 
@@ -7819,7 +7819,7 @@ fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
         0u32,
     ) {
         Ok(None) => (),
-        _ => return Error(()),
+        Ok(Some(..)) | Error(..) => return Error(()),
     }
     let Ok(
         Some(mid),

@@ -562,7 +562,8 @@ fn round_ends(kind: shape.ShapeKind, q: math.Quat) -> RoundEnds noalloc {
             let c = math.q_rotate(q_in_voxel, center)
             RoundEnds(a: c, b: c, unrotated)
         },
-        _ => RoundEnds(a: math.VEC3_ZERO, b: math.VEC3_ZERO, unrotated),
+        shape.Box(..)
+            | shape.Hull(..) => RoundEnds(a: math.VEC3_ZERO, b: math.VEC3_ZERO, unrotated),
     }
 }
 
@@ -595,7 +596,7 @@ fn collide_voxel_box(
             let rel = math.v3_sub(xf.p, vc)
             narrowphase.box_sphere_into(ext, math.v3_add(ends.a, rel), radius, mut out)
         },
-        _ => {
+        shape.Box(..) | shape.Hull(..) => {
             let vxf = math.Transform(p: vc, q: math.QUAT_IDENTITY)
             let wm = narrowphase.collide_shapes(Box(half_extents: ext), vxf, vc, kind, xf, xf.p)
             out.normal = wm.normal
@@ -1478,7 +1479,7 @@ fn scan_voxels(
             reach_sq = reach * reach
             reject = true
         },
-        _ => {},
+        shape.Sphere(..) | shape.Box(..) | shape.Hull(..) => {},
     }
     let mut cy = min_cy
     while cy <= max_cy {
@@ -1740,7 +1741,10 @@ pkg fn collide_shape_in_scratch(
             mut scratch.cell_hull,
             mut scratch.groups,
         ),
-        _ => collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups),
+        shape.Sphere(..)
+            | shape.Capsule(
+                ..,
+            ) => collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups),
     }
     merge_or_deep_exit(scratch.groups, grid, voxel_size_m, kind, xf, body_center, mut scratch.set)
 }
@@ -2030,7 +2034,7 @@ fn shape_face_normals(
             }
             n
         },
-        _ => 0u32,
+        shape.Sphere(..) | shape.Capsule(..) => 0u32,
     }
 }
 
@@ -2558,7 +2562,18 @@ fn collide_into_batch(
             collide_shape_in_scratch(grid, voxel_size_m, kind, xf, center, mut scratch)
             push_manifold_contacts(scratch.set, mut out)
         },
-        _ => collide_round_into_batch(grid, voxel_size_m, kind, xf, center, mut scratch, mut out),
+        shape.Sphere(..)
+            | shape.Capsule(
+                ..,
+            ) => collide_round_into_batch(
+            grid,
+            voxel_size_m,
+            kind,
+            xf,
+            center,
+            mut scratch,
+            mut out,
+        ),
     }
 }
 

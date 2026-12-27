@@ -435,7 +435,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     let props = shape.shape_mass_properties(def.shape)
     let is_dyn: bool = match def.kind {
         Dynamic => true,
-        _ => false,
+        Static | Kinematic => false,
     }
     let inv_mass: f32 = if is_dyn && float.gt(props.mass, 0.0) {
         1.0 / props.mass
@@ -651,7 +651,7 @@ pub fn is_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
 pub fn is_alive(store: BodyStore, idx: u32) -> bool noalloc {
     match store.life.state[int.widen(idx)] {
         Free => false,
-        _ => true,
+        Disabled | Awake | Sleeping => true,
     }
 }
 
@@ -660,14 +660,14 @@ pub fn is_enabled(store: BodyStore, idx: u32) -> bool noalloc {
     match store.life.state[int.widen(idx)] {
         Awake => true,
         Sleeping => true,
-        _ => false,
+        Free | Disabled => false,
     }
 }
 
 pub fn is_sleeping(store: BodyStore, idx: u32) -> bool noalloc {
     match store.life.state[int.widen(idx)] {
         Sleeping => true,
-        _ => false,
+        Free | Disabled | Awake => false,
     }
 }
 
@@ -711,7 +711,7 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
     (store.sims.flags[idx] & BODY_FLAG_DYNAMIC) != 0u32
         && match store.life.state[int.widen(idx)] {
             Awake => true,
-            _ => false,
+            Free | Disabled | Sleeping => false,
         }
 }
 
@@ -746,7 +746,7 @@ pkg fn list_awake(mut store: BodyStore) noalloc {
                     count += 1
                 }
             },
-            _ => {},
+            Free | Disabled | Sleeping => {},
         }
     }
     store.active_count = int.truncate(count)
@@ -769,7 +769,7 @@ pkg fn state_word(store: BodyStore, idx: u32) -> u32 noalloc {
     let life_bits: u32 = match store.life.state[int.widen(idx)] {
         Awake => STATE_WORD_ENABLED,
         Sleeping => STATE_WORD_ENABLED | STATE_WORD_SLEEPING,
-        _ => 0u32,
+        Free | Disabled => 0u32,
     }
     store.sims.flags[idx] | life_bits
 }
@@ -802,7 +802,7 @@ pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
             set_linear_velocity(mut store.states, idx, math.VEC3_ZERO)
             set_angular_velocity(mut store.states, idx, math.VEC3_ZERO)
         },
-        _ => {},
+        Free | Disabled | Sleeping => {},
     }
 }
 
@@ -822,7 +822,7 @@ pkg fn wake_index(mut store: BodyStore, idx: u32) noalloc {
         Awake => {
             store.life.sleep_time[i64] = 0.0
         },
-        _ => {},
+        Free | Disabled => {},
     }
 }
 

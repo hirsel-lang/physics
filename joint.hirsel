@@ -1896,7 +1896,7 @@ pkg fn solve_spherical_joint(
 fn spherical_is_limited(def: SphericalJointDef) -> bool noalloc {
     match (def.swing_limit, def.twist_limits) {
         (None, None) => false,
-        _ => true,
+        (Some(..), None | Some(..)) | (None, Some(..)) => true,
     }
 }
 
