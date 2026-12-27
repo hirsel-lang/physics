@@ -81,9 +81,9 @@ fn p0_wide8_contact_impulse_words() -> Result[(), ()] {
             let mut anchor = contact.NO_ANCHOR
             point.neg_mass = simd.from([-2.0f32, -3.0, -4.0, -5.0, 0.0, 0.0, 0.0, 0.0])
             bundle.solved[0].impulse = simd.from([1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0])
-            bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0])
-            bundle.mass_scale = simd.splat(0.5f32)
-            bundle.impulse_scale = simd.splat(0.25f32)
+            pool.rare8[0].bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0])
+            pool.rare8[0].mass_scale = simd.splat(0.5f32)
+            pool.rare8[0].impulse_scale = simd.splat(0.25f32)
             anchor.base = simd.from([1.0f32, -1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0])
             let impulses = solve_test_point(
                 mut pool,
@@ -111,8 +111,9 @@ fn p0_wide8_contact_impulse_words() -> Result[(), ()] {
     point.neg_mass = simd.splat(-1.0f32)
     row.solved[0].impulse = simd.from([0.0f32, 1.0, -0.0, nan, 0.0, 0.0, 0.0, 0.0])
     anchor.base = simd.from([nan, 0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    row.bias_rate = simd.splat(1.0f32)
-    row.mass_scale = simd.splat(1.0f32)
+    pool.rare8[0].bias_rate = simd.splat(1.0f32)
+    pool.rare8[0].mass_scale = simd.splat(1.0f32)
+    pool.rare8[0].impulse_scale = simd.splat(0.0f32)
     let clamped = solve_test_point(
         mut pool,
         mut bodies,

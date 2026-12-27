@@ -1216,8 +1216,10 @@ fn collide_same_pairs(mut w: World) -> bool {
     test_pairs(mut w.contacts, w.bodies.poses)
     contact.reorder_pairs(mut w.contacts)
     if w.contacts.walk.moved_count == 0u64 {
+        w.contacts.all_recycled = true
         return false
     }
+    w.contacts.all_recycled = false
     let mut balls = contact.NO_BALLS
     for m in 0u64 .. w.contacts.walk.moved_count {
         let f = w.contacts.walk.moved[m]
@@ -1895,17 +1897,17 @@ fn solve_step(
                     mut w.bodies,
                     ctx.inv_h,
                     cfg.contact_speed,
+                    ctx.contact_softness,
+                    ctx.static_softness,
                     sub == 0u32,
                     warm && together,
                 )
             } else {
-                contact.solve_contacts(
+                contact.relax_contacts(
                     mut w.contacts,
                     mut w.bodies,
                     ctx.inv_h,
-                    cfg.contact_speed,
-                    false,
-                    false,
+                    sub + 1u32 == cfg.substep_count && !ctx.any_restitution,
                 )
             }
             if !no_joints {

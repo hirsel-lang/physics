@@ -508,7 +508,10 @@ pkg fn integrate_positions(
 // Leave the solved impulses in the pair rows. A row that lasts one step also puts them
 // in the warm-start table.
 pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
-    contact.unpack_impulses(mut pool)
+    if !pool.unpacked {
+        contact.unpack_impulses(mut pool)
+        pool.unpacked = true
+    }
     contact.warm_start_advance_stamp(mut pool.warm_start)
     if pool.pairs.loose_count == 0u64 {
         return
