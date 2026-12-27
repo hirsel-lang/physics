@@ -923,12 +923,13 @@ fn step_after_characters(
     }
     prepare_spherical(mut w, ctx.contact_softness)
     solver.prepare_integration(mut w.bodies, cfg.gravity, ctx.h)
+    contact.pack_wide4_bundles(mut w.contacts, mut w.bodies)
     // Soft Step Substeps (IntegrateVel -> WarmStart -> Push -> IntegratePos -> Relax)
     let mut sub: u32 = 0u32
     while sub < cfg.substep_count {
         solver.integrate_velocities(mut w.bodies, ctx.h)
         // With warm starting off each tick starts from zero, and its substeps still carry impulses.
-        solver.warm_start_contacts(w.contacts, mut w.bodies)
+        contact.warm_start_contacts(w.contacts, mut w.bodies)
         vi = 0u32
         while vi < w.veh_count {
             vehicle.warm_start_tires(w.vehicles, vi, mut w.bodies)
@@ -952,17 +953,14 @@ fn step_after_characters(
         // Push with bias, integrate positions, then relax the same constraints.
         let mut use_bias = true
         loop {
-            if use_bias {
-                solver.push_contacts(
-                    mut w.contacts,
-                    mut w.bodies,
-                    ctx.inv_h,
-                    cfg.contact_speed,
-                    sub == 0u32,
-                )
-            } else {
-                solver.relax_contacts(mut w.contacts, mut w.bodies, ctx.inv_h)
-            }
+            contact.solve_contacts(
+                mut w.contacts,
+                mut w.bodies,
+                ctx.inv_h,
+                cfg.contact_speed,
+                use_bias,
+                sub == 0u32,
+            )
             vi = 0u32
             while vi < w.veh_count {
                 vehicle.solve_tires(
@@ -1031,7 +1029,7 @@ fn step_after_characters(
     if ctx.any_restitution {
         let mut ri: u32 = 0u32
         while ri < cfg.restitution_iterations {
-            solver.apply_restitution(
+            contact.apply_restitution(
                 mut w.contacts,
                 mut w.bodies,
                 ctx.inv_h,

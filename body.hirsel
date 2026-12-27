@@ -122,6 +122,7 @@ pub type BodyStore {
     metas: Columns[BodyMeta],
     life: BodyLife,
     integration: List[Integration],
+    contact_depth: List[u32],
     awake_count: u32,
     count: u32,
     capacity: u32,
@@ -191,10 +192,11 @@ fn empty_meta() -> BodyMeta noalloc {
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64)
-    let mut states: Columns[BodyState] = columns.with_capacity(cap64)
+    let mut states: Columns[BodyState] = columns.with_capacity(cap64 + 1u64)
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
     columns.fill(mut sims, cap64, EMPTY_SIM)
-    columns.fill(mut states, cap64, EMPTY_STATE)
+    // The last row supplies the zero motion and identity rotation of terrain.
+    columns.fill(mut states, cap64 + 1u64, EMPTY_STATE)
     columns.fill(mut metas, cap64, empty_meta())
     let mut state: List[LifeState] = list.with_capacity(cap64)
     list.fill(mut state, cap64, Free)
@@ -227,7 +229,19 @@ pub fn new_body_store(cap: u32) -> BodyStore {
             dw: math.VEC3_ZERO,
         ),
     )
-    BodyStore(sims, states, metas, life, integration, awake_count: 0u32, count: 0u32, capacity: cap)
+    let mut contact_depth: List[u32] = list.with_capacity(cap64)
+    list.fill(mut contact_depth, cap64, 0u32)
+    BodyStore(
+        sims,
+        states,
+        metas,
+        life,
+        integration,
+        contact_depth,
+        awake_count: 0u32,
+        count: 0u32,
+        capacity: cap,
+    )
 }
 
 // Add a body in the most recently freed slot, or else in the next unused one.

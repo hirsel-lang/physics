@@ -41,23 +41,71 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
         bound bytes 0 {
             let mut bundle = contact.CONTACT_WIDE4_ZERO
             bundle.lane_count = 4
-            bundle.normal_mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
-            bundle.normal_impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
+            bundle.points[0].mass = simd.from([2.0f32, 3.0, 4.0, 5.0])
+            bundle.points[0].impulse = simd.from([1.0f32, 2.0, 3.0, 4.0])
             bundle.bias_rate = simd.from([1.0f32, 2.0, 3.0, 4.0])
             bundle.mass_scale = simd.splat(0.5f32)
             bundle.impulse_scale = simd.splat(0.25f32)
-            contact.eval_wide4_push_impulse(
+            bundle.points[0].separation = simd.from([1.0f32, -1.0, 0.0, 2.0])
+            let impulses = contact.eval_wide4_push_impulse(
                 bundle,
-                [1.0f32, -1.0, 0.0, 2.0],
-                [-3.0f32, -4.0, 1.0, -1.0],
-                2.0f32,
-                3.0f32,
+                0u32,
+                simd.from([-3.0f32, -4.0, 1.0, -1.0]),
+                simd.splat(2.0f32),
+                simd.splat(3.0f32),
             )
+            let mut values = [0.0f32; 4]
+            inline.set_lanes(mut values, 0u64, impulses)
+            values
         },
     )
     let expected: Inline[f32, 4] = [3.0, 10.5, 0.25, 0.0]
     for lane in 0u64 .. 4u64 {
         assert(float.to_bits32(output[lane]) == float.to_bits32(expected[lane]))
+    }
+    Ok(())
+}
+
+@test
+fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Result[(), ()] {
+    let mut bodies = body.new_body_store(6u32)
+    let ball = shape.make_sphere(0.5, shape.default_material())
+    let _ = body.add_body(mut bodies, body.default_body_def(Static, ball))
+    for _ in 0u32 .. 5u32 {
+        let _ = body.add_body(mut bodies, body.default_body_def(Dynamic, ball))
+    }
+    let mut pool = contact.new_contact_pool(7u32)
+    let mut row = contact.ACTIVE_CONTACT_ZERO
+    row.normal = math.VEC3_AXIS_X
+    row.point_count = 1u32
+    row.inv_mass_a = 1.0
+    row.inv_mass_b = 1.0
+    // At 2^24 adding one rounds back down. The subtraction must happen first.
+    row.points[0].normal_impulse = 16777216.0
+    row.body_a = 0u32
+    row.body_b = 1u32
+    contact.push_contact(mut pool, row)
+    row.body_a = 1u32
+    row.body_b = 0u32
+    contact.push_contact(mut pool, row)
+    for i in 1u32 .. 6u32 {
+        row.body_a = if i == 1u32 {
+            contact.BODY_INDEX_STATIC
+        } else {
+            0u32
+        }
+        row.body_b = i
+        row.points[0].normal_impulse = float.from_int(i)
+        contact.push_contact(mut pool, row)
+    }
+    result.unwrap(
+        bound bytes 0 {
+            contact.pack_wide4_bundles(mut pool, mut bodies)
+            contact.warm_start_contacts(pool, mut bodies)
+        },
+    )
+    for i in 0u32 .. 6u32 {
+        assert(float.eq(bodies.states.linear_velocity[i].x, float.from_int(i)))
     }
     Ok(())
 }
@@ -93,8 +141,12 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     }
     assert(pool.count == at)
     contact.reset_contacts(mut pool)
+    let mut bodies = body.new_body_store(5u32)
+    let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
     for i in 0u32 .. 5u32 {
+        let _ = body.add_body(mut bodies, def)
         let mut row = contact.ACTIVE_CONTACT_ZERO
+        row.point_count = 1u32
         row.body_a = i
         row.sort_key = if i == 4u32 {
             1u64
@@ -108,8 +160,8 @@ fn law_contact_permutation_preserves_rows_and_shell_ties() -> Result[(), ()] {
     for i in 0u32 .. 5u32 {
         assert(pool.contacts.body_a[i] == expected[i])
     }
-    assert(contact.pack_wide4_bundles(mut pool) == 2u32)
-    assert(pool.wide4.lane_count[0] == 4u32 && pool.wide4.lane_count[1] == 1u32)
+    assert(contact.pack_wide4_bundles(mut pool, mut bodies) == 2u32)
+    assert(pool.wide4[0].lane_count == 4u32 && pool.wide4[1].lane_count == 1u32)
     Ok(())
 }
 
