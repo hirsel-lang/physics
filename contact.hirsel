@@ -1198,6 +1198,8 @@ pub type PairFour {
     touches: u32,
     bounces: u32,
     all_recycled: bool,
+    // Whether `recycled` changed in this step. Only set for a group in `moved`.
+    switched: bool,
     // Whether a cache row changed after `load_four` read it.
     outdated: bool,
     // All ones when the manifold still holds in this step. Only set for a group in `moved`.
@@ -1222,6 +1224,7 @@ const NO_FOUR: PairFour = PairFour(
     touches: 0u32,
     bounces: 0u32,
     all_recycled: false,
+    switched: false,
     outdated: false,
     holds: [0u32; 4],
     rotation_a: QUAD_ZERO,
@@ -1307,26 +1310,6 @@ pkg fn clear_misses(mut walk: PairWalk, candidates: u64) {
     }
 }
 
-// The first lane from `lane` on that holds a pair, counted over all groups.
-pkg fn pair_from(walk: PairWalk, lane: u64) -> u64 noalloc {
-    let mut at = lane
-    while at < 4u64 * walk.count
-        && (int.widen(walk.fours[at / 4u64].lanes) >> (at % 4u64) & 1u64) == 0u64 {
-        at += 1u64
-    }
-    at
-}
-
-// The key of a lane. The largest key after the last lane.
-pkg fn lane_key(walk: PairWalk, lane: u64) -> u64 noalloc {
-    if lane >= 4u64 * walk.count {
-        return 0xffff_ffff_ffff_ffffu64
-    }
-    let f = lane / 4u64
-    let k = lane % 4u64
-    (int.widen(walk.fours[f].body_a[k]) << 32u64) | int.widen(walk.fours[f].body_b[k])
-}
-
 // Note a candidate that is no pair. A walk without candidates is not kept, so it may run out of room.
 pkg fn add_miss(mut walk: PairWalk, key: u64) noalloc {
     if walk.miss_count == list.len(walk.misses) {
@@ -1334,6 +1317,38 @@ pkg fn add_miss(mut walk: PairWalk, key: u64) noalloc {
     }
     walk.misses[walk.miss_count] = key
     walk.miss_count += 1u64
+}
+
+// The first miss from `from` on that may overlap: its bounds do, or the walk has not met one of its
+// bodies.
+pkg fn skip_misses(walk: PairWalk, bodies: body.BodyStore, from: u64) -> u64 noalloc {
+    let mut m = from
+    while m < walk.miss_count {
+        let key = walk.misses[m]
+        let i = key >> 32u64
+        let j = key & 0xffff_ffffu64
+        let roles = int.wrapping_sub(bodies.poses[i].stamp, bodies.pose_step)
+            | int.wrapping_sub(bodies.poses[j].stamp, bodies.pose_step)
+        if roles >= body.POSE_STEP {
+            if math.aabb_overlaps(bodies.metas.aabb[i], bodies.metas.aabb[j]) {
+                break
+            }
+        } else {
+            let apart = simd.lt(bodies.poses[i].max, bodies.poses[j].min)
+                | simd.gt(bodies.poses[i].min, bodies.poses[j].max)
+            if simd.bitmask(apart) == 0u64 {
+                break
+            }
+        }
+        m += 1u64
+    }
+    m
+}
+
+// Take miss `m` off the list. The others keep their order: pairs that join in it fill fewer groups.
+pkg fn drop_miss(mut walk: PairWalk, m: u64) noalloc {
+    walk.miss_count -= 1u64
+    list.copy_within(mut walk.misses, m + 1u64, m, walk.miss_count - m)
 }
 
 // Note a body the walk meets. A walk that wakes a body meets the others again, and is not kept.

@@ -940,16 +940,19 @@ fn collide_four(
     kept: Inline[u32, 4],
     mut work: narrowphase.HullWork,
 ) noalloc {
+    let holds: Simd[u32, 4] = inline.lanes(kept, 0u64)
+    let held: Simd[u32, 4] = inline.lanes(four.recycled, 0u64)
+    four.switched = simd.bitmask(simd.eq(holds, held)) != 15u64
     four.recycled = kept
     four.all_recycled = (kept[0] & kept[1] & kept[2] & kept[3]) != 0u32
     four.outdated = !four.all_recycled
     if four.all_recycled {
         return
     }
-    for k in 0u32 .. 4u32 {
-        if kept[k] != 0u32 || (four.lanes >> k & 1u32) == 0u32 {
-            continue
-        }
+    let mut left = four.lanes & ~int.truncate(simd.bitmask(holds))
+    while left != 0u32 {
+        let k = int.trailing_zeros(left)
+        left &= left - 1u32
         let i = four.body_a[k]
         let j = four.body_b[k]
         let round = simd.lt(
@@ -979,14 +982,23 @@ fn collide_four(
     }
 }
 
-// Note which pairs of a group touch. Whether a pair now has another number of points. The solver
-// updates the separations of a kept manifold from its pose.
-fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) -> bool noalloc {
+// Whether every pair of a group of the last walk still has as many points. Then the same pairs touch, and
+// with the same restitution: a body that changed its shape or material takes a new walk.
+fn keeps_counts(four: contact.PairFour, rows: List[contact.CachedPair]) -> bool noalloc {
+    let a = rows[four.at[0]].point_count ^ four.point_count[0]
+    let b = rows[four.at[1]].point_count ^ four.point_count[1]
+    let c = rows[four.at[2]].point_count ^ four.point_count[2]
+    let d = rows[four.at[3]].point_count ^ four.point_count[3]
+    (a | b | c | d) == 0u32
+}
+
+// Note which pairs of a group touch. The solver updates the separations of a kept manifold from its
+// pose.
+fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) noalloc {
     let a = four.at[0]
     let b = four.at[1]
     let c = four.at[2]
     let d = four.at[3]
-    let old: Simd[u32, 4] = inline.lanes(four.point_count, 0u64)
     let in_a = rows[a].point_count
     let in_b = rows[b].point_count
     let in_c = rows[c].point_count
@@ -1006,7 +1018,6 @@ fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) -> boo
     let bounces: u32 = int.truncate(simd.bitmask(simd.gt(restitution, simd.splat(0.0))))
     four.touches = touches & four.lanes
     four.bounces = touches & four.lanes & bounces
-    simd.bitmask(simd.eq(counts, old)) != 15u64
 }
 
 // Test the pairs of the last walk, and list the groups with a manifold to renew. A pair that no longer
@@ -1033,28 +1044,66 @@ fn test_pairs(mut pool: contact.ContactPool, poses: List[body.PoseRow]) noalloc 
     pool.walk.moved_count = moved
 }
 
+// List the candidates that have no lane. Both are in the order of the keys, and the list has room for
+// all of them. False when the walk met no awake body of one.
+fn list_misses(
+    mut walk: contact.PairWalk,
+    broad: broadphase.Broadphase,
+    count: u64,
+    bodies: body.BodyStore,
+) -> bool noalloc {
+    let awake = bodies.pose_step + body.ROLE_AWAKE
+    let mut all_awake = true
+    let mut n = walk.miss_count
+    let mut f = 0u64
+    let mut lanes = 0u32
+    if walk.count > 0u64 {
+        lanes = walk.fours[0].lanes
+    }
+    // The pair of the lowest lane left, or 0 before the first.
+    let mut kept = 0u64
+    for at in 0u64 .. count {
+        let key = broadphase.pair_at(broad, at)
+        while kept < key {
+            if lanes != 0u32 {
+                let k = int.trailing_zeros(lanes)
+                lanes &= lanes - 1u32
+                kept = (int.widen(walk.fours[f].body_a[k]) << 32u64)
+                    | int.widen(walk.fours[f].body_b[k])
+            } else if f + 1u64 < walk.count {
+                f += 1u64
+                lanes = walk.fours[f].lanes
+            } else {
+                kept = 0xffff_ffff_ffff_ffffu64
+            }
+        }
+        if key != kept {
+            walk.misses[n] = key
+            n += 1u64
+            all_awake = all_awake
+                && (
+                    bodies.poses[key >> 32u64].stamp == awake
+                        || bodies.poses[key & 0xffff_ffffu64].stamp == awake
+                )
+        }
+    }
+    walk.miss_count = n
+    all_awake
+}
+
 // List the new candidates that have no lane in the last walk. Both are in the order of the keys. A pair
 // of the walk that is no longer a candidate is apart, and leaves with the others. False when a candidate
 // has no awake body: only a new walk skips those in the next steps too.
 fn find_misses(mut w: World, candidates: u64) -> bool {
     contact.clear_misses(mut w.contacts.walk, broadphase.pair_room(w.broadphase))
-    let mut kept = 0u64
-    let mut lane = 0u64
-    for at in 0u64 .. candidates {
-        let key = broadphase.pair_at(w.broadphase, at)
-        while kept < key {
-            lane = contact.pair_from(w.contacts.walk, lane)
-            kept = contact.lane_key(w.contacts.walk, lane)
-            lane += 1u64
+    if !list_misses(mut w.contacts.walk, w.broadphase, candidates, w.bodies) {
+        for m in 0u64 .. w.contacts.walk.miss_count {
+            let key = w.contacts.walk.misses[m]
+            if !body.is_awake_dynamic(w.bodies, int.truncate(key >> 32u64))
+                && !body.is_awake_dynamic(w.bodies, int.truncate(key)) {
+                return false
+            }
         }
-        if kept == key {
-            continue
-        }
-        if !body.is_awake_dynamic(w.bodies, int.truncate(key >> 32u64))
-            && !body.is_awake_dynamic(w.bodies, int.truncate(key)) {
-            return false
-        }
-        contact.add_miss(mut w.contacts.walk, key)
     }
     w.contacts.walk.version = broadphase.pairs_version(w.broadphase)
     true
@@ -1077,49 +1126,10 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
         && !find_misses(mut w, candidates) {
         return false
     }
-    let mut joined = 0u32
-    let mut last = 0u64
-    let mut group = 0u64
-    let mut kept = 0u64
-    for m in 0u64 .. w.contacts.walk.miss_count {
-        let key = w.contacts.walk.misses[m]
-        let i: u32 = int.truncate(key >> 32u64)
-        let j: u32 = int.truncate(key)
-        if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j])
-            && joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
-            // The bodies the walk met have a role in it.
-            let mut role_i = int.wrapping_sub(w.bodies.poses[i].stamp, w.bodies.pose_step)
-            if role_i >= body.POSE_STEP {
-                meet_body(mut w, i)
-                role_i = w.bodies.poses[i].stamp - w.bodies.pose_step
-            }
-            let mut role_j = int.wrapping_sub(w.bodies.poses[j].stamp, w.bodies.pose_step)
-            if role_j >= body.POSE_STEP {
-                meet_body(mut w, j)
-                role_j = w.bodies.poses[j].stamp - w.bodies.pose_step
-            }
-            // A hit would wake a sleeping body.
-            if ((role_i | role_j) & body.ROLE_ASLEEP) != 0u64
-                || w.contacts.walk.count == 0u64
-                || joined == MAX_JOINED {
-                return false
-            }
-            joined += 1u32
-            if key < last {
-                group = 0u64
-            }
-            last = key
-            let is_static = role_i == 0u64 || role_j == 0u64
-            group = contact.join_pair(mut w.contacts, key, is_static, group)
-        } else {
-            w.contacts.walk.misses[kept] = key
-            kept += 1u64
-        }
-    }
-    w.contacts.walk.miss_count = kept
     let mut revisions = 0u64
     let mut flags = 0u32
-    for b in 0u64 .. w.contacts.walk.body_count {
+    let packed = w.contacts.walk.body_count
+    for b in 0u64 .. packed {
         let i = w.contacts.walk.bodies[b]
         revisions = int.wrapping_add(
             revisions,
@@ -1141,6 +1151,51 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
     }
     if revisions != w.contacts.walk.revisions {
         return false
+    }
+    let mut joined = 0u32
+    let mut last = 0u64
+    let mut group = 0u64
+    let mut m = 0u64
+    while true {
+        m = contact.skip_misses(w.contacts.walk, w.bodies, m)
+        if m >= w.contacts.walk.miss_count {
+            break
+        }
+        let key = w.contacts.walk.misses[m]
+        let i: u32 = int.truncate(key >> 32u64)
+        let j: u32 = int.truncate(key)
+        if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+            m += 1u64
+            continue
+        }
+        // The bodies the walk met have a role in it.
+        let mut role_i = int.wrapping_sub(w.bodies.poses[i].stamp, w.bodies.pose_step)
+        if role_i >= body.POSE_STEP {
+            meet_body(mut w, i)
+            role_i = w.bodies.poses[i].stamp - w.bodies.pose_step
+        }
+        let mut role_j = int.wrapping_sub(w.bodies.poses[j].stamp, w.bodies.pose_step)
+        if role_j >= body.POSE_STEP {
+            meet_body(mut w, j)
+            role_j = w.bodies.poses[j].stamp - w.bodies.pose_step
+        }
+        // A hit would wake a sleeping body.
+        if ((role_i | role_j) & body.ROLE_ASLEEP) != 0u64
+            || w.contacts.walk.count == 0u64
+            || joined == MAX_JOINED {
+            return false
+        }
+        joined += 1u32
+        if key < last {
+            group = 0u64
+        }
+        last = key
+        let is_static = role_i == 0u64 || role_j == 0u64
+        group = contact.join_pair(mut w.contacts, key, is_static, group)
+        contact.drop_miss(mut w.contacts.walk, m)
+    }
+    for b in packed .. w.contacts.walk.body_count {
+        flags |= w.bodies.sims.flags[w.contacts.walk.bodies[b]]
     }
     w.contacts.walk.any_fast = (flags & body.BODY_FLAG_IS_FAST) != 0u32
     if list.len(w.spherical_joints) > 0 {
@@ -1174,19 +1229,26 @@ fn collide_same_pairs(mut w: World) -> bool {
         let f = w.contacts.walk.moved[m]
         let mut kept = w.contacts.walk.fours[f].holds
         let mut fits: Inline[u32, 4] = [0xffff_ffffu32; 4]
-        for k in 0u32 .. 4u32 {
-            if (w.contacts.walk.fours[f].joined >> k & 1u32) != 0u32 {
-                kept[k] = 0u32
-                fits[k] = 0u32
+        let joined = w.contacts.walk.fours[f].joined
+        if joined != 0u32 {
+            for k in 0u32 .. 4u32 {
+                if (joined >> k & 1u32) != 0u32 {
+                    kept[k] = 0u32
+                    fits[k] = 0u32
+                }
             }
-            let i = w.contacts.walk.fours[f].body_a[k]
-            let j = w.contacts.walk.fours[f].body_b[k]
-            if ((w.bodies.sims.flags[i] | w.bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST)
-                != 0u32 {
-                kept[k] = 0u32
+            w.contacts.walk.fours[f].joined = 0u32
+        }
+        if w.contacts.walk.any_fast {
+            for k in 0u32 .. 4u32 {
+                let i = w.contacts.walk.fours[f].body_a[k]
+                let j = w.contacts.walk.fours[f].body_b[k]
+                if ((w.bodies.sims.flags[i] | w.bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST)
+                    != 0u32 {
+                    kept[k] = 0u32
+                }
             }
         }
-        w.contacts.walk.fours[f].joined = 0u32
         collide_four(
             mut w.contacts.walk.fours[f],
             mut w.contacts.pairs.rows,
@@ -1202,10 +1264,11 @@ fn collide_same_pairs(mut w: World) -> bool {
     let mut changed = w.contacts.walk.parted
     for m in 0u64 .. w.contacts.walk.moved_count {
         let f = w.contacts.walk.moved[m]
-        if count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows) {
+        if !keeps_counts(w.contacts.walk.fours[f], w.contacts.pairs.rows) {
+            count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
             changed = true
         }
-        if changed {
+        if changed || !w.contacts.walk.fours[f].switched {
             continue
         }
         for k in 0u32 .. 4u32 {
@@ -1393,7 +1456,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
     close_four(mut w, mut open)
     contact.collide_balls(mut w.contacts.pairs.rows, mut open.balls, w.bodies.poses)
     for f in 0u64 .. w.contacts.walk.count {
-        let _ = count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
+        count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
     }
     if every {
         return
