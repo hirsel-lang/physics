@@ -162,6 +162,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     copy_over(mut w.contacts.pairs.resting, snap.resting)
     contact.reserve_contacts(mut w.contacts, int.narrow(list.len(snap.contacts)))
     w.contacts.count = int.narrow(list.len(snap.contacts))
+    contact.edited(mut w.contacts)
     for i in 0u32 .. w.contacts.count {
         contact.set_contact(mut w.contacts.contacts, i, snap.contacts[int.widen(i)])
     }

@@ -768,6 +768,8 @@ type Schedule {
     // The body revision, which covers every change of a body's kind and every restored snapshot.
     revision: u32,
     count: u32,
+    // The listed contacts are still the ones below.
+    current: bool,
     body_a: List[u32],
     body_b: List[u32],
     point_count: List[u32],
@@ -811,6 +813,14 @@ pub type ContactPool {
     batch_count: u32,
     independent: bool,
     order: List[u32],
+    // Where the last sort put each contact, in the order they were listed, and how many there were.
+    // A step that lists the same contacts keeps the sorted rows. Zero when the rows were edited.
+    place: List[u32],
+    placed: u32,
+    // Every contact listed since the reset is the one listed there the step before.
+    repeating: bool,
+    // The last two steps had the same contacts, so the next one may keep the sorted rows.
+    steady: bool,
     schedule: Schedule,
     count: u32,
     capacity: u32,
@@ -824,7 +834,7 @@ fn new_schedule(cap: u64) -> Schedule {
     list.fill(mut body_b, cap, 0u32)
     let mut point_count: List[u32] = list.with_capacity(cap)
     list.fill(mut point_count, cap, 0u32)
-    Schedule(revision: 0u32, count: 0u32, body_a, body_b, point_count)
+    Schedule(revision: 0u32, count: 0u32, current: false, body_a, body_b, point_count)
 }
 
 pub fn new_contact_pool(cap: u32) -> ContactPool {
@@ -837,6 +847,8 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut kept, cap64, NOTHING_KEPT)
     let mut order: List[u32] = list.with_capacity(cap64)
     list.fill(mut order, cap64, 0u32)
+    let mut place: List[u32] = list.with_capacity(cap64)
+    list.fill(mut place, cap64, 0u32)
     ContactPool(
         pairs: new_pair_cache(cap64),
         contacts,
@@ -845,6 +857,10 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         batch_count: 0u32,
         independent: false,
         order,
+        place,
+        placed: 0u32,
+        repeating: false,
+        steady: false,
         schedule: new_schedule(cap64),
         count: 0u32,
         capacity: cap,
@@ -862,6 +878,7 @@ pkg fn reserve_contacts(mut pool: ContactPool, cap: u32) {
     list.fill(mut pool.wide4, more, CONTACT_WIDE4_ZERO)
     list.fill(mut pool.kept, more, NOTHING_KEPT)
     list.fill(mut pool.order, more, 0u32)
+    list.fill(mut pool.place, more, 0u32)
     list.fill(mut pool.schedule.body_a, more, 0u32)
     list.fill(mut pool.schedule.body_b, more, 0u32)
     list.fill(mut pool.schedule.point_count, more, 0u32)
@@ -919,6 +936,7 @@ fn forget_resting(mut cache: PairCache, idx: u32) noalloc {
 }
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
+    pool.repeating = pool.placed != 0u32
     pool.count = 0u32
     release_loose(mut pool.pairs)
 }
@@ -965,6 +983,7 @@ pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
         ci += 1u32
     }
     pool.count = kept
+    edited(mut pool)
     forget_warm_start(mut pool.warm_start, body_index)
 }
 
@@ -1018,7 +1037,26 @@ pkg fn forget_body_and_wake(
         ci += 1u32
     }
     pool.count = kept
+    edited(mut pool)
     forget_warm_start(mut pool.warm_start, body_index)
+}
+
+// The rows no longer are what the last sort left.
+pkg fn edited(mut pool: ContactPool) noalloc {
+    pool.placed = 0u32
+    pool.repeating = false
+    pool.schedule.current = false
+}
+
+// Put the rows back in the order they were listed in, to list other ones from here on.
+fn stop_repeating(mut pool: ContactPool) noalloc {
+    let n = pool.placed
+    for i in 0u32 .. n {
+        pool.order[int.widen(i)] = pool.place[int.widen(i)]
+    }
+    permute(mut pool.contacts, mut pool.order, n)
+    edited(mut pool)
+    pool.steady = false
 }
 
 // List the touching pair in row `at`.
@@ -1031,8 +1069,25 @@ pkg fn list_contact(
     is_static: bool,
     recycled: bool,
 ) {
-    reserve_row(mut pool)
     let idx = pool.count
+    if pool.repeating {
+        if idx < pool.placed {
+            let to = pool.place[int.widen(idx)]
+            if pool.contacts.sort_key[to] == sort_key
+                && pool.contacts.pair[to] == int.truncate(at)
+                && pool.contacts.point_count[to] == pool.pairs.rows[at].point_count
+                && pool.contacts.body_a[to] == body_a
+                && pool.contacts.body_b[to] == body_b
+                && pool.contacts.is_static[to] == is_static {
+                pool.contacts.recycled[to] = recycled
+                pool.count = idx + 1u32
+                return
+            }
+        }
+        stop_repeating(mut pool)
+    }
+    reserve_row(mut pool)
+    edited(mut pool)
     pool.contacts.sort_key[idx] = sort_key
     pool.contacts.body_a[idx] = body_a
     pool.contacts.body_b[idx] = body_b
@@ -1137,13 +1192,45 @@ fn partition_pairs(mut order: List[u32], rows: Columns[ActiveContact], n: u32) -
     true
 }
 
+// Move row `order[dst]` to `dst`. Close each cycle with its saved first row. Uses up `order`.
+fn permute(mut rows: Columns[ActiveContact], mut order: List[u32], n: u32) noalloc {
+    for start in 0u32 .. n {
+        let mut dst = start
+        let mut src = order[int.widen(dst)]
+        if src == start {
+            continue
+        }
+        let saved = get_contact(rows, start)
+        while src != start {
+            move_contact(mut rows, dst, src)
+            order[int.widen(dst)] = dst
+            dst = src
+            src = order[int.widen(dst)]
+        }
+        set_contact(mut rows, dst, saved)
+        order[int.widen(dst)] = dst
+    }
+}
+
 fn shell_sort_by_key(mut pool: ContactPool) noalloc {
     let n = pool.count
+    if pool.repeating {
+        if n == pool.placed {
+            return
+        }
+        stop_repeating(mut pool)
+    }
+    if pool.steady {
+        pool.placed = n
+    }
     let mut first = 1u32
     while first < n && pool.contacts.sort_key[first - 1u32] <= pool.contacts.sort_key[first] {
         first += 1u32
     }
     if first >= n {
+        for i in 0u32 .. pool.placed {
+            pool.place[int.widen(i)] = i
+        }
         return
     }
     if !partition_pairs(mut pool.order, pool.contacts, n) {
@@ -1152,23 +1239,10 @@ fn shell_sort_by_key(mut pool: ContactPool) noalloc {
         }
         sort_indices(mut pool.order, pool.contacts, int.widen(n))
     }
-    // order[dst] names the original row. Close each cycle with its saved first row.
-    for start in 0u32 .. n {
-        let mut dst = start
-        let mut src = pool.order[int.widen(dst)]
-        if src == start {
-            continue
-        }
-        let saved = get_contact(pool.contacts, start)
-        while src != start {
-            move_contact(mut pool.contacts, dst, src)
-            pool.order[int.widen(dst)] = dst
-            dst = src
-            src = pool.order[int.widen(dst)]
-        }
-        set_contact(mut pool.contacts, dst, saved)
-        pool.order[int.widen(dst)] = dst
+    for dst in 0u32 .. pool.placed {
+        pool.place[int.widen(pool.order[int.widen(dst)])] = dst
     }
+    permute(mut pool.contacts, mut pool.order, n)
 }
 
 pub fn sort_contacts(mut pool: ContactPool) noalloc {
@@ -2142,6 +2216,9 @@ fn is_scheduled(pool: ContactPool, revision: u32) -> bool noalloc {
     if pool.schedule.count != pool.count || pool.schedule.revision != revision {
         return false
     }
+    if pool.schedule.current {
+        return true
+    }
     for i in 0u32 .. pool.count {
         let at: u64 = int.widen(i)
         if pool.schedule.body_a[at] != pool.contacts.body_a[i]
@@ -2269,6 +2346,8 @@ pkg fn pack_wide4_bundles(
     if !scheduled {
         schedule_wide4(mut pool, mut bodies)
     }
+    pool.schedule.current = true
+    pool.steady = scheduled
     let n = pool.batch_count
     for k in 0u64 .. int.widen(n) {
         pack_batch(
