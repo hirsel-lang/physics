@@ -35,8 +35,28 @@ fn build_flat_voxel_floor(x0: i32, x1: i32, z0: i32, z1: i32, mat: u8) -> voxel_
     grid
 }
 
+fn solve_test_point(
+    mut row: contact.ContactWide4,
+    mut states: Columns[body.BodyState],
+    speed: Inline[f32, 4],
+    inv_h: f32,
+) -> contact.Lane noalloc {
+    // The first endpoint stays still. Give each second endpoint the
+    // requested speed along the normal, without any angular velocity.
+    row.normal.x = simd.splat(1.0f32)
+    row.point_count = 1u32
+    row.body_a = [4u32; 4]
+    row.body_b = [0u32, 1, 2, 3]
+    for i in 0u32 .. 4u32 {
+        states.linear_velocity[i] = v3(speed[i], 0.0, 0.0)
+    }
+    contact.solve_batch(mut row, mut states, simd.splat(inv_h), simd.splat(-3.0f32), true)
+    row.points[0].impulse
+}
+
 @test
 fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
+    let mut bodies = body.new_body_store(4u32)
     let output = result.unwrap(
         bound bytes 0 {
             let mut bundle = contact.CONTACT_WIDE4_ZERO
@@ -47,12 +67,11 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
             bundle.mass_scale = simd.splat(0.5f32)
             bundle.impulse_scale = simd.splat(0.25f32)
             bundle.points[0].separation = simd.from([1.0f32, -1.0, 0.0, 2.0])
-            let impulses = contact.eval_wide4_push_impulse(
-                bundle,
-                0u32,
-                simd.from([-3.0f32, -4.0, 1.0, -1.0]),
-                simd.splat(2.0f32),
-                simd.splat(-3.0f32),
+            let impulses = solve_test_point(
+                mut bundle,
+                mut bodies.states,
+                [-3.0f32, -4.0, 1.0, -1.0],
+                2.0,
             )
             let mut values = [0.0f32; 4]
             inline.set_lanes(mut values, 0u64, impulses)
@@ -71,13 +90,7 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     row.points[0].separation = simd.from([nan, 0.0, -0.0, 0.0])
     row.bias_rate = simd.splat(1.0f32)
     row.mass_scale = simd.splat(1.0f32)
-    let clamped = contact.eval_wide4_push_impulse(
-        row,
-        0u32,
-        simd.from([0.0f32, nan, 0.0, 0.0]),
-        simd.splat(1.0f32),
-        simd.splat(-3.0f32),
-    )
+    let clamped = solve_test_point(mut row, mut bodies.states, [0.0f32, nan, 0.0, 0.0], 1.0)
     assert(float.eq(simd.extract(clamped, 0), 3.0))
     assert(bits_eq(simd.extract(clamped, 1), 0u32))
     assert(bits_eq(simd.extract(clamped, 2), 0u32))
