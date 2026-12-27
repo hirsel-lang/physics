@@ -527,9 +527,9 @@ fn stop_at_impact(
             // Always over the whole step, so the earliest hit does not depend on the
             // order bodies are visited in.
             let toi = narrowphase.time_of_impact(
-                bodies.metas.shape[sj].kind,
+                bodies.shapes[int.widen(sj)].kind,
                 bodies.sims.transform[sj],
-                bodies.metas.shape[i].kind,
+                bodies.shapes[int.widen(i)].kind,
                 sweep,
                 1.0,
             )
@@ -570,7 +570,7 @@ fn stop_at_impact(
         if hit.hit {
             // Offset ray start to leading surface of shape along travel direction
             let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
-            let lead_pt = shape.shape_support(bodies.metas.shape[i].kind, xf0, dir)
+            let lead_pt = shape.shape_support(bodies.shapes[int.widen(i)].kind, xf0, dir)
             lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
             hit = static_world.raycast(ray, disp_len + lead_dist + math.VOXEL_REST_OFFSET)
         }
@@ -610,7 +610,7 @@ fn stop_at_impact(
     if let Some(normal) = world_normal {
         let vn = math.v3_dot(v_toi, normal)
         if float.lt(vn, 0.0) {
-            let e = math.clamp(bodies.metas.shape[i].material.restitution, 0.0, 1.0)
+            let e = math.clamp(bodies.shapes[int.widen(i)].material.restitution, 0.0, 1.0)
             v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
         }
     }
@@ -619,7 +619,7 @@ fn stop_at_impact(
     bodies.metas.aabb[
         i
     ] = math.aabb_inflate(
-        shape.shape_aabb(bodies.metas.shape[i].kind, xf),
+        shape.shape_aabb(bodies.shapes[int.widen(i)].kind, xf),
         math.SPECULATIVE_DISTANCE,
     )
     true

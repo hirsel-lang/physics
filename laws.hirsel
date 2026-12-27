@@ -938,10 +938,11 @@ fn law_edits_between_steps_reach_kept_pairs() -> Result[(), ()] {
             for side in 0u64 .. 2u64 {
                 if tick == 30u32 {
                     if edit == 0u32 {
-                        // A smaller sphere, written straight into the row.
-                        let mut meta = capture_world_snapshot(worlds[side]).bodies[1].meta
-                        meta.shape = shape.make_sphere(0.48, bouncy)
-                        body.set_body_meta(mut worlds[side].bodies.metas, ids[1].index, meta)
+                        body.set_shape(
+                            mut worlds[side].bodies,
+                            ids[1].index,
+                            shape.make_sphere(0.48, bouncy),
+                        )
                     }
                     if edit == 1u32 {
                         let _ = add_spherical_joint(
@@ -2249,9 +2250,7 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
     restore_world_snapshot(mut w, snap)
-    let mut meta = snap.bodies[1u64].meta
-    meta.shape = shape.make_sphere(0.49, shape.default_material())
-    body.set_body_meta(mut w.bodies.metas, id.index, meta)
+    body.set_shape(mut w.bodies, id.index, shape.make_sphere(0.49, shape.default_material()))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
     // The same pair touches along another axis before the restore. Its packed manifold must not

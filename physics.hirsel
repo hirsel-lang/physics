@@ -759,10 +759,10 @@ fn refill_pair(
     let mut manifold = narrowphase.WORLD_MANIFOLD_EMPTY
     narrowphase.collide_relative(
         mut manifold,
-        bodies.metas.shape[i].kind,
+        bodies.shapes[int.widen(i)].kind,
         a,
         bodies.sims.center[i],
-        bodies.metas.shape[j].kind,
+        bodies.shapes[int.widen(j)].kind,
         relative,
         bodies.sims.center[j],
         mut axis,
@@ -786,18 +786,18 @@ fn refill_pair(
     contact.keep_manifold(mut pair, manifold)
     pair.axis = axis
     let friction = mix_friction(
-        bodies.metas.shape[i].material.friction,
-        bodies.metas.shape[j].material.friction,
+        bodies.shapes[int.widen(i)].material.friction,
+        bodies.shapes[int.widen(j)].material.friction,
     )
     let restitution = mix_restitution(
-        bodies.metas.shape[i].material.restitution,
-        bodies.metas.shape[j].material.restitution,
+        bodies.shapes[int.widen(i)].material.restitution,
+        bodies.shapes[int.widen(j)].material.restitution,
     )
     let rolling = mix_rolling(
-        bodies.metas.shape[i].material.rolling_resistance,
-        bodies.metas.shape[j].material.rolling_resistance,
-        bodies.metas.shape[i].kind,
-        bodies.metas.shape[j].kind,
+        bodies.shapes[int.widen(i)].material.rolling_resistance,
+        bodies.shapes[int.widen(j)].material.rolling_resistance,
+        bodies.shapes[int.widen(i)].kind,
+        bodies.shapes[int.widen(j)].kind,
     )
     pair.materials = inline.lanes([friction, restitution, rolling, 0.0f32], 0u64)
     if manifold.point_count == 0u32 {
@@ -1179,7 +1179,7 @@ fn generate_contacts(
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {
-                let sh = w.bodies.metas.shape[bi]
+                let sh = w.bodies.shapes[int.widen(bi)]
                 voxel_collide.collide_shape_in_scratch(
                     grid,
                     w.config.voxel_size_m,

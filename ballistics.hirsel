@@ -486,7 +486,7 @@ pkg fn raycast_bodies(
             && body.is_enabled(bodies, bi)
             && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
             let xf = bodies.sims.transform[bi]
-            let found = match bodies.metas.shape[bi].kind {
+            let found = match bodies.shapes[int.widen(bi)].kind {
                 Sphere(center: c, radius: r) => {
                     let wc = math.tf_point(xf, c)
                     ray_vs_capsule(p0, p1, math3d.Capsule(a: wc, b: wc, radius: r))

@@ -85,7 +85,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
         let mut spheres = 0u32
         for lane in 0u64 .. 4u64 {
             let i = active_or_last(bodies, k + int.truncate(lane))
-            match bodies.metas.shape[i].kind {
+            match bodies.shapes[int.widen(i)].kind {
                 Sphere(center, radius) => {
                     put3(mut v, END_A + lane, center)
                     put3(mut v, END_B + lane, center)

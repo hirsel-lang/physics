@@ -456,7 +456,7 @@ fn gather_capsule_contacts(
         }
         if body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb, bodies.metas.aabb[bi]) {
             let wm = narrowphase.collide_shapes(
-                bodies.metas.shape[bi].kind,
+                bodies.shapes[int.widen(bi)].kind,
                 bodies.sims.transform[bi],
                 bodies.sims.center[bi],
                 kind,

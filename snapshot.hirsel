@@ -6,6 +6,7 @@ pub type BodySnapshot {
     sim: body.BodySim,
     state: body.BodyState,
     meta: body.BodyMeta,
+    shape: shape.Shape,
 }
 
 pub type PhysicsSnapshot {
@@ -64,7 +65,7 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         let Some(meta) = columns.get(w.bodies.metas, at) else {
             break
         }
-        list.push(mut bodies, BodySnapshot(sim, state, meta))
+        list.push(mut bodies, BodySnapshot(sim, state, meta, shape: w.bodies.shapes[at]))
     }
     let capacity = contact.warm_capacity(w.contacts.warm_start)
     let mut warm_entries: List[
@@ -154,6 +155,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
         body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
         body.set_body_state(mut w.bodies.states, i, snap.bodies[at].state)
         body.set_body_meta(mut w.bodies.metas, i, snap.bodies[at].meta)
+        w.bodies.shapes[at] = snap.bodies[at].shape
         w.bodies.sims.contact_revision[i] = snap.bodies[at].sim.contact_revision
         w.bodies.metas.contact_revision[i] = snap.bodies[at].meta.contact_revision
     }
