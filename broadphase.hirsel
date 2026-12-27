@@ -4,9 +4,10 @@
 // tree itself is four boxes wide and packed, rebuilt by median splits when updates have loosened it.
 //
 // Everything here is derived. Each step checks every body's kind and tight bounds against the record
-// its candidates were found with, so a restored, recycled, teleported or directly written body is
-// found again. Callers keep only pairs whose tight bounds overlap, in slot order, so neither the
-// enlarged bounds nor the tree's shape can reach a result.
+// its candidates were found with, so a restored, recycled or teleported body is found again. While the
+// body revision holds, only the step itself moves bodies, and it notes the ones that left. Callers keep
+// only pairs whose tight bounds overlap, in slot order, so neither the enlarged bounds nor the tree's
+// shape can reach a result.
 const ABSENT: u32 = 0u32
 
 const FIXED: u32 = 1u32
@@ -34,6 +35,11 @@ type Record {
     slot: u32,
     // The `fixed_version` in which this box overlapped nothing fixed.
     clear_in: u64,
+}
+
+// The bounds of eight awake bodies in the order of the awake list, by lanes: min x, y, z and max x, y, z.
+type Reach {
+    row: Inline[f32, 48],
 }
 
 // Level 0 nodes hold body boxes; a node of level L holds the boxes of four nodes of level L - 1.
@@ -67,6 +73,16 @@ pub opaque type Broadphase {
     hits: List[u32],
     stack: Inline[u64, 46],
     valid: bool,
+    // The records of the awake bodies as they were at body revision `reach_seen`, while `reach_valid`.
+    reach: List[Reach],
+    reach_seen: u32,
+    reach_valid: bool,
+    // The bodies of each of those rows that the last step moved out of their records, one bit each, at
+    // body revision `left_seen`, while `left_valid`. `places` has their places in the awake list.
+    left: List[u64],
+    left_seen: u32,
+    left_valid: bool,
+    places: List[u32],
     // The body revision of the last update.
     seen: u32,
     // The candidates with an awake dynamic body at body revision `live_seen`, while `live_valid`.
@@ -118,6 +134,12 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(mut keys, n, 0.0f32)
     let mut hits: List[u32] = list.with_capacity(n)
     list.fill(mut hits, n, 0u32)
+    let mut reach: List[Reach] = list.with_capacity((n + 7) / 8)
+    list.fill(mut reach, (n + 7) / 8, Reach(row: [0.0f32; 48]))
+    let mut left: List[u64] = list.with_capacity((n + 7) / 8)
+    list.fill(mut left, (n + 7) / 8, 0u64)
+    let mut places: List[u32] = list.with_capacity(n)
+    list.fill(mut places, n, 0u32)
     let mut live: List[u32] = list.with_capacity(cap)
     list.fill(mut live, cap, 0u32)
     Broadphase(
@@ -135,6 +157,13 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         keys,
         hits,
         stack: [0u64; 46],
+        reach,
+        reach_seen: 0u32,
+        reach_valid: false,
+        left,
+        left_seen: 0u32,
+        left_valid: false,
+        places,
         seen: 0u32,
         live,
         live_count: 0,
@@ -161,6 +190,13 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         keys: list.new(),
         hits: list.new(),
         stack: [0u64; 46],
+        reach: list.new(),
+        reach_seen: 0u32,
+        reach_valid: false,
+        left: list.new(),
+        left_seen: 0u32,
+        left_valid: false,
+        places: list.new(),
         seen: 0u32,
         live: list.new(),
         live_count: 0,
@@ -541,6 +577,99 @@ fn same_live_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
     n == fresh
 }
 
+fn keep_reach(mut b: Broadphase, k: u32, i: u32) noalloc {
+    let at: u64 = int.widen(k / 8u32)
+    let lane: u64 = int.widen(k % 8u32)
+    let r = b.records[i]
+    b.reach[at].row[lane] = r.min.x
+    b.reach[at].row[lane + 8] = r.min.y
+    b.reach[at].row[lane + 16] = r.min.z
+    b.reach[at].row[lane + 24] = r.max.x
+    b.reach[at].row[lane + 32] = r.max.y
+    b.reach[at].row[lane + 40] = r.max.z
+}
+
+/// Get ready for `note_left`. The awake list must be the one of the current body revision.
+pkg fn start_left(mut b: Broadphase, bodies: body.BodyStore) noalloc {
+    b.left_valid = false
+    if !b.valid || (b.reach_valid && b.reach_seen == bodies.revision) {
+        return
+    }
+    for k in 0u32 .. bodies.active_count {
+        keep_reach(mut b, k, bodies.active[int.widen(k)])
+    }
+    b.reach_seen = bodies.revision
+    b.reach_valid = true
+}
+
+/// Find the bodies whose new bounds, `moves`, are not inside their records: rows `at` to `end` of the
+/// awake list.
+pkg fn note_left(mut b: Broadphase, moves: List[body.Move], at: u64, end: u64) noalloc {
+    if !b.valid {
+        return
+    }
+    for g in at .. end {
+        let row = view b.reach[g].row
+        let low = view moves[g - at].low
+        let high = view moves[g - at].high
+        let min_x: contact.Lane8 = inline.lanes(row, 0u64)
+        let min_y: contact.Lane8 = inline.lanes(row, 8u64)
+        let min_z: contact.Lane8 = inline.lanes(row, 16u64)
+        let max_x: contact.Lane8 = inline.lanes(row, 24u64)
+        let max_y: contact.Lane8 = inline.lanes(row, 32u64)
+        let max_z: contact.Lane8 = inline.lanes(row, 40u64)
+        let inside = simd.bitmask(
+            simd.le(min_x, low.x)
+                & simd.le(min_y, low.y)
+                & simd.le(min_z, low.z)
+                & simd.ge(max_x, high.x)
+                & simd.ge(max_y, high.y)
+                & simd.ge(max_z, high.z),
+        )
+        b.left[g] = inside ^ 255u64
+    }
+}
+
+/// Look again at body `i`, number `k` of the awake list, which was stopped on its way.
+pkg fn note_stopped(mut b: Broadphase, bodies: body.BodyStore, k: u32, i: u32) noalloc {
+    if !b.valid {
+        return
+    }
+    let at: u64 = int.widen(k / 8u32)
+    let bit = 1u64 << int.widen(k % 8u32)
+    b.left[at] = if is_inside(bodies.metas.aabb[i], b.records[i]) {
+        b.left[at] & ~bit
+    } else {
+        b.left[at] | bit
+    }
+}
+
+/// Every awake body has been through `note_left`.
+pkg fn finish_left(mut b: Broadphase, bodies: body.BodyStore) noalloc {
+    b.left_seen = bodies.revision
+    b.left_valid = b.valid
+}
+
+// List the awake bodies that left their records, and return how many there are.
+fn list_left(mut b: Broadphase, bodies: body.BodyStore) -> u64 noalloc {
+    let mut count = 0u64
+    let end = bodies.active_count
+    for g in 0u32 .. (end + 7u32) / 8u32 {
+        let mut mask = b.left[int.widen(g)]
+        while mask != 0u64 {
+            let k = g * 8u32 + int.trailing_zeros(mask)
+            mask = mask & (mask - 1u64)
+            // The last row repeats its last body.
+            if k < end {
+                b.changed[count] = bodies.active[int.widen(k)]
+                b.places[count] = k
+                count += 1
+            }
+        }
+    }
+    count
+}
+
 // Bring the candidates up to date with every enabled body's bounds. They are in slot order and hold
 // every pair with a moving body whose bounds overlap. None when a bound is not finite; then nothing
 // is kept. Allocates only when there are more candidates than ever before.
@@ -569,7 +698,14 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     let mut count = 0u64
     let mut rebuild_moving = !was_valid
     let mut rebuild_fixed = !was_valid
-    let steps = if only_active {
+    let noted = only_active && b.left_valid && b.left_seen == bodies.revision
+    b.left_valid = false
+    if noted {
+        count = list_left(mut b, bodies)
+    }
+    let steps = if noted {
+        0u32
+    } else if only_active {
         bodies.active_count
     } else {
         end
@@ -667,6 +803,15 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     if count == 0 {
         b.valid = true
         return Some(b.pair_count)
+    }
+    if noted {
+        for c in 0u64 .. count {
+            let k = b.places[c]
+            let i = b.changed[c]
+            keep_reach(mut b, k, i)
+        }
+    } else {
+        b.reach_valid = false
     }
     settle(mut b.moving, mut b.records, mut b.keys, MOVING, end, b.changed, count, rebuild_moving)
     settle(mut b.fixed, mut b.records, mut b.keys, FIXED, end, b.changed, count, rebuild_fixed)
@@ -822,10 +967,12 @@ pkg fn hit_at(b: Broadphase, at: u64) -> u32 noalloc {
     b.hits[at]
 }
 
-// Whether the last update alone shows that nothing fixed lies in the bounds of body `i`, neither those
-// that update saw nor `now`.
-pkg fn clears_fixed(b: Broadphase, i: u32, now: math.Aabb) -> bool noalloc {
-    b.valid && b.records[i].clear_in == b.fixed_version && is_inside(now, b.records[i])
+// Whether the last update alone shows that nothing fixed lies in the bounds of body `i`, number `k` of
+// the awake list, neither those that update saw nor those `note_left` has just seen.
+pkg fn clears_fixed(b: Broadphase, k: u64, i: u32) -> bool noalloc {
+    b.valid
+        && ((b.left[k / 8] >> (k % 8)) & 1u64) == 0u64
+        && b.records[i].clear_in == b.fixed_version
 }
 
 // Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order. The

@@ -723,6 +723,7 @@ pkg fn finalize_bodies_with_joints(
     let n = bodies.count
     let half_inv_dt = 0.5 * ctx.inv_dt
     finalize.list_movers(mut bodies)
+    broadphase.start_left(mut broad, bodies)
     let mut sweep_count = 0u64
     let count: u64 = int.widen(bodies.active_count)
     let rows = (count + 7) / 8
@@ -743,6 +744,7 @@ pkg fn finalize_bodies_with_joints(
             ctx.dt,
             half_inv_dt,
         )
+        broadphase.note_left(mut broad, bodies.moves, at, end)
         for k in at * 8 .. last {
             let lane = k % 8
             let move = view bodies.moves[k / 8 - at]
@@ -766,20 +768,8 @@ pkg fn finalize_bodies_with_joints(
             }
             if is_fast {
                 next_flags = next_flags | body.BODY_FLAG_IS_FAST
-                let now = math3d.Aabb(
-                    min: math3d.Vec3(
-                        x: row[finalize.LOW],
-                        y: row[finalize.LOW + 1],
-                        z: row[finalize.LOW + 2],
-                    ),
-                    max: math3d.Vec3(
-                        x: row[finalize.HIGH],
-                        y: row[finalize.HIGH + 1],
-                        z: row[finalize.HIGH + 2],
-                    ),
-                )
                 // With nothing fixed near the way there is nothing to stop at.
-                if !static_world.is_empty || !broadphase.clears_fixed(broad, i, now) {
+                if !static_world.is_empty || !broadphase.clears_fixed(broad, k, i) {
                     bodies.sweeps[
                         sweep_count
                     ] = body.Sweep(
@@ -860,9 +850,11 @@ pkg fn finalize_bodies_with_joints(
             ctx,
         ) {
             finalize.stop_mover(mut bodies, k)
+            broadphase.note_stopped(mut broad, bodies, k, i)
             bodies.sims.flags[i] = bodies.sims.flags[i] | body.BODY_FLAG_HAD_TOI
         }
     }
+    broadphase.finish_left(mut broad, bodies)
     // Island sleeping pass: connected components over active dynamic-dynamic contacts, joints and
     // grounded vehicle tires.
     if cfg.enable_sleep && n > 0u32 {
