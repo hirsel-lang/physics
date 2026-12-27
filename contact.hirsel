@@ -330,7 +330,8 @@ pub type Work {
     // The relative speed along the normal, and the change of the normal impulses so far.
     speed: Lane8,
     sum: Lane8,
-    // The normal impulses, alone and times their distance from the friction centre.
+    // The normal impulses, alone and times their distance from the friction centre. The push keeps the
+    // scaled bias rate of a touching point in `total`.
     total: Lane8,
     reach: Lane8,
     // How far the bodies have parted along the normal since the step began.
@@ -3994,6 +3995,7 @@ fn push_span(
         let bv = across8(bp0, bp1, bp2, bp3)
         hold[k - at].b.v = bv
         hold[k - at].speed = dot8(row.normal, sub8(bv, hold[k - at].a.v))
+        hold[k - at].total = simd.mul(row.mass_scale, row.bias_rate)
         hold[k - at].sum = zero
     }
     // The warm start sums each body's turn from zero and turns it once, as in Box3D.
@@ -4112,6 +4114,7 @@ fn push_span(
                 let work = view hold[k - at]
                 let av = sub8(work.a.v, scale8(row.m_a, work.push))
                 let bv = add8(work.b.v, scale8(row.m_b, work.push))
+                hold[k - at].total = simd.mul(row.mass_scale, row.bias_rate)
                 hold[k - at].speed = dot8(row.normal, sub8(bv, av))
                 hold[k - at].a.v = av
                 hold[k - at].b.v = bv
@@ -4123,9 +4126,10 @@ fn push_span(
         let one: Lane8 = simd.splat(1.0)
         let rate: Lane8 = simd.splat(inv_h)
         let min_bias: Lane8 = simd.splat(-speed)
-        // Most spans have four points. With all four in one turn, the sum and the speed stay in registers
-        // from point to point. The body's turn does not fit: more than that in registers takes the loop
-        // off the full width.
+        // Most spans have four points. Two in one turn keep the sum and the speed in registers from one to
+        // the next, and the batches of a span overlap: each point waits for the one before it in its own
+        // batch only. The body's turn does not fit: more than that in registers takes the loop off the
+        // full width.
         if span.points == 4u32 {
             for k in at .. end {
                 let mut sum = zero
@@ -4138,17 +4142,18 @@ fn push_span(
                 )
                 let vn = simd.add(speed, turning)
                 let s = rows[k].solved[0].separation
-                let rigid = simd.select(simd.gt(s, zero), one, zero)
-                let soft = simd.sub(one, rigid)
-                let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-                let raw = simd.mul(simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, rate)), s)
+                let apart = simd.gt(s, zero)
+                let raw = simd.mul(simd.select(apart, rate, work.total), s)
                 let bias = simd.select(simd.gt(raw, min_bias), raw, min_bias)
-                let weight = simd.add(simd.mul(soft, row.mass_scale), rigid)
+                let weight = simd.select(apart, one, row.mass_scale)
                 let asked = simd.mul(
                     rows[k].points[0].neg_mass,
                     simd.add(simd.mul(weight, vn), bias),
                 )
-                let faded = simd.mul(simd.mul(soft, row.impulse_scale), rows[k].solved[0].impulse)
+                let faded = simd.mul(
+                    simd.select(apart, zero, row.impulse_scale),
+                    rows[k].solved[0].impulse,
+                )
                 let candidate = simd.add(rows[k].solved[0].impulse, simd.sub(asked, faded))
                 let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
                 let change = simd.sub(impulse, rows[k].solved[0].impulse)
@@ -4165,17 +4170,18 @@ fn push_span(
                 )
                 let vn = simd.add(speed, turning)
                 let s = rows[k].solved[1].separation
-                let rigid = simd.select(simd.gt(s, zero), one, zero)
-                let soft = simd.sub(one, rigid)
-                let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-                let raw = simd.mul(simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, rate)), s)
+                let apart = simd.gt(s, zero)
+                let raw = simd.mul(simd.select(apart, rate, work.total), s)
                 let bias = simd.select(simd.gt(raw, min_bias), raw, min_bias)
-                let weight = simd.add(simd.mul(soft, row.mass_scale), rigid)
+                let weight = simd.select(apart, one, row.mass_scale)
                 let asked = simd.mul(
                     rows[k].points[1].neg_mass,
                     simd.add(simd.mul(weight, vn), bias),
                 )
-                let faded = simd.mul(simd.mul(soft, row.impulse_scale), rows[k].solved[1].impulse)
+                let faded = simd.mul(
+                    simd.select(apart, zero, row.impulse_scale),
+                    rows[k].solved[1].impulse,
+                )
                 let candidate = simd.add(rows[k].solved[1].impulse, simd.sub(asked, faded))
                 let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
                 let change = simd.sub(impulse, rows[k].solved[1].impulse)
@@ -4184,6 +4190,12 @@ fn push_span(
                 hold[k - at].a.w = sub8(hold[k - at].a.w, scale8(change, rows[k].points[1].turn_a))
                 hold[k - at].b.w = add8(hold[k - at].b.w, scale8(change, rows[k].points[1].turn_b))
                 sum = simd.add(sum, change)
+                hold[k - at].sum = sum
+                hold[k - at].speed = speed
+            }
+            for k in at .. end {
+                let mut sum = hold[k - at].sum
+                let mut speed = hold[k - at].speed
                 let row = view rows[k]
                 let work = view hold[k - at]
                 let turning = simd.sub(
@@ -4192,17 +4204,18 @@ fn push_span(
                 )
                 let vn = simd.add(speed, turning)
                 let s = rows[k].solved[2].separation
-                let rigid = simd.select(simd.gt(s, zero), one, zero)
-                let soft = simd.sub(one, rigid)
-                let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-                let raw = simd.mul(simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, rate)), s)
+                let apart = simd.gt(s, zero)
+                let raw = simd.mul(simd.select(apart, rate, work.total), s)
                 let bias = simd.select(simd.gt(raw, min_bias), raw, min_bias)
-                let weight = simd.add(simd.mul(soft, row.mass_scale), rigid)
+                let weight = simd.select(apart, one, row.mass_scale)
                 let asked = simd.mul(
                     rows[k].points[2].neg_mass,
                     simd.add(simd.mul(weight, vn), bias),
                 )
-                let faded = simd.mul(simd.mul(soft, row.impulse_scale), rows[k].solved[2].impulse)
+                let faded = simd.mul(
+                    simd.select(apart, zero, row.impulse_scale),
+                    rows[k].solved[2].impulse,
+                )
                 let candidate = simd.add(rows[k].solved[2].impulse, simd.sub(asked, faded))
                 let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
                 let change = simd.sub(impulse, rows[k].solved[2].impulse)
@@ -4219,17 +4232,18 @@ fn push_span(
                 )
                 let vn = simd.add(speed, turning)
                 let s = rows[k].solved[3].separation
-                let rigid = simd.select(simd.gt(s, zero), one, zero)
-                let soft = simd.sub(one, rigid)
-                let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-                let raw = simd.mul(simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, rate)), s)
+                let apart = simd.gt(s, zero)
+                let raw = simd.mul(simd.select(apart, rate, work.total), s)
                 let bias = simd.select(simd.gt(raw, min_bias), raw, min_bias)
-                let weight = simd.add(simd.mul(soft, row.mass_scale), rigid)
+                let weight = simd.select(apart, one, row.mass_scale)
                 let asked = simd.mul(
                     rows[k].points[3].neg_mass,
                     simd.add(simd.mul(weight, vn), bias),
                 )
-                let faded = simd.mul(simd.mul(soft, row.impulse_scale), rows[k].solved[3].impulse)
+                let faded = simd.mul(
+                    simd.select(apart, zero, row.impulse_scale),
+                    rows[k].solved[3].impulse,
+                )
                 let candidate = simd.add(rows[k].solved[3].impulse, simd.sub(asked, faded))
                 let impulse = simd.select(simd.gt(candidate, zero), candidate, zero)
                 let change = simd.sub(impulse, rows[k].solved[3].impulse)
@@ -4253,21 +4267,16 @@ fn push_span(
                     )
                     let vn = simd.add(work.speed, turning)
                     let s = rows[k].solved[q].separation
-                    let rigid = simd.select(simd.gt(s, zero), one, zero)
-                    let soft = simd.sub(one, rigid)
-                    let soft_rate = simd.mul(row.mass_scale, row.bias_rate)
-                    let raw = simd.mul(
-                        simd.add(simd.mul(soft, soft_rate), simd.mul(rigid, rate)),
-                        s,
-                    )
+                    let apart = simd.gt(s, zero)
+                    let raw = simd.mul(simd.select(apart, rate, work.total), s)
                     let bias = simd.select(simd.gt(raw, min_bias), raw, min_bias)
-                    let weight = simd.add(simd.mul(soft, row.mass_scale), rigid)
+                    let weight = simd.select(apart, one, row.mass_scale)
                     let asked = simd.mul(
                         rows[k].points[q].neg_mass,
                         simd.add(simd.mul(weight, vn), bias),
                     )
                     let faded = simd.mul(
-                        simd.mul(soft, row.impulse_scale),
+                        simd.select(apart, zero, row.impulse_scale),
                         rows[k].solved[q].impulse,
                     )
                     let candidate = simd.add(rows[k].solved[q].impulse, simd.sub(asked, faded))
