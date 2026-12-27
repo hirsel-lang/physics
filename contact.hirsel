@@ -1750,6 +1750,19 @@ pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair], loose: List[
     }
 }
 
+// What the choice of batches reads of a contact.
+type Planned {
+    body_a: u32,
+    body_b: u32,
+    point_count: u32,
+}
+
+const NOT_PLANNED: Planned = Planned(
+    body_a: BODY_INDEX_STATIC,
+    body_b: BODY_INDEX_STATIC,
+    point_count: 0u32,
+)
+
 // What the batches of `wide8` were last chosen from. The same rows and moving bodies give the same
 // batches. Not simulation state: a rebuilt schedule equals a kept one.
 type Schedule {
@@ -1758,9 +1771,7 @@ type Schedule {
     count: u32,
     // The listed contacts are still the ones below.
     current: bool,
-    body_a: List[u32],
-    body_b: List[u32],
-    point_count: List[u32],
+    rows: List[Planned],
     // The first draft of each color and number of points, the colors in use, and how many drafts there
     // are.
     first: Inline[u32, 128],
@@ -1854,19 +1865,13 @@ pub type ContactPool {
 }
 
 fn new_schedule(cap: u64) -> Schedule {
-    let mut body_a: List[u32] = list.with_capacity(cap)
-    list.fill(mut body_a, cap, 0u32)
-    let mut body_b: List[u32] = list.with_capacity(cap)
-    list.fill(mut body_b, cap, 0u32)
-    let mut point_count: List[u32] = list.with_capacity(cap)
-    list.fill(mut point_count, cap, 0u32)
+    let mut rows: List[Planned] = list.with_capacity(cap)
+    list.fill(mut rows, cap, NOT_PLANNED)
     Schedule(
         revision: 0u32,
         count: 0u32,
         current: false,
-        body_a,
-        body_b,
-        point_count,
+        rows,
         first: [0u32; 128],
         colors: 0u32,
         drafts: 0u32,
@@ -1936,9 +1941,7 @@ pkg fn reserve_contacts(mut pool: ContactPool, cap: u32) {
     columns.fill(mut pool.contacts, more, ACTIVE_CONTACT_ZERO)
     list.fill(mut pool.order, more, 0u32)
     list.fill(mut pool.drafts, more, NO_DRAFT)
-    list.fill(mut pool.schedule.body_a, more, 0u32)
-    list.fill(mut pool.schedule.body_b, more, 0u32)
-    list.fill(mut pool.schedule.point_count, more, 0u32)
+    list.fill(mut pool.schedule.rows, more, NOT_PLANNED)
     pool.capacity = cap
 }
 
@@ -2342,39 +2345,25 @@ fn load_inertia(
 ) noalloc {
     let at = span.at
     let end = span.end
-    for k in at .. end {
-        let ids = view rows[k].body_b
-        let r0: Lane8 = inline.lanes(turns[ids[0]], 0u64)
-        let r1: Lane8 = inline.lanes(turns[ids[1]], 0u64)
-        let r2: Lane8 = inline.lanes(turns[ids[2]], 0u64)
-        let r3: Lane8 = inline.lanes(turns[ids[3]], 0u64)
-        let r4: Lane8 = inline.lanes(turns[ids[4]], 0u64)
-        let r5: Lane8 = inline.lanes(turns[ids[5]], 0u64)
-        let r6: Lane8 = inline.lanes(turns[ids[6]], 0u64)
-        let r7: Lane8 = inline.lanes(turns[ids[7]], 0u64)
-        let first = down8(
-            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
-            first4(r3, r7),
-        )
-        let second = down8(
-            Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)),
-            last4(r3, r7),
-        )
-        hold[k - at].b.v = Wide8(x: first.a, y: first.b, z: first.c)
-        hold[k - at].b.w = Wide8(x: second.a, y: second.b, z: second.c)
-        rows[k].m_b = first.d
-    }
     if span.moves_a || fresh {
         for k in at .. end {
             let ids = view rows[k].body_a
-            let r0: Lane8 = inline.lanes(turns[ids[0]], 0u64)
-            let r1: Lane8 = inline.lanes(turns[ids[1]], 0u64)
-            let r2: Lane8 = inline.lanes(turns[ids[2]], 0u64)
-            let r3: Lane8 = inline.lanes(turns[ids[3]], 0u64)
-            let r4: Lane8 = inline.lanes(turns[ids[4]], 0u64)
-            let r5: Lane8 = inline.lanes(turns[ids[5]], 0u64)
-            let r6: Lane8 = inline.lanes(turns[ids[6]], 0u64)
-            let r7: Lane8 = inline.lanes(turns[ids[7]], 0u64)
+            let p0 = view turns[ids[0]]
+            let p1 = view turns[ids[1]]
+            let p2 = view turns[ids[2]]
+            let p3 = view turns[ids[3]]
+            let p4 = view turns[ids[4]]
+            let p5 = view turns[ids[5]]
+            let p6 = view turns[ids[6]]
+            let p7 = view turns[ids[7]]
+            let r0: Lane8 = inline.lanes(p0, 0u64)
+            let r1: Lane8 = inline.lanes(p1, 0u64)
+            let r2: Lane8 = inline.lanes(p2, 0u64)
+            let r3: Lane8 = inline.lanes(p3, 0u64)
+            let r4: Lane8 = inline.lanes(p4, 0u64)
+            let r5: Lane8 = inline.lanes(p5, 0u64)
+            let r6: Lane8 = inline.lanes(p6, 0u64)
+            let r7: Lane8 = inline.lanes(p7, 0u64)
             let first = down8(
                 Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
                 first4(r3, r7),
@@ -2389,20 +2378,49 @@ fn load_inertia(
         }
     }
     if !span.moves_a {
+        let zero: Lane8 = simd.splat(0.0)
         for k in at .. end {
-            hold[k - at].a.v = ZERO8
-            hold[k - at].a.w = ZERO8
+            hold[k - at].a.v = Wide8(x: zero, y: zero, z: zero)
+            hold[k - at].a.w = Wide8(x: zero, y: zero, z: zero)
         }
         if fresh {
             for k in at .. end {
-                rows[k].grip_a.turn1 = ZERO8
-                rows[k].grip_a.turn2 = ZERO8
-                rows[k].grip_a.spin = ZERO8
+                rows[k].grip_a.turn1 = Wide8(x: zero, y: zero, z: zero)
+                rows[k].grip_a.turn2 = Wide8(x: zero, y: zero, z: zero)
+                rows[k].grip_a.spin = Wide8(x: zero, y: zero, z: zero)
             }
         }
     }
     for k in at .. end {
-        rows[k].inv_mass = simd.add(rows[k].m_a, rows[k].m_b)
+        let ids = view rows[k].body_b
+        let p0 = view turns[ids[0]]
+        let p1 = view turns[ids[1]]
+        let p2 = view turns[ids[2]]
+        let p3 = view turns[ids[3]]
+        let p4 = view turns[ids[4]]
+        let p5 = view turns[ids[5]]
+        let p6 = view turns[ids[6]]
+        let p7 = view turns[ids[7]]
+        let r0: Lane8 = inline.lanes(p0, 0u64)
+        let r1: Lane8 = inline.lanes(p1, 0u64)
+        let r2: Lane8 = inline.lanes(p2, 0u64)
+        let r3: Lane8 = inline.lanes(p3, 0u64)
+        let r4: Lane8 = inline.lanes(p4, 0u64)
+        let r5: Lane8 = inline.lanes(p5, 0u64)
+        let r6: Lane8 = inline.lanes(p6, 0u64)
+        let r7: Lane8 = inline.lanes(p7, 0u64)
+        let first = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let second = down8(
+            Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)),
+            last4(r3, r7),
+        )
+        hold[k - at].b.v = Wide8(x: first.a, y: first.b, z: first.c)
+        hold[k - at].b.w = Wide8(x: second.a, y: second.b, z: second.c)
+        rows[k].m_b = first.d
+        rows[k].inv_mass = simd.add(rows[k].m_a, first.d)
     }
 }
 
@@ -3310,9 +3328,10 @@ fn is_scheduled(pool: ContactPool, revision: u32) -> bool noalloc {
     }
     for i in 0u32 .. pool.count {
         let at: u64 = int.widen(i)
-        if pool.schedule.body_a[at] != pool.contacts.body_a[i]
-            || pool.schedule.body_b[at] != pool.contacts.body_b[i]
-            || pool.schedule.point_count[at] != pool.contacts.point_count[i] {
+        let planned = view pool.schedule.rows[at]
+        if planned.body_a != pool.contacts.body_a[i]
+            || planned.body_b != pool.contacts.body_b[i]
+            || planned.point_count != pool.contacts.point_count[i] {
             return false
         }
     }
@@ -3341,81 +3360,124 @@ fn draft_batches(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
             bodies.contact_colors[int.widen(i)] = 0u32
         }
     }
+    draft_rows(
+        mut pool.schedule,
+        mut pool.drafts,
+        pool.contacts,
+        bodies.sims,
+        mut bodies.contact_colors,
+    )
+}
+
+// Put a contact in a lane of a draft.
+fn draft_lane(mut draft: Draft, lane: u32, row: u32, moves_a: u32, moves_b: u32) noalloc {
+    draft.rows[lane] = row
+    draft.used = lane + 1u32
+    draft.write_a |= moves_a << lane
+    draft.write_b |= moves_b << lane
+}
+
+fn draft_rows(
+    mut schedule: Schedule,
+    mut drafts: List[Draft],
+    contacts: Columns[ActiveContact],
+    sims: Columns[body.BodySim],
+    mut taken: List[u32],
+) noalloc {
+    let end = schedule.count
     // The first and last batch of each color and number of points, and the one with room.
-    pool.schedule.first = [end; 128]
+    let mut first: Inline[u32, 128] = [end; 128]
     let mut last: Inline[u32, 128] = [end; 128]
     let mut open: Inline[u32, 128] = [end; 128]
-    let mut drafts = 0u32
+    let mut count = 0u32
     let mut colors = 0u32
     for i in 0u32 .. end {
-        let a = pool.contacts.body_a[i]
-        let b = pool.contacts.body_b[i]
-        let at: u64 = int.widen(i)
-        pool.schedule.body_a[at] = a
-        pool.schedule.body_b[at] = b
-        pool.schedule.point_count[at] = pool.contacts.point_count[i]
-        let dyn_a = a != BODY_INDEX_STATIC
-            && (bodies.sims.flags[a] & body.BODY_FLAG_DYNAMIC) != 0u32
-        let dyn_b = b != BODY_INDEX_STATIC
-            && (bodies.sims.flags[b] & body.BODY_FLAG_DYNAMIC) != 0u32
-        let mut used = 0u32
-        if dyn_a {
-            used = bodies.contact_colors[int.widen(a)]
+        let a = contacts.body_a[i]
+        let b = contacts.body_b[i]
+        let points = contacts.point_count[i]
+        schedule.rows[i] = Planned(body_a: a, body_b: b, point_count: points)
+        // One for a body that contacts move, else zero.
+        let moves_a = if a == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            sims.flags[a] & body.BODY_FLAG_DYNAMIC
         }
-        if dyn_b {
-            used |= bodies.contact_colors[int.widen(b)]
+        let moves_b = if b == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            sims.flags[b] & body.BODY_FLAG_DYNAMIC
         }
-        let allowed = if dyn_a && dyn_b {
+        let used_a = if moves_a != 0u32 {
+            taken[a]
+        } else {
+            0u32
+        }
+        let used_b = if moves_b != 0u32 {
+            taken[b]
+        } else {
+            0u32
+        }
+        let allowed = if (moves_a & moves_b) != 0u32 {
             0x000f_ffffu32
         } else {
             0x7ff0_0000u32
         }
-        let color = int.trailing_zeros((~used & allowed) | 0x8000_0000u32)
+        let color = int.trailing_zeros((~(used_a | used_b) & allowed) | 0x8000_0000u32)
         let bit = 1u32 << color
         colors |= bit
-        if dyn_a {
-            bodies.contact_colors[int.widen(a)] |= bit
+        if moves_a != 0u32 {
+            taken[a] = used_a | bit
         }
-        if dyn_b {
-            bodies.contact_colors[int.widen(b)] |= bit
+        if moves_b != 0u32 {
+            taken[b] = used_b | bit
         }
         let slot = if color == 31u32 {
             124u32
         } else {
-            4u32 * color + pool.contacts.point_count[i] - 1u32
+            (4u32 * color + points - 1u32) & 127u32
         }
         let mut k = open[slot]
         let mut lane = 0u32
         if k == end {
-            k = drafts
-            drafts += 1u32
-            pool.drafts[
-                int.widen(k)
-            ] = Draft(rows: [i; 8], used: 0u32, write_a: 0u32, write_b: 0u32, next: end)
-            if pool.schedule.first[slot] == end {
-                pool.schedule.first[slot] = k
+            k = count
+            count += 1u32
+            drafts[k] = Draft(rows: [i; 8], used: 0u32, write_a: 0u32, write_b: 0u32, next: end)
+            if first[slot] == end {
+                first[slot] = k
             } else {
-                pool.drafts[int.widen(last[slot])].next = k
+                drafts[last[slot]].next = k
             }
             last[slot] = k
             open[slot] = k
         } else {
-            lane = pool.drafts[int.widen(k)].used
-            pool.drafts[int.widen(k)].rows[lane] = i
+            lane = drafts[k].used & 7u32
         }
-        pool.drafts[int.widen(k)].used = lane + 1u32
-        if dyn_a {
-            pool.drafts[int.widen(k)].write_a |= 1u32 << lane
-        }
-        if dyn_b {
-            pool.drafts[int.widen(k)].write_b |= 1u32 << lane
-        }
+        draft_lane(mut drafts[k], lane, i, moves_a, moves_b)
         if lane == 7u32 || color == 31u32 {
             open[slot] = end
         }
     }
-    pool.schedule.drafts = drafts
-    pool.schedule.colors = colors
+    schedule.first = first
+    schedule.drafts = count
+    schedule.colors = colors
+}
+
+// Copy a draft into a batch. A lane that moves no body writes to a spare one.
+fn lay_lanes(mut batch: ContactWide8, draft: Draft, rows: List[Planned], spare: u32) noalloc {
+    batch.rows = draft.rows
+    batch.lane_count = draft.used
+    batch.out_a = [spare; 8]
+    batch.out_b = [spare; 8]
+    for lane in 0u32 .. draft.used {
+        let q = lane & 7u32
+        let row = view rows[draft.rows[q]]
+        if ((draft.write_a >> q) & 1u32) != 0u32 {
+            batch.out_a[q] = row.body_a
+        }
+        if ((draft.write_b >> q) & 1u32) != 0u32 {
+            batch.out_b[q] = row.body_b
+        }
+    }
 }
 
 // Lay the drafted batches out by color and number of points. There must be room for them.
@@ -3439,22 +3501,8 @@ fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
             let mut k = pool.schedule.first[slot]
             while k != end {
                 let draft = pool.drafts[int.widen(k)]
-                pool.wide8[n].rows = draft.rows
-                pool.wide8[n].lane_count = draft.used
-                for lane in 0u32 .. 8u32 {
-                    let row = draft.rows[lane]
-                    pool.wide8[n].out_a[lane] = if ((draft.write_a >> lane) & 1u32) != 0u32 {
-                        pool.contacts.body_a[row]
-                    } else {
-                        spare
-                    }
-                    pool.wide8[n].out_b[lane] = if ((draft.write_b >> lane) & 1u32) != 0u32 {
-                        pool.contacts.body_b[row]
-                    } else {
-                        spare
-                    }
-                }
-                let more = pool.contacts.point_count[draft.rows[0]]
+                lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
+                let more = pool.schedule.rows[draft.rows[0]].point_count
                 if room == 0u64 || more != points || color == 31u32 {
                     pool.spans[spans] = NO_SPAN
                     pool.spans[spans].at = n
