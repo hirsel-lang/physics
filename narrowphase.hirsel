@@ -383,7 +383,12 @@ fn farthest_outside(
 }
 
 // Exact Box3D b3ReduceManifoldPoints (convex_manifold.c:792-952). Uses up the points of `poly`.
-fn reduce_polygon(normal: math.Vec3, mut poly: ClipPolygon, in_count: u32) -> KeptPoints noalloc {
+fn reduce_polygon(
+    normal: math.Vec3,
+    mut poly: ClipPolygon,
+    in_count: u32,
+    mut scores: PointScores,
+) -> KeptPoints noalloc {
     let mut kept = NO_KEPT
     if in_count <= 4u32 {
         for i in 0u32 .. in_count {
@@ -396,7 +401,6 @@ fn reduce_polygon(normal: math.Vec3, mut poly: ClipPolygon, in_count: u32) -> Ke
         kept.count = in_count
         return kept
     }
-    let mut scores = NO_SCORES
     let first = farthest_along(poly, in_count, math.b3_arbitrary_perp(normal), mut scores)
     if first == NO_POINT {
         return kept
@@ -419,8 +423,8 @@ fn reduce_polygon(normal: math.Vec3, mut poly: ClipPolygon, in_count: u32) -> Ke
     kept
 }
 
-fn kept_manifold(normal: math.Vec3, kept: KeptPoints) -> LocalManifold noalloc {
-    let mut out = LOCAL_MANIFOLD_EMPTY
+// The caller starts with an empty manifold.
+fn write_kept(mut out: LocalManifold, normal: math.Vec3, kept: KeptPoints) noalloc {
     out.normal = normal
     out.point_count = kept.count
     for i in 0u32 .. kept.count {
@@ -432,7 +436,6 @@ fn kept_manifold(normal: math.Vec3, kept: KeptPoints) -> LocalManifold noalloc {
             feature_id: kept.feature[i],
         )
     }
-    out
 }
 
 // At most four of the points: Box3D's reduction, which keeps the outline of the patch.
@@ -450,7 +453,10 @@ pub fn reduce_manifold_points(
         poly.separation[i] = p.separation
         poly.feature[i] = p.feature_id
     }
-    kept_manifold(normal, reduce_polygon(normal, mut poly, in_count))
+    let mut scores = NO_SCORES
+    let mut out = LOCAL_MANIFOLD_EMPTY
+    write_kept(mut out, normal, reduce_polygon(normal, mut poly, in_count, mut scores))
+    out
 }
 
 // Sphere vs Sphere in frame A (exact Box3D convex_manifold.c:208-251).
@@ -872,18 +878,18 @@ fn clip_polygon(
     out_count
 }
 
-// The separations of the polygon's vertices from a plane. True when all are at most zero.
+// The separations of the polygon's vertices from a side plane. True when all are at most zero.
 fn clip_depths(
     poly: ClipPolygon,
     count: u32,
-    normal: math.Vec3,
-    offset: f32,
+    sides: SidePlanes,
+    side: u32,
     mut depths: Inline[f32, 32],
 ) -> bool noalloc {
-    let nx: Eight = simd.splat(normal.x)
-    let ny: Eight = simd.splat(normal.y)
-    let nz: Eight = simd.splat(normal.z)
-    let base: Eight = simd.splat(offset)
+    let nx: Eight = simd.splat(sides.nx[side])
+    let ny: Eight = simd.splat(sides.ny[side])
+    let nz: Eight = simd.splat(sides.nz[side])
+    let base: Eight = simd.splat(sides.offset[side])
     let zero: Eight = simd.splat(0.0f32)
     let mut inside = 0u64
     let mut at = 0u64
@@ -1065,21 +1071,33 @@ fn face_clip_points(
     }
     // Clip incident face against side planes of reference face
     let side_count = side_planes(hull_a, ref_face, mut work.sides)
-    let mut depths: Inline[f32, 32] = [0.0; 32]
     for i in 0u32 .. side_count {
-        let normal = math.v3(work.sides.nx[i], work.sides.ny[i], work.sides.nz[i])
         let inside = if in_other {
-            clip_depths(work.other, count, normal, work.sides.offset[i], mut depths)
+            clip_depths(work.other, count, work.sides, i, mut work.depths)
         } else {
-            clip_depths(work.poly, count, normal, work.sides.offset[i], mut depths)
+            clip_depths(work.poly, count, work.sides, i, mut work.depths)
         }
         if inside {
             continue
         }
         count = if in_other {
-            clip_polygon(mut work.poly, work.other, count, depths, work.sides.edge[i], ref_plane)
+            clip_polygon(
+                mut work.poly,
+                work.other,
+                count,
+                work.depths,
+                work.sides.edge[i],
+                ref_plane,
+            )
         } else {
-            clip_polygon(mut work.other, work.poly, count, depths, work.sides.edge[i], ref_plane)
+            clip_polygon(
+                mut work.other,
+                work.poly,
+                count,
+                work.depths,
+                work.sides.edge[i],
+                ref_plane,
+            )
         }
         in_other = !in_other
         if count < 3u32 {
@@ -1117,20 +1135,22 @@ fn face_clip_points(
 }
 
 fn build_face_a_contact(
+    mut out: LocalManifold,
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     ref_face: u32,
     support_b: u32,
     mut work: HullWork,
-) -> (LocalManifold, f32, bool) noalloc {
+) -> (f32, bool) noalloc {
     let (count, sep) = face_clip_points(hull_a, hull_b, xf_b_to_a, ref_face, support_b, mut work)
     if count == 0u32 {
-        return (LOCAL_MANIFOLD_EMPTY, sep, false)
+        return (sep, false)
     }
     let normal = shape.plane(hull_a.planes, int.widen(ref_face)).normal
-    let kept = reduce_polygon(normal, mut work.poly, count)
-    (kept_manifold(normal, kept), sep, kept.count > 0u32)
+    let kept = reduce_polygon(normal, mut work.poly, count, mut work.scores)
+    write_kept(mut out, normal, kept)
+    (sep, kept.count > 0u32)
 }
 
 // Where a hull pair is worked out. The next pair writes over it without clearing it, so slots past a
@@ -1140,6 +1160,8 @@ pub opaque type HullWork {
     sides: SidePlanes,
     poly: ClipPolygon,
     other: ClipPolygon,
+    depths: Inline[f32, 32],
+    scores: PointScores,
 }
 
 pkg const NO_WORK: HullWork = HullWork(
@@ -1147,6 +1169,8 @@ pkg const NO_WORK: HullWork = HullWork(
     sides: NO_SIDES,
     poly: NO_POLYGON,
     other: NO_POLYGON,
+    depths: [0.0; 32],
+    scores: NO_SCORES,
 )
 
 // A face index and its support vertex, or a pair of half-edge indices.
@@ -1167,52 +1191,85 @@ const EDGE_PAIR: u32 = 3u32
 pub const EMPTY_AXIS: SatCache = SatCache(kind: 0u32, index_a: 0u32, index_b: 0u32, separation: 0.0)
 
 fn build_face_b_contact(
+    mut out: LocalManifold,
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     ref_face: u32,
     support_a: u32,
     mut work: HullWork,
-) -> (LocalManifold, f32, bool) noalloc {
+) -> (f32, bool) noalloc {
     let (
         count,
         sep,
     ) = face_clip_points(hull_b, hull_a, math.tf_invert(xf_b_to_a), ref_face, support_a, mut work)
     if count == 0u32 {
-        return (LOCAL_MANIFOLD_EMPTY, sep, false)
+        return (sep, false)
     }
     let normal = shape.plane(hull_b.planes, int.widen(ref_face)).normal
-    let mut kept = reduce_polygon(normal, mut work.poly, count)
+    let mut kept = reduce_polygon(normal, mut work.poly, count, mut work.scores)
     if kept.count == 0u32 {
-        return (LOCAL_MANIFOLD_EMPTY, sep, false)
+        return (sep, false)
     }
     // Back to A's frame.
-    let mat = math.m3_from_quat(xf_b_to_a.q)
-    let x: Four = inline.lanes(kept.x, 0u64)
-    let y: Four = inline.lanes(kept.y, 0u64)
-    let z: Four = inline.lanes(kept.z, 0u64)
-    let xx: Four = simd.splat(mat.cx.x)
-    let yx: Four = simd.splat(mat.cy.x)
-    let zx: Four = simd.splat(mat.cz.x)
+    let q = xf_b_to_a.q
+    let qx: Four = simd.splat(q.x)
+    let qy: Four = simd.splat(q.y)
+    let qz: Four = simd.splat(q.z)
+    let qw: Four = simd.splat(q.w)
+    let one: Four = simd.splat(1.0f32)
+    let two: Four = simd.splat(2.0f32)
+    let xx = simd.mul(qx, qx)
+    let yy = simd.mul(qy, qy)
+    let zz = simd.mul(qz, qz)
+    let xy = simd.mul(qx, qy)
+    let xz = simd.mul(qx, qz)
+    let xw = simd.mul(qx, qw)
+    let yz = simd.mul(qy, qz)
+    let yw = simd.mul(qy, qw)
+    let zw = simd.mul(qz, qw)
+    let row_x = FourVectors(
+        x: simd.sub(one, simd.mul(two, simd.add(yy, zz))),
+        y: simd.mul(two, simd.sub(xy, zw)),
+        z: simd.mul(two, simd.add(xz, yw)),
+    )
+    let row_y = FourVectors(
+        x: simd.mul(two, simd.add(xy, zw)),
+        y: simd.sub(one, simd.mul(two, simd.add(xx, zz))),
+        z: simd.mul(two, simd.sub(yz, xw)),
+    )
+    let row_z = FourVectors(
+        x: simd.mul(two, simd.sub(xz, yw)),
+        y: simd.mul(two, simd.add(yz, xw)),
+        z: simd.sub(one, simd.mul(two, simd.add(xx, yy))),
+    )
+    let points = FourVectors(
+        x: inline.lanes(kept.x, 0u64),
+        y: inline.lanes(kept.y, 0u64),
+        z: inline.lanes(kept.z, 0u64),
+    )
     let px: Four = simd.splat(xf_b_to_a.p.x)
-    let xy: Four = simd.splat(mat.cx.y)
-    let yy: Four = simd.splat(mat.cy.y)
-    let zy: Four = simd.splat(mat.cz.y)
     let py: Four = simd.splat(xf_b_to_a.p.y)
-    let xz: Four = simd.splat(mat.cx.z)
-    let yz: Four = simd.splat(mat.cy.z)
-    let zz: Four = simd.splat(mat.cz.z)
     let pz: Four = simd.splat(xf_b_to_a.p.z)
-    let turned_x = simd.add(simd.add(simd.mul(xx, x), simd.mul(yx, y)), simd.mul(zx, z))
-    let turned_y = simd.add(simd.add(simd.mul(xy, x), simd.mul(yy, y)), simd.mul(zy, z))
-    let turned_z = simd.add(simd.add(simd.mul(xz, x), simd.mul(yz, y)), simd.mul(zz, z))
-    inline.set_lanes(mut kept.x, 0u64, simd.add(turned_x, px))
-    inline.set_lanes(mut kept.y, 0u64, simd.add(turned_y, py))
-    inline.set_lanes(mut kept.z, 0u64, simd.add(turned_z, pz))
-    for i in 0u32 .. kept.count {
-        kept.feature[i] = flip_feature(kept.feature[i])
-    }
-    (kept_manifold(math.v3_neg(math.m3_mul_v(mat, normal)), kept), sep, true)
+    inline.set_lanes(mut kept.x, 0u64, simd.add(four_dot(row_x, points), px))
+    inline.set_lanes(mut kept.y, 0u64, simd.add(four_dot(row_y, points), py))
+    inline.set_lanes(mut kept.z, 0u64, simd.add(four_dot(row_z, points), pz))
+    // `flip_feature` of each: both owners are 0 or 1 here.
+    let owners: Simd[u32, 4] = simd.splat(0x0100_0100u32)
+    let ids: Simd[u32, 4] = inline.lanes(kept.feature, 0u64)
+    inline.set_lanes(mut kept.feature, 0u64, ((ids << 16u32) | (ids >> 16u32)) ^ owners)
+    let normals = FourVectors(
+        x: simd.splat(normal.x),
+        y: simd.splat(normal.y),
+        z: simd.splat(normal.z),
+    )
+    let turned = math.v3(
+        simd.extract(four_dot(row_x, normals), 0),
+        simd.extract(four_dot(row_y, normals), 0),
+        simd.extract(four_dot(row_z, normals), 0),
+    )
+    write_kept(mut out, math.v3_neg(turned), kept)
+    (sep, true)
 }
 
 // The separating-axis queries of two hulls: the deepest face of each against the other's support
@@ -1234,6 +1291,16 @@ type HullSat {
 type Eight = Simd[f32, 8]
 
 type Four = Simd[f32, 4]
+
+type FourVectors {
+    x: Four,
+    y: Four,
+    z: Four,
+}
+
+fn four_dot(a: FourVectors, b: FourVectors) -> Four noalloc {
+    simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
+}
 
 type EightVectors {
     x: Eight,
@@ -1272,9 +1339,9 @@ fn support_eight(
     points: shape.HullPoints,
     count: u32,
     normals: EightVectors,
-    mut vertices: Inline[f32, 8],
+    mut vertices: Inline[u32, 8],
 ) -> Eight noalloc {
-    let one: Eight = simd.splat(1.0f32)
+    let one: Simd[u32, 8] = simd.splat(1u32)
     let mut best = simd.add(
         simd.add(
             simd.mul(normals.x, simd.splat(points.x[0])),
@@ -1282,9 +1349,8 @@ fn support_eight(
         ),
         simd.mul(normals.z, simd.splat(points.z[0])),
     )
-    // The low bits of 2^23 + i are i.
-    let mut index: Eight = simd.splat(8388608.0f32)
-    let mut current: Eight = simd.splat(8388608.0f32)
+    let mut index: Eight = simd.splat(0.0f32)
+    let mut current: Simd[u32, 8] = simd.splat(0u32)
     let mut i = 1u32
     while i < count {
         let x: Eight = simd.splat(points.x[i])
@@ -1294,13 +1360,13 @@ fn support_eight(
             simd.add(simd.mul(normals.x, x), simd.mul(normals.y, y)),
             simd.mul(normals.z, z),
         )
-        current = simd.add(current, one)
+        current = simd.wrapping_add(current, one)
         let better = simd.lt(d, best)
         best = simd.select(better, d, best)
-        index = simd.select(better, current, index)
+        index = simd.select(better, simd.from_bits(current), index)
         i += 1u32
     }
-    inline.set_lanes(mut vertices, 0u64, index)
+    inline.set_lanes(mut vertices, 0u64, simd.to_bits(index))
     best
 }
 
@@ -1327,7 +1393,7 @@ fn query_faces(
     let lanes: Eight = simd.from([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
     let lowest: Eight = simd.splat(-math.FLT_MAX)
     let shift = eight_splat(transform.p)
-    let mut supports: Inline[f32, 8] = [0.0; 8]
+    let mut supports: Inline[u32, 8] = [0u32; 8]
     let mut seps: Inline[f32, 8] = [0.0; 8]
     let mut next = 0u32
     while next < n {
@@ -1368,14 +1434,14 @@ fn query_faces(
         let apart = simd.bitmask(simd.gt(ranked, simd.splat(math.SPECULATIVE_DISTANCE)))
         if apart != 0u64 {
             let lane: u32 = int.trailing_zeros(apart)
-            return (seps[lane], base + lane, float.to_bits32(supports[lane]) & 15u32)
+            return (seps[lane], base + lane, supports[lane])
         }
         let mut above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
         while above != 0u64 {
             let lane: u32 = int.trailing_zeros(above)
             best = seps[lane]
             face = base + lane
-            vertex = float.to_bits32(supports[lane]) & 15u32
+            vertex = supports[lane]
             above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
         }
         next += 8u32
@@ -1383,13 +1449,19 @@ fn query_faces(
     (best, face, vertex)
 }
 
-// One bit per face that has the point no deeper than `limit` below its plane.
-fn faces_near(planes: shape.HullPlanes, count: u32, point: math.Vec3, limit: f32) -> u64 noalloc {
-    let x: Eight = simd.splat(point.x)
-    let y: Eight = simd.splat(point.y)
-    let z: Eight = simd.splat(point.z)
+// One bit per face that has the point no deeper than `limit` below its plane, for two points.
+fn faces_near(
+    planes: shape.HullPlanes,
+    count: u32,
+    p: math.Vec3,
+    q: math.Vec3,
+    limit: f32,
+) -> (u64, u64) noalloc {
+    let from_p = eight_splat(p)
+    let from_q = eight_splat(q)
     let least: Eight = simd.splat(limit)
-    let mut near = 0u64
+    let mut near_p = 0u64
+    let mut near_q = 0u64
     let mut next = 0u32
     while next < count {
         let at: u64 = if next < 20u32 {
@@ -1397,15 +1469,20 @@ fn faces_near(planes: shape.HullPlanes, count: u32, point: math.Vec3, limit: f32
         } else {
             20u64
         }
-        let nx: Eight = inline.lanes(planes.x, at)
-        let ny: Eight = inline.lanes(planes.y, at)
-        let nz: Eight = inline.lanes(planes.z, at)
+        let normals = EightVectors(
+            x: inline.lanes(planes.x, at),
+            y: inline.lanes(planes.y, at),
+            z: inline.lanes(planes.z, at),
+        )
         let offset: Eight = inline.lanes(planes.offset, at)
-        let dot = simd.add(simd.add(simd.mul(nx, x), simd.mul(ny, y)), simd.mul(nz, z))
-        near = near | (simd.bitmask(simd.ge(simd.sub(dot, offset), least)) << at)
+        let of_p = simd.sub(eight_dot(normals, from_p), offset)
+        let of_q = simd.sub(eight_dot(normals, from_q), offset)
+        near_p = near_p | (simd.bitmask(simd.ge(of_p, least)) << at)
+        near_q = near_q | (simd.bitmask(simd.ge(of_q, least)) << at)
         next += 8u32
     }
-    near & ((1u64 << int.widen(count)) - 1u64)
+    let used = (1u64 << int.widen(count)) - 1u64
+    (near_p & used, near_q & used)
 }
 
 // The twin pairs on the faces with a bit in `faces`, as bits.
@@ -1559,24 +1636,28 @@ fn hull_sat(
     // comes with such a point on each hull, and the center is another: it lies far behind the side
     // faces that a corner touches. An edge that cannot beat that axis changes nothing. The slack
     // covers rounding and faces that are not quite flat.
-    let size_a = math.v3_add(math.v3_abs(hull_a.center), hull_a.max_extent)
-    let size_b = math.v3_add(math.v3_abs(hull_b.center), hull_b.max_extent)
-    let reach = math.v3_len(xf_b_to_a.p) + math.v3_len(math.v3_add(size_a, size_b))
+    let reach = math.v3_len(xf_b_to_a.p)
+        + math.v3_len(hull_a.center)
+        + math.v3_len(hull_a.max_extent)
+        + math.v3_len(hull_b.center)
+        + math.v3_len(hull_b.max_extent)
     let deepest = math.min_f32(math.max_f32(best_face_a_sep, best_face_b_sep), 0.0)
     let limit = deepest - math.LINEAR_SLOP - 0.001 * reach
     let touch = math.v3(px[best_support_b], py[best_support_b], pz[best_support_b])
     let fc_a: u32 = int.widen(hull_a.face_count)
     let fc_b: u32 = int.widen(hull_b.face_count)
-    let near_a = faces_near(hull_a.planes, fc_a, touch, limit)
-    let near_b = faces_near(
+    let center_b = math.tf_point(xf_b_to_a, hull_b.center)
+    let (near_a, inner_a) = faces_near(hull_a.planes, fc_a, touch, center_b, limit)
+    let (
+        near_b,
+        inner_b,
+    ) = faces_near(
         planes_b,
         fc_b,
         shape.corner(hull_a.points, int.widen(best_support_a)),
+        hull_a.center,
         limit,
     )
-    let center_b = math.tf_point(xf_b_to_a, hull_b.center)
-    let inner_a = faces_near(hull_a.planes, fc_a, center_b, limit)
-    let inner_b = faces_near(planes_b, fc_b, hull_a.center, limit)
     let mut edges_b: Inline[u32, 48] = [0u32; 48]
     let mut count_b = 0u32
     let mut pairs_b = pairs_on(hull_b, near_b) & pairs_on(hull_b, inner_b)
@@ -1705,11 +1786,12 @@ fn edge_point(
 }
 
 fn cached_edge(
+    mut out: LocalManifold,
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf: math.Transform,
     cache: SatCache,
-) -> Option[LocalManifold] noalloc {
+) -> bool noalloc {
     let a = hull_a.edges[cache.index_a]
     let ta = hull_a.edges[cache.index_a + 1u32]
     let qa = shape.corner(hull_a.points, int.widen(ta.origin))
@@ -1731,59 +1813,57 @@ fn cached_edge(
             && float.gt(cba * bdc, 0.0)
             && float.ge(math.max_f32(cba * cba, dba * dba), tol * math.v3_len_sq(ea))
     ) {
-        return None
+        return false
     }
     let axis = math.v3_normalize(math.v3_lerp(u, v, cba / (cba - dba)))
     if float.gt(math.v3_dot(axis, math.v3_sub(qa, qb)), math.SPECULATIVE_DISTANCE) {
-        return Some(LOCAL_MANIFOLD_EMPTY)
+        return true
     }
     let normal = math.v3_neg(axis)
     if let Some(pt) = edge_point(hull_a, hull_b, xf, cache.index_a, cache.index_b, normal) {
         if float.lt(math.abs_f32(cache.separation - pt.separation), math.LINEAR_SLOP) {
-            let mut out = LOCAL_MANIFOLD_EMPTY
             out.normal = normal
             out.point_count = 1u32
             out.points[0] = pt
-            return Some(out)
+            return true
         }
     }
-    None
+    false
 }
 
+// Whether the cached axis still decides the pair. `out` comes in empty and is written only when a
+// contact on that axis is built.
 fn cached_axis(
+    mut out: LocalManifold,
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf: math.Transform,
     cache: SatCache,
     mut work: HullWork,
-) -> Option[LocalManifold] noalloc {
+) -> bool noalloc {
     if cache.kind == EDGE_PAIR {
-        return cached_edge(hull_a, hull_b, xf, cache)
+        return cached_edge(mut out, hull_a, hull_b, xf, cache)
     }
-    let (m, sep, ok) = if cache.kind == FACE_A {
+    let (sep, ok) = if cache.kind == FACE_A {
         let plane = shape.plane(hull_a.planes, int.widen(cache.index_a))
         let dir = math.v3_neg(math.q_inv_rotate(xf.q, plane.normal))
         let vertex = shape.hull_support_index(hull_b, dir)
         let support = math.tf_point(xf, shape.corner(hull_b.points, int.widen(vertex)))
         if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
-            return Some(LOCAL_MANIFOLD_EMPTY)
+            return true
         }
-        build_face_a_contact(hull_a, hull_b, xf, cache.index_a, vertex, mut work)
+        build_face_a_contact(mut out, hull_a, hull_b, xf, cache.index_a, vertex, mut work)
     } else {
         let plane = shape.plane(hull_b.planes, int.widen(cache.index_b))
         let dir = math.v3_neg(math.q_rotate(xf.q, plane.normal))
         let vertex = shape.hull_support_index(hull_a, dir)
         let support = math.tf_inv_point(xf, shape.corner(hull_a.points, int.widen(vertex)))
         if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
-            return Some(LOCAL_MANIFOLD_EMPTY)
+            return true
         }
-        build_face_b_contact(hull_a, hull_b, xf, cache.index_b, vertex, mut work)
+        build_face_b_contact(mut out, hull_a, hull_b, xf, cache.index_b, vertex, mut work)
     }
-    if ok && float.lt(math.abs_f32(cache.separation - sep), math.LINEAR_SLOP) {
-        Some(m)
-    } else {
-        None
-    }
+    ok && float.lt(math.abs_f32(cache.separation - sep), math.LINEAR_SLOP)
 }
 
 // Hull A vs Hull B SAT + Sutherland-Hodgman + Gauss-map edge-edge (exact Box3D convex_manifold.c).
@@ -1794,32 +1874,52 @@ pub fn collide_hulls(
 ) -> LocalManifold noalloc {
     let mut cache = EMPTY_AXIS
     let mut work = NO_WORK
-    collide_hulls_cached(hull_a, hull_b, xf_b_to_a, mut cache, mut work)
+    let mut out = LOCAL_MANIFOLD_EMPTY
+    collide_hulls_cached(mut out, hull_a, hull_b, xf_b_to_a, mut cache, mut work)
+    out
 }
 
+// `out` comes in empty.
 pkg fn collide_hulls_cached(
+    mut out: LocalManifold,
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
     mut cache: SatCache,
     mut work: HullWork,
-) -> LocalManifold noalloc {
+) noalloc {
     if cache.kind != 0u32 {
-        if let Some(m) = cached_axis(hull_a, hull_b, xf_b_to_a, cache, mut work) {
-            return m
+        if cached_axis(mut out, hull_a, hull_b, xf_b_to_a, cache, mut work) {
+            return
         }
+        out = LOCAL_MANIFOLD_EMPTY
         cache = EMPTY_AXIS
     }
     let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache, mut work.edges) else {
-        return LOCAL_MANIFOLD_EMPTY
+        return
     }
     let face_a = float.gt(sat.face_a_sep, sat.face_b_sep)
-    let (face, clip_sep, ok) = if face_a {
-        build_face_a_contact(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b, mut work)
+    let (clip_sep, ok) = if face_a {
+        build_face_a_contact(
+            mut out,
+            hull_a,
+            hull_b,
+            xf_b_to_a,
+            sat.face_a,
+            sat.support_b,
+            mut work,
+        )
     } else {
-        build_face_b_contact(hull_a, hull_b, xf_b_to_a, sat.face_b, sat.support_a, mut work)
+        build_face_b_contact(
+            mut out,
+            hull_a,
+            hull_b,
+            xf_b_to_a,
+            sat.face_b,
+            sat.support_a,
+            mut work,
+        )
     }
-    let mut manifold = face
     if ok {
         cache = if face_a {
             SatCache(
@@ -1837,13 +1937,11 @@ pkg fn collide_hulls_cached(
             )
         }
     }
-    if let Some(
-        ep,
-    ) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, manifold.point_count, clip_sep) {
-        manifold = LOCAL_MANIFOLD_EMPTY
-        manifold.normal = sat.edge_normal
-        manifold.point_count = 1u32
-        manifold.points[0] = ep
+    if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, sat, out.point_count, clip_sep) {
+        out = LOCAL_MANIFOLD_EMPTY
+        out.normal = sat.edge_normal
+        out.point_count = 1u32
+        out.points[0] = ep
         cache = SatCache(
             kind: EDGE_PAIR,
             index_a: sat.edge_a,
@@ -1851,7 +1949,6 @@ pkg fn collide_hulls_cached(
             separation: ep.separation,
         )
     }
-    manifold
 }
 
 // A hull-hull contact before the 4-point reduction: every point of the clipped face, or the single
@@ -2491,7 +2588,8 @@ fn collide_polyhedra(
     match kind_a {
         Box(half_extents: ha) => match kind_b {
             Box(half_extents: hb) => {
-                local = collide_hulls_cached(
+                collide_hulls_cached(
+                    mut local,
                     shape.make_box_hull(ha),
                     shape.make_box_hull(hb),
                     xf,
@@ -2500,7 +2598,8 @@ fn collide_polyhedra(
                 )
             },
             Hull(hull_b) => {
-                local = collide_hulls_cached(
+                collide_hulls_cached(
+                    mut local,
                     shape.make_box_hull(ha),
                     hull_b,
                     xf,
@@ -2512,7 +2611,8 @@ fn collide_polyhedra(
         },
         Hull(hull_a) => match kind_b {
             Box(half_extents: hb) => {
-                local = collide_hulls_cached(
+                collide_hulls_cached(
+                    mut local,
                     hull_a,
                     shape.make_box_hull(hb),
                     xf,
@@ -2521,7 +2621,7 @@ fn collide_polyhedra(
                 )
             },
             Hull(hull_b) => {
-                local = collide_hulls_cached(hull_a, hull_b, xf, mut cache, mut work)
+                collide_hulls_cached(mut local, hull_a, hull_b, xf, mut cache, mut work)
             },
             Sphere(..) | Capsule(..) => {},
         },

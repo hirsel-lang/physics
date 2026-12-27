@@ -1347,7 +1347,8 @@ fn p0_box3d_primitives() -> Result[(), ()] {
     let mut work = narrowphase.NO_WORK
     for sample in ORACLE_CACHED_AXES {
         let xf = math.Transform(p: v3(sample[0], sample[1], sample[2]), q: math.QUAT_IDENTITY)
-        let m = narrowphase.collide_hulls_cached(hull, hull, xf, mut axis, mut work)
+        let mut m = narrowphase.LOCAL_MANIFOLD_EMPTY
+        narrowphase.collide_hulls_cached(mut m, hull, hull, xf, mut axis, mut work)
         assert(float.eq(float.from_int(m.point_count), sample[3]))
         if m.point_count > 0u32 {
             assert(float.eq(m.normal.x, sample[4]) && float.eq(m.normal.y, sample[5]))
