@@ -2030,10 +2030,11 @@ fn friction(
         lower,
         simd.select(simd.lt(limit, raw), limit, raw),
     )
+    let delta_twist = simd.sub(twist, row.twist)
     let p = Wide3(
-        x: simd.mul(simd.sub(twist, row.twist), row.normal.x),
-        y: simd.mul(simd.sub(twist, row.twist), row.normal.y),
-        z: simd.mul(simd.sub(twist, row.twist), row.normal.z),
+        x: simd.mul(delta_twist, row.normal.x),
+        y: simd.mul(delta_twist, row.normal.y),
+        z: simd.mul(delta_twist, row.normal.z),
     )
     row.twist = twist
     a
@@ -2138,11 +2139,15 @@ fn friction(
     let max_friction = simd.mul(row.friction, total)
     let len2 = simd.add(simd.mul(fx, fx), simd.mul(fy, fy))
     let clamp = simd.gt(len2, simd.mul(max_friction, max_friction))
-    let min_len: Lane = simd.splat(1.0e-16)
-    let protected = simd.select(simd.gt(min_len, len2), min_len, len2)
-    let ratio = simd.div(max_friction, simd.sqrt(protected))
-    let x = simd.select(clamp, simd.mul(fx, ratio), fx)
-    let y = simd.select(clamp, simd.mul(fy, ratio), fy)
+    let mut x = fx
+    let mut y = fy
+    if simd.any(clamp) {
+        let min_len: Lane = simd.splat(1.0e-16)
+        let protected = simd.select(simd.gt(min_len, len2), min_len, len2)
+        let ratio = simd.div(max_friction, simd.sqrt(protected))
+        x = simd.select(clamp, simd.mul(fx, ratio), fx)
+        y = simd.select(clamp, simd.mul(fy, ratio), fy)
+    }
     let dx = simd.sub(x, row.friction_x)
     let dy = simd.sub(y, row.friction_y)
     let impulse = Wide3(
