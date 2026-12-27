@@ -57,3 +57,5 @@ A caller that integrates and raycasts its own projectile segments can pass the s
 - `P6` (`p6_cross_arch_sha256_and_rollback_determinism`) — a pinned `SHA-256` of a mixed world after 120 ticks, bit-exact rollback and replay, and a byte-identical world with the character stage split into 1, 2 or 8 shards.
 - Bit identity (`bit_identity.hirsel`) — nine scenarios digest every observable result of every tick (body, character and vehicle state, projectile hits, contact manifolds, sweeps, voxel queries) and match digests recorded from one revision, so a change meant to leave results alone is shown to. A failure names the scenario and the tick range where results first differ. The same digests hold on x86-64 Linux and arm64 macOS, and CI runs both.
 - `P7` (`p7_zero_alloc_and_tick_budget`) — Strict `bound bytes 0` zero-allocation gate on a large-scale combined workload (254 characters, 40 vehicles, 256 rigid bodies, 2,500 projectiles, live voxel carves) with tick latency reporting.
+
+The [Box3D stepping benchmark](bench/peer/README.md) runs matched rigid-body scenes and checks state before reporting timing ratios.

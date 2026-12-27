@@ -1,0 +1,197 @@
+// Little-endian scene and checkpoint records shared with peer/scene.h.
+fn word(b: Bytes, i: u64) -> u32 {
+    list.word_le(b, 4 * i)
+}
+
+fn real(b: Bytes, i: u64) -> f32 {
+    float.from_bits32(word(b, i))
+}
+
+fn vector(b: Bytes, i: u64) -> physics.math.Vec3 {
+    math3d.Vec3(x: real(b, i), y: real(b, i + 1), z: real(b, i + 2))
+}
+
+fn frame(p: physics.math.Vec3) -> physics.math.Transform {
+    physics.math.Transform(p, q: physics.math.QUAT_IDENTITY)
+}
+
+fn setup(b: Bytes) -> physics.World {
+    let n = word(b, 0)
+    let mut cfg = physics.default_world_config(1.0)
+    cfg.body_capacity = n
+    cfg.contact_capacity = 2048
+    cfg.solver.enable_sleep = word(b, 5) != 0
+    cfg.solver.enable_warm_starting = word(b, 6) != 0
+    cfg.solver.enable_continuous = word(b, 7) != 0
+    cfg.solver.substep_count = word(b, 8)
+    cfg.solver.gravity.y = real(b, 10)
+    cfg.solver.contact_hertz = real(b, 14)
+    cfg.solver.contact_damping_ratio = real(b, 15)
+    cfg.solver.contact_speed = real(b, 16)
+    cfg.solver.restitution_threshold = real(b, 17)
+    cfg.solver.max_linear_speed = real(b, 18)
+    cfg.solver.restitution_iterations = word(b, 19)
+    let mut mat = physics.shape.default_material()
+    mat.friction = real(b, 12)
+    mat.restitution = real(b, 13)
+    let mut w = physics.new_world(cfg)
+    let mut ids: List[physics.body.BodyId] = list.new()
+    let mut at = 20u64
+    let mut points: List[physics.math.Vec3] = list.new()
+    for _ in 0u32 .. word(b, 2) {
+        list.push(mut points, vector(b, at))
+        at += 3
+    }
+    for _ in 0u32 .. n {
+        let moving = word(b, at + 1) != 0
+        mat.density = if moving {
+            real(b, 11)
+        } else {
+            1.0
+        }
+        let size = vector(b, at + 8)
+        let shape = match word(b, at) {
+            0u32 => physics.shape.make_sphere(size.x, mat),
+            1u32 => physics.shape.make_box(size, mat),
+            2u32 => physics.shape.Shape(
+                kind: Hull(result.unwrap(physics.shape.make_convex_hull(points))),
+                material: mat,
+            ),
+            _ => physics.shape.make_capsule(
+                math3d.Vec3(x: 0.0, y: -size.y, z: 0.0),
+                math3d.Vec3(x: 0.0, y: size.y, z: 0.0),
+                size.x,
+                mat,
+            ),
+        }
+        let mut d = physics.body.default_body_def(
+            if moving {
+                Dynamic
+            } else {
+                Static
+            },
+            shape,
+        )
+        d.position = vector(b, at + 2)
+        d.linear_velocity = vector(b, at + 5)
+        d.enable_sleep = cfg.solver.enable_sleep
+        list.push(mut ids, physics.create_body(mut w, d))
+        at += 11
+    }
+    for _ in 0u32 .. word(b, 1) {
+        let a = vector(b, at + 2)
+        let _ = physics.add_spherical_joint(
+            mut w,
+            ids[word(b, at)],
+            ids[word(b, at + 1)],
+            physics.joint.SphericalJointDef(
+                local_frame_a: frame(a),
+                local_frame_b: frame(math3d.Vec3(x: -a.x, y: -a.y, z: -a.z)),
+                swing_limit: None,
+                twist_limits: None,
+                collide_connected: false,
+            ),
+        )
+        at += 5
+    }
+    assert(at * 4 == list.len(b))
+    w
+}
+
+fn put_vec(mut b: Bytes, v: physics.math.Vec3) {
+    list.put_word_le(mut b, float.to_bits32(v.x))
+    list.put_word_le(mut b, float.to_bits32(v.y))
+    list.put_word_le(mut b, float.to_bits32(v.z))
+}
+
+fn checkpoint(w: physics.World) -> Bytes {
+    let mut b: Bytes = list.new()
+    let mut awake = 0u32
+    let mut points = 0u32
+    for i in 0u32 .. w.bodies.count {
+        if physics.body.is_dynamic(w.bodies, i) && !physics.body.is_sleeping(w.bodies, i) {
+            awake += 1
+        }
+    }
+    for i in 0u32 .. w.contacts.count {
+        points += w.contacts.contacts.point_count[i]
+    }
+    list.put_word_le(mut b, w.bodies.count)
+    list.put_word_le(mut b, int.narrow::[u64, u32](list.len(w.spherical_joints)))
+    list.put_word_le(mut b, awake)
+    list.put_word_le(mut b, w.contacts.count)
+    list.put_word_le(mut b, points)
+    list.put_word_le(mut b, 0u64)
+    for i in 0u32 .. w.bodies.count {
+        let t = w.bodies.sims.transform[i]
+        list.put_word_le(mut b, float.to_bits32(w.bodies.sims.mass[i]))
+        put_vec(mut b, t.p)
+        list.put_word_le(mut b, float.to_bits32(t.q.x))
+        list.put_word_le(mut b, float.to_bits32(t.q.y))
+        list.put_word_le(mut b, float.to_bits32(t.q.z))
+        list.put_word_le(mut b, float.to_bits32(t.q.w))
+        put_vec(mut b, w.bodies.states.linear_velocity[i])
+        put_vec(mut b, w.bodies.states.angular_velocity[i])
+        list.put_word_le(
+            mut b,
+            if physics.body.is_dynamic(w.bodies, i) && !physics.body.is_sleeping(w.bodies, i) {
+                1u32
+            } else {
+                0u32
+            },
+        )
+    }
+    b
+}
+
+fn read_exact(input: Stdin, n: u64) -> Bytes waits {
+    let mut b: Bytes = list.with_capacity(n)
+    while list.len(b) < n {
+        assert(result.unwrap(stdin.read(input, mut b, Never)) > 0)
+    }
+    assert(list.len(b) == n)
+    b
+}
+
+fn send(out: Stdout, value: u64) waits {
+    let mut b: Bytes = list.new()
+    list.put_word_le(mut b, value)
+    let _ = result.unwrap(stdout.write_bytes(out, b))
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
+    let size: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 0))))
+    let b = read_exact(input, size)
+    let dt = real(b, 9)
+    let t0 = host.mono_ns(clock)
+    let mut w = setup(b)
+    let t1 = host.mono_ns(clock)
+    for _ in 0u32 .. word(b, 3) {
+        physics.step_world(mut w, dt)
+    }
+    let t2 = host.mono_ns(clock)
+    send(out, t1 - t0)
+    send(out, t2 - t1)
+    let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w)))
+    let mut contacts = 0u64
+    for _ in 0u32 .. 2u32 {
+        let _ = read_exact(input, 1)
+        let start = host.mono_ns(clock)
+        if args.len(argv) > 1 {
+            for _ in 0u32 .. word(b, 4) / 2 {
+                physics.step_world(mut w, dt)
+                assert(w.contacts.count < w.contacts.capacity)
+                contacts += int.widen(w.contacts.count)
+            }
+        } else {
+            for _ in 0u32 .. word(b, 4) / 2 {
+                physics.step_world(mut w, dt)
+            }
+        }
+        send(out, host.mono_ns(clock) - start)
+        let _ = read_exact(input, 1)
+        let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w)))
+    }
+    send(out, contacts)
+    Ok(())
+}

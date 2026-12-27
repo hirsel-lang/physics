@@ -7,6 +7,7 @@ pkg_v1.Package(
     sources: [
         ("physics_bench.hirsel", "main"),
         ("crowd_bench.hirsel", "crowd"),
+        ("peer.hirsel", "peer"),
         ("rollback.hirsel", "rollback"),
     ],
     compute_exports: Some(["rollback.replay"]),
