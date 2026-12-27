@@ -193,24 +193,35 @@ pkg fn prepare_integration(
     for k in (count & 7u32) .. 8u32 {
         bodies.awake_rows[int.widen(count >> 3u32)][k] = bodies.capacity
     }
+    if (count & 1u32) != 0u32 {
+        bodies.integration[int.widen(count)] = body.NO_INTEGRATION
+        bodies.integration[int.widen(count)].index = bodies.capacity
+    }
     bodies.awake_count = count
     bodies.gyros = gyros
 }
 
-// Apply the forces and the damping to every moving body. A loop without a branch runs at full width.
+// Apply the forces and the damping to every moving body. Two rows a turn: the compiler runs a shorter
+// loop at half the width when few bodies move, and then no later load takes a whole speed from the
+// two stores that wrote it.
 fn gain_speed(
     mut states: Columns[body.BodyState],
     rows: List[body.Integration],
     count: u32,
 ) noalloc {
-    for k in 0u64 .. int.widen(count) {
-        let row = view rows[k]
-        let old = view states.motion[row.index]
-        let speed: contact.Lane8 = inline.lanes(old.row, 0u64)
-        let damping: contact.Lane8 = inline.lanes(row.damping, 0u64)
-        let gain: contact.Lane8 = inline.lanes(row.gain, 0u64)
-        let faster = simd.add(gain, simd.mul(damping, speed))
-        inline.set_lanes(mut states.motion[row.index].row, 0u64, faster)
+    for g in 0u64 .. (int.widen(count) + 1u64) >> 1u64 {
+        let r0 = view rows[2u64 * g]
+        let r1 = view rows[2u64 * g + 1u64]
+        let m0 = view states.motion[r0.index]
+        let m1 = view states.motion[r1.index]
+        let v0: contact.Lane8 = inline.lanes(m0.row, 0u64)
+        let v1: contact.Lane8 = inline.lanes(m1.row, 0u64)
+        let d0: contact.Lane8 = inline.lanes(r0.damping, 0u64)
+        let d1: contact.Lane8 = inline.lanes(r1.damping, 0u64)
+        let g0: contact.Lane8 = inline.lanes(r0.gain, 0u64)
+        let g1: contact.Lane8 = inline.lanes(r1.gain, 0u64)
+        inline.set_lanes(mut states.motion[r0.index].row, 0u64, simd.add(g0, simd.mul(d0, v0)))
+        inline.set_lanes(mut states.motion[r1.index].row, 0u64, simd.add(g1, simd.mul(d1, v1)))
     }
 }
 
