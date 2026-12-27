@@ -137,7 +137,8 @@ pub type Sweep {
 // What finalize needs of four awake bodies and only `touch` can change, by lanes, with the pose it
 // left them in.
 pub type Mover {
-    // Both ends of a sphere or capsule and its radius, or a box's half extents and `IS_BOX`.
+    // Both ends of a sphere or capsule and its radius, or the half extents of a box or of the box
+    // around a hull, its centre and `IS_BOX`.
     a: contact.Wide3,
     b: contact.Wide3,
     reach: contact.Lane,
@@ -151,7 +152,7 @@ pub type Mover {
     center: contact.Wide3,
     // A body that moves farther than this in a step is swept.
     fast_motion: contact.Lane,
-    // Lanes that hold a hull.
+    // How many lanes hold a hull, a box or hull, and a sphere.
     hulls: u32,
     boxes: u32,
     spheres: u32,

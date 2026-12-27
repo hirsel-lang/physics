@@ -695,22 +695,7 @@ pkg fn finalize_bodies_with_joints(
             }
             bodies.sims.flags[i] = next_flags
         }
-        if moved.hulls != 15u32 {
-            finalize.place_bounds(mut bodies, ids, moved)
-        }
-        if moved.hulls != 0u32 {
-            for lane in 0u32 .. lanes {
-                if ((moved.hulls >> lane) & 1u32) != 0u32 {
-                    let i = ids[int.widen(lane)]
-                    bodies.metas.aabb[
-                        i
-                    ] = math.aabb_inflate(
-                        shape.shape_aabb(bodies.metas.shape[i].kind, bodies.sims.transform[i]),
-                        math.SPECULATIVE_DISTANCE,
-                    )
-                }
-            }
-        }
+        finalize.place_bounds(mut bodies, ids, moved)
         first += 4u32
     }
     // A sweep moves only its own body and reads only bodies that are not in `active`.
