@@ -21,7 +21,34 @@ const MARGIN_FRACTION: f32 = 0.125
 // Bounds reach this far ahead along the velocity, so a steady body is searched for once in a while.
 const LOOKAHEAD: f32 = 0.1
 
-const NODE_FLOATS: u64 = 24
+const EMPTY_NODE: Node = Node(
+    box: [
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+        -INFINITY,
+    ],
+)
 
 const INFINITY: f32 = float.from_bits32(0x7f80_0000u32)
 
@@ -42,10 +69,14 @@ type Reach {
     row: Inline[f32, 48],
 }
 
+// Four lanes of min x, y, z and max x, y, z. An unused lane is an inverted box.
+type Node {
+    box: Inline[f32, 24],
+}
+
 // Level 0 nodes hold body boxes; a node of level L holds the boxes of four nodes of level L - 1.
-// Each node is four lanes of min x, y, z and max x, y, z. An unused lane is an inverted box.
 type Tree {
-    boxes: List[f32],
+    nodes: List[Node],
     slots: List[u32],
     first: Inline[u64, 17],
     top: u32,
@@ -106,11 +137,11 @@ fn new_tree(cap: u64) -> Tree {
             break
         }
     }
-    let mut boxes: List[f32] = list.with_capacity(nodes * NODE_FLOATS)
-    list.fill(mut boxes, nodes * NODE_FLOATS, 0.0f32)
+    let mut rows: List[Node] = list.with_capacity(nodes)
+    list.fill(mut rows, nodes, EMPTY_NODE)
     let mut slots: List[u32] = list.with_capacity(cap)
     list.fill(mut slots, cap, 0u32)
-    Tree(boxes, slots, first, top: 0u32, count: 0, stale: 0, touched: 0)
+    Tree(nodes: rows, slots, first, top: 0u32, count: 0, stale: 0, touched: 0)
 }
 
 pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
@@ -208,7 +239,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
 
 fn no_tree() -> Tree noalloc {
     Tree(
-        boxes: list.new(),
+        nodes: list.new(),
         slots: list.new(),
         first: [0u64; 17],
         top: 0u32,
@@ -218,22 +249,13 @@ fn no_tree() -> Tree noalloc {
     )
 }
 
-fn clear_node(mut tree: Tree, node: u64) noalloc {
-    let at = node * NODE_FLOATS
-    for k in 0u64 .. 12u64 {
-        tree.boxes[at + k] = INFINITY
-        tree.boxes[at + 12 + k] = -INFINITY
-    }
-}
-
 fn set_box(mut tree: Tree, node: u64, lane: u64, lo: math.Vec3, hi: math.Vec3) noalloc {
-    let at = node * NODE_FLOATS + lane
-    tree.boxes[at] = lo.x
-    tree.boxes[at + 4] = lo.y
-    tree.boxes[at + 8] = lo.z
-    tree.boxes[at + 12] = hi.x
-    tree.boxes[at + 16] = hi.y
-    tree.boxes[at + 20] = hi.z
+    tree.nodes[node].box[lane] = lo.x
+    tree.nodes[node].box[lane + 4] = lo.y
+    tree.nodes[node].box[lane + 8] = lo.z
+    tree.nodes[node].box[lane + 12] = hi.x
+    tree.nodes[node].box[lane + 16] = hi.y
+    tree.nodes[node].box[lane + 20] = hi.z
 }
 
 fn lower(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
@@ -244,18 +266,19 @@ fn higher(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
     simd.select(simd.gt(a, b), a, b)
 }
 
-// The three rows of four from `at` on, turned so that each lane set is one corner.
-fn corners(boxes: List[f32], at: u64) -> contact.Rows noalloc {
-    let x: contact.Lane = list.lanes(boxes, at)
-    let y: contact.Lane = list.lanes(boxes, at + 4)
-    let z: contact.Lane = list.lanes(boxes, at + 8)
-    contact.down(contact.Wide3(x, y, z), z)
-}
-
 fn refit_node(mut tree: Tree, level: u64, k: u64) noalloc {
-    let at = (tree.first[level] + k) * NODE_FLOATS
-    let low = corners(tree.boxes, at)
-    let high = corners(tree.boxes, at + 12)
+    let box = view tree.nodes[tree.first[level] + k].box
+    let min_z: contact.Lane = inline.lanes(box, 8u64)
+    let max_z: contact.Lane = inline.lanes(box, 20u64)
+    // Each lane set is one corner, with z twice.
+    let low = contact.down(
+        contact.Wide3(x: inline.lanes(box, 0u64), y: inline.lanes(box, 4u64), z: min_z),
+        min_z,
+    )
+    let high = contact.down(
+        contact.Wide3(x: inline.lanes(box, 12u64), y: inline.lanes(box, 16u64), z: max_z),
+        max_z,
+    )
     let lo = lower(lower(low.a, low.b), lower(low.c, low.d))
     let hi = higher(higher(high.a, high.b), higher(high.c, high.d))
     let parent = tree.first[level + 1] + k / 4
@@ -405,7 +428,7 @@ fn build(
     for level in 0u64 .. int.widen(tree.top) + 1 {
         for k in 0u64 .. nodes {
             let node = tree.first[level] + k
-            clear_node(mut tree, node)
+            tree.nodes[node] = EMPTY_NODE
         }
         nodes = (nodes + 3) / 4
     }
@@ -431,7 +454,7 @@ fn append(mut tree: Tree, mut records: List[Record], i: u32) -> bool noalloc {
         }
         k /= 4
         let node = tree.first[level] + k
-        clear_node(mut tree, node)
+        tree.nodes[node] = EMPTY_NODE
     }
     tree.slots[slot] = i
     records[i].slot = int.truncate(slot)
@@ -466,13 +489,13 @@ fn query(
         let entry = stack[depth]
         let level = entry >> 32u64
         let k: u64 = entry & 0xffff_ffffu64
-        let at = (tree.first[level] + k) * NODE_FLOATS
-        let min_x: contact.Lane = list.lanes(tree.boxes, at)
-        let min_y: contact.Lane = list.lanes(tree.boxes, at + 4)
-        let min_z: contact.Lane = list.lanes(tree.boxes, at + 8)
-        let max_x: contact.Lane = list.lanes(tree.boxes, at + 12)
-        let max_y: contact.Lane = list.lanes(tree.boxes, at + 16)
-        let max_z: contact.Lane = list.lanes(tree.boxes, at + 20)
+        let box = view tree.nodes[tree.first[level] + k].box
+        let min_x: contact.Lane = inline.lanes(box, 0u64)
+        let min_y: contact.Lane = inline.lanes(box, 4u64)
+        let min_z: contact.Lane = inline.lanes(box, 8u64)
+        let max_x: contact.Lane = inline.lanes(box, 12u64)
+        let max_y: contact.Lane = inline.lanes(box, 16u64)
+        let max_z: contact.Lane = inline.lanes(box, 20u64)
         let mut mask = simd.bitmask(
             simd.le(min_x, hi_x)
                 & simd.ge(max_x, lo_x)
