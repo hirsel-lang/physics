@@ -400,6 +400,10 @@ pkg fn move_four(
         INERTIA + 20,
         simd.add(simd.add(simd.mul(tz_x, rx_z), simd.mul(tz_y, ry_z)), simd.mul(tz_z, rz_z)),
     )
+    if hulls == 15u32 && hull_bounds(bodies, ids, mut m) {
+        m.hulls = 0u32
+        return
+    }
     let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
     let reach: contact.Lane = inline.lanes(ends, 24)
     let a_x: contact.Lane = inline.lanes(ends, 0)
@@ -564,4 +568,74 @@ pkg fn move_four(
     inline.set_lanes(mut m.lanes, HIGH, simd.add(high_x, margin))
     inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(high_y, margin))
     inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(high_z, margin))
+}
+
+// For a full group of hulls with the same vertex count, rotate one vertex per
+// body at a time. Mixed groups keep the scalar bounds path in the solver.
+fn hull_bounds(bodies: body.BodyStore, ids: Inline[u32, 4], mut m: Moved) -> bool noalloc {
+    let Hull(a) = bodies.metas.shape[ids[0]].kind else {
+        return false
+    }
+    let Hull(b) = bodies.metas.shape[ids[1]].kind else {
+        return false
+    }
+    let Hull(c) = bodies.metas.shape[ids[2]].kind else {
+        return false
+    }
+    let Hull(d) = bodies.metas.shape[ids[3]].kind else {
+        return false
+    }
+    let n = a.vertex_count
+    if n == 0u8 || n != b.vertex_count || n != c.vertex_count || n != d.vertex_count {
+        return false
+    }
+    let two: contact.Lane = simd.splat(2.0)
+    let infinity: contact.Lane = simd.splat(float.from_bits32(0x7f80_0000u32))
+    let negative: contact.Lane = simd.splat(float.from_bits32(0xff80_0000u32))
+    let q_x: contact.Lane = inline.lanes(m.lanes, ROTATION)
+    let q_y: contact.Lane = inline.lanes(m.lanes, ROTATION + 4)
+    let q_z: contact.Lane = inline.lanes(m.lanes, ROTATION + 8)
+    let q_w: contact.Lane = inline.lanes(m.lanes, ROTATION + 12)
+    let p_x: contact.Lane = inline.lanes(m.lanes, POSITION)
+    let mut low_x = infinity
+    let mut high_x = negative
+    let p_y: contact.Lane = inline.lanes(m.lanes, POSITION + 4)
+    let mut low_y = infinity
+    let mut high_y = negative
+    let p_z: contact.Lane = inline.lanes(m.lanes, POSITION + 8)
+    let mut low_z = infinity
+    let mut high_z = negative
+    for k in 0u64 .. int.widen::[u8, u64](n) {
+        let v_a = a.points[k]
+        let v_b = b.points[k]
+        let v_c = c.points[k]
+        let v_d = d.points[k]
+        let a_x: contact.Lane = inline.lanes([v_a.x, v_b.x, v_c.x, v_d.x], 0u64)
+        let a_y: contact.Lane = inline.lanes([v_a.y, v_b.y, v_c.y, v_d.y], 0u64)
+        let a_z: contact.Lane = inline.lanes([v_a.z, v_b.z, v_c.z, v_d.z], 0u64)
+        let r_t_x = simd.add(simd.sub(simd.mul(q_y, a_z), simd.mul(q_z, a_y)), simd.mul(q_w, a_x))
+        let r_t_y = simd.add(simd.sub(simd.mul(q_z, a_x), simd.mul(q_x, a_z)), simd.mul(q_w, a_y))
+        let r_t_z = simd.add(simd.sub(simd.mul(q_x, a_y), simd.mul(q_y, a_x)), simd.mul(q_w, a_z))
+        let r_x = simd.add(a_x, simd.mul(two, simd.sub(simd.mul(q_y, r_t_z), simd.mul(q_z, r_t_y))))
+        let r_y = simd.add(a_y, simd.mul(two, simd.sub(simd.mul(q_z, r_t_x), simd.mul(q_x, r_t_z))))
+        let r_z = simd.add(a_z, simd.mul(two, simd.sub(simd.mul(q_x, r_t_y), simd.mul(q_y, r_t_x))))
+        let x = simd.add(r_x, p_x)
+        let y = simd.add(r_y, p_y)
+        let z = simd.add(r_z, p_z)
+        // Like v3_min/max, take the new point on equality and unordered comparisons.
+        low_x = simd.select(simd.lt(low_x, x), low_x, x)
+        high_x = simd.select(simd.gt(high_x, x), high_x, x)
+        low_y = simd.select(simd.lt(low_y, y), low_y, y)
+        high_y = simd.select(simd.gt(high_y, y), high_y, y)
+        low_z = simd.select(simd.lt(low_z, z), low_z, z)
+        high_z = simd.select(simd.gt(high_z, z), high_z, z)
+    }
+    let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
+    inline.set_lanes(mut m.lanes, LOW, simd.sub(low_x, margin))
+    inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(low_y, margin))
+    inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(low_z, margin))
+    inline.set_lanes(mut m.lanes, HIGH, simd.add(high_x, margin))
+    inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(high_y, margin))
+    inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(high_z, margin))
+    true
 }
