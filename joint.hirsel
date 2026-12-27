@@ -1900,501 +1900,917 @@ fn spherical_is_limited(def: SphericalJointDef) -> bool noalloc {
     }
 }
 
-// A full run of unrestricted point constraints in one graph color. These
-// are transient rows, rebuilt from the live slot order before each step.
+// Unrestricted point constraints are solved eight at a time. No moving body has two joints of one
+// color, so the joints of a color can be batched in any order, and only the last batch of a color
+// has empty lanes. An empty lane reads a body that never moves and writes to a spare one.
+//
+// As in the contact solver, each step below is a loop of its own over the batches of a span: the
+// compiler uses 256-bit registers only for a loop with no branch and no call inside it.
+pkg const JOINT_SPAN: u64 = 4
+
+// One end of eight joints.
 pub type JointEnd {
-    ids: Inline[u32, 4],
-    writes: u32,
-    mass: contact.Lane,
-    inertia: contact.WideInertia,
-    frame: contact.Wide3,
-    anchor: contact.Wide3,
+    anchor: contact.Wide8,
+    // xx, xy, xz, yy, yz and zz, eight of each.
+    inertia: Inline[f32, 48],
+    mass: Inline[f32, 8],
+    ids: Inline[u32, 8],
+    // The bodies to write.
+    out: Inline[u32, 8],
+    // The anchor at the start of the step, and in the frame of the body.
+    frame: contact.Wide8,
+    local: Inline[f32, 24],
 }
 
 pub type SphericalBatch {
-    start: u64,
-    a: JointEnd,
-    b: JointEnd,
-    delta: contact.Wide3,
-    bias: contact.Wide3,
-    point: contact.Wide3,
+    point: contact.Wide8,
+    bias: contact.Wide8,
+    cofactor: contact.Inertia8,
+    inv_det: contact.Lane8,
+    // Lanes whose mass can be inverted.
+    solid: Simd[u32, 8],
+    delta: Inline[f32, 24],
+    slots: Inline[u32, 8],
+    used: u32,
+}
+
+// Batches of one color, `at .. end`, and the joints of that color solved one by one after them.
+pub type JointSpan {
+    at: u64,
+    end: u64,
+    first: u64,
+    last: u64,
+    moves_a: bool,
+    moves_b: bool,
+    // Every body at this end is fixed, and has not been moved by hand this step.
+    still_a: bool,
+    still_b: bool,
+}
+
+// What the steps over a span hand on for one end.
+pub type EndWork {
+    v: contact.Wide8,
+    w: contact.Wide8,
+    // The speed of the anchor, or the movement of the center.
+    speed: contact.Wide8,
+    moment: contact.Inertia8,
+}
+
+pub type SphericalPlan {
+    a: List[JointEnd],
+    b: List[JointEnd],
+    spans: List[JointSpan],
+    span_count: u64,
+    // Joints solved one by one: those with limits, and those that found no color of their own.
+    singles: List[u32],
+    // The plan holds while this is the revision of the bodies and no joint came or went.
+    revision: u32,
+    current: bool,
     softness: math.Softness,
-    cofactor: contact.WideInertia,
-    det: contact.Lane,
-    inv_det: contact.Lane,
+    work_a: Inline[EndWork, 4],
+    work_b: Inline[EndWork, 4],
+    push: Inline[contact.Wide8, 4],
+    turn_a: Inline[Inline[f32, 32], 4],
+    turn_b: Inline[Inline[f32, 32], 4],
 }
 
 const EMPTY_END: JointEnd = JointEnd(
-    ids: [0u32; 4],
-    writes: 0u32,
-    mass: simd.splat(0.0f32),
-    inertia: contact.NO_INERTIA,
-    frame: contact.ZERO3,
-    anchor: contact.ZERO3,
+    anchor: contact.ZERO8,
+    inertia: [0.0f32; 48],
+    mass: [0.0f32; 8],
+    ids: [0u32; 8],
+    out: [0u32; 8],
+    frame: contact.ZERO8,
+    local: [0.0f32; 24],
 )
 
-pkg fn spherical_scratch(capacity: u32) -> List[SphericalBatch] {
-    // Enough for two joints per body. Denser graphs continue in scalar order.
-    let n: u64 = int.widen(capacity) / 2u64
-    let mut rows: List[SphericalBatch] = list.with_capacity(n)
-    list.fill(
-        mut rows,
-        n,
-        SphericalBatch(
-            start: 0u64,
-            a: EMPTY_END,
-            b: EMPTY_END,
-            delta: contact.ZERO3,
-            bias: contact.ZERO3,
-            point: contact.ZERO3,
-            softness: math.SOFTNESS_ZERO,
-            cofactor: contact.NO_INERTIA,
-            det: simd.splat(0.0f32),
-            inv_det: simd.splat(0.0f32),
-        ),
+const EMPTY_BATCH: SphericalBatch = SphericalBatch(
+    point: contact.ZERO8,
+    bias: contact.ZERO8,
+    cofactor: contact.NO_INERTIA8,
+    inv_det: simd.splat(0.0f32),
+    solid: simd.splat(0u32),
+    delta: [0.0f32; 24],
+    slots: [0u32; 8],
+    used: 0u32,
+)
+
+const EMPTY_SPAN: JointSpan = JointSpan(
+    at: 0u64,
+    end: 0u64,
+    first: 0u64,
+    last: 0u64,
+    moves_a: false,
+    moves_b: false,
+    still_a: false,
+    still_b: false,
+)
+
+const NO_END_WORK: EndWork = EndWork(
+    v: contact.ZERO8,
+    w: contact.ZERO8,
+    speed: contact.ZERO8,
+    moment: contact.NO_INERTIA8,
+)
+
+pkg fn new_plan() -> SphericalPlan {
+    SphericalPlan(
+        a: list.new(),
+        b: list.new(),
+        spans: list.new(),
+        span_count: 0u64,
+        singles: list.new(),
+        revision: 0u32,
+        current: false,
+        softness: math.SOFTNESS_ZERO,
+        work_a: [NO_END_WORK; 4],
+        work_b: [NO_END_WORK; 4],
+        push: [contact.ZERO8; 4],
+        turn_a: [[0.0f32; 32]; 4],
+        turn_b: [[0.0f32; 32]; 4],
     )
-    rows
 }
 
-fn write_mask(a: bool, b: bool, c: bool, d: bool) -> u32 noalloc {
-    let mut mask = 0u32
-    if a {
-        mask |= 1u32
+// Make room for `joints` joints, so that no step has to. Each color may leave one batch part empty.
+pkg fn reserve_plan(mut plan: SphericalPlan, mut rows: List[SphericalBatch], joints: u64) {
+    plan.current = false
+    let mut most = joints / 8u64 + int.widen(TOP_COLOR)
+    if most > joints {
+        most = joints
     }
-    if b {
-        mask |= 2u32
+    if list.len(rows) < most {
+        list.fill(mut rows, most - list.len(rows), EMPTY_BATCH)
     }
-    if c {
-        mask |= 4u32
+    if list.len(plan.a) < most {
+        let more = most - list.len(plan.a)
+        list.fill(mut plan.a, more, EMPTY_END)
+        list.fill(mut plan.b, more, EMPTY_END)
     }
-    if d {
-        mask |= 8u32
+    // Overflow comes first.
+    let spans = most / JOINT_SPAN + int.widen(TOP_COLOR) + 1u64
+    if list.len(plan.spans) < spans {
+        list.fill(mut plan.spans, spans - list.len(plan.spans), EMPTY_SPAN)
     }
-    mask
+    if list.len(plan.singles) < joints {
+        list.fill(mut plan.singles, joints - list.len(plan.singles), 0u32)
+    }
 }
 
+// Whether a joint is a point constraint alone, and every dynamic body it holds is awake.
 fn point_only(j: SphericalJoint, bodies: body.BodyStore) -> bool noalloc {
-    j.awake
-        && !spherical_is_limited(j.def)
-        && (j.moves_a || !body.is_dynamic(bodies, j.body_a))
-        && (j.moves_b || !body.is_dynamic(bodies, j.body_b))
+    !spherical_is_limited(j.def)
+        && (body.is_awake_dynamic(bodies, j.body_a) || !body.is_dynamic(bodies, j.body_a))
+        && (body.is_awake_dynamic(bodies, j.body_b) || !body.is_dynamic(bodies, j.body_b))
 }
 
-pkg fn pack_spherical(
-    mut row: SphericalBatch,
+fn empty_lanes(mut end: JointEnd, bodies: body.BodyStore, mass: f32) noalloc {
+    end = EMPTY_END
+    end.mass = [mass; 8]
+    end.ids = [bodies.capacity; 8]
+    end.out = [bodies.capacity + 1u32; 8]
+}
+
+fn fill_lane(
+    mut end: JointEnd,
+    lane: u64,
+    bodies: body.BodyStore,
+    i: u32,
+    anchor: math.Vec3,
+) -> bool noalloc {
+    let moves = body.is_dynamic(bodies, i)
+    let local = math.v3_sub(anchor, bodies.sims.local_center[i])
+    end.local[lane] = local.x
+    end.local[lane + 8u64] = local.y
+    end.local[lane + 16u64] = local.z
+    end.mass[lane] = bodies.sims.inv_mass[i]
+    end.ids[lane] = i
+    if moves {
+        end.out[lane] = i
+    }
+    moves
+}
+
+// Choose the batches, and return how many there are. A joint without room in `rows` goes alone.
+fn plan_spherical(
+    mut plan: SphericalPlan,
+    mut rows: List[SphericalBatch],
     slots: List[SphericalSlot],
     order: List[u32],
-    start: u64,
     bodies: body.BodyStore,
-) -> bool noalloc {
-    let Some(a) = slots[order[start]].joint else {
-        return false
+) -> u64 noalloc {
+    let n = list.len(order)
+    let mut i = 0u64
+    let mut k = 0u64
+    let mut spans = 0u64
+    let mut singles = 0u64
+    while i < n {
+        let Some(head) = slots[order[i]].joint else {
+            fail("empty slot in joint order")
+        }
+        let color = head.color
+        let first = singles
+        let start = k
+        let mut lane = 8u64
+        while i < n {
+            let slot = order[i]
+            let Some(j) = slots[slot].joint else {
+                fail("empty slot in joint order")
+            }
+            if j.color != color {
+                break
+            }
+            i += 1u64
+            if !pair_awake(bodies, j.body_a, j.body_b) {
+                continue
+            }
+            // Color zero may hold joints that share a moving body.
+            if color == 0u32 || !point_only(j, bodies) || (lane == 8u64 && k == list.len(rows)) {
+                plan.singles[singles] = slot
+                singles += 1u64
+                continue
+            }
+            if lane == 8u64 {
+                rows[k] = EMPTY_BATCH
+                // An empty lane has some mass, so that it can be inverted.
+                empty_lanes(mut plan.a[k], bodies, 1.0)
+                empty_lanes(mut plan.b[k], bodies, 0.0)
+                lane = 0u64
+                if (k - start) % JOINT_SPAN == 0u64 {
+                    plan.spans[spans] = EMPTY_SPAN
+                    plan.spans[spans].at = k
+                    spans += 1u64
+                }
+                k += 1u64
+                plan.spans[spans - 1u64].end = k
+            }
+            rows[k - 1u64].slots[lane] = slot
+            rows[k - 1u64].used += 1u32
+            let moves_a = fill_lane(
+                mut plan.a[k - 1u64],
+                lane,
+                bodies,
+                j.body_a,
+                j.def.local_frame_a.p,
+            )
+            let moves_b = fill_lane(
+                mut plan.b[k - 1u64],
+                lane,
+                bodies,
+                j.body_b,
+                j.def.local_frame_b.p,
+            )
+            if moves_a {
+                plan.spans[spans - 1u64].moves_a = true
+            }
+            if moves_b {
+                plan.spans[spans - 1u64].moves_b = true
+            }
+            lane += 1u64
+        }
+        if singles > first {
+            if k == start {
+                plan.spans[spans] = EMPTY_SPAN
+                spans += 1u64
+            }
+            plan.spans[spans - 1u64].first = first
+            plan.spans[spans - 1u64].last = singles
+        }
     }
-    let Some(b) = slots[order[start + 1]].joint else {
-        return false
-    }
-    let Some(c) = slots[order[start + 2]].joint else {
-        return false
-    }
-    let Some(d) = slots[order[start + 3]].joint else {
-        return false
-    }
-    // Color zero is the overflow bucket and may contain shared dynamics.
-    if a.color == 0u32
-        || a.color != b.color
-        || a.color != c.color
-        || a.color != d.color
-        || !point_only(a, bodies)
-        || !point_only(b, bodies)
-        || !point_only(c, bodies)
-        || !point_only(d, bodies) {
-        return false
-    }
-    row.start = start
-    row.softness = a.softness
-    row.delta = contact.pack3(a.delta_center, b.delta_center, c.delta_center, d.delta_center)
-    row.point = contact.pack3(a.point_impulse, b.point_impulse, c.point_impulse, d.point_impulse)
-    row.a.ids = [a.body_a, b.body_a, c.body_a, d.body_a]
-    row.a.writes = write_mask(a.moves_a, b.moves_a, c.moves_a, d.moves_a)
-    row.a.mass = inline.lanes([a.inv_mass_a, b.inv_mass_a, c.inv_mass_a, d.inv_mass_a], 0u64)
-    row
-        .a
-        .inertia = contact.pack_inertia(
-        bodies.sims.inv_inertia_world[a.body_a],
-        bodies.sims.inv_inertia_world[b.body_a],
-        bodies.sims.inv_inertia_world[c.body_a],
-        bodies.sims.inv_inertia_world[d.body_a],
-    )
-    row.a.frame = contact.pack3(a.frame_a.p, b.frame_a.p, c.frame_a.p, d.frame_a.p)
-    row.b.ids = [a.body_b, b.body_b, c.body_b, d.body_b]
-    row.b.writes = write_mask(a.moves_b, b.moves_b, c.moves_b, d.moves_b)
-    row.b.mass = inline.lanes([a.inv_mass_b, b.inv_mass_b, c.inv_mass_b, d.inv_mass_b], 0u64)
-    row
-        .b
-        .inertia = contact.pack_inertia(
-        bodies.sims.inv_inertia_world[a.body_b],
-        bodies.sims.inv_inertia_world[b.body_b],
-        bodies.sims.inv_inertia_world[c.body_b],
-        bodies.sims.inv_inertia_world[d.body_b],
-    )
-    row.b.frame = contact.pack3(a.frame_b.p, b.frame_b.p, c.frame_b.p, d.frame_b.p)
-    refresh_batch(mut row, bodies.states)
-    true
+    plan.span_count = spans
+    plan.revision = bodies.revision
+    plan.current = true
+    k
 }
 
-fn rotate(p: contact.Pose, r: contact.Wide3) -> contact.Wide3 noalloc {
-    let t = contact.Wide3(
-        x: simd.add(simd.sub(simd.mul(p.q.y, r.z), simd.mul(p.q.z, r.y)), simd.mul(p.qw, r.x)),
-        y: simd.add(simd.sub(simd.mul(p.q.z, r.x), simd.mul(p.q.x, r.z)), simd.mul(p.qw, r.y)),
-        z: simd.add(simd.sub(simd.mul(p.q.x, r.y), simd.mul(p.q.y, r.x)), simd.mul(p.qw, r.z)),
+fn load_end(
+    mut end: JointEnd,
+    mut turn: Inline[f32, 32],
+    sims: Columns[body.BodySim],
+    used: u64,
+) noalloc {
+    for lane in 0u64 .. used {
+        let i = end.ids[lane]
+        let q = sims.transform[i].q
+        turn[lane] = q.x
+        turn[lane + 8u64] = q.y
+        turn[lane + 16u64] = q.z
+        turn[lane + 24u64] = q.w
+        let m = sims.inv_inertia_world[i]
+        end.inertia[lane] = m.xx
+        end.inertia[lane + 8u64] = m.xy
+        end.inertia[lane + 16u64] = m.xz
+        end.inertia[lane + 24u64] = m.yy
+        end.inertia[lane + 32u64] = m.yz
+        end.inertia[lane + 40u64] = m.zz
+    }
+}
+
+fn wide_at(from: Inline[f32, 24]) -> contact.Wide8 noalloc {
+    contact.Wide8(
+        x: inline.lanes(from, 0u64),
+        y: inline.lanes(from, 8u64),
+        z: inline.lanes(from, 16u64),
     )
-    contact.Wide3(
-        x: simd.add(
-            r.x,
-            simd.mul(simd.splat(2.0), simd.sub(simd.mul(p.q.y, t.z), simd.mul(p.q.z, t.y))),
-        ),
-        y: simd.add(
-            r.y,
-            simd.mul(simd.splat(2.0), simd.sub(simd.mul(p.q.z, t.x), simd.mul(p.q.x, t.z))),
-        ),
-        z: simd.add(
-            r.z,
-            simd.mul(simd.splat(2.0), simd.sub(simd.mul(p.q.x, t.y), simd.mul(p.q.y, t.x))),
-        ),
-    )
+}
+
+fn frame_ends(
+    mut ends: List[JointEnd],
+    turns: Inline[Inline[f32, 32], 4],
+    at: u64,
+    end: u64,
+) noalloc {
+    let two: contact.Lane8 = simd.splat(2.0)
+    for k in at .. end {
+        let q = contact.Wide8(
+            x: inline.lanes(turns[k - at], 0u64),
+            y: inline.lanes(turns[k - at], 8u64),
+            z: inline.lanes(turns[k - at], 16u64),
+        )
+        let w: contact.Lane8 = inline.lanes(turns[k - at], 24u64)
+        // `math.q_rotate` in its order of operations.
+        let r = contact.Wide8(
+            x: inline.lanes(ends[k].local, 0u64),
+            y: inline.lanes(ends[k].local, 8u64),
+            z: inline.lanes(ends[k].local, 16u64),
+        )
+        let t = contact.add8(contact.cross8(q, r), contact.scale8(w, r))
+        ends[k].frame = contact.add8(r, contact.scale8(two, contact.cross8(q, t)))
+    }
+}
+
+/// Prepare the joints that move this step, and return how many batches they fill.
+pkg fn prepare_spherical(
+    mut plan: SphericalPlan,
+    mut rows: List[SphericalBatch],
+    mut slots: List[SphericalSlot],
+    order: List[u32],
+    bodies: body.BodyStore,
+    softness: math.Softness,
+    enable_warm_start: bool,
+    planned: u64,
+) -> u64 noalloc {
+    let count = if plan.current && plan.revision == bodies.revision {
+        planned
+    } else {
+        plan_spherical(mut plan, mut rows, slots, order, bodies)
+    }
+    plan.softness = softness
+    for s in 0u64 .. plan.span_count {
+        let mut still_a = !plan.spans[s].moves_a
+        let mut still_b = !plan.spans[s].moves_b
+        for k in plan.spans[s].at .. plan.spans[s].end {
+            still_a = still_a && is_still(plan.a[k], bodies.states)
+            still_b = still_b && is_still(plan.b[k], bodies.states)
+        }
+        plan.spans[s].still_a = false
+        plan.spans[s].still_b = false
+        let span = plan.spans[s]
+        for k in span.at .. span.end {
+            let used: u64 = int.widen(rows[k].used)
+            load_end(mut plan.a[k], mut plan.turn_a[k - span.at], bodies.sims, used)
+            load_end(mut plan.b[k], mut plan.turn_b[k - span.at], bodies.sims, used)
+            let mut point: Inline[f32, 24] = [0.0f32; 24]
+            for lane in 0u64 .. used {
+                let d = math.v3_sub(
+                    bodies.sims.center[plan.b[k].ids[lane]],
+                    bodies.sims.center[plan.a[k].ids[lane]],
+                )
+                rows[k].delta[lane] = d.x
+                rows[k].delta[lane + 8u64] = d.y
+                rows[k].delta[lane + 16u64] = d.z
+                if enable_warm_start {
+                    if let Some(j) = slots[rows[k].slots[lane]].joint {
+                        point[lane] = j.point_impulse.x
+                        point[lane + 8u64] = j.point_impulse.y
+                        point[lane + 16u64] = j.point_impulse.z
+                    }
+                }
+            }
+            rows[k].point = wide_at(point)
+        }
+        frame_ends(mut plan.a, plan.turn_a, span.at, span.end)
+        frame_ends(mut plan.b, plan.turn_b, span.at, span.end)
+        // The anchors that will not turn again are turned here once.
+        refresh_span(mut plan, mut rows, bodies.states, span)
+        plan.spans[s].still_a = still_a
+        plan.spans[s].still_b = still_b
+        for i in span.first .. span.last {
+            if let Some(mut j) = slots[plan.singles[i]].joint {
+                prepare_spherical_joint(mut j, bodies, softness, enable_warm_start)
+                refresh_point_mass(mut j, bodies)
+            }
+        }
+    }
+    count
+}
+
+// Turn the anchors of one end with its bodies, and keep how far those moved.
+fn turn_ends(
+    mut ends: List[JointEnd],
+    states: Columns[body.BodyState],
+    mut work: Inline[EndWork, 4],
+    at: u64,
+    end: u64,
+) noalloc {
+    let two: contact.Lane8 = simd.splat(2.0)
+    for k in at .. end {
+        let row = view ends[k]
+        let a0 = view states.pose[row.ids[0]]
+        let a4 = view states.pose[row.ids[4]]
+        let l0: contact.Lane8 = inline.lanes(a0.row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(a4.row, 0u64)
+        let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a1 = view states.pose[row.ids[1]]
+        let a5 = view states.pose[row.ids[5]]
+        let l1: contact.Lane8 = inline.lanes(a1.row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(a5.row, 0u64)
+        let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a2 = view states.pose[row.ids[2]]
+        let a6 = view states.pose[row.ids[6]]
+        let l2: contact.Lane8 = inline.lanes(a2.row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(a6.row, 0u64)
+        let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a3 = view states.pose[row.ids[3]]
+        let a7 = view states.pose[row.ids[7]]
+        let l3: contact.Lane8 = inline.lanes(a3.row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
+        let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        work[k - at].speed = contact.across8(p0, p1, p2, p3)
+        let turn = contact.down8(contact.Wide8(x: q0, y: q1, z: q2), q3)
+        let q = contact.Wide8(x: turn.a, y: turn.b, z: turn.c)
+        let r = ends[k].frame
+        let t = contact.add8(contact.cross8(q, r), contact.scale8(turn.d, r))
+        ends[k].anchor = contact.add8(r, contact.scale8(two, contact.cross8(q, t)))
+    }
 }
 
 // The same six terms and operation order as math.point_mass, for one end.
-fn moment(r: contact.Wide3, i: contact.WideInertia) -> contact.WideInertia noalloc {
-    let xy = simd.sub(simd.mul(r.z, i.yy), simd.mul(r.y, i.yz))
-    let xz = simd.sub(simd.mul(r.z, i.yz), simd.mul(r.y, i.zz))
-    let yx = simd.sub(simd.mul(r.x, i.xz), simd.mul(r.z, i.xx))
-    let yy = simd.sub(simd.mul(r.x, i.yz), simd.mul(r.z, i.xy))
-    let yz = simd.sub(simd.mul(r.x, i.zz), simd.mul(r.z, i.xz))
-    let zx = simd.sub(simd.mul(r.y, i.xx), simd.mul(r.x, i.xy))
-    let zy = simd.sub(simd.mul(r.y, i.xy), simd.mul(r.x, i.yy))
-    let zz = simd.sub(simd.mul(r.y, i.xz), simd.mul(r.x, i.yz))
-    contact.WideInertia(
-        xx: simd.sub(simd.mul(xy, r.z), simd.mul(xz, r.y)),
-        yy: simd.sub(simd.mul(yz, r.x), simd.mul(yx, r.z)),
-        zz: simd.sub(simd.mul(zx, r.y), simd.mul(zy, r.x)),
-        xy: simd.sub(simd.mul(yy, r.z), simd.mul(yz, r.y)),
-        xz: simd.sub(simd.mul(zy, r.z), simd.mul(zz, r.y)),
-        yz: simd.sub(simd.mul(zz, r.x), simd.mul(zx, r.z)),
-    )
+fn weigh_ends(ends: List[JointEnd], mut work: Inline[EndWork, 4], at: u64, end: u64) noalloc {
+    for k in at .. end {
+        let row = view ends[k]
+        let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
+        let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
+        let ixz: contact.Lane8 = inline.lanes(row.inertia, 16u64)
+        let iyy: contact.Lane8 = inline.lanes(row.inertia, 24u64)
+        let iyz: contact.Lane8 = inline.lanes(row.inertia, 32u64)
+        let izz: contact.Lane8 = inline.lanes(row.inertia, 40u64)
+        let r = row.anchor
+        let xy = simd.sub(simd.mul(r.z, iyy), simd.mul(r.y, iyz))
+        let xz = simd.sub(simd.mul(r.z, iyz), simd.mul(r.y, izz))
+        let yx = simd.sub(simd.mul(r.x, ixz), simd.mul(r.z, ixx))
+        let yy = simd.sub(simd.mul(r.x, iyz), simd.mul(r.z, ixy))
+        let yz = simd.sub(simd.mul(r.x, izz), simd.mul(r.z, ixz))
+        let zx = simd.sub(simd.mul(r.y, ixx), simd.mul(r.x, ixy))
+        let zy = simd.sub(simd.mul(r.y, ixy), simd.mul(r.x, iyy))
+        let zz = simd.sub(simd.mul(r.y, ixz), simd.mul(r.x, iyz))
+        work[k - at]
+            .moment = contact.Inertia8(
+            xx: simd.sub(simd.mul(xy, r.z), simd.mul(xz, r.y)),
+            xy: simd.sub(simd.mul(yy, r.z), simd.mul(yz, r.y)),
+            xz: simd.sub(simd.mul(zy, r.z), simd.mul(zz, r.y)),
+            yy: simd.sub(simd.mul(yz, r.x), simd.mul(yx, r.z)),
+            yz: simd.sub(simd.mul(zz, r.x), simd.mul(zx, r.z)),
+            zz: simd.sub(simd.mul(zx, r.y), simd.mul(zy, r.x)),
+        )
+    }
 }
 
-fn refresh_batch(mut row: SphericalBatch, states: Columns[body.BodyState]) noalloc {
-    let a = contact.pose(states, row.a.ids)
-    let b = contact.pose(states, row.b.ids)
-    let ra = rotate(a, row.a.frame)
-    let rb = rotate(b, row.b.frame)
-    row.a.anchor = ra
-    row.b.anchor = rb
-    let rate: contact.Lane = simd.splat(row.softness.bias_rate)
-    row
-        .bias = contact.Wide3(
-        x: simd.mul(
-            rate,
-            simd.add(simd.add(simd.sub(b.p.x, a.p.x), simd.sub(rb.x, ra.x)), row.delta.x),
-        ),
-        y: simd.mul(
-            rate,
-            simd.add(simd.add(simd.sub(b.p.y, a.p.y), simd.sub(rb.y, ra.y)), row.delta.y),
-        ),
-        z: simd.mul(
-            rate,
-            simd.add(simd.add(simd.sub(b.p.z, a.p.z), simd.sub(rb.z, ra.z)), row.delta.z),
-        ),
-    )
-    let u = moment(ra, row.a.inertia)
-    let v = moment(rb, row.b.inertia)
-    let m = simd.add(row.a.mass, row.b.mass)
-    let xx = simd.add(simd.add(u.xx, v.xx), m)
-    let yy = simd.add(simd.add(u.yy, v.yy), m)
-    let zz = simd.add(simd.add(u.zz, v.zz), m)
-    let xy = simd.add(u.xy, v.xy)
-    let xz = simd.add(u.xz, v.xz)
-    let yz = simd.add(u.yz, v.yz)
-    let cxx = simd.sub(simd.mul(yy, zz), simd.mul(yz, yz))
-    let cxy = simd.sub(simd.mul(xz, yz), simd.mul(xy, zz))
-    let cxz = simd.sub(simd.mul(xy, yz), simd.mul(yy, xz))
-    row
-        .cofactor = contact.WideInertia(
-        xx: cxx,
-        xy: cxy,
-        xz: cxz,
-        yy: simd.sub(simd.mul(xx, zz), simd.mul(xz, xz)),
-        zz: simd.sub(simd.mul(xx, yy), simd.mul(xy, xy)),
-        yz: simd.sub(simd.mul(xy, xz), simd.mul(xx, yz)),
-    )
-    row.det = simd.add(simd.add(simd.mul(xx, cxx), simd.mul(xy, cxy)), simd.mul(xz, cxz))
-    row.inv_det = simd.div(simd.splat(1.0), row.det)
+fn clear_speeds(mut work: Inline[EndWork, 4]) noalloc {
+    for k in 0u64 .. 4u64 {
+        work[k].speed = contact.ZERO8
+    }
 }
 
-fn apply_end(
-    end: JointEnd,
-    mut states: Columns[body.BodyState],
-    mut m: contact.Motion,
-    p: contact.Wide3,
-    subtract: bool,
-    warm: bool,
+// Whether no body of the batch at this end moves, turns, or has moved.
+fn is_still(end: JointEnd, states: Columns[body.BodyState]) -> bool noalloc {
+    let rest: Simd[u32, 8] = simd.from([0u32, 0, 0, 0, 0, 0, 0, 0x3f80_0000])
+    let mut other: Simd[u32, 8] = simd.splat(0u32)
+    for lane in 0u64 .. 8u64 {
+        let v: contact.Lane8 = inline.lanes(states.motion[end.ids[lane]].row, 0u64)
+        let p: contact.Lane8 = inline.lanes(states.pose[end.ids[lane]].row, 0u64)
+        other = other | simd.to_bits(v) | (simd.to_bits(p) ^ rest)
+    }
+    let zero: Simd[u32, 8] = simd.splat(0u32)
+    simd.bitmask(simd.eq(other, zero)) == 255u64
+}
+
+// Relaxation is the first solve after positions change. Its anchors and point masses also serve the
+// next warm start and push, which only change velocities.
+fn refresh_span(
+    mut plan: SphericalPlan,
+    mut rows: List[SphericalBatch],
+    states: Columns[body.BodyState],
+    span: JointSpan,
 ) noalloc {
-    if end.writes == 0u32 {
+    if span.at == span.end {
         return
     }
-    let mut torque = contact.Wide3(
-        x: simd.sub(simd.mul(end.anchor.y, p.z), simd.mul(end.anchor.z, p.y)),
-        y: simd.sub(simd.mul(end.anchor.z, p.x), simd.mul(end.anchor.x, p.z)),
-        z: simd.sub(simd.mul(end.anchor.x, p.y), simd.mul(end.anchor.y, p.x)),
-    )
-    if warm {
-        // The scalar warm start adds the angular impulse even when it is
-        // positive zero. Preserve the sign of a zero cross product.
-        let z: contact.Lane = simd.splat(0.0)
-        torque = contact.Wide3(
-            x: simd.add(torque.x, z),
-            y: simd.add(torque.y, z),
-            z: simd.add(torque.z, z),
-        )
-    }
-    let w = contact.Wide3(
-        x: simd.add(
-            simd.add(simd.mul(end.inertia.xx, torque.x), simd.mul(end.inertia.xy, torque.y)),
-            simd.mul(end.inertia.xz, torque.z),
-        ),
-        y: simd.add(
-            simd.add(simd.mul(end.inertia.xy, torque.x), simd.mul(end.inertia.yy, torque.y)),
-            simd.mul(end.inertia.yz, torque.z),
-        ),
-        z: simd.add(
-            simd.add(simd.mul(end.inertia.xz, torque.x), simd.mul(end.inertia.yz, torque.y)),
-            simd.mul(end.inertia.zz, torque.z),
-        ),
-    )
-    if subtract {
-        m
-            .v = contact.Wide3(
-            x: simd.sub(m.v.x, simd.mul(end.mass, p.x)),
-            y: simd.sub(m.v.y, simd.mul(end.mass, p.y)),
-            z: simd.sub(m.v.z, simd.mul(end.mass, p.z)),
-        )
-        m
-            .w = contact.Wide3(
-            x: simd.sub(m.w.x, w.x),
-            y: simd.sub(m.w.y, w.y),
-            z: simd.sub(m.w.z, w.z),
-        )
+    if span.still_a {
+        clear_speeds(mut plan.work_a)
     } else {
-        m
-            .v = contact.Wide3(
-            x: simd.add(m.v.x, simd.mul(end.mass, p.x)),
-            y: simd.add(m.v.y, simd.mul(end.mass, p.y)),
-            z: simd.add(m.v.z, simd.mul(end.mass, p.z)),
-        )
-        m
-            .w = contact.Wide3(
-            x: simd.add(m.w.x, w.x),
-            y: simd.add(m.w.y, w.y),
-            z: simd.add(m.w.z, w.z),
-        )
+        turn_ends(mut plan.a, states, mut plan.work_a, span.at, span.end)
     }
-    contact.scatter(mut states, end.ids, end.writes, m)
+    if span.still_b {
+        clear_speeds(mut plan.work_b)
+    } else {
+        turn_ends(mut plan.b, states, mut plan.work_b, span.at, span.end)
+    }
+    weigh_ends(plan.a, mut plan.work_a, span.at, span.end)
+    weigh_ends(plan.b, mut plan.work_b, span.at, span.end)
+    weigh_span(
+        mut rows,
+        plan.a,
+        plan.b,
+        plan.work_a,
+        plan.work_b,
+        plan.softness.bias_rate,
+        span.at,
+        span.end,
+    )
 }
 
-// `apply_end` for four moving bodies. Kept apart: with the arithmetic in one shared function the
-// compiler runs 0.5 to 4% more instructions per step on the joint scenes.
-fn apply_end_full(
-    end: JointEnd,
+fn weigh_span(
+    mut rows: List[SphericalBatch],
+    ends_a: List[JointEnd],
+    ends_b: List[JointEnd],
+    work_a: Inline[EndWork, 4],
+    work_b: Inline[EndWork, 4],
+    bias_rate: f32,
+    at: u64,
+    end: u64,
+) noalloc {
+    let rate: contact.Lane8 = simd.splat(bias_rate)
+    let one: contact.Lane8 = simd.splat(1.0)
+    let least: contact.Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    for k in at .. end {
+        rows[k]
+            .bias = contact.scale8(
+            rate,
+            contact.add8(
+                contact.add8(
+                    contact.sub8(work_b[k - at].speed, work_a[k - at].speed),
+                    contact.sub8(ends_b[k].anchor, ends_a[k].anchor),
+                ),
+                wide_at(rows[k].delta),
+            ),
+        )
+    }
+    for k in at .. end {
+        let u = view work_a[k - at]
+        let v = view work_b[k - at]
+        let ma: contact.Lane8 = inline.lanes(ends_a[k].mass, 0u64)
+        let mb: contact.Lane8 = inline.lanes(ends_b[k].mass, 0u64)
+        let m = simd.add(ma, mb)
+        let xx = simd.add(simd.add(u.moment.xx, v.moment.xx), m)
+        let yy = simd.add(simd.add(u.moment.yy, v.moment.yy), m)
+        let zz = simd.add(simd.add(u.moment.zz, v.moment.zz), m)
+        let xy = simd.add(u.moment.xy, v.moment.xy)
+        let xz = simd.add(u.moment.xz, v.moment.xz)
+        let yz = simd.add(u.moment.yz, v.moment.yz)
+        let cxx = simd.sub(simd.mul(yy, zz), simd.mul(yz, yz))
+        let cxy = simd.sub(simd.mul(xz, yz), simd.mul(xy, zz))
+        let cxz = simd.sub(simd.mul(xy, yz), simd.mul(yy, xz))
+        rows[k]
+            .cofactor = contact.Inertia8(
+            xx: cxx,
+            xy: cxy,
+            xz: cxz,
+            yy: simd.sub(simd.mul(xx, zz), simd.mul(xz, xz)),
+            yz: simd.sub(simd.mul(xy, xz), simd.mul(xx, yz)),
+            zz: simd.sub(simd.mul(xx, yy), simd.mul(xy, xy)),
+        )
+        let det = simd.add(simd.add(simd.mul(xx, cxx), simd.mul(xy, cxy)), simd.mul(xz, cxz))
+        rows[k].inv_det = simd.div(one, det)
+        rows[k].solid = simd.gt(simd.abs(det), least)
+    }
+}
+
+fn load_speeds(
+    ends: List[JointEnd],
+    states: Columns[body.BodyState],
+    mut work: Inline[EndWork, 4],
+    at: u64,
+    end: u64,
+) noalloc {
+    for k in at .. end {
+        let row = view ends[k]
+        let a0 = view states.motion[row.ids[0]]
+        let a4 = view states.motion[row.ids[4]]
+        let l0: contact.Lane8 = inline.lanes(a0.row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(a4.row, 0u64)
+        let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a1 = view states.motion[row.ids[1]]
+        let a5 = view states.motion[row.ids[5]]
+        let l1: contact.Lane8 = inline.lanes(a1.row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(a5.row, 0u64)
+        let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a2 = view states.motion[row.ids[2]]
+        let a6 = view states.motion[row.ids[6]]
+        let l2: contact.Lane8 = inline.lanes(a2.row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(a6.row, 0u64)
+        let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let a3 = view states.motion[row.ids[3]]
+        let a7 = view states.motion[row.ids[7]]
+        let l3: contact.Lane8 = inline.lanes(a3.row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
+        let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let v = contact.across8(p0, p1, p2, p3)
+        let w = contact.across8(q0, q1, q2, q3)
+        work[k - at].v = v
+        work[k - at].w = w
+        work[k - at].speed = contact.add8(v, contact.cross8(w, row.anchor))
+    }
+}
+
+// Apply the impulses `push` to one end, against it when `against`, and write its speeds.
+fn push_ends(
+    ends: List[JointEnd],
     mut states: Columns[body.BodyState],
-    m: contact.Motion,
-    p: contact.Wide3,
-    subtract: bool,
+    mut work: Inline[EndWork, 4],
+    push: Inline[contact.Wide8, 4],
+    at: u64,
+    end: u64,
+    against: bool,
     warm: bool,
 ) noalloc {
-    let mut torque = contact.Wide3(
-        x: simd.sub(simd.mul(end.anchor.y, p.z), simd.mul(end.anchor.z, p.y)),
-        y: simd.sub(simd.mul(end.anchor.z, p.x), simd.mul(end.anchor.x, p.z)),
-        z: simd.sub(simd.mul(end.anchor.x, p.y), simd.mul(end.anchor.y, p.x)),
-    )
-    if warm {
-        // The scalar warm start adds the angular impulse even when it is
-        // positive zero. Preserve the sign of a zero cross product.
-        let z: contact.Lane = simd.splat(0.0)
-        torque = contact.Wide3(
-            x: simd.add(torque.x, z),
-            y: simd.add(torque.y, z),
-            z: simd.add(torque.z, z),
-        )
-    }
-    let w = contact.Wide3(
-        x: simd.add(
-            simd.add(simd.mul(end.inertia.xx, torque.x), simd.mul(end.inertia.xy, torque.y)),
-            simd.mul(end.inertia.xz, torque.z),
-        ),
-        y: simd.add(
-            simd.add(simd.mul(end.inertia.xy, torque.x), simd.mul(end.inertia.yy, torque.y)),
-            simd.mul(end.inertia.yz, torque.z),
-        ),
-        z: simd.add(
-            simd.add(simd.mul(end.inertia.xz, torque.x), simd.mul(end.inertia.yz, torque.y)),
-            simd.mul(end.inertia.zz, torque.z),
-        ),
-    )
-    let v = if subtract {
-        contact.Wide3(
-            x: simd.sub(m.v.x, simd.mul(end.mass, p.x)),
-            y: simd.sub(m.v.y, simd.mul(end.mass, p.y)),
-            z: simd.sub(m.v.z, simd.mul(end.mass, p.z)),
-        )
-    } else {
-        contact.Wide3(
-            x: simd.add(m.v.x, simd.mul(end.mass, p.x)),
-            y: simd.add(m.v.y, simd.mul(end.mass, p.y)),
-            z: simd.add(m.v.z, simd.mul(end.mass, p.z)),
-        )
-    }
-    let spin = if subtract {
-        contact.Wide3(x: simd.sub(m.w.x, w.x), y: simd.sub(m.w.y, w.y), z: simd.sub(m.w.z, w.z))
-    } else {
-        contact.Wide3(x: simd.add(m.w.x, w.x), y: simd.add(m.w.y, w.y), z: simd.add(m.w.z, w.z))
-    }
-    // The rows are written here and not through `contact.scatter`: the speeds then stay in registers.
-    let zero: contact.Lane = simd.splat(0.0)
-    let vs = contact.down(v, zero)
-    let ws = contact.down(spin, zero)
-    inline.set_lanes(mut states.motion[end.ids[0]].row, 0u64, vs.a)
-    inline.set_lanes(mut states.motion[end.ids[0]].row, 4u64, ws.a)
-    inline.set_lanes(mut states.motion[end.ids[1]].row, 0u64, vs.b)
-    inline.set_lanes(mut states.motion[end.ids[1]].row, 4u64, ws.b)
-    inline.set_lanes(mut states.motion[end.ids[2]].row, 0u64, vs.c)
-    inline.set_lanes(mut states.motion[end.ids[2]].row, 4u64, ws.c)
-    inline.set_lanes(mut states.motion[end.ids[3]].row, 0u64, vs.d)
-    inline.set_lanes(mut states.motion[end.ids[3]].row, 4u64, ws.d)
-}
-
-pkg fn warm_spherical_batch(row: SphericalBatch, mut states: Columns[body.BodyState]) noalloc {
-    if row.a.writes != 0u32 {
-        let mut a = contact.motion(states, row.a.ids)
-        if row.a.writes == 15u32 {
-            apply_end_full(row.a, mut states, a, row.point, true, true)
+    // The scalar warm start adds the angular impulse even when that is positive zero, which gives a zero
+    // cross product its positive sign.
+    let start: contact.Lane8 = simd.splat(
+        if warm {
+            0.0
         } else {
-            apply_end(row.a, mut states, mut a, row.point, true, true)
+            -0.0
+        },
+    )
+    let start3 = contact.Wide8(x: start, y: start, z: start)
+    if against {
+        for k in at .. end {
+            let p = push[k - at]
+            let mass: contact.Lane8 = inline.lanes(ends[k].mass, 0u64)
+            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            work[k - at].v = contact.sub8(work[k - at].v, contact.scale8(mass, p))
+            let row = view ends[k]
+            let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row.inertia, 40u64)
+            let ix = contact.Wide8(x: ixx, y: ixy, z: ixz)
+            let iy = contact.Wide8(x: ixy, y: iyy, z: iyz)
+            let iz = contact.Wide8(x: ixz, y: iyz, z: izz)
+            let turn = contact.Wide8(
+                x: contact.dot8(ix, torque),
+                y: contact.dot8(iy, torque),
+                z: contact.dot8(iz, torque),
+            )
+            work[k - at].w = contact.sub8(work[k - at].w, turn)
+        }
+    } else {
+        for k in at .. end {
+            let p = push[k - at]
+            let mass: contact.Lane8 = inline.lanes(ends[k].mass, 0u64)
+            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            work[k - at].v = contact.add8(work[k - at].v, contact.scale8(mass, p))
+            let row = view ends[k]
+            let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row.inertia, 40u64)
+            let ix = contact.Wide8(x: ixx, y: ixy, z: ixz)
+            let iy = contact.Wide8(x: ixy, y: iyy, z: iyz)
+            let iz = contact.Wide8(x: ixz, y: iyz, z: izz)
+            let turn = contact.Wide8(
+                x: contact.dot8(ix, torque),
+                y: contact.dot8(iy, torque),
+                z: contact.dot8(iz, torque),
+            )
+            work[k - at].w = contact.add8(work[k - at].w, turn)
         }
     }
-    if row.b.writes != 0u32 {
-        let mut b = contact.motion(states, row.b.ids)
-        if row.b.writes == 15u32 {
-            apply_end_full(row.b, mut states, b, row.point, false, true)
-        } else {
-            apply_end(row.b, mut states, mut b, row.point, false, true)
-        }
+    let zero: contact.Lane8 = simd.splat(0.0)
+    for k in at .. end {
+        let row = view ends[k]
+        let v = work[k - at].v
+        let w = work[k - at].w
+        let low = contact.down8(contact.starts(v, w), zero)
+        let high = contact.down8(contact.ends(v, w), zero)
+        inline.set_lanes(mut states.motion[row.out[0]].row, 0u64, low.a)
+        inline.set_lanes(mut states.motion[row.out[1]].row, 0u64, low.b)
+        inline.set_lanes(mut states.motion[row.out[2]].row, 0u64, low.c)
+        inline.set_lanes(mut states.motion[row.out[3]].row, 0u64, low.d)
+        inline.set_lanes(mut states.motion[row.out[4]].row, 0u64, high.a)
+        inline.set_lanes(mut states.motion[row.out[5]].row, 0u64, high.b)
+        inline.set_lanes(mut states.motion[row.out[6]].row, 0u64, high.c)
+        inline.set_lanes(mut states.motion[row.out[7]].row, 0u64, high.d)
     }
 }
 
-pkg fn solve_spherical_batch(
-    mut row: SphericalBatch,
-    mut states: Columns[body.BodyState],
+pkg fn warm_start_spherical(
+    mut plan: SphericalPlan,
+    rows: List[SphericalBatch],
+    mut slots: List[SphericalSlot],
+    mut bodies: body.BodyStore,
+) noalloc {
+    for s in 0u64 .. plan.span_count {
+        let span = plan.spans[s]
+        for k in span.at .. span.end {
+            plan.push[k - span.at] = rows[k].point
+        }
+        if span.moves_a {
+            load_speeds(plan.a, bodies.states, mut plan.work_a, span.at, span.end)
+            push_ends(
+                plan.a,
+                mut bodies.states,
+                mut plan.work_a,
+                plan.push,
+                span.at,
+                span.end,
+                true,
+                true,
+            )
+        }
+        if span.moves_b {
+            load_speeds(plan.b, bodies.states, mut plan.work_b, span.at, span.end)
+            push_ends(
+                plan.b,
+                mut bodies.states,
+                mut plan.work_b,
+                plan.push,
+                span.at,
+                span.end,
+                false,
+                true,
+            )
+        }
+        for i in span.first .. span.last {
+            if let Some(mut j) = slots[plan.singles[i]].joint {
+                warm_start_spherical_joint(mut j, mut bodies)
+            }
+        }
+    }
+}
+
+// The impulses that stop the anchors of each joint from parting.
+fn hold_points(
+    mut rows: List[SphericalBatch],
+    work_a: Inline[EndWork, 4],
+    work_b: Inline[EndWork, 4],
+    mut push: Inline[contact.Wide8, 4],
+    softness: math.Softness,
+    at: u64,
+    end: u64,
     use_bias: bool,
 ) noalloc {
-    if !use_bias {
-        refresh_batch(mut row, states)
-    }
-    let mut a = contact.motion(states, row.a.ids)
-    let mut b = contact.motion(states, row.b.ids)
-    let wa = contact.Wide3(
-        x: simd.sub(simd.mul(a.w.y, row.a.anchor.z), simd.mul(a.w.z, row.a.anchor.y)),
-        y: simd.sub(simd.mul(a.w.z, row.a.anchor.x), simd.mul(a.w.x, row.a.anchor.z)),
-        z: simd.sub(simd.mul(a.w.x, row.a.anchor.y), simd.mul(a.w.y, row.a.anchor.x)),
-    )
-    let wb = contact.Wide3(
-        x: simd.sub(simd.mul(b.w.y, row.b.anchor.z), simd.mul(b.w.z, row.b.anchor.y)),
-        y: simd.sub(simd.mul(b.w.z, row.b.anchor.x), simd.mul(b.w.x, row.b.anchor.z)),
-        z: simd.sub(simd.mul(b.w.x, row.b.anchor.y), simd.mul(b.w.y, row.b.anchor.x)),
-    )
-    let bias = if use_bias {
-        row.bias
-    } else {
-        contact.ZERO3
-    }
-    let rhs = contact.Wide3(
-        x: simd.add(simd.sub(simd.add(b.v.x, wb.x), simd.add(a.v.x, wa.x)), bias.x),
-        y: simd.add(simd.sub(simd.add(b.v.y, wb.y), simd.add(a.v.y, wa.y)), bias.y),
-        z: simd.add(simd.sub(simd.add(b.v.z, wb.z), simd.add(a.v.z, wa.z)), bias.z),
-    )
-    let dot = contact.Wide3(
-        x: simd.add(
-            simd.add(simd.mul(row.cofactor.xx, rhs.x), simd.mul(row.cofactor.xy, rhs.y)),
-            simd.mul(row.cofactor.xz, rhs.z),
-        ),
-        y: simd.add(
-            simd.add(simd.mul(row.cofactor.xy, rhs.x), simd.mul(row.cofactor.yy, rhs.y)),
-            simd.mul(row.cofactor.yz, rhs.z),
-        ),
-        z: simd.add(
-            simd.add(simd.mul(row.cofactor.xz, rhs.x), simd.mul(row.cofactor.yz, rhs.y)),
-            simd.mul(row.cofactor.zz, rhs.z),
-        ),
-    )
-    let ok = simd.gt(simd.abs(row.det), simd.splat(1000.0 * math.FLT_MIN))
-    let ms: contact.Lane = simd.splat(
+    let zero: contact.Lane8 = simd.splat(0.0)
+    let biased: Simd[u32, 8] = simd.splat(
         if use_bias {
-            -row.softness.mass_scale
+            0xffff_ffffu32
+        } else {
+            0u32
+        },
+    )
+    let zero3 = contact.Wide8(x: zero, y: zero, z: zero)
+    let mass_scale: contact.Lane8 = simd.splat(
+        if use_bias {
+            -softness.mass_scale
         } else {
             -1.0
         },
     )
-    let impulse_scale: contact.Lane = simd.splat(
+    let impulse_scale: contact.Lane8 = simd.splat(
         if use_bias {
-            row.softness.impulse_scale
+            softness.impulse_scale
         } else {
             0.0
         },
     )
-    let zero: contact.Lane = simd.splat(0.0)
-    let p = contact.Wide3(
-        x: simd.sub(
-            simd.mul(ms, simd.select(ok, simd.mul(row.inv_det, dot.x), zero)),
-            simd.mul(impulse_scale, row.point.x),
-        ),
-        y: simd.sub(
-            simd.mul(ms, simd.select(ok, simd.mul(row.inv_det, dot.y), zero)),
-            simd.mul(impulse_scale, row.point.y),
-        ),
-        z: simd.sub(
-            simd.mul(ms, simd.select(ok, simd.mul(row.inv_det, dot.z), zero)),
-            simd.mul(impulse_scale, row.point.z),
-        ),
-    )
-    row
-        .point = contact.Wide3(
-        x: simd.add(row.point.x, p.x),
-        y: simd.add(row.point.y, p.y),
-        z: simd.add(row.point.z, p.z),
-    )
-    if row.a.writes == 15u32 {
-        apply_end_full(row.a, mut states, a, p, true, false)
-    } else {
-        apply_end(row.a, mut states, mut a, p, true, false)
-    }
-    if row.b.writes == 15u32 {
-        apply_end_full(row.b, mut states, b, p, false, false)
-    } else {
-        apply_end(row.b, mut states, mut b, p, false, false)
+    for k in at .. end {
+        let row = view rows[k]
+        let rhs = contact.add8(
+            contact.sub8(work_b[k - at].speed, work_a[k - at].speed),
+            contact.select8(biased, row.bias, zero3),
+        )
+        let c = view row.cofactor
+        let cx = contact.Wide8(x: c.xx, y: c.xy, z: c.xz)
+        let cy = contact.Wide8(x: c.xy, y: c.yy, z: c.yz)
+        let cz = contact.Wide8(x: c.xz, y: c.yz, z: c.zz)
+        let dots = contact.Wide8(
+            x: contact.dot8(cx, rhs),
+            y: contact.dot8(cy, rhs),
+            z: contact.dot8(cz, rhs),
+        )
+        let turned = contact.scale8(row.inv_det, dots)
+        let point = row.point
+        let solid = row.solid
+        let p = contact.sub8(
+            contact.scale8(
+                mass_scale,
+                contact.select8(solid, turned, contact.Wide8(x: zero, y: zero, z: zero)),
+            ),
+            contact.scale8(impulse_scale, point),
+        )
+        push[k - at] = p
+        rows[k].point = contact.add8(point, p)
     }
 }
 
-pkg fn store_spherical_batch(
-    row: SphericalBatch,
+pkg fn solve_spherical(
+    mut plan: SphericalPlan,
+    mut rows: List[SphericalBatch],
     mut slots: List[SphericalSlot],
-    order: List[u32],
+    mut bodies: body.BodyStore,
+    inv_h: f32,
+    use_bias: bool,
 ) noalloc {
-    let x = contact.lanes(row.point.x)
-    let y = contact.lanes(row.point.y)
-    let z = contact.lanes(row.point.z)
-    for k in 0u64 .. 4u64 {
-        if let Some(mut j) = slots[order[row.start + k]].joint {
-            j.point_impulse = math3d.Vec3(x: x[k], y: y[k], z: z[k])
+    for s in 0u64 .. plan.span_count {
+        let span = plan.spans[s]
+        if span.at != span.end {
+            if !use_bias {
+                refresh_span(mut plan, mut rows, bodies.states, span)
+            }
+            if span.still_a {
+                clear_speeds(mut plan.work_a)
+            } else {
+                load_speeds(plan.a, bodies.states, mut plan.work_a, span.at, span.end)
+            }
+            if span.still_b {
+                clear_speeds(mut plan.work_b)
+            } else {
+                load_speeds(plan.b, bodies.states, mut plan.work_b, span.at, span.end)
+            }
+            hold_points(
+                mut rows,
+                plan.work_a,
+                plan.work_b,
+                mut plan.push,
+                plan.softness,
+                span.at,
+                span.end,
+                use_bias,
+            )
+            if span.moves_a {
+                push_ends(
+                    plan.a,
+                    mut bodies.states,
+                    mut plan.work_a,
+                    plan.push,
+                    span.at,
+                    span.end,
+                    true,
+                    false,
+                )
+            }
+            if span.moves_b {
+                push_ends(
+                    plan.b,
+                    mut bodies.states,
+                    mut plan.work_b,
+                    plan.push,
+                    span.at,
+                    span.end,
+                    false,
+                    false,
+                )
+            }
+        }
+        for i in span.first .. span.last {
+            if let Some(mut j) = slots[plan.singles[i]].joint {
+                solve_spherical_joint(mut j, mut bodies, inv_h, use_bias)
+            }
+        }
+    }
+}
+
+pkg fn store_spherical(
+    rows: List[SphericalBatch],
+    count: u64,
+    mut slots: List[SphericalSlot],
+) noalloc {
+    for k in 0u64 .. count {
+        let mut point: Inline[f32, 24] = [0.0f32; 24]
+        inline.set_lanes(mut point, 0u64, rows[k].point.x)
+        inline.set_lanes(mut point, 8u64, rows[k].point.y)
+        inline.set_lanes(mut point, 16u64, rows[k].point.z)
+        for lane in 0u64 .. int.widen(rows[k].used) {
+            if let Some(mut j) = slots[rows[k].slots[lane]].joint {
+                j
+                    .point_impulse = math3d.Vec3(
+                    x: point[lane],
+                    y: point[lane + 8u64],
+                    z: point[lane + 16u64],
+                )
+            }
         }
     }
 }

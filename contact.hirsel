@@ -152,9 +152,9 @@ pkg const NO_INERTIA: WideInertia = WideInertia(
     zz: simd.splat(0.0f32),
 )
 
-const ZERO8: Wide8 = Wide8(x: simd.splat(0.0f32), y: simd.splat(0.0f32), z: simd.splat(0.0f32))
+pkg const ZERO8: Wide8 = Wide8(x: simd.splat(0.0f32), y: simd.splat(0.0f32), z: simd.splat(0.0f32))
 
-const NO_INERTIA8: Inertia8 = Inertia8(
+pkg const NO_INERTIA8: Inertia8 = Inertia8(
     xx: simd.splat(0.0f32),
     xy: simd.splat(0.0f32),
     xz: simd.splat(0.0f32),
@@ -297,11 +297,11 @@ pub type Hold = Inline[Work, 4]
 
 pkg const NO_HOLD: Hold = [NO_WORK; 4]
 
-fn dot8(a: Wide8, b: Wide8) -> Lane8 noalloc {
+pkg fn dot8(a: Wide8, b: Wide8) -> Lane8 noalloc {
     simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
 }
 
-fn cross8(a: Wide8, b: Wide8) -> Wide8 noalloc {
+pkg fn cross8(a: Wide8, b: Wide8) -> Wide8 noalloc {
     Wide8(
         x: simd.sub(simd.mul(a.y, b.z), simd.mul(a.z, b.y)),
         y: simd.sub(simd.mul(a.z, b.x), simd.mul(a.x, b.z)),
@@ -309,11 +309,11 @@ fn cross8(a: Wide8, b: Wide8) -> Wide8 noalloc {
     )
 }
 
-fn add8(a: Wide8, b: Wide8) -> Wide8 noalloc {
+pkg fn add8(a: Wide8, b: Wide8) -> Wide8 noalloc {
     Wide8(x: simd.add(a.x, b.x), y: simd.add(a.y, b.y), z: simd.add(a.z, b.z))
 }
 
-fn sub8(a: Wide8, b: Wide8) -> Wide8 noalloc {
+pkg fn sub8(a: Wide8, b: Wide8) -> Wide8 noalloc {
     Wide8(x: simd.sub(a.x, b.x), y: simd.sub(a.y, b.y), z: simd.sub(a.z, b.z))
 }
 
@@ -321,11 +321,11 @@ fn neg8(a: Wide8) -> Wide8 noalloc {
     Wide8(x: simd.neg(a.x), y: simd.neg(a.y), z: simd.neg(a.z))
 }
 
-fn scale8(s: Lane8, a: Wide8) -> Wide8 noalloc {
+pkg fn scale8(s: Lane8, a: Wide8) -> Wide8 noalloc {
     Wide8(x: simd.mul(s, a.x), y: simd.mul(s, a.y), z: simd.mul(s, a.z))
 }
 
-fn select8(mask: Simd[u32, 8], a: Wide8, b: Wide8) -> Wide8 noalloc {
+pkg fn select8(mask: Simd[u32, 8], a: Wide8, b: Wide8) -> Wide8 noalloc {
     Wide8(
         x: simd.select(mask, a.x, b.x),
         y: simd.select(mask, a.y, b.y),
@@ -2024,32 +2024,6 @@ pub fn sort_contacts(mut pool: ContactPool) noalloc {
     shell_sort_by_key(mut pool)
 }
 
-// Load each group of four scalars as lanes. The motion and pose gathers
-// below use the same path to avoid assembling vectors in integer registers.
-pkg fn pack3(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Wide3 noalloc {
-    Wide3(
-        x: inline.lanes([a.x, b.x, c.x, d.x], 0u64),
-        y: inline.lanes([a.y, b.y, c.y, d.y], 0u64),
-        z: inline.lanes([a.z, b.z, c.z, d.z], 0u64),
-    )
-}
-
-pkg fn pack_inertia(
-    a: math.SymMat3,
-    b: math.SymMat3,
-    c: math.SymMat3,
-    d: math.SymMat3,
-) -> WideInertia noalloc {
-    WideInertia(
-        xx: inline.lanes([a.xx, b.xx, c.xx, d.xx], 0u64),
-        xy: inline.lanes([a.xy, b.xy, c.xy, d.xy], 0u64),
-        xz: inline.lanes([a.xz, b.xz, c.xz, d.xz], 0u64),
-        yy: inline.lanes([a.yy, b.yy, c.yy, d.yy], 0u64),
-        yz: inline.lanes([a.yz, b.yz, c.yz, d.yz], 0u64),
-        zz: inline.lanes([a.zz, b.zz, c.zz, d.zz], 0u64),
-    )
-}
-
 fn rolling_mass(sims: Columns[body.BodySim], a: u32, b: u32) -> math.Mat3 noalloc {
     let inertia = math.sym3_add(sims.inv_inertia_world[a], sims.inv_inertia_world[b])
     math.b3_invert3(math.sym3_to_mat3(inertia))
@@ -3218,42 +3192,6 @@ pkg fn scatter_full(mut states: Columns[body.BodyState], ids: Inline[u32, 4], m:
     inline.set_lanes(mut states.motion[ids[3]].row, 4u64, w.d)
 }
 
-// Write back the lanes set in `writes`. The rows are made before the first lane's branch: made inside one,
-// each pair of vectors became a separate wide operation with its own processor check.
-pkg fn scatter(
-    mut states: Columns[body.BodyState],
-    ids: Inline[u32, 4],
-    writes: u32,
-    m: Motion,
-) noalloc {
-    if writes == 0u32 {
-        return
-    }
-    if writes == 15u32 {
-        scatter_full(mut states, ids, m)
-        return
-    }
-    let zero: Lane = simd.splat(0.0f32)
-    let v = down(m.v, zero)
-    let w = down(m.w, zero)
-    if (writes & 1u32) != 0u32 {
-        inline.set_lanes(mut states.motion[ids[0]].row, 0u64, v.a)
-        inline.set_lanes(mut states.motion[ids[0]].row, 4u64, w.a)
-    }
-    if (writes & 2u32) != 0u32 {
-        inline.set_lanes(mut states.motion[ids[1]].row, 0u64, v.b)
-        inline.set_lanes(mut states.motion[ids[1]].row, 4u64, w.b)
-    }
-    if (writes & 4u32) != 0u32 {
-        inline.set_lanes(mut states.motion[ids[2]].row, 0u64, v.c)
-        inline.set_lanes(mut states.motion[ids[2]].row, 4u64, w.c)
-    }
-    if (writes & 8u32) != 0u32 {
-        inline.set_lanes(mut states.motion[ids[3]].row, 0u64, v.d)
-        inline.set_lanes(mut states.motion[ids[3]].row, 4u64, w.d)
-    }
-}
-
 pkg fn scatter_pose(
     mut states: Columns[body.BodyState],
     ids: Inline[u32, 4],
@@ -3285,7 +3223,7 @@ type Motion8 {
     w: Wide8,
 }
 
-type Rows8 {
+pkg type Rows8 {
     a: Lane8,
     b: Lane8,
     c: Lane8,
@@ -3293,7 +3231,7 @@ type Rows8 {
 }
 
 // `across` for two groups of four rows at once, each group in its own half.
-fn across8(a: Lane8, b: Lane8, c: Lane8, d: Lane8) -> Wide8 noalloc {
+pkg fn across8(a: Lane8, b: Lane8, c: Lane8, d: Lane8) -> Wide8 noalloc {
     let low = simd.shuffle(a, b, [0u8, 8, 1, 9, 4, 12, 5, 13])
     let low2 = simd.shuffle(c, d, [0u8, 8, 1, 9, 4, 12, 5, 13])
     let high = simd.shuffle(a, b, [2u8, 10, 3, 11, 6, 14, 7, 15])
@@ -3306,7 +3244,7 @@ fn across8(a: Lane8, b: Lane8, c: Lane8, d: Lane8) -> Wide8 noalloc {
 }
 
 // `down` for each half.
-fn down8(m: Wide8, w: Lane8) -> Rows8 noalloc {
+pkg fn down8(m: Wide8, w: Lane8) -> Rows8 noalloc {
     let low = simd.shuffle(m.x, m.y, [0u8, 8, 1, 9, 4, 12, 5, 13])
     let low2 = simd.shuffle(m.z, w, [0u8, 8, 1, 9, 4, 12, 5, 13])
     let high = simd.shuffle(m.x, m.y, [2u8, 10, 3, 11, 6, 14, 7, 15])
@@ -3321,7 +3259,7 @@ fn down8(m: Wide8, w: Lane8) -> Rows8 noalloc {
 
 // The first halves of the rows behind two blocks, and with `ends` the second halves. Each is its
 // own inverse: the starts and ends of two columns of speeds give the two blocks back.
-fn starts(low: Wide8, high: Wide8) -> Wide8 noalloc {
+pkg fn starts(low: Wide8, high: Wide8) -> Wide8 noalloc {
     Wide8(
         x: simd.shuffle(low.x, high.x, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         y: simd.shuffle(low.y, high.y, [0u8, 1, 2, 3, 8, 9, 10, 11]),
@@ -3329,7 +3267,7 @@ fn starts(low: Wide8, high: Wide8) -> Wide8 noalloc {
     )
 }
 
-fn ends(low: Wide8, high: Wide8) -> Wide8 noalloc {
+pkg fn ends(low: Wide8, high: Wide8) -> Wide8 noalloc {
     Wide8(
         x: simd.shuffle(low.x, high.x, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         y: simd.shuffle(low.y, high.y, [4u8, 5, 6, 7, 12, 13, 14, 15]),

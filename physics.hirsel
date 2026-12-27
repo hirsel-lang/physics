@@ -67,9 +67,10 @@ pub type World {
     spherical_order: List[u32],
     // Occupied colors by body, derived from the live joint slots.
     spherical_colors: List[u32],
-    // Step scratch, rebuilt from spherical_order and the restored slots.
+    // Step scratch. Which joints each batch holds is kept while the plan is current.
     spherical_batches: List[joint.SphericalBatch],
     spherical_batch_count: u64,
+    spherical_plan: joint.SphericalPlan,
 }
 
 pub fn new_world(cfg: WorldConfig) -> World {
@@ -115,8 +116,9 @@ pub fn new_world(cfg: WorldConfig) -> World {
         spherical_joints: list.new(),
         spherical_order: list.new(),
         spherical_colors,
-        spherical_batches: joint.spherical_scratch(cfg.body_capacity),
+        spherical_batches: list.new(),
         spherical_batch_count: 0u64,
+        spherical_plan: joint.new_plan(),
     )
 }
 
@@ -343,6 +345,7 @@ pub fn add_spherical_joint(
         i,
         j,
     )
+    joint.reserve_plan(mut w.spherical_plan, mut w.spherical_batches, list.len(w.spherical_order))
     joint.SphericalJointId(index: i, generation: w.spherical_joints[i].generation)
 }
 
@@ -361,6 +364,7 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
         id.index,
         j,
     )
+    w.spherical_plan.current = false
     body.wake_index(mut w.bodies, j.body_a)
     body.wake_index(mut w.bodies, j.body_b)
     true
@@ -455,71 +459,37 @@ fn wake_across_joints(mut w: World) noalloc {
 }
 
 fn prepare_spherical_joints(mut w: World, softness: math.Softness) noalloc {
-    let warm = w.config.solver.enable_warm_starting
-    for i in w.spherical_order {
-        if let Some(mut j) = w.spherical_joints[i].joint {
-            joint.prepare_spherical_joint(mut j, w.bodies, softness, warm)
-        }
-    }
-    let n = list.len(w.spherical_order)
-    let mut i = 0u64
-    let mut k = 0u64
-    while i < n {
-        if i + 4 <= n
-            && k < list.len(w.spherical_batches)
-            && joint.pack_spherical(
-                mut w.spherical_batches[k],
-                w.spherical_joints,
-                w.spherical_order,
-                i,
-                w.bodies,
-            ) {
-            k += 1
-            i += 4
-        } else {
-            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
-                if j.awake {
-                    joint.refresh_point_mass(mut j, w.bodies)
-                }
-            }
-            i += 1
-        }
-    }
-    w.spherical_batch_count = k
+    w
+        .spherical_batch_count = joint.prepare_spherical(
+        mut w.spherical_plan,
+        mut w.spherical_batches,
+        mut w.spherical_joints,
+        w.spherical_order,
+        w.bodies,
+        softness,
+        w.config.solver.enable_warm_starting,
+        w.spherical_batch_count,
+    )
 }
 
 fn warm_start_spherical_joints(mut w: World) noalloc {
-    let mut i = 0u64
-    let mut k = 0u64
-    while i < list.len(w.spherical_order) {
-        if k < w.spherical_batch_count && w.spherical_batches[k].start == i {
-            joint.warm_spherical_batch(w.spherical_batches[k], mut w.bodies.states)
-            k += 1
-            i += 4
-        } else {
-            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
-                joint.warm_start_spherical_joint(mut j, mut w.bodies)
-            }
-            i += 1
-        }
-    }
+    joint.warm_start_spherical(
+        mut w.spherical_plan,
+        w.spherical_batches,
+        mut w.spherical_joints,
+        mut w.bodies,
+    )
 }
 
 fn solve_spherical_joints(mut w: World, inv_h: f32, use_bias: bool) noalloc {
-    let mut i = 0u64
-    let mut k = 0u64
-    while i < list.len(w.spherical_order) {
-        if k < w.spherical_batch_count && w.spherical_batches[k].start == i {
-            joint.solve_spherical_batch(mut w.spherical_batches[k], mut w.bodies.states, use_bias)
-            k += 1
-            i += 4
-        } else {
-            if let Some(mut j) = w.spherical_joints[w.spherical_order[i]].joint {
-                joint.solve_spherical_joint(mut j, mut w.bodies, inv_h, use_bias)
-            }
-            i += 1
-        }
-    }
+    joint.solve_spherical(
+        mut w.spherical_plan,
+        mut w.spherical_batches,
+        mut w.spherical_joints,
+        mut w.bodies,
+        inv_h,
+        use_bias,
+    )
 }
 
 pub fn add_character(mut w: World, pos: math.Vec3) -> u32 noalloc {
@@ -1662,7 +1632,6 @@ fn solve_step(
         )
         rji += 1u64
     }
-    w.spherical_batch_count = 0u64
     prepare_spherical(mut w, ctx.contact_softness)
     contact.pack_wide8_bundles(
         mut w.contacts,
@@ -1801,12 +1770,8 @@ fn solve_step(
         }
         sub += 1u32
     }
-    for k in 0u64 .. w.spherical_batch_count {
-        joint.store_spherical_batch(
-            w.spherical_batches[k],
-            mut w.spherical_joints,
-            w.spherical_order,
-        )
+    if list.len(w.spherical_order) != 0u64 {
+        joint.store_spherical(w.spherical_batches, w.spherical_batch_count, mut w.spherical_joints)
     }
     // Post-substep Restitution
     if ctx.any_restitution {
