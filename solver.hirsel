@@ -76,7 +76,8 @@ pub fn prepare_single_contact(
     manifold: narrowphase.WorldManifold,
     ctx: StepContext,
     enable_warm_start: bool,
-) noalloc {
+) {
+    contact.reserve_row(mut pool)
     prepare_manifold(
         mut pool.contacts,
         mut pool.count,
@@ -117,9 +118,6 @@ pkg fn prepare_manifold(
     ctx: StepContext,
     enable_warm_start: bool,
 ) noalloc {
-    if int.widen(count) >= columns.len(rows) {
-        return
-    }
     let row = count
     count += 1u32
     rows.sort_key[row] = sort_key

@@ -98,14 +98,16 @@ fn p0_wide4_contact_impulse_words() -> Result[(), ()] {
     Ok(())
 }
 
-// A full pool must recover every solved impulse, including collisions that
+// Every contact must recover its solved impulse, including collisions that
 // run beyond a short probe window and slots beyond the default table size.
 @test
 fn law_every_contact_can_warm_start() -> Result[(), ()] {
     let n = 4097u32
     let mut cfg = default_world_config(0.25)
-    cfg.contact_capacity = n
+    // The rows and the table must both grow past what the world reserved.
+    cfg.contact_capacity = 1u32
     let mut w = new_world(cfg)
+    contact.reserve_warm_start(mut w.contacts.warm_start, n)
     let mut row = contact.ACTIVE_CONTACT_ZERO
     row.point_count = 1u32
     for i in 1u32 .. n + 1u32 {
@@ -139,6 +141,53 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
     contact.forget_body(mut w.contacts, 1u32)
     let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, last))
     assert(float.eq(entry.normal_impulses[0], 33.0))
+    Ok(())
+}
+
+// The configured contact capacity is a reservation: a world that reserved room for one contact must
+// step, snapshot and replay exactly as one that never ran out, on body pairs and on terrain, and
+// must stop allocating once it has grown.
+@test
+fn law_contact_capacity_never_changes_a_result() -> Result[(), ()] {
+    let grid = build_flat_voxel_floor(-8i32, 32i32, -8i32, 32i32, 2u8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    let dt: f32 = 1.0 / 60.0
+    let mut cfg = default_world_config(0.25)
+    let mut roomy = new_world(cfg)
+    cfg.contact_capacity = 1u32
+    let mut tight = new_world(cfg)
+    let cube = shape.make_box(v3(0.25, 0.25, 0.25), shape.default_material())
+    for i in 0u32 .. 75u32 {
+        let mut def = body.default_body_def(Dynamic, cube)
+        let x: f32 = float.from_int(i % 5u32)
+        let y: f32 = float.from_int(i / 25u32)
+        let z: f32 = float.from_int((i / 5u32) % 5u32)
+        def.position = v3(1.0 + 0.5 * x, 0.75 + 0.5 * y, 1.0 + 0.5 * z)
+        let _ = create_body(mut roomy, def)
+        let _ = create_body(mut tight, def)
+    }
+    for _ in 0u32 .. 20u32 {
+        step_world_with_voxels(mut roomy, grid, no_chars, no_vehicles, dt)
+        step_world_with_voxels(mut tight, grid, no_chars, no_vehicles, dt)
+        assert(roomy.contacts.count == tight.contacts.count)
+        assert(hash_world_sha256(roomy) == hash_world_sha256(tight))
+    }
+    assert(tight.contacts.count > 100u32)
+    let snap = capture_world_snapshot(tight)
+    let mut fresh = new_world(cfg)
+    restore_world_snapshot(mut fresh, snap)
+    result.unwrap(
+        bound bytes 0 {
+            for _ in 0u32 .. 20u32 {
+                step_world_with_voxels(mut tight, grid, no_chars, no_vehicles, dt)
+            }
+        },
+    )
+    for _ in 0u32 .. 20u32 {
+        step_world_with_voxels(mut fresh, grid, no_chars, no_vehicles, dt)
+    }
+    assert(hash_world_sha256(tight) == hash_world_sha256(fresh))
     Ok(())
 }
 
@@ -4789,6 +4838,8 @@ fn p7_zero_alloc_and_tick_budget(clk: Clock) -> Result[(), ()] {
     let mut grid = build_flat_voxel_floor(-4i32, 40i32, -4i32, 40i32, 2u8)
     let mut cfg = default_world_config(0.25)
     cfg.body_capacity = 320u32
+    // The debris touches more than the default 1,024 contacts can hold.
+    cfg.contact_capacity = 4096u32
     cfg.character_capacity = 254u32
     cfg.vehicle_capacity = 40u32
     cfg.projectile_capacity = 2500u32

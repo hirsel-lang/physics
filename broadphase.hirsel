@@ -528,9 +528,9 @@ fn same_live_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
 }
 
 // Bring the candidates up to date with every enabled body's bounds. They are in slot order and hold
-// every pair with a moving body whose bounds overlap. None when the scratch cannot hold them or a
-// bound is not finite; then nothing is kept.
-pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] noalloc {
+// every pair with a moving body whose bounds overlap. None when a bound is not finite; then nothing
+// is kept. Allocates only when there are more candidates than ever before.
+pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     let was_valid = b.valid
     b.valid = false
     // While the revision holds, only the bodies the last step moved can have left their bounds.
@@ -642,11 +642,10 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
         b.dirty[b.changed[c]] = true
     }
     let mut fresh = 0u64
-    let mut full = false
     for c in 0u64 .. count {
         let i = b.changed[c]
         let r = b.records[i]
-        if r.kind == ABSENT || full {
+        if r.kind == ABSENT {
             continue
         }
         for search_fixed in [false, true] {
@@ -665,21 +664,12 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
                     continue
                 }
                 if fresh == list.len(b.fresh) {
-                    full = true
-                    break
+                    list.fill(mut b.fresh, contact.larger(fresh) - fresh, 0u64)
                 }
                 b.fresh[fresh] = pair_key(i, j)
                 fresh += 1
             }
         }
-    }
-    if full {
-        for c in 0u64 .. count {
-            b.dirty[b.changed[c]] = false
-        }
-        b.tracked = end
-        b.live_valid = false
-        return None
     }
     contact.shell_sort(
         mut b.fresh,
@@ -712,9 +702,14 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] no
         b.dirty[b.changed[c]] = false
     }
     let total = kept + fresh
-    if total > list.len(b.pairs) {
-        b.tracked = end
-        return None
+    let room = list.len(b.pairs)
+    if total > room {
+        let mut more = contact.larger(room) - room
+        if total > room + more {
+            more = total - room
+        }
+        list.fill(mut b.pairs, more, 0u64)
+        list.fill(mut b.live, more, 0u32)
     }
     let mut out = total
     while fresh > 0 {

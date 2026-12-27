@@ -240,8 +240,8 @@ pub fn new_warm_start_table() -> WarmStartTable {
     warm_table_for(0u32)
 }
 
-// Leave at least one free slot per active contact. Capacity is derived
-// from the pool size and therefore identical after restoring a snapshot.
+// Leave at least one free slot per active contact. Every lookup is by exact key among the entries of
+// one generation, so the table's size cannot reach a result.
 fn warm_table_for(contacts: u32) -> WarmStartTable {
     let mut cap64: u64 = int.widen(WARM_START_CAP)
     while cap64 < 2u64 * int.widen(contacts) {
@@ -255,6 +255,14 @@ fn warm_table_for(contacts: u32) -> WarmStartTable {
 
 pub fn warm_capacity(tbl: WarmStartTable) -> u32 noalloc {
     int.narrow(columns.len(tbl.entries))
+}
+
+// Make room to store `contacts` entries. A larger table starts empty, so call this only when the
+// entries of the last generation have been read or are about to be replaced.
+pkg fn reserve_warm_start(mut tbl: WarmStartTable, contacts: u32) {
+    if 2u64 * int.widen(contacts) > columns.len(tbl.entries) {
+        tbl = warm_table_for(contacts)
+    }
 }
 
 pub fn clear_warm_start_table(mut tbl: WarmStartTable) noalloc {
@@ -395,6 +403,17 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
         return Some(get_warm_start_entry(tbl.entries, slot))
     }
     None
+}
+
+// Replace the table's contents with the entries a snapshot kept.
+pkg fn restore_warm_start(mut tbl: WarmStartTable, entries: List[WarmStartEntry]) {
+    reserve_warm_start(mut tbl, int.narrow(list.len(entries)))
+    warm_start_advance_stamp(mut tbl)
+    for e in entries {
+        let slot = warm_start_destination(tbl, e.key)
+        set_warm_start_entry(mut tbl.entries, slot, e)
+        tbl.entries.stamp[slot] = tbl.stamp
+    }
 }
 
 pkg fn warm_start_slot(tbl: WarmStartTable, raw_key: u64) -> Option[u32] noalloc {
@@ -561,9 +580,8 @@ pub type PairCache {
 }
 
 fn new_pair_cache(cap: u64) -> PairCache {
-    // One scratch row handles overflow without evicting any retained pair.
-    let mut rows: List[CachedPair] = list.with_capacity(cap + 1u64)
-    list.fill(mut rows, cap + 1u64, EMPTY_PAIR)
+    let mut rows: List[CachedPair] = list.with_capacity(cap)
+    list.fill(mut rows, cap, EMPTY_PAIR)
     let mut order: List[u64] = list.with_capacity(cap)
     list.fill(mut order, cap, 0u64)
     let mut previous: List[u64] = list.with_capacity(cap)
@@ -573,6 +591,18 @@ fn new_pair_cache(cap: u64) -> PairCache {
         list.push(mut free, cap - i - 1u64)
     }
     PairCache(rows, order, count: 0u64, previous, cursor: 0u64, end: 0u64, free, available: cap)
+}
+
+// Extend a full cache to `cap` rows. The kept pairs stay in their rows and in order.
+fn grow_pairs(mut cache: PairCache, cap: u64) {
+    let old = list.len(cache.rows)
+    list.fill(mut cache.rows, cap - old, EMPTY_PAIR)
+    list.fill(mut cache.order, cap - old, 0u64)
+    list.fill(mut cache.previous, cap - old, 0u64)
+    list.fill(mut cache.free, cap - old, 0u64)
+    for i in old .. cap {
+        release_pair(mut cache, old + cap - i - 1u64)
+    }
 }
 
 pkg fn begin_pairs(mut cache: PairCache) noalloc {
@@ -595,7 +625,7 @@ pkg fn end_pairs(mut cache: PairCache) noalloc {
     }
 }
 
-pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 noalloc {
+pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 {
     while cache.cursor < cache.end {
         let slot = cache.previous[cache.cursor]
         let old = cache.rows[slot].key
@@ -611,9 +641,7 @@ pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 noalloc {
         release_pair(mut cache, slot)
     }
     if cache.available == 0u64 {
-        let scratch = list.len(cache.free)
-        cache.rows[scratch].key = 0u64
-        return scratch
+        grow_pairs(mut cache, larger(list.len(cache.rows)))
     }
     cache.available -= 1u64
     let slot = cache.free[cache.available]
@@ -638,7 +666,11 @@ fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
     cache.count = kept
 }
 
-pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) noalloc {
+pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair]) {
+    if list.len(pairs) > list.len(cache.rows) {
+        cache.available = 0u64
+        grow_pairs(mut cache, list.len(pairs))
+    }
     cache.count = list.len(pairs)
     list.copy_from_slice(mut cache.rows, 0u64, pairs)
     for i in 0u64 .. cache.count {
@@ -665,6 +697,17 @@ type Schedule {
     point_count: List[u32],
 }
 
+// The storage a full pool moves to. Doubling keeps the total copied below the final size.
+pkg fn larger(cap: u64) -> u64 noalloc {
+    if cap < 8u64 {
+        16u64
+    } else {
+        2u64 * cap
+    }
+}
+
+// The configured capacity is a reservation, as in Box3D: a tick that needs more rows extends every
+// list here, and no result depends on their length.
 pub type ContactPool {
     pairs: PairCache,
     contacts: Columns[ActiveContact],
@@ -708,6 +751,28 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         capacity: cap,
         warm_start: warm_table_for(cap),
     )
+}
+
+// Make room for `cap` contacts, keeping the active ones.
+pkg fn reserve_contacts(mut pool: ContactPool, cap: u32) {
+    if cap <= pool.capacity {
+        return
+    }
+    let more: u64 = int.widen(cap - pool.capacity)
+    columns.fill(mut pool.contacts, more, ACTIVE_CONTACT_ZERO)
+    list.fill(mut pool.wide4, more, CONTACT_WIDE4_ZERO)
+    list.fill(mut pool.order, more, 0u32)
+    list.fill(mut pool.schedule.body_a, more, 0u32)
+    list.fill(mut pool.schedule.body_b, more, 0u32)
+    list.fill(mut pool.schedule.point_count, more, 0u32)
+    pool.capacity = cap
+}
+
+// Make room for one more contact.
+pkg fn reserve_row(mut pool: ContactPool) {
+    if pool.count == pool.capacity {
+        reserve_contacts(mut pool, int.narrow(larger(int.widen(pool.capacity))))
+    }
 }
 
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
@@ -755,19 +820,23 @@ pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
         ci += 1u32
     }
     pool.count = kept
-    // A stale stamp frees the slot without breaking the probe chains through it.
+    forget_warm_start(mut pool.warm_start, body_index)
+}
+
+// A zero stamp frees the slot without breaking the probe chains through it.
+fn forget_warm_start(mut tbl: WarmStartTable, body_index: u32) noalloc {
     let mut wi: u32 = 0u32
-    while wi < warm_capacity(pool.warm_start) {
-        let k = pool.warm_start.entries.key[wi]
+    while wi < warm_capacity(tbl) {
+        let k = tbl.entries.key[wi]
         if k != 0u64 && key_names_body(k, body_index) {
-            pool.warm_start.entries.stamp[wi] = 0u32
+            tbl.entries.stamp[wi] = 0u32
         }
         wi += 1u32
     }
 }
 
 // Drop every active contact and live warm-start entry naming `body_index`, waking every partner
-// body that shared a contact with it.
+// body that shared a contact with it. `body.leave_island` wakes the sleeping bodies resting on it.
 pkg fn forget_body_and_wake(
     mut pool: ContactPool,
     mut bodies: body.BodyStore,
@@ -797,34 +866,14 @@ pkg fn forget_body_and_wake(
         ci += 1u32
     }
     pool.count = kept
-    // A stale stamp frees the slot without breaking the probe chains through it.
-    let mut wi: u32 = 0u32
-    while wi < warm_capacity(pool.warm_start) {
-        let k = pool.warm_start.entries.key[wi]
-        if k != 0u64 && key_names_body(k, body_index) {
-            if pool.warm_start.entries.stamp[wi] != 0u32 {
-                let (lo, hi) = key_bodies(k)
-                let other: u32 = if lo == body_index {
-                    hi
-                } else {
-                    lo
-                }
-                if other != BODY_INDEX_STATIC && other < bodies.count {
-                    body.wake_index(mut bodies, other)
-                }
-            }
-            pool.warm_start.entries.stamp[wi] = 0u32
-        }
-        wi += 1u32
-    }
+    forget_warm_start(mut pool.warm_start, body_index)
 }
 
-pub fn push_contact(mut pool: ContactPool, c: ActiveContact) noalloc {
-    if pool.count < pool.capacity {
-        let idx = pool.count
-        set_contact(mut pool.contacts, idx, c)
-        pool.count = idx + 1u32
-    }
+pub fn push_contact(mut pool: ContactPool, c: ActiveContact) {
+    reserve_row(mut pool)
+    let idx = pool.count
+    set_contact(mut pool.contacts, idx, c)
+    pool.count = idx + 1u32
 }
 
 fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {

@@ -13,6 +13,7 @@ pub const DEFAULT_PROJECTILE_CAP: u32 = 256u32
 
 pub type WorldConfig {
     body_capacity: u32,
+    // Contacts to reserve room for. A tick that needs more allocates it, as in Box3D; none is dropped.
     contact_capacity: u32,
     character_capacity: u32,
     vehicle_capacity: u32,
@@ -667,7 +668,7 @@ fn pair_manifold(
     false
 }
 
-fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) noalloc {
+fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep_i: bool) {
     let dyn_i = body.is_dynamic(w.bodies, i)
     let dyn_j = body.is_dynamic(w.bodies, j)
     let sleep_j = body.is_sleeping(w.bodies, j)
@@ -709,6 +710,7 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         } else {
             None
         }
+        contact.reserve_row(mut w.contacts)
         solver.prepare_manifold(
             mut w.contacts.contacts,
             mut w.contacts.count,
@@ -730,8 +732,8 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
     }
 }
 
-// Replay in slot order: a contact can wake a later body, and a full pool keeps the first hits.
-fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
+// Replay in slot order: a contact can wake a later body.
+fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) {
     if let Some(end) = broadphase.update_pairs(mut w.broadphase, w.bodies) {
         let revision = w.bodies.revision
         let mut count = end
@@ -799,12 +801,13 @@ fn generate_body_contacts(mut w: World, mut ctx: solver.StepContext) noalloc {
     }
 }
 
-// Broadphase + narrowphase contact generation (body-body + body-voxel), without allocating.
+// Broadphase + narrowphase contact generation (body-body + body-voxel). The one stage of a tick that
+// can allocate: it extends the contact storage when the tick needs more than any tick before it.
 fn generate_contacts(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
     mut ctx: solver.StepContext,
-) -> solver.StepContext noalloc {
+) -> solver.StepContext {
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
     let enable_ws = w.config.solver.enable_warm_starting
@@ -857,6 +860,8 @@ fn generate_contacts(
         }
     }
     contact.sort_contacts(mut w.contacts)
+    // This tick's contacts replace the entries they were just matched with.
+    contact.reserve_warm_start(mut w.contacts.warm_start, w.contacts.count)
     ctx
 }
 
@@ -948,29 +953,22 @@ fn wake_across_vehicle_tires(mut w: World, wake_chassis: bool) noalloc {
 }
 
 // Everything in a tick after the character stage: vehicles, joints, contacts, the solver substeps,
-// projectiles and body finalization. Allocates nothing.
+// projectiles and body finalization. Allocates only to extend the contact storage, when a tick has
+// more contacts than the configured capacity and every tick before it.
 pub fn step_world_after_characters(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
-) noalloc {
-    let voxel_size_m = w.config.voxel_size_m
-    voxel_collide.with_static_world(
+) {
+    step_after_characters(
+        mut w,
         grid,
-        voxel_size_m,
-        fn(static_world: shape.StaticWorld) noalloc {
-            step_after_characters(
-                mut w,
-                static_world,
-                grid,
-                veh_inputs,
-                dt,
-                prepare_spherical_joints,
-                warm_start_spherical_joints,
-                solve_spherical_joints,
-            )
-        },
+        veh_inputs,
+        dt,
+        prepare_spherical_joints,
+        warm_start_spherical_joints,
+        solve_spherical_joints,
     )
 }
 
@@ -981,43 +979,67 @@ pub fn step_world_after_characters_without_spherical_joints(
     grid: voxel_collide.VoxelGrid,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
-) noalloc {
+) {
     for slot in w.spherical_joints {
         if let Some(_) = slot.joint {
             fail("world contains a spherical joint")
         }
     }
-    let voxel_size_m = w.config.voxel_size_m
-    voxel_collide.with_static_world(
+    step_after_characters(
+        mut w,
         grid,
-        voxel_size_m,
-        fn(static_world: shape.StaticWorld) noalloc {
-            step_after_characters(
-                mut w,
-                static_world,
-                grid,
-                veh_inputs,
-                dt,
-                fn(mut _world: World, _softness: math.Softness) noalloc {},
-                fn(mut _world: World) noalloc {},
-                fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
-            )
-        },
+        veh_inputs,
+        dt,
+        fn(mut _world: World, _softness: math.Softness) noalloc {},
+        fn(mut _world: World) noalloc {},
+        fn(mut _world: World, _inv_h: f32, _use_bias: bool) noalloc {},
     )
 }
 
 fn step_after_characters(
     mut w: World,
-    static_world: shape.StaticWorld,
     grid: voxel_collide.VoxelGrid,
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
     prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
     warm_start_spherical: scoped fn(mut World) -> () noalloc,
     solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
+) {
+    let mut ctx = solver.make_step_context(w.config.solver, dt)
+    let voxel_size_m = w.config.voxel_size_m
+    voxel_collide.with_static_world(
+        grid,
+        voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            step_vehicles(mut w, static_world, veh_inputs, ctx)
+        },
+    )
+    let next_ctx = generate_contacts(mut w, grid, mut ctx)
+    ctx = next_ctx
+    voxel_collide.with_static_world(
+        grid,
+        voxel_size_m,
+        fn(static_world: shape.StaticWorld) noalloc {
+            solve_step(
+                mut w,
+                static_world,
+                ctx,
+                prepare_spherical,
+                warm_start_spherical,
+                solve_spherical,
+            )
+        },
+    )
+}
+
+// The vehicle stage: raycasts, tire preparation, anti-roll bars and flight forces.
+fn step_vehicles(
+    mut w: World,
+    static_world: shape.StaticWorld,
+    veh_inputs: List[vehicle.VehicleInput],
+    ctx: solver.StepContext,
 ) noalloc {
     let cfg = w.config.solver
-    let mut ctx = solver.make_step_context(cfg, dt)
     // Vehicles (raycasts + TireJoint prepare + AntiRollBars + Helicopter flight forces).
     // Wake across last tick's tire edges first, so a vehicle whose support moved steps this tick;
     // sleeping vehicles are then skipped, and the wheels' new supports wake.
@@ -1037,7 +1059,7 @@ fn step_after_characters(
             mut w.bodies,
             static_world,
             cfg.gravity,
-            dt,
+            ctx.dt,
             ctx.h,
             cfg.enable_warm_starting,
         )
@@ -1056,8 +1078,21 @@ fn step_after_characters(
         )
         tji += 1u64
     }
-    let next_ctx = generate_contacts(mut w, grid, mut ctx)
-    ctx = next_ctx
+}
+
+// Everything after contact generation: joints, the solver substeps, projectiles and finalization.
+fn solve_step(
+    mut w: World,
+    static_world: shape.StaticWorld,
+    ctx: solver.StepContext,
+    prepare_spherical: scoped fn(mut World, math.Softness) -> () noalloc,
+    warm_start_spherical: scoped fn(mut World) -> () noalloc,
+    solve_spherical: scoped fn(mut World, f32, bool) -> () noalloc,
+) noalloc {
+    let cfg = w.config.solver
+    let ntj: u64 = list.len(w.tire_joints)
+    let mut tji: u64 = 0u64
+    let mut vi: u32 = 0u32
     // Wake across joints until nothing more wakes, then prepare them.
     wake_across_joints(mut w)
     let ndj: u64 = list.len(w.distance_joints)
@@ -1231,7 +1266,7 @@ fn step_after_characters(
         static_world,
         w.bodies,
         cfg.gravity,
-        dt,
+        ctx.dt,
         mut w.projectile_hits,
     )
     solver.finalize_bodies_with_joints(
@@ -1252,14 +1287,15 @@ fn step_after_characters(
     w.tick = w.tick + 1u32
 }
 
-// Execute one complete deterministic fixed-step physics tick against a voxel grid. Allocates nothing.
+// Execute one complete deterministic fixed-step physics tick against a voxel grid. Allocates only as
+// `step_world_after_characters` does.
 pub fn step_world_with_voxels(
     mut w: World,
     grid: voxel_collide.VoxelGrid,
     char_inputs: List[character.CharacterInput],
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
-) noalloc {
+) {
     let voxel_size_m = w.config.voxel_size_m
     voxel_collide.with_static_world(
         grid,
@@ -1271,33 +1307,33 @@ pub fn step_world_with_voxels(
                 character.set_character(mut w.characters, ci, next_ch)
                 ci += 1u32
             }
-            step_after_characters(
-                mut w,
-                static_world,
-                grid,
-                veh_inputs,
-                dt,
-                prepare_spherical_joints,
-                warm_start_spherical_joints,
-                solve_spherical_joints,
-            )
         },
+    )
+    step_after_characters(
+        mut w,
+        grid,
+        veh_inputs,
+        dt,
+        prepare_spherical_joints,
+        warm_start_spherical_joints,
+        solve_spherical_joints,
     )
 }
 
-// Execute one complete deterministic fixed-step physics tick without voxel terrain. Allocates nothing.
+// Execute one complete deterministic fixed-step physics tick without voxel terrain. Allocates only
+// as `step_world_after_characters` does.
 pub fn step_world_with_inputs(
     mut w: World,
     char_inputs: List[character.CharacterInput],
     veh_inputs: List[vehicle.VehicleInput],
     dt: f32,
-) noalloc {
+) {
     let empty_grid = voxel_collide.empty_voxel_grid()
     step_world_with_voxels(mut w, empty_grid, char_inputs, veh_inputs, dt)
 }
 
 // Convenience wrapper when stepping a rigid-body-only world (no voxel terrain).
-pub fn step_world(mut w: World, dt: f32) noalloc {
+pub fn step_world(mut w: World, dt: f32) {
     let empty_chars: List[character.CharacterInput] = list.new()
     let empty_vehs: List[vehicle.VehicleInput] = list.new()
     step_world_with_inputs(mut w, empty_chars, empty_vehs, dt)
