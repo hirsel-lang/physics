@@ -1414,6 +1414,49 @@ fn p0_box3d_fast_impact_scene() -> Result[(), ()] {
         },
         1.0e-5,
     )
+    // A ball stopped at a wall while it is in the terrain. Box3D holds a stopped body where it is when
+    // it is no deeper than the rest offset and the slop, here 0 + 5 mm, and pushes it out as usual when
+    // it is deeper.
+    let ground = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 2u8)
+    let no_chars: List[character.CharacterInput] = list.new()
+    let no_vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut wall = body.default_body_def(Static, shape.make_box(v3(0.1, 1.0, 1.0), mat))
+    wall.position = v3(1.5, 1.0, 0.0)
+    let smooth = shape.ShapeMaterial(
+        friction: 0.0,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    for (start, held) in [(0.4925f32, true), (0.4875f32, false)] {
+        let mut w = new_world(default_world_config(0.25))
+        let _ = create_body(mut w, wall)
+        let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.5, smooth))
+        def.position = v3(0.0, start, 0.0)
+        def.linear_velocity = v3(60.0, 0.0, 0.0)
+        let id = create_body(mut w, def)
+        step_world_with_voxels(mut w, ground, no_chars, no_vehicles, 1.0 / 60.0)
+        assert((w.bodies.sims.flags[id.index] & body.BODY_FLAG_HAD_TOI) != 0u32)
+        let y = body.get_transform(w.bodies, id).p.y
+        assert(float.lt(y, 0.5) && float.gt(y, 0.495) == held)
+        let drift = body.get_linear_velocity(w.bodies, id).y / 60.0
+        let mut free = new_world(default_world_config(0.25))
+        restore_world_snapshot(mut free, capture_world_snapshot(w))
+        free.bodies.sims.flags[
+            id.index
+        ] = free.bodies.sims.flags[id.index] & ~body.BODY_FLAG_HAD_TOI
+        step_world_with_voxels(mut w, ground, no_chars, no_vehicles, 1.0 / 60.0)
+        step_world_with_voxels(mut free, ground, no_chars, no_vehicles, 1.0 / 60.0)
+        let stopped_y = body.get_transform(w.bodies, id).p.y
+        let free_y = body.get_transform(free.bodies, id).p.y
+        assert(float.gt(free_y, y + 1.0e-3))
+        if held {
+            // It only drifts, and is pushed out of the 0.05 mm that Box3D still counts.
+            assert(near_f32(stopped_y, y, drift + 5.0e-5))
+        } else {
+            assert(near_f32(stopped_y, free_y, 1.0e-5))
+        }
+    }
     Ok(())
 }
 

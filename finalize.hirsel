@@ -165,20 +165,27 @@ fn with_lane(v: contact.Lane, lane: u64, x: f32) -> contact.Lane noalloc {
     inline.lanes(each, 0)
 }
 
-// Keep the pose body `k` of the awake list was stopped in.
+// Keep the pose body `k` of the awake list was stopped in. The last body also fills the lanes after it.
 pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
     let i = bodies.active[int.widen(k)]
     let g: u64 = int.widen(k / 4u32)
-    let lane: u64 = int.widen(k % 4u32)
+    let first: u64 = int.widen(k % 4u32)
+    let end = if k + 1u32 == bodies.active_count {
+        4u64
+    } else {
+        first + 1u64
+    }
     let q = bodies.sims.transform[i].q
     let c = bodies.sims.center[i]
-    bodies.movers[g].q_x = with_lane(bodies.movers[g].q_x, lane, q.x)
-    bodies.movers[g].q_y = with_lane(bodies.movers[g].q_y, lane, q.y)
-    bodies.movers[g].q_z = with_lane(bodies.movers[g].q_z, lane, q.z)
-    bodies.movers[g].q_w = with_lane(bodies.movers[g].q_w, lane, q.w)
-    bodies.movers[g].center.x = with_lane(bodies.movers[g].center.x, lane, c.x)
-    bodies.movers[g].center.y = with_lane(bodies.movers[g].center.y, lane, c.y)
-    bodies.movers[g].center.z = with_lane(bodies.movers[g].center.z, lane, c.z)
+    for lane in first .. end {
+        bodies.movers[g].q_x = with_lane(bodies.movers[g].q_x, lane, q.x)
+        bodies.movers[g].q_y = with_lane(bodies.movers[g].q_y, lane, q.y)
+        bodies.movers[g].q_z = with_lane(bodies.movers[g].q_z, lane, q.z)
+        bodies.movers[g].q_w = with_lane(bodies.movers[g].q_w, lane, q.w)
+        bodies.movers[g].center.x = with_lane(bodies.movers[g].center.x, lane, c.x)
+        bodies.movers[g].center.y = with_lane(bodies.movers[g].center.y, lane, c.y)
+        bodies.movers[g].center.z = with_lane(bodies.movers[g].center.z, lane, c.z)
+    }
 }
 
 // Integrate the poses of four bodies of the awake list and find their new inertia and bounds. The
