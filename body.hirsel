@@ -225,6 +225,9 @@ const NO_POSE_ROW: PoseRow = PoseRow(
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
+    // The inverse mass and inertia of each body once more, as the contact solver reads them: xx, xy,
+    // xz, the inverse mass, yy, yz and zz. `list_awake` fills the rows and finalize keeps them.
+    turns: List[Inline[f32, 8]],
     states: Columns[BodyState],
     metas: Columns[BodyMeta],
     // Apart from `metas`: a hull takes several kilobytes, and a step that reuses its contacts reads
@@ -408,6 +411,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     )
     let mut integration: List[Integration] = list.with_capacity(cap64 + 1u64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
+    let mut turns: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut turns, cap64 + 1u64, [0.0f32; 8])
     let mut awake_rows: List[Inline[u32, 8]] = list.with_capacity(cap64 / 8 + 1)
     list.fill(mut awake_rows, cap64 / 8 + 1, [cap; 8])
     // The last row stands for the world, like the last rows of `sims` and `states`.
@@ -440,6 +445,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.push(mut hold, contact.NO_HOLD)
     BodyStore(
         sims,
+        turns,
         states,
         metas,
         shapes,
@@ -781,6 +787,14 @@ pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {
     }
 }
 
+// Copy the inverse mass and inertia of a body to where the contact solver reads them.
+pkg fn note_turn(mut store: BodyStore, idx: u32) noalloc {
+    let m = store.sims.inv_inertia_world[idx]
+    store.turns[
+        int.widen(idx)
+    ] = [m.xx, m.xy, m.xz, store.sims.inv_mass[idx], m.yy, m.yz, m.zz, 0.0f32]
+}
+
 // List this step's awake dynamic bodies, in slot order.
 pkg fn list_awake(mut store: BodyStore) noalloc {
     if store.listed == store.revision {
@@ -789,6 +803,7 @@ pkg fn list_awake(mut store: BodyStore) noalloc {
     store.listed = store.revision
     let mut count = 0u64
     for i in 0u32 .. store.count {
+        note_turn(mut store, i)
         match store.life.state[int.widen(i)] {
             Awake => {
                 if (store.sims.flags[i] & BODY_FLAG_DYNAMIC) != 0u32 {

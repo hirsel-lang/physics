@@ -740,6 +740,7 @@ fn stop_at_impact(
     }
     body.set_linear_velocity(mut bodies.states, i, v_toi)
     bodies.sims.inv_inertia_world[i] = math.sym3_rotate(q_toi, bodies.sims.inv_inertia_local[i])
+    body.note_turn(mut bodies, i)
     bodies.metas.aabb[
         i
     ] = math.aabb_inflate(
@@ -864,6 +865,13 @@ pkg fn finalize_bodies_with_joints(
                 bodies.sims.inv_inertia_world[i].yy = row[finalize.LOWER]
                 bodies.sims.inv_inertia_world[i].yz = row[finalize.LOWER + 1]
                 bodies.sims.inv_inertia_world[i].zz = row[finalize.LOWER + 2]
+                let turned: contact.Lane8 = inline.lanes(row, finalize.UPPER)
+                let before: contact.Lane8 = inline.lanes(bodies.turns[int.widen(i)], 0u64)
+                inline.set_lanes(
+                    mut bodies.turns[int.widen(i)],
+                    0u64,
+                    simd.shuffle(turned, before, [0u8, 1, 2, 11, 4, 5, 6, 15]),
+                )
                 bodies.sims.force[i] = math.VEC3_ZERO
                 bodies.sims.torque[i] = math.VEC3_ZERO
                 inline.set_lanes(mut bodies.states.pose[i].row, 0u64, rest)

@@ -2315,13 +2315,114 @@ fn last4(a: Lane8, b: Lane8) -> Lane8 noalloc {
     simd.shuffle(a, b, [4u8, 5, 6, 7, 12, 13, 14, 15])
 }
 
+// The inverse masses and inertias of the bodies of a span. In `hold`, `v` is the upper row of an
+// inertia and `w` the rest of it. Only a dynamic body turns.
+fn load_inertia(
+    mut rows: List[ContactWide8],
+    mut hold: Hold,
+    turns: List[Inline[f32, 8]],
+    span: Span,
+    fresh: bool,
+) noalloc {
+    let at = span.at
+    let end = span.end
+    for k in at .. end {
+        let ids = view rows[k].body_b
+        let r0: Lane8 = inline.lanes(turns[ids[0]], 0u64)
+        let r1: Lane8 = inline.lanes(turns[ids[1]], 0u64)
+        let r2: Lane8 = inline.lanes(turns[ids[2]], 0u64)
+        let r3: Lane8 = inline.lanes(turns[ids[3]], 0u64)
+        let r4: Lane8 = inline.lanes(turns[ids[4]], 0u64)
+        let r5: Lane8 = inline.lanes(turns[ids[5]], 0u64)
+        let r6: Lane8 = inline.lanes(turns[ids[6]], 0u64)
+        let r7: Lane8 = inline.lanes(turns[ids[7]], 0u64)
+        let first = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let second = down8(
+            Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)),
+            last4(r3, r7),
+        )
+        hold[k - at].b.v = Wide8(x: first.a, y: first.b, z: first.c)
+        hold[k - at].b.w = Wide8(x: second.a, y: second.b, z: second.c)
+        rows[k].m_b = first.d
+    }
+    if span.moves_a || fresh {
+        for k in at .. end {
+            let ids = view rows[k].body_a
+            let r0: Lane8 = inline.lanes(turns[ids[0]], 0u64)
+            let r1: Lane8 = inline.lanes(turns[ids[1]], 0u64)
+            let r2: Lane8 = inline.lanes(turns[ids[2]], 0u64)
+            let r3: Lane8 = inline.lanes(turns[ids[3]], 0u64)
+            let r4: Lane8 = inline.lanes(turns[ids[4]], 0u64)
+            let r5: Lane8 = inline.lanes(turns[ids[5]], 0u64)
+            let r6: Lane8 = inline.lanes(turns[ids[6]], 0u64)
+            let r7: Lane8 = inline.lanes(turns[ids[7]], 0u64)
+            let first = down8(
+                Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+                first4(r3, r7),
+            )
+            let second = down8(
+                Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)),
+                last4(r3, r7),
+            )
+            hold[k - at].a.v = Wide8(x: first.a, y: first.b, z: first.c)
+            hold[k - at].a.w = Wide8(x: second.a, y: second.b, z: second.c)
+            rows[k].m_a = first.d
+        }
+    }
+    if !span.moves_a {
+        for k in at .. end {
+            hold[k - at].a.v = ZERO8
+            hold[k - at].a.w = ZERO8
+        }
+        if fresh {
+            for k in at .. end {
+                rows[k].grip_a.turn1 = ZERO8
+                rows[k].grip_a.turn2 = ZERO8
+                rows[k].grip_a.spin = ZERO8
+            }
+        }
+    }
+    for k in at .. end {
+        rows[k].inv_mass = simd.add(rows[k].m_a, rows[k].m_b)
+    }
+}
+
+// What rolling and restitution read of the inertias in `hold`.
+fn keep_inertia(mut rare: List[ContactRare8], hold: Hold, span: Span) noalloc {
+    let at = span.at
+    for k in at .. span.end {
+        let work = view hold[k - at]
+        rare[k]
+            .i_a = Inertia8(
+            xx: work.a.v.x,
+            xy: work.a.v.y,
+            xz: work.a.v.z,
+            yy: work.a.w.x,
+            yz: work.a.w.y,
+            zz: work.a.w.z,
+        )
+        rare[k]
+            .i_b = Inertia8(
+            xx: work.b.v.x,
+            xy: work.b.v.y,
+            xz: work.b.v.z,
+            yy: work.b.w.x,
+            yz: work.b.w.y,
+            zz: work.b.w.z,
+        )
+    }
+}
+
 // The arms of the points and of friction through the inverse inertias, and the masses. `through8` is
 // written out, since the compiler keeps a loop with a call narrow. The angular contributions of the
 // two bodies stay separate to preserve the scalar summation order.
 fn turn_arms(
     mut rows: List[ContactWide8],
     mut relax: List[ContactRelax8],
-    rare: List[ContactRare8],
+    hold: Hold,
     span: Span,
 ) noalloc {
     let at = span.at
@@ -2335,16 +2436,34 @@ fn turn_arms(
             let row = view rows[k]
             let a = rows[k].points[q].arm_a
             let ta = Wide8(
-                x: dot8(Wide8(x: rare[k].i_a.xx, y: rare[k].i_a.xy, z: rare[k].i_a.xz), a),
-                y: dot8(Wide8(x: rare[k].i_a.xy, y: rare[k].i_a.yy, z: rare[k].i_a.yz), a),
-                z: dot8(Wide8(x: rare[k].i_a.xz, y: rare[k].i_a.yz, z: rare[k].i_a.zz), a),
+                x: dot8(
+                    Wide8(x: hold[k - at].a.v.x, y: hold[k - at].a.v.y, z: hold[k - at].a.v.z),
+                    a,
+                ),
+                y: dot8(
+                    Wide8(x: hold[k - at].a.v.y, y: hold[k - at].a.w.x, z: hold[k - at].a.w.y),
+                    a,
+                ),
+                z: dot8(
+                    Wide8(x: hold[k - at].a.v.z, y: hold[k - at].a.w.y, z: hold[k - at].a.w.z),
+                    a,
+                ),
             )
             let with_a = simd.add(row.inv_mass, dot8(a, ta))
             let b = rows[k].points[q].arm_b
             let tb = Wide8(
-                x: dot8(Wide8(x: rare[k].i_b.xx, y: rare[k].i_b.xy, z: rare[k].i_b.xz), b),
-                y: dot8(Wide8(x: rare[k].i_b.xy, y: rare[k].i_b.yy, z: rare[k].i_b.yz), b),
-                z: dot8(Wide8(x: rare[k].i_b.xz, y: rare[k].i_b.yz, z: rare[k].i_b.zz), b),
+                x: dot8(
+                    Wide8(x: hold[k - at].b.v.x, y: hold[k - at].b.v.y, z: hold[k - at].b.v.z),
+                    b,
+                ),
+                y: dot8(
+                    Wide8(x: hold[k - at].b.v.y, y: hold[k - at].b.w.x, z: hold[k - at].b.w.y),
+                    b,
+                ),
+                z: dot8(
+                    Wide8(x: hold[k - at].b.v.z, y: hold[k - at].b.w.y, z: hold[k - at].b.w.z),
+                    b,
+                ),
             )
             let mass = simd.add(with_a, dot8(b, tb))
             rows[k].points[q].turn_a = ta
@@ -2355,9 +2474,9 @@ fn turn_arms(
     }
     if span.moves_a {
         for k in at .. end {
-            let ix = Wide8(x: rare[k].i_a.xx, y: rare[k].i_a.xy, z: rare[k].i_a.xz)
-            let iy = Wide8(x: rare[k].i_a.xy, y: rare[k].i_a.yy, z: rare[k].i_a.yz)
-            let iz = Wide8(x: rare[k].i_a.xz, y: rare[k].i_a.yz, z: rare[k].i_a.zz)
+            let ix = Wide8(x: hold[k - at].a.v.x, y: hold[k - at].a.v.y, z: hold[k - at].a.v.z)
+            let iy = Wide8(x: hold[k - at].a.v.y, y: hold[k - at].a.w.x, z: hold[k - at].a.w.y)
+            let iz = Wide8(x: hold[k - at].a.v.z, y: hold[k - at].a.w.y, z: hold[k - at].a.w.z)
             let arm1 = relax[k].grip_a.arm1
             rows[k].grip_a.turn1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
             let arm2 = relax[k].grip_a.arm2
@@ -2367,9 +2486,9 @@ fn turn_arms(
         }
     }
     for k in at .. end {
-        let ix = Wide8(x: rare[k].i_b.xx, y: rare[k].i_b.xy, z: rare[k].i_b.xz)
-        let iy = Wide8(x: rare[k].i_b.xy, y: rare[k].i_b.yy, z: rare[k].i_b.yz)
-        let iz = Wide8(x: rare[k].i_b.xz, y: rare[k].i_b.yz, z: rare[k].i_b.zz)
+        let ix = Wide8(x: hold[k - at].b.v.x, y: hold[k - at].b.v.y, z: hold[k - at].b.v.z)
+        let iy = Wide8(x: hold[k - at].b.v.y, y: hold[k - at].b.w.x, z: hold[k - at].b.w.y)
+        let iz = Wide8(x: hold[k - at].b.v.z, y: hold[k - at].b.w.y, z: hold[k - at].b.w.z)
         let arm1 = relax[k].grip_b.arm1
         rows[k].grip_b.turn1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
         let arm2 = relax[k].grip_b.arm2
@@ -2800,8 +2919,6 @@ fn load_ends(
     bodies: body.BodyStore,
 ) noalloc {
     let mut fixed: Inline[u32, 8] = [0u32; 8]
-    let mut m_a: Inline[f32, 8] = [0.0f32; 8]
-    let mut m_b: Inline[f32, 8] = [0.0f32; 8]
     for lane in 0u32 .. 8u32 {
         let row = batch.rows[lane]
         slots[lane] = contacts.pair[row]
@@ -2815,67 +2932,12 @@ fn load_ends(
         }
         batch.body_a[lane] = a
         batch.body_b[lane] = b
-        m_a[lane] = bodies.sims.inv_mass[a]
-        m_b[lane] = bodies.sims.inv_mass[b]
         if contacts.is_static[row] {
             fixed[lane] = 0xffff_ffffu32
         }
     }
-    let a: Lane8 = inline.lanes(m_a, 0u64)
-    let b: Lane8 = inline.lanes(m_b, 0u64)
-    batch.m_a = a
-    batch.m_b = b
-    batch.inv_mass = simd.add(a, b)
     batch.point_count = contacts.point_count[batch.rows[0]]
     kept.fixed = inline.lanes(fixed, 0u64)
-}
-
-// The inverse inertias of eight bodies. Unused places name the body of the first.
-fn inertia_of(sims: Columns[body.BodySim], ids: Inline[u32, 8]) -> Inertia8 noalloc {
-    let mut xx: Inline[f32, 8] = [0.0f32; 8]
-    let mut xy: Inline[f32, 8] = [0.0f32; 8]
-    let mut xz: Inline[f32, 8] = [0.0f32; 8]
-    let mut yy: Inline[f32, 8] = [0.0f32; 8]
-    let mut yz: Inline[f32, 8] = [0.0f32; 8]
-    let mut zz: Inline[f32, 8] = [0.0f32; 8]
-    for lane in 0u32 .. 8u32 {
-        let i = sims.inv_inertia_world[ids[lane]]
-        xx[lane] = i.xx
-        xy[lane] = i.xy
-        xz[lane] = i.xz
-        yy[lane] = i.yy
-        yz[lane] = i.yz
-        zz[lane] = i.zz
-    }
-    Inertia8(
-        xx: inline.lanes(xx, 0u64),
-        xy: inline.lanes(xy, 0u64),
-        xz: inline.lanes(xz, 0u64),
-        yy: inline.lanes(yy, 0u64),
-        yz: inline.lanes(yz, 0u64),
-        zz: inline.lanes(zz, 0u64),
-    )
-}
-
-// The inverse inertias of the bodies of a span. Only a dynamic body turns.
-fn load_inertia(
-    mut rows: List[ContactWide8],
-    mut rare: List[ContactRare8],
-    sims: Columns[body.BodySim],
-    span: Span,
-    scheduled: bool,
-) noalloc {
-    for k in span.at .. span.end {
-        rare[k].i_b = inertia_of(sims, rows[k].body_b)
-        if span.moves_a {
-            rare[k].i_a = inertia_of(sims, rows[k].body_a)
-        } else if !scheduled {
-            rare[k].i_a = NO_INERTIA8
-            rows[k].grip_a.turn1 = ZERO8
-            rows[k].grip_a.turn2 = ZERO8
-            rows[k].grip_a.spin = ZERO8
-        }
-    }
 }
 
 // Whether an impact stopped a body in the last step. Looking at every body is only worth it when
@@ -3099,7 +3161,7 @@ fn pack_span(
     contact_softness: math.Softness,
     static_softness: math.Softness,
     enable_warm_start: bool,
-) -> bool noalloc {
+) -> (bool, bool) noalloc {
     let span = pool.spans[s]
     let mut recycled = false
     let mut same = scheduled
@@ -3136,7 +3198,6 @@ fn pack_span(
     // Otherwise the pair rows still hold what a load would find.
     pool.spans[s].keeps_roll = rolling || !enable_warm_start
     load_softness(mut pool.wide8, pool.kept, span, contact_softness, static_softness)
-    load_inertia(mut pool.wide8, mut pool.rare8, bodies.sims, span, scheduled)
     if !enable_warm_start {
         clear_impulses(mut pool.wide8, mut pool.rare8, span)
     } else if same {
@@ -3144,7 +3205,7 @@ fn pack_span(
     } else {
         load_impulses(mut pool.wide8, mut pool.rare8, pool.slots, pool.pairs.rows, span, rolling)
     }
-    recycled
+    (recycled, !same)
 }
 
 // The speed at which the points of a bouncing lane meet.
@@ -3535,7 +3596,10 @@ pkg fn pack_wide8_bundles(
     for s in 0u64 .. int.widen(pool.span_count) {
         let at = pool.spans[s].at
         let end = pool.spans[s].end
-        let recycled = pack_span(
+        let (
+            recycled,
+            fresh,
+        ) = pack_span(
             mut pool,
             s,
             scheduled,
@@ -3592,7 +3656,11 @@ pkg fn pack_wide8_bundles(
             mut bodies.hold[0],
             pool.spans[s],
         )
-        turn_arms(mut pool.wide8, mut pool.relax8, pool.rare8, pool.spans[s])
+        load_inertia(mut pool.wide8, mut bodies.hold[0], bodies.turns, pool.spans[s], fresh)
+        if pool.spans[s].rolling || pool.spans[s].bouncy {
+            keep_inertia(mut pool.rare8, bodies.hold[0], pool.spans[s])
+        }
+        turn_arms(mut pool.wide8, mut pool.relax8, bodies.hold[0], pool.spans[s])
     }
     n
 }
