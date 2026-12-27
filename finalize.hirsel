@@ -66,6 +66,7 @@ pkg fn move_four(
     let mut ends: Inline[f32, 28] = [0.0f32; 28]
     let mut hulls = 0u32
     let mut boxes = 0u32
+    let mut spheres = 0u32
     // A sphere is a capsule whose ends meet.
     for lane in 0u64 .. 4u64 {
         match bodies.metas.shape[ids[lane]].kind {
@@ -73,6 +74,7 @@ pkg fn move_four(
                 put_end(mut ends, lane, center)
                 put_end(mut ends, 12 + lane, center)
                 ends[24 + lane] = radius
+                spheres += 1u32
             },
             Capsule(cap) => {
                 put_end(mut ends, lane, cap.a)
@@ -385,6 +387,43 @@ pkg fn move_four(
     let a_x: contact.Lane = inline.lanes(ends, 0)
     let a_y: contact.Lane = inline.lanes(ends, 4)
     let a_z: contact.Lane = inline.lanes(ends, 8)
+    if spheres == 4u32 {
+        // Both ends are the centre, and no lane is a box.
+        let start_r_t_x = simd.add(
+            simd.sub(simd.mul(q_y, a_z), simd.mul(q_z, a_y)),
+            simd.mul(q_w, a_x),
+        )
+        let start_r_t_y = simd.add(
+            simd.sub(simd.mul(q_z, a_x), simd.mul(q_x, a_z)),
+            simd.mul(q_w, a_y),
+        )
+        let start_r_t_z = simd.add(
+            simd.sub(simd.mul(q_x, a_y), simd.mul(q_y, a_x)),
+            simd.mul(q_w, a_z),
+        )
+        let start_r_x = simd.add(
+            a_x,
+            simd.mul(two, simd.sub(simd.mul(q_y, start_r_t_z), simd.mul(q_z, start_r_t_y))),
+        )
+        let start_r_y = simd.add(
+            a_y,
+            simd.mul(two, simd.sub(simd.mul(q_z, start_r_t_x), simd.mul(q_x, start_r_t_z))),
+        )
+        let start_r_z = simd.add(
+            a_z,
+            simd.mul(two, simd.sub(simd.mul(q_x, start_r_t_y), simd.mul(q_y, start_r_t_x))),
+        )
+        let start_x = simd.add(start_r_x, p_x)
+        let start_y = simd.add(start_r_y, p_y)
+        let start_z = simd.add(start_r_z, p_z)
+        inline.set_lanes(mut m.lanes, LOW, simd.sub(simd.sub(start_x, reach), margin))
+        inline.set_lanes(mut m.lanes, LOW + 4, simd.sub(simd.sub(start_y, reach), margin))
+        inline.set_lanes(mut m.lanes, LOW + 8, simd.sub(simd.sub(start_z, reach), margin))
+        inline.set_lanes(mut m.lanes, HIGH, simd.add(simd.add(start_x, reach), margin))
+        inline.set_lanes(mut m.lanes, HIGH + 4, simd.add(simd.add(start_y, reach), margin))
+        inline.set_lanes(mut m.lanes, HIGH + 8, simd.add(simd.add(start_z, reach), margin))
+        return
+    }
     let mut low_x = p_x
     let mut high_x = p_x
     let mut low_y = p_y
