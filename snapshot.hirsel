@@ -227,6 +227,12 @@ fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
     sha_add_quat(mut h, pair.rotation_b)
     sha_add_v3(mut h, pair.relative.p)
     sha_add_quat(mut h, pair.relative.q)
+    sha_add_u32(mut h, pair.axis.kind)
+    if pair.axis.kind != 0u32 {
+        sha_add_u32(mut h, pair.axis.index_a)
+        sha_add_u32(mut h, pair.axis.index_b)
+        sha_add_f32(mut h, pair.axis.separation)
+    }
     sha_add_v3(mut h, pair.manifold.normal)
     sha_add_u32(mut h, pair.manifold.point_count)
     for i in 0u32 .. pair.manifold.point_count {

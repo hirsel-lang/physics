@@ -809,6 +809,29 @@ static void emit_capsule_contacts( FILE* f )
 	fprintf( f, "]\n\n" );
 }
 
+// A second face overtakes the cached one. Follow the old face until the
+// accumulated change exceeds the linear slop, then separate and approach.
+static void emit_cached_axes( FILE* f )
+{
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3Vec3 positions[] = {
+		{ 0.95f, 0.94f, 0 }, { 0.95f, 0.96f, 0.07f }, { 0.947f, 0.96f, 0.14f },
+		{ 0.944f, 0.96f, 0.21f }, { 0.9f, 1.08f, 0.28f }, { 0.9f, 1.04f, 0.35f }, { 0.9f, 1.0f, 0.42f },
+	};
+	b3SATCache cache = { 0 };
+	fprintf( f, "pub const ORACLE_CACHED_AXES: Inline[Inline[f32, 7], 7] = [" );
+	for ( int i = 0; i < 7; ++i )
+	{
+		b3Transform xf = { positions[i], b3Quat_identity };
+		b3LocalManifoldPoint points[4] = { 0 };
+		b3LocalManifold m = { .points = points };
+		b3CollideHulls( &m, 4, &box.base, &box.base, xf, &cache );
+		fprintf( f, "%s[%.7f, %.7f, %.7f, %d.0, %.7f, %.7f, %.7f]", i ? ", " : "",
+				 xf.p.x, xf.p.y, xf.p.z, m.pointCount, m.normal.x, m.normal.y, points[0].separation );
+	}
+	fprintf( f, "]\n\n" );
+}
+
 int main( int argc, char** argv )
 {
 	const char* out_path = argc > 1 ? argv[1] : NULL;
@@ -825,6 +848,7 @@ int main( int argc, char** argv )
 	emit_impact_scene( f );
 	emit_sweeps( f );
 	emit_capsule_contacts( f );
+	emit_cached_axes( f );
 	if ( out_path )
 	{
 		fclose( f );

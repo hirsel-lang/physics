@@ -476,6 +476,7 @@ pub type CachedPair {
     rotation_b: math.Quat,
     relative: math.Transform,
     manifold: narrowphase.WorldManifold,
+    axis: narrowphase.SatCache,
 }
 
 const EMPTY_PAIR: CachedPair = CachedPair(
@@ -486,6 +487,7 @@ const EMPTY_PAIR: CachedPair = CachedPair(
     rotation_b: math.QUAT_IDENTITY,
     relative: math.TRANSFORM_IDENTITY,
     manifold: narrowphase.WORLD_MANIFOLD_EMPTY,
+    axis: narrowphase.EMPTY_AXIS,
 )
 
 // Both broad phases visit pairs in key order. Merge their stream with the previous

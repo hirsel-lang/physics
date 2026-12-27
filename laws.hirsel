@@ -562,6 +562,17 @@ fn p0_box3d_primitives() -> Result[(), ()] {
     assert(bits_eq(clipped.x, ORACLE_PLANES_BITS[3]))
     assert(bits_eq(clipped.y, ORACLE_PLANES_BITS[4]))
     assert(bits_eq(clipped.z, ORACLE_PLANES_BITS[5]))
+    let hull = shape.make_box_hull(v3(0.5, 0.5, 0.5))
+    let mut axis = narrowphase.EMPTY_AXIS
+    for sample in ORACLE_CACHED_AXES {
+        let xf = math.Transform(p: v3(sample[0], sample[1], sample[2]), q: math.QUAT_IDENTITY)
+        let m = narrowphase.collide_hulls_cached(hull, hull, xf, mut axis)
+        assert(float.eq(float.from_int(m.point_count), sample[3]))
+        if m.point_count > 0u32 {
+            assert(float.eq(m.normal.x, sample[4]) && float.eq(m.normal.y, sample[5]))
+            assert(near_f32(m.points[0].separation, sample[6], 1.0e-6))
+        }
+    }
     Ok(())
 }
 

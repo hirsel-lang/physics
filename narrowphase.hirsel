@@ -793,6 +793,55 @@ fn build_face_a_contact(
     (m, min_sep, m.point_count > 0u32)
 }
 
+// A face index and its support vertex, or a pair of half-edge indices.
+// On a cache hit Box3D retains the separation of the last complete SAT.
+pub type SatCache {
+    kind: u32,
+    index_a: u32,
+    index_b: u32,
+    separation: f32,
+}
+
+const FACE_A: u32 = 1u32
+
+const FACE_B: u32 = 2u32
+
+const EDGE_PAIR: u32 = 3u32
+
+pub const EMPTY_AXIS: SatCache = SatCache(kind: 0u32, index_a: 0u32, index_b: 0u32, separation: 0.0)
+
+fn build_face_b_contact(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    ref_face: u32,
+    support_a: u32,
+) -> (LocalManifold, f32, bool) noalloc {
+    let (
+        m,
+        sep,
+        ok,
+    ) = build_face_a_contact(hull_b, hull_a, math.tf_invert(xf_b_to_a), ref_face, support_a)
+    if !ok {
+        return (LOCAL_MANIFOLD_EMPTY, sep, false)
+    }
+    let mat = math.m3_from_quat(xf_b_to_a.q)
+    let mut out = LOCAL_MANIFOLD_EMPTY
+    out.normal = math.v3_neg(math.m3_mul_v(mat, m.normal))
+    out.point_count = m.point_count
+    for k in 0u32 .. m.point_count {
+        let pt = m.points[k]
+        out.points[
+            k
+        ] = LocalManifoldPoint(
+            point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
+            separation: pt.separation,
+            feature_id: flip_feature(pt.feature_id),
+        )
+    }
+    (out, sep, true)
+}
+
 // The separating-axis queries of two hulls: the deepest face of each against the other's support
 // vertex, and the deepest Gauss-map edge pair. None when any axis separates them by more than the
 // speculative distance.
@@ -813,6 +862,7 @@ fn hull_sat(
     hull_a: shape.SmallHull,
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
+    mut cache: SatCache,
 ) -> Option[HullSat] noalloc {
     let spec = math.SPECULATIVE_DISTANCE
     let mut best_face_a_sep: f32 = -math.FLT_MAX
@@ -827,6 +877,7 @@ fn hull_sat(
         let support = math.tf_point(xf_b_to_a, hull_b.points[v_idx])
         let sep = math.plane_separation(plane, support)
         if float.gt(sep, spec) {
+            cache = SatCache(kind: FACE_A, index_a: fa, index_b: v_idx, separation: sep)
             return None
         }
         if float.gt(sep, best_face_a_sep) {
@@ -852,6 +903,7 @@ fn hull_sat(
         let support = math.tf_point(xf_a_to_b, hull_a.points[v_idx])
         let sep = math.plane_separation(plane, support)
         if float.gt(sep, spec) {
+            cache = SatCache(kind: FACE_B, index_a: v_idx, index_b: fb, separation: sep)
             return None
         }
         if float.gt(sep, best_face_b_sep) {
@@ -942,6 +994,7 @@ fn hull_sat(
                         .v3_normalize(math.v3_lerp(normals_b[e2.face], normals_b[t2.face], frac))
                     let sep = math.v3_dot(axis, math.v3_sub(q_a, q_b))
                     if float.gt(sep, spec) {
+                        cache = SatCache(kind: EDGE_PAIR, index_a: ia, index_b: ib, separation: sep)
                         return None
                     }
                     if float.gt(sep, best_edge_sep) {
@@ -990,11 +1043,22 @@ fn hull_edge_contact(
     ) {
         return None
     }
-    let e1 = hull_a.edges[sat.edge_a]
+    edge_point(hull_a, hull_b, xf_b_to_a, sat.edge_a, sat.edge_b, sat.edge_normal)
+}
+
+fn edge_point(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    index_a: u32,
+    index_b: u32,
+    normal: math.Vec3,
+) -> Option[LocalManifoldPoint] noalloc {
+    let e1 = hull_a.edges[index_a]
     let t1 = hull_a.edges[e1.twin]
     let p_a = hull_a.points[e1.origin]
     let vec_a = math.v3_sub(hull_a.points[t1.origin], p_a)
-    let e2 = hull_b.edges[sat.edge_b]
+    let e2 = hull_b.edges[index_b]
     let t2 = hull_b.edges[e2.twin]
     let p_b = math.tf_point(xf_b_to_a, hull_b.points[e2.origin])
     let vec_b = math.v3_sub(math.tf_point(xf_b_to_a, hull_b.points[t2.origin]), p_b)
@@ -1005,9 +1069,90 @@ fn hull_edge_contact(
         && float.le(res.fraction2, 1.0) {
         Some(LocalManifoldPoint(
             point: math.v3_scale(0.5, math.v3_add(res.point1, res.point2)),
-            separation: math.v3_dot(sat.edge_normal, math.v3_sub(res.point2, res.point1)),
-            feature_id: pack_feature(0u8, int.truncate(sat.edge_a), 1u8, int.truncate(sat.edge_b)),
+            separation: math.v3_dot(normal, math.v3_sub(res.point2, res.point1)),
+            feature_id: pack_feature(0u8, int.truncate(index_a), 1u8, int.truncate(index_b)),
         ))
+    } else {
+        None
+    }
+}
+
+fn cached_edge(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf: math.Transform,
+    cache: SatCache,
+) -> Option[LocalManifold] noalloc {
+    let a = hull_a.edges[cache.index_a]
+    let ta = hull_a.edges[cache.index_a + 1u32]
+    let qa = hull_a.points[ta.origin]
+    let ea = math.v3_sub(qa, hull_a.points[a.origin])
+    let b = hull_b.edges[cache.index_b]
+    let tb = hull_b.edges[cache.index_b + 1u32]
+    let qb = math.tf_point(xf, hull_b.points[tb.origin])
+    let eb = math.v3_sub(qb, math.tf_point(xf, hull_b.points[b.origin]))
+    let u = math.q_rotate(xf.q, hull_b.planes[b.face].normal)
+    let v = math.q_rotate(xf.q, hull_b.planes[tb.face].normal)
+    let cba = math.v3_dot(u, ea)
+    let dba = math.v3_dot(v, ea)
+    let adc = -math.v3_dot(hull_a.planes[a.face].normal, eb)
+    let bdc = -math.v3_dot(hull_a.planes[ta.face].normal, eb)
+    let tol = math.PARALLEL_EDGE_TOL * math.PARALLEL_EDGE_TOL
+    if !(
+        float.lt(cba * dba, 0.0)
+            && float.lt(adc * bdc, 0.0)
+            && float.gt(cba * bdc, 0.0)
+            && float.ge(math.max_f32(cba * cba, dba * dba), tol * math.v3_len_sq(ea))
+    ) {
+        return None
+    }
+    let axis = math.v3_normalize(math.v3_lerp(u, v, cba / (cba - dba)))
+    if float.gt(math.v3_dot(axis, math.v3_sub(qa, qb)), math.SPECULATIVE_DISTANCE) {
+        return Some(LOCAL_MANIFOLD_EMPTY)
+    }
+    let normal = math.v3_neg(axis)
+    if let Some(pt) = edge_point(hull_a, hull_b, xf, cache.index_a, cache.index_b, normal) {
+        if float.lt(math.abs_f32(cache.separation - pt.separation), math.LINEAR_SLOP) {
+            let mut out = LOCAL_MANIFOLD_EMPTY
+            out.normal = normal
+            out.point_count = 1u32
+            out.points[0] = pt
+            return Some(out)
+        }
+    }
+    None
+}
+
+fn cached_axis(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf: math.Transform,
+    cache: SatCache,
+) -> Option[LocalManifold] noalloc {
+    if cache.kind == EDGE_PAIR {
+        return cached_edge(hull_a, hull_b, xf, cache)
+    }
+    let (m, sep, ok) = if cache.kind == FACE_A {
+        let plane = hull_a.planes[cache.index_a]
+        let dir = math.v3_neg(math.q_inv_rotate(xf.q, plane.normal))
+        let vertex = shape.hull_support_index(hull_b, dir)
+        let support = math.tf_point(xf, hull_b.points[vertex])
+        if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
+            return Some(LOCAL_MANIFOLD_EMPTY)
+        }
+        build_face_a_contact(hull_a, hull_b, xf, cache.index_a, vertex)
+    } else {
+        let plane = hull_b.planes[cache.index_b]
+        let dir = math.v3_neg(math.q_rotate(xf.q, plane.normal))
+        let vertex = shape.hull_support_index(hull_a, dir)
+        let support = math.tf_inv_point(xf, hull_a.points[vertex])
+        if float.ge(math.plane_separation(plane, support), math.SPECULATIVE_DISTANCE) {
+            return Some(LOCAL_MANIFOLD_EMPTY)
+        }
+        build_face_b_contact(hull_a, hull_b, xf, cache.index_b, vertex)
+    }
+    if ok && float.lt(math.abs_f32(cache.separation - sep), math.LINEAR_SLOP) {
+        Some(m)
     } else {
         None
     }
@@ -1019,44 +1164,47 @@ pub fn collide_hulls(
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
 ) -> LocalManifold noalloc {
-    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a) else {
+    let mut cache = EMPTY_AXIS
+    collide_hulls_cached(hull_a, hull_b, xf_b_to_a, mut cache)
+}
+
+pkg fn collide_hulls_cached(
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    mut cache: SatCache,
+) -> LocalManifold noalloc {
+    if cache.kind != 0u32 {
+        if let Some(m) = cached_axis(hull_a, hull_b, xf_b_to_a, cache) {
+            return m
+        }
+        cache = EMPTY_AXIS
+    }
+    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache) else {
         return LOCAL_MANIFOLD_EMPTY
     }
-    let mut manifold = LOCAL_MANIFOLD_EMPTY
-    let mut clip_sep: f32 = -math.FLT_MAX
-    if float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep) {
-        let (m, ms, _) = build_face_a_contact(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
-        manifold = m
-        clip_sep = ms
+    let face_a = float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep)
+    let (face, clip_sep, ok) = if face_a {
+        build_face_a_contact(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
     } else {
-        let (
-            m_in_b,
-            ms,
-            ok,
-        ) = build_face_a_contact(
-            hull_b,
-            hull_a,
-            math.tf_invert(xf_b_to_a),
-            sat.face_b,
-            sat.support_a,
-        )
-        clip_sep = ms
-        if ok {
-            let mat = math.m3_from_quat(xf_b_to_a.q)
-            manifold.normal = math.v3_neg(math.m3_mul_v(mat, m_in_b.normal))
-            manifold.point_count = m_in_b.point_count
-            let mut k: u32 = 0u32
-            while k < m_in_b.point_count {
-                let pt = m_in_b.points[k]
-                manifold.points[
-                    k
-                ] = LocalManifoldPoint(
-                    point: math.v3_add(math.m3_mul_v(mat, pt.point), xf_b_to_a.p),
-                    separation: pt.separation,
-                    feature_id: flip_feature(pt.feature_id),
-                )
-                k += 1u32
-            }
+        build_face_b_contact(hull_a, hull_b, xf_b_to_a, sat.face_b, sat.support_a)
+    }
+    let mut manifold = face
+    if ok {
+        cache = if face_a {
+            SatCache(
+                kind: FACE_A,
+                index_a: sat.face_a,
+                index_b: sat.support_b,
+                separation: clip_sep,
+            )
+        } else {
+            SatCache(
+                kind: FACE_B,
+                index_a: sat.support_a,
+                index_b: sat.face_b,
+                separation: clip_sep,
+            )
         }
     }
     if let Some(
@@ -1066,6 +1214,12 @@ pub fn collide_hulls(
         manifold.normal = sat.edge_normal
         manifold.point_count = 1u32
         manifold.points[0] = ep
+        cache = SatCache(
+            kind: EDGE_PAIR,
+            index_a: sat.edge_a,
+            index_b: sat.edge_b,
+            separation: ep.separation,
+        )
     }
     manifold
 }
@@ -1090,7 +1244,8 @@ pub fn collide_hulls_unreduced(
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
 ) -> ClipManifold noalloc {
-    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a) else {
+    let mut cache = EMPTY_AXIS
+    let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache) else {
         return CLIP_MANIFOLD_EMPTY
     }
     let mut out = CLIP_MANIFOLD_EMPTY
@@ -1581,7 +1736,16 @@ pub fn collide_shapes(
     xf_b: math.Transform,
     center_b: math.Vec3,
 ) -> WorldManifold noalloc {
-    collide_relative(kind_a, xf_a, center_a, kind_b, math.tf_inv_mul(xf_a, xf_b), center_b)
+    let mut cache = EMPTY_AXIS
+    collide_relative(
+        kind_a,
+        xf_a,
+        center_a,
+        kind_b,
+        math.tf_inv_mul(xf_a, xf_b),
+        center_b,
+        mut cache,
+    )
 }
 
 pkg fn collide_relative(
@@ -1591,6 +1755,7 @@ pkg fn collide_relative(
     kind_b: shape.ShapeKind,
     xf_b_to_a: math.Transform,
     center_b: math.Vec3,
+    mut cache: SatCache,
 ) -> WorldManifold noalloc {
     let local: LocalManifold = match kind_a {
         Sphere(center: ca, radius: ra) => match kind_b {
@@ -1635,14 +1800,23 @@ pkg fn collide_relative(
             Capsule(cap_b) => collide_box_capsule(ha, cap_b, xf_b_to_a),
             Box(
                 half_extents: hb,
-            ) => collide_hulls(shape.make_box_hull(ha), shape.make_box_hull(hb), xf_b_to_a),
-            Hull(hull_b) => collide_hulls(shape.make_box_hull(ha), hull_b, xf_b_to_a),
+            ) => collide_hulls_cached(
+                shape.make_box_hull(ha),
+                shape.make_box_hull(hb),
+                xf_b_to_a,
+                mut cache,
+            ),
+            Hull(
+                hull_b,
+            ) => collide_hulls_cached(shape.make_box_hull(ha), hull_b, xf_b_to_a, mut cache),
         },
         Hull(hull_a) => match kind_b {
             Sphere(center: cb, radius: rb) => collide_hull_sphere(hull_a, cb, rb, xf_b_to_a),
             Capsule(cap_b) => collide_hull_capsule(hull_a, cap_b, xf_b_to_a),
-            Box(half_extents: hb) => collide_hulls(hull_a, shape.make_box_hull(hb), xf_b_to_a),
-            Hull(hull_b) => collide_hulls(hull_a, hull_b, xf_b_to_a),
+            Box(
+                half_extents: hb,
+            ) => collide_hulls_cached(hull_a, shape.make_box_hull(hb), xf_b_to_a, mut cache),
+            Hull(hull_b) => collide_hulls_cached(hull_a, hull_b, xf_b_to_a, mut cache),
         },
     }
     to_world_manifold(local, xf_a, center_a, center_b)

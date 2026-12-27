@@ -535,12 +535,15 @@ fn pair_manifold(
     let relative = math.tf_inv_mul(a, b)
     let revision_a = body.contact_revision(bodies, i)
     let revision_b = body.contact_revision(bodies, j)
+    let mut axis = narrowphase.EMPTY_AXIS
     if let Some(at) = slot {
         if cache.rows[at].key == key
             && cache.rows[at].revision_a == revision_a
-            && cache.rows[at].revision_b == revision_b
-            && can_recycle(cache.rows[at], bodies, i, j, relative) {
-            return refresh_pair(cache.rows[at], bodies, i, j)
+            && cache.rows[at].revision_b == revision_b {
+            if can_recycle(cache.rows[at], bodies, i, j, relative) {
+                return refresh_pair(cache.rows[at], bodies, i, j)
+            }
+            axis = cache.rows[at].axis
         }
     }
     let m = narrowphase.collide_relative(
@@ -550,6 +553,7 @@ fn pair_manifold(
         bodies.metas.shape[j].kind,
         relative,
         bodies.sims.center[j],
+        mut axis,
     )
     if let Some(at) = slot {
         cache.rows[
@@ -562,6 +566,7 @@ fn pair_manifold(
             rotation_b: b.q,
             relative,
             manifold: m,
+            axis,
         )
     }
     m
