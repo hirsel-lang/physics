@@ -3493,17 +3493,6 @@ pkg fn pack_wide8_bundles(
     n
 }
 
-pkg type Motion {
-    v: Wide3,
-    w: Wide3,
-}
-
-pkg type Pose {
-    p: Wide3,
-    q: Wide3,
-    qw: Lane,
-}
-
 // The first three lanes across four rows.
 pkg fn across(a: Lane, b: Lane, c: Lane, d: Lane) -> Wide3 noalloc {
     let low = simd.shuffle(a, b, [0u8, 4, 1, 5])
@@ -3536,88 +3525,6 @@ pkg fn down(m: Wide3, w: Lane) -> Rows noalloc {
         c: simd.shuffle(high, high2, [0u8, 1, 4, 5]),
         d: simd.shuffle(high, high2, [2u8, 3, 6, 7]),
     )
-}
-
-pkg fn motion(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Motion noalloc {
-    let a = states.motion[ids[0]]
-    let b = states.motion[ids[1]]
-    let c = states.motion[ids[2]]
-    let d = states.motion[ids[3]]
-    Motion(
-        v: across(
-            inline.lanes(a.row, 0u64),
-            inline.lanes(b.row, 0u64),
-            inline.lanes(c.row, 0u64),
-            inline.lanes(d.row, 0u64),
-        ),
-        w: across(
-            inline.lanes(a.row, 4u64),
-            inline.lanes(b.row, 4u64),
-            inline.lanes(c.row, 4u64),
-            inline.lanes(d.row, 4u64),
-        ),
-    )
-}
-
-pkg fn pose(states: Columns[body.BodyState], ids: Inline[u32, 4]) -> Pose noalloc {
-    let a = states.pose[ids[0]]
-    let b = states.pose[ids[1]]
-    let c = states.pose[ids[2]]
-    let d = states.pose[ids[3]]
-    let p = across(
-        inline.lanes(a.row, 0u64),
-        inline.lanes(b.row, 0u64),
-        inline.lanes(c.row, 0u64),
-        inline.lanes(d.row, 0u64),
-    )
-    let turned = Wide3(
-        x: inline.lanes(a.row, 4u64),
-        y: inline.lanes(b.row, 4u64),
-        z: inline.lanes(c.row, 4u64),
-    )
-    let q = down(turned, inline.lanes(d.row, 4u64))
-    Pose(p, q: Wide3(x: q.a, y: q.b, z: q.c), qw: q.d)
-}
-
-/// Write four speeds back to four distinct bodies.
-pkg fn scatter_full(mut states: Columns[body.BodyState], ids: Inline[u32, 4], m: Motion) noalloc {
-    let zero: Lane = simd.splat(0.0f32)
-    let v = down(m.v, zero)
-    let w = down(m.w, zero)
-    inline.set_lanes(mut states.motion[ids[0]].row, 0u64, v.a)
-    inline.set_lanes(mut states.motion[ids[0]].row, 4u64, w.a)
-    inline.set_lanes(mut states.motion[ids[1]].row, 0u64, v.b)
-    inline.set_lanes(mut states.motion[ids[1]].row, 4u64, w.b)
-    inline.set_lanes(mut states.motion[ids[2]].row, 0u64, v.c)
-    inline.set_lanes(mut states.motion[ids[2]].row, 4u64, w.c)
-    inline.set_lanes(mut states.motion[ids[3]].row, 0u64, v.d)
-    inline.set_lanes(mut states.motion[ids[3]].row, 4u64, w.d)
-}
-
-pkg fn scatter_pose(
-    mut states: Columns[body.BodyState],
-    ids: Inline[u32, 4],
-    writes: u32,
-    m: Pose,
-) noalloc {
-    let p = down(m.p, simd.splat(0.0f32))
-    let q = down(m.q, m.qw)
-    if (writes & 1u32) != 0u32 {
-        inline.set_lanes(mut states.pose[ids[0]].row, 0u64, p.a)
-        inline.set_lanes(mut states.pose[ids[0]].row, 4u64, q.a)
-    }
-    if (writes & 2u32) != 0u32 {
-        inline.set_lanes(mut states.pose[ids[1]].row, 0u64, p.b)
-        inline.set_lanes(mut states.pose[ids[1]].row, 4u64, q.b)
-    }
-    if (writes & 4u32) != 0u32 {
-        inline.set_lanes(mut states.pose[ids[2]].row, 0u64, p.c)
-        inline.set_lanes(mut states.pose[ids[2]].row, 4u64, q.c)
-    }
-    if (writes & 8u32) != 0u32 {
-        inline.set_lanes(mut states.pose[ids[3]].row, 0u64, p.d)
-        inline.set_lanes(mut states.pose[ids[3]].row, 4u64, q.d)
-    }
 }
 
 type Motion8 {

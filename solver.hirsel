@@ -185,8 +185,13 @@ pkg fn prepare_integration(
         inline.set_lanes(mut bodies.integration[at].damping, 4u64, angular_damping)
         inline.set_lanes(mut bodies.integration[at].gain, 0u64, dv)
         inline.set_lanes(mut bodies.integration[at].gain, 4u64, dw)
+        bodies.awake_rows[at >> 3u64][at & 7u64] = i
         gyros = gyros || gyro
         count += 1u32
+    }
+    // The last group may have places left.
+    for k in (count & 7u32) .. 8u32 {
+        bodies.awake_rows[int.widen(count >> 3u32)][k] = bodies.capacity
     }
     bodies.awake_count = count
     bodies.gyros = gyros
@@ -289,7 +294,8 @@ fn cap_speed(
     }
 }
 
-// Integrate the poses of four bodies at a time, in the operation order of Box3D solver.c:166-209.
+// Move and turn the awake bodies, in the operation order of Box3D solver.c:166-209. As in
+// `contact.push_span`, each part is a loop of its own over a few groups.
 pkg fn integrate_positions(
     mut bodies: body.BodyStore,
     h: f32,
@@ -297,151 +303,178 @@ pkg fn integrate_positions(
     max_linear_speed: f32,
 ) noalloc {
     let max_ang_speed = math.MAX_ROTATION * inv_dt
-    let max_lin_sq: contact.Lane = simd.splat(max_linear_speed * max_linear_speed)
-    let max_ang_sq: contact.Lane = simd.splat(max_ang_speed * max_ang_speed)
-    let step: contact.Lane = simd.splat(h)
-    let half: contact.Lane = simd.splat(0.5f32)
-    let zero: contact.Lane = simd.splat(0.0f32)
-    let one: contact.Lane = simd.splat(1.0f32)
-    let tiny: contact.Lane = simd.splat(1000.0 * math.FLT_MIN)
-    let no_bits: Simd[u32, 4] = simd.splat(0u32)
-    let mut first = 0u32
-    while first < bodies.awake_count {
-        let left = bodies.awake_count - first
-        let i0 = bodies.integration[int.widen(first)].index
-        let mut lanes = 4u32
-        let mut i1 = i0
-        let mut i2 = i0
-        let mut i3 = i0
-        if left >= 4u32 {
-            i1 = bodies.integration[int.widen(first + 1u32)].index
-            i2 = bodies.integration[int.widen(first + 2u32)].index
-            i3 = bodies.integration[int.widen(first + 3u32)].index
+    let max_lin_sq: contact.Lane8 = simd.splat(max_linear_speed * max_linear_speed)
+    let max_ang_sq: contact.Lane8 = simd.splat(max_ang_speed * max_ang_speed)
+    let step: contact.Lane8 = simd.splat(h)
+    let half: contact.Lane8 = simd.splat(0.5f32)
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let one: contact.Lane8 = simd.splat(1.0f32)
+    let tiny: contact.Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    let count = (int.widen(bodies.awake_count) + 7u64) >> 3u64
+    let mut at = 0u64
+    let mut capped = false
+    while at < count {
+        let end = if at + contact.SPAN < count {
+            at + contact.SPAN
         } else {
-            lanes = left
-            if left > 1u32 {
-                i1 = bodies.integration[int.widen(first + 1u32)].index
-            }
-            if left > 2u32 {
-                i2 = bodies.integration[int.widen(first + 2u32)].index
-            }
+            count
         }
-        first += 4u32
-        // Written out: a call passes its lanes through memory.
-        let m0 = bodies.states.motion[i0]
-        let p0 = bodies.states.pose[i0]
-        let m1 = bodies.states.motion[i1]
-        let p1 = bodies.states.pose[i1]
-        let m2 = bodies.states.motion[i2]
-        let p2 = bodies.states.pose[i2]
-        let m3 = bodies.states.motion[i3]
-        let p3 = bodies.states.pose[i3]
-        let mut v = contact.across(
-            inline.lanes(m0.row, 0u64),
-            inline.lanes(m1.row, 0u64),
-            inline.lanes(m2.row, 0u64),
-            inline.lanes(m3.row, 0u64),
-        )
-        let mut w = contact.across(
-            inline.lanes(m0.row, 4u64),
-            inline.lanes(m1.row, 4u64),
-            inline.lanes(m2.row, 4u64),
-            inline.lanes(m3.row, 4u64),
-        )
-        let speed = simd.add(simd.add(simd.mul(v.x, v.x), simd.mul(v.y, v.y)), simd.mul(v.z, v.z))
-        let spin = simd.add(simd.add(simd.mul(w.x, w.x), simd.mul(w.y, w.y)), simd.mul(w.z, w.z))
-        if simd.any(simd.gt(speed, max_lin_sq) | simd.gt(spin, max_ang_sq)) {
-            let ids = [i0, i1, i2, i3]
-            for lane in 0u32 .. lanes {
-                cap_speed(mut bodies, ids[lane], max_linear_speed, max_ang_speed)
-            }
-            let m = contact.motion(bodies.states, ids)
-            v = m.v
-            w = m.w
+        // One lane set in here means a speed of the block is over its cap.
+        bodies.hold[0][0].total = zero
+        for g in at .. end {
+            let row = view bodies.awake_rows[g]
+            let m0 = view bodies.states.motion[row[0]]
+            let m4 = view bodies.states.motion[row[4]]
+            let ml0: contact.Lane8 = inline.lanes(m0.row, 0u64)
+            let mh0: contact.Lane8 = inline.lanes(m4.row, 0u64)
+            let mp0 = simd.shuffle(ml0, mh0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let mq0 = simd.shuffle(ml0, mh0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let m1 = view bodies.states.motion[row[1]]
+            let m5 = view bodies.states.motion[row[5]]
+            let ml1: contact.Lane8 = inline.lanes(m1.row, 0u64)
+            let mh1: contact.Lane8 = inline.lanes(m5.row, 0u64)
+            let mp1 = simd.shuffle(ml1, mh1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let mq1 = simd.shuffle(ml1, mh1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let m2 = view bodies.states.motion[row[2]]
+            let m6 = view bodies.states.motion[row[6]]
+            let ml2: contact.Lane8 = inline.lanes(m2.row, 0u64)
+            let mh2: contact.Lane8 = inline.lanes(m6.row, 0u64)
+            let mp2 = simd.shuffle(ml2, mh2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let mq2 = simd.shuffle(ml2, mh2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let m3 = view bodies.states.motion[row[3]]
+            let m7 = view bodies.states.motion[row[7]]
+            let ml3: contact.Lane8 = inline.lanes(m3.row, 0u64)
+            let mh3: contact.Lane8 = inline.lanes(m7.row, 0u64)
+            let mp3 = simd.shuffle(ml3, mh3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let mq3 = simd.shuffle(ml3, mh3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let v = contact.across8(mp0, mp1, mp2, mp3)
+            let w = contact.across8(mq0, mq1, mq2, mq3)
+            bodies.hold[0][g - at].a.v = v
+            bodies.hold[0][g - at].a.w = w
+            let over = simd.gt(contact.dot8(v, v), max_lin_sq)
+                | simd.gt(contact.dot8(w, w), max_ang_sq)
+            bodies.hold[0][0].total = simd.select(over, half, bodies.hold[0][0].total)
+            let p0 = view bodies.states.pose[row[0]]
+            let p4 = view bodies.states.pose[row[4]]
+            let pl0: contact.Lane8 = inline.lanes(p0.row, 0u64)
+            let ph0: contact.Lane8 = inline.lanes(p4.row, 0u64)
+            let pp0 = simd.shuffle(pl0, ph0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let pq0 = simd.shuffle(pl0, ph0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let p1 = view bodies.states.pose[row[1]]
+            let p5 = view bodies.states.pose[row[5]]
+            let pl1: contact.Lane8 = inline.lanes(p1.row, 0u64)
+            let ph1: contact.Lane8 = inline.lanes(p5.row, 0u64)
+            let pp1 = simd.shuffle(pl1, ph1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let pq1 = simd.shuffle(pl1, ph1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let p2 = view bodies.states.pose[row[2]]
+            let p6 = view bodies.states.pose[row[6]]
+            let pl2: contact.Lane8 = inline.lanes(p2.row, 0u64)
+            let ph2: contact.Lane8 = inline.lanes(p6.row, 0u64)
+            let pp2 = simd.shuffle(pl2, ph2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let pq2 = simd.shuffle(pl2, ph2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            let p3 = view bodies.states.pose[row[3]]
+            let p7 = view bodies.states.pose[row[7]]
+            let pl3: contact.Lane8 = inline.lanes(p3.row, 0u64)
+            let ph3: contact.Lane8 = inline.lanes(p7.row, 0u64)
+            let pp3 = simd.shuffle(pl3, ph3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+            let pq3 = simd.shuffle(pl3, ph3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+            bodies.hold[0][g - at]
+                .b
+                .v = contact.add8(
+                contact.across8(pp0, pp1, pp2, pp3),
+                contact.scale8(step, bodies.hold[0][g - at].a.v),
+            )
+            let old = contact.down8(contact.Wide8(x: pq0, y: pq1, z: pq2), pq3)
+            bodies.hold[0][g - at].b.w = contact.Wide8(x: old.a, y: old.b, z: old.c)
+            bodies.hold[0][g - at].sum = old.d
         }
-        let turned = contact.down(
-            contact.Wide3(
-                x: inline.lanes(p0.row, 4u64),
-                y: inline.lanes(p1.row, 4u64),
-                z: inline.lanes(p2.row, 4u64),
-            ),
-            inline.lanes(p3.row, 4u64),
-        )
-        let old_p = contact.across(
-            inline.lanes(p0.row, 0u64),
-            inline.lanes(p1.row, 0u64),
-            inline.lanes(p2.row, 0u64),
-            inline.lanes(p3.row, 0u64),
-        )
-        let p = contact.Wide3(
-            x: simd.add(old_p.x, simd.mul(step, v.x)),
-            y: simd.add(old_p.y, simd.mul(step, v.y)),
-            z: simd.add(old_p.z, simd.mul(step, v.z)),
-        )
-        let mut q = contact.Wide3(x: turned.a, y: turned.b, z: turned.c)
-        let mut qw = turned.d
-        let turning = simd.to_bits(w.x)
-            | simd.to_bits(w.y)
-            | simd.to_bits(w.z)
-            | simd.to_bits(q.x)
-            | simd.to_bits(q.y)
-            | simd.to_bits(q.z)
-        // A body that has no spin and has not turned keeps its rotation to the bit.
-        let still = simd.eq(turning, no_bits) & simd.eq(qw, one)
-        if simd.bitmask(still) != 15u64 {
-            let dx = simd.mul(half, simd.mul(step, w.x))
-            let dy = simd.mul(half, simd.mul(step, w.y))
-            let dz = simd.mul(half, simd.mul(step, w.z))
-            let cross_x = simd.sub(simd.mul(dy, q.z), simd.mul(dz, q.y))
-            let cross_y = simd.sub(simd.mul(dz, q.x), simd.mul(dx, q.z))
-            let cross_z = simd.sub(simd.mul(dx, q.y), simd.mul(dy, q.x))
-            let dot = simd.add(simd.add(simd.mul(dx, q.x), simd.mul(dy, q.y)), simd.mul(dz, q.z))
-            // The turn has no scalar part. Its zero products still decide the sign of a zero.
-            let x = simd.add(
-                q.x,
-                simd.add(simd.add(cross_x, simd.mul(zero, q.x)), simd.mul(qw, dx)),
-            )
-            let y = simd.add(
-                q.y,
-                simd.add(simd.add(cross_y, simd.mul(zero, q.y)), simd.mul(qw, dy)),
-            )
-            let z = simd.add(
-                q.z,
-                simd.add(simd.add(cross_z, simd.mul(zero, q.z)), simd.mul(qw, dz)),
-            )
-            let s = simd.add(simd.sub(simd.mul(zero, qw), dot), qw)
+        if !capped && simd.any(simd.gt(bodies.hold[0][0].total, zero)) {
+            // Cap the speeds in the bodies' rows and start this block again.
+            for k in 8u64 * at .. 8u64 * end {
+                let i = bodies.awake_rows[k >> 3u64][k & 7u64]
+                if i < bodies.capacity {
+                    cap_speed(mut bodies, i, max_linear_speed, max_ang_speed)
+                }
+            }
+            capped = true
+            continue
+        }
+        capped = false
+        // A body that has no spin and has not turned keeps its rotation to the bit: it adds a zero turn
+        // and divides by one.
+        for g in at .. end {
+            let q = view bodies.hold[0][g - at].b.w
+            let qw = bodies.hold[0][g - at].sum
+            let d = contact.scale8(half, contact.scale8(step, bodies.hold[0][g - at].a.w))
+            let cross_x = simd.sub(simd.mul(d.y, q.z), simd.mul(d.z, q.y))
+            let cross_y = simd.sub(simd.mul(d.z, q.x), simd.mul(d.x, q.z))
+            let cross_z = simd.sub(simd.mul(d.x, q.y), simd.mul(d.y, q.x))
+            let dot = simd.add(simd.add(simd.mul(d.x, q.x), simd.mul(d.y, q.y)), simd.mul(d.z, q.z))
+            let x = simd.add(q.x, simd.add(cross_x, simd.mul(qw, d.x)))
+            let y = simd.add(q.y, simd.add(cross_y, simd.mul(qw, d.y)))
+            let z = simd.add(q.z, simd.add(cross_z, simd.mul(qw, d.z)))
+            let s = simd.sub(qw, dot)
             let length = simd.add(
                 simd.add(simd.add(simd.mul(x, x), simd.mul(y, y)), simd.mul(z, z)),
                 simd.mul(s, s),
             )
             let sound = simd.gt(length, tiny)
             let scale = simd.div(one, simd.sqrt(length))
-            q = contact.Wide3(
-                x: simd.select(still, q.x, simd.select(sound, simd.mul(scale, x), zero)),
-                y: simd.select(still, q.y, simd.select(sound, simd.mul(scale, y), zero)),
-                z: simd.select(still, q.z, simd.select(sound, simd.mul(scale, z), zero)),
+            bodies.hold[0][g - at]
+                .a
+                .face = contact.Wide8(
+                x: simd.select(sound, simd.mul(scale, x), zero),
+                y: simd.select(sound, simd.mul(scale, y), zero),
+                z: simd.select(sound, simd.mul(scale, z), zero),
             )
-            qw = simd.select(still, qw, simd.select(sound, simd.mul(scale, s), one))
+            bodies.hold[0][g - at].parted = simd.select(sound, simd.mul(scale, s), one)
         }
-        let ps = contact.down(p, zero)
-        let qs = contact.down(q, qw)
-        if lanes == 4u32 {
-            inline.set_lanes(mut bodies.states.pose[i0].row, 0u64, ps.a)
-            inline.set_lanes(mut bodies.states.pose[i0].row, 4u64, qs.a)
-            inline.set_lanes(mut bodies.states.pose[i1].row, 0u64, ps.b)
-            inline.set_lanes(mut bodies.states.pose[i1].row, 4u64, qs.b)
-            inline.set_lanes(mut bodies.states.pose[i2].row, 0u64, ps.c)
-            inline.set_lanes(mut bodies.states.pose[i2].row, 4u64, qs.c)
-            inline.set_lanes(mut bodies.states.pose[i3].row, 0u64, ps.d)
-            inline.set_lanes(mut bodies.states.pose[i3].row, 4u64, qs.d)
-        } else {
-            contact.scatter_pose(
-                mut bodies.states,
-                [i0, i1, i2, i3],
-                (1u32 << lanes) - 1u32,
-                contact.Pose(p, q, qw),
+        for g in at .. end {
+            let row = view bodies.awake_rows[g]
+            let qs = contact.down8(bodies.hold[0][g - at].a.face, bodies.hold[0][g - at].parted)
+            let ps = contact.down8(bodies.hold[0][g - at].b.v, zero)
+            inline.set_lanes(
+                mut bodies.states.pose[row[0]].row,
+                0u64,
+                simd.shuffle(ps.a, qs.a, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[4]].row,
+                0u64,
+                simd.shuffle(ps.a, qs.a, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[1]].row,
+                0u64,
+                simd.shuffle(ps.b, qs.b, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[5]].row,
+                0u64,
+                simd.shuffle(ps.b, qs.b, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[2]].row,
+                0u64,
+                simd.shuffle(ps.c, qs.c, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[6]].row,
+                0u64,
+                simd.shuffle(ps.c, qs.c, [4u8, 5, 6, 7, 12, 13, 14, 15]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[3]].row,
+                0u64,
+                simd.shuffle(ps.d, qs.d, [0u8, 1, 2, 3, 8, 9, 10, 11]),
+            )
+            inline.set_lanes(
+                mut bodies.states.pose[row[7]].row,
+                0u64,
+                simd.shuffle(ps.d, qs.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
             )
         }
+        at = end
     }
 }
 
