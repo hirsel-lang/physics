@@ -445,6 +445,8 @@ fn lex_greater(a: math.Vec3, b: math.Vec3) -> bool noalloc {
 
 type Four = Simd[f32, 4]
 
+type FourBits = Simd[u32, 4]
+
 // Up to 64 of the points as lanes. The last group is filled up with the first point.
 type PointLanes {
     first: u64,
@@ -572,27 +574,28 @@ fn hull_extreme(
     band: f32,
 ) -> u64 noalloc {
     let n = list.len(points)
-    let mut best = limit
-    let mut found = false
+    let mut highest: Four = simd.splat(limit)
     let mut first = 0u64
     while first < n {
         if lanes.first != first {
             load_points(points, first, mut lanes)
         }
         measure_points(mut lanes, measure, a, dir, offset)
-        for i in 0u64 .. lanes.end {
-            let score = lanes.score[i]
-            if float.gt(score, best) {
-                best = score
-                found = true
-            }
+        let mut at = 0u64
+        while at < lanes.end {
+            let score: Four = inline.lanes(lanes.score, at)
+            highest = simd.select(simd.gt(score, highest), score, highest)
+            at += 4u64
         }
         first += 64u64
     }
-    if !found {
+    let upper = simd.shuffle(highest, highest, [2u8, 3, 2, 3])
+    let pair = simd.select(simd.gt(upper, highest), upper, highest)
+    let best = math.max_f32(simd.extract(pair, 0), simd.extract(pair, 1))
+    if !float.gt(best, limit) {
         return n
     }
-    let near = best - band
+    let least: Four = simd.splat(best - band)
     let mut pick = n
     first = 0u64
     while first < n {
@@ -601,11 +604,18 @@ fn hull_extreme(
             load_points(points, first, mut lanes)
             measure_points(mut lanes, measure, a, dir, offset)
         }
-        for i in 0u64 .. lanes.end {
-            if float.ge(lanes.score[i], near) && first + i < n {
-                if pick == n || lex_greater(points[first + i], points[pick]) {
-                    pick = first + i
-                }
+        let mut close = 0u64
+        let mut at = 0u64
+        while at < lanes.end {
+            let score: Four = inline.lanes(lanes.score, at)
+            close = close | (simd.bitmask(simd.ge(score, least)) << at)
+            at += 4u64
+        }
+        while close != 0u64 {
+            let i = first + int.widen(int.trailing_zeros(close))
+            close = close & (close - 1u64)
+            if i < n && (pick == n || lex_greater(points[i], points[pick])) {
+                pick = i
             }
         }
         first += 64u64
@@ -854,10 +864,9 @@ fn settle(points: List[math.Vec3], mut lanes: PointLanes, mut g: HullGrowth, lim
 
 // Replace the triangles that `p` sees by a cone from the horizon to `p`: from the edges of the
 // visible triangles whose neighbour stays. False when the horizon is not one simple loop.
-fn grow_hull(mut g: HullGrowth, p: math.Vec3, tol: f32) -> bool noalloc {
+fn grow_hull(mut g: HullGrowth, mut new: NewTris, p: math.Vec3, tol: f32) -> bool noalloc {
     let visible = visible_tris(g, p, tol)
     let apex = add_vertex(mut g, p)
-    let mut new = NO_TRIS
     let mut count = 0u64
     let mut starts = 0u32
     let mut touched = 0u32
@@ -919,85 +928,80 @@ fn grow_hull(mut g: HullGrowth, p: math.Vec3, tol: f32) -> bool noalloc {
     g.tris + 4 == 2 * g.vertices
 }
 
-// The faces of the finished hull: `of` is the face of the triangle in a slot, `at` the faces that
-// touch a vertex as bits, and the rest the planes of the triangles that started the faces.
+// The faces of the finished hull: `of` is the face of the triangle in a slot, and `corners` the vertices
+// on three faces or more as bits. The others sit inside a face or along an edge.
 type HullFaces {
     count: u64,
     of: Inline[u8, 32],
-    at: Inline[u32, 16],
-    x: Inline[f32, 32],
-    y: Inline[f32, 32],
-    z: Inline[f32, 32],
-    offset: Inline[f32, 32],
+    corners: u32,
 }
 
-const NO_HULL_FACES: HullFaces = HullFaces(
-    count: 0u64,
-    of: [0u8; 32],
-    at: [0u32; 16],
-    x: [0.0; 32],
-    y: [0.0; 32],
-    z: [0.0; 32],
-    offset: [0.0; 32],
-)
+const NO_HULL_FACES: HullFaces = HullFaces(count: 0u64, of: [0u8; 32], corners: 0u32)
+
+// The vertices within `tol` of the plane of the triangle in `slot`, as bits. Empty slots may count too.
+fn near_plane(g: HullGrowth, slot: u8, tol: f32) -> u32 noalloc {
+    let nx: Four = simd.splat(g.x[slot])
+    let ny: Four = simd.splat(g.y[slot])
+    let nz: Four = simd.splat(g.z[slot])
+    let offset: Four = simd.splat(g.offset[slot])
+    let limit: Four = simd.splat(tol)
+    let mut near = 0u64
+    let mut at = 0u64
+    while at < 16u64 {
+        let x: Four = inline.lanes(g.px, at)
+        let y: Four = inline.lanes(g.py, at)
+        let z: Four = inline.lanes(g.pz, at)
+        let dot = simd.add(simd.add(simd.mul(nx, x), simd.mul(ny, y)), simd.mul(nz, z))
+        near = near | (simd.bitmask(simd.le(simd.abs(simd.sub(dot, offset)), limit)) << at)
+        at += 4u64
+    }
+    int.truncate(near)
+}
 
 // Merge coplanar triangles into faces: a triangle joins the first face that faces the same way and
-// holds its corners within `tol`.
+// holds its corners within `tol`. The first triangle without a face starts one and takes every later
+// one that fits.
 fn merge_faces(g: HullGrowth, tol: f32, mut faces: HullFaces) noalloc {
-    let zero: Four = simd.splat(0.0f32)
-    let limit: Four = simd.splat(tol)
+    let mut left = g.used
     let mut count = 0u64
+    let mut once = 0u32
+    let mut twice = 0u32
+    let mut thrice = 0u32
     for i in 0u64 .. g.tris {
         let slot = g.order[i & 31u64] & 31u8
-        let (a, b, c) = (g.a[slot] & 15u8, g.b[slot] & 15u8, g.c[slot] & 15u8)
-        let tx: Four = simd.splat(g.x[slot])
-        let ty: Four = simd.splat(g.y[slot])
-        let tz: Four = simd.splat(g.z[slot])
-        let ax: Four = simd.splat(g.px[a])
-        let ay: Four = simd.splat(g.py[a])
-        let az: Four = simd.splat(g.pz[a])
-        let bx: Four = simd.splat(g.px[b])
-        let by: Four = simd.splat(g.py[b])
-        let bz: Four = simd.splat(g.pz[b])
-        let cx: Four = simd.splat(g.px[c])
-        let cy: Four = simd.splat(g.py[c])
-        let cz: Four = simd.splat(g.pz[c])
-        let mut hits = 0u64
+        if (left >> int.widen(slot)) & 1u64 == 0u64 {
+            continue
+        }
+        left = left ^ (1u64 << int.widen(slot))
+        let face: u8 = int.truncate(count)
+        faces.of[slot] = face
+        let near: FourBits = simd.splat(near_plane(g, slot, tol))
+        let mut fit = 0u64
         let mut at = 0u64
-        while at < count && hits == 0u64 {
-            let nx: Four = inline.lanes(faces.x, at)
-            let ny: Four = inline.lanes(faces.y, at)
-            let nz: Four = inline.lanes(faces.z, at)
-            let offset: Four = inline.lanes(faces.offset, at)
-            let along = simd.add(simd.add(simd.mul(nx, tx), simd.mul(ny, ty)), simd.mul(nz, tz))
-            let da = simd.add(simd.add(simd.mul(nx, ax), simd.mul(ny, ay)), simd.mul(nz, az))
-            let db = simd.add(simd.add(simd.mul(nx, bx), simd.mul(ny, by)), simd.mul(nz, bz))
-            let dc = simd.add(simd.add(simd.mul(nx, cx), simd.mul(ny, cy)), simd.mul(nz, cz))
-            hits = simd.bitmask(simd.gt(along, zero))
-                & simd.bitmask(simd.le(simd.abs(simd.sub(da, offset)), limit))
-                & simd.bitmask(simd.le(simd.abs(simd.sub(db, offset)), limit))
-                & simd.bitmask(simd.le(simd.abs(simd.sub(dc, offset)), limit))
+        while at < 32u64 && (left >> at) != 0u64 {
+            let corners: FourBits = inline.lanes(g.corners, at)
+            fit = fit | (simd.bitmask(simd.eq(corners & near, corners)) << at)
             at += 4u64
         }
-        let mut face = count
-        if hits != 0u64 {
-            face = at - 4u64 + int.widen(int.trailing_zeros(hits))
+        fit = fit & left
+        let mut on = g.corners[slot]
+        while fit != 0u64 {
+            let t: u64 = int.widen(int.trailing_zeros(fit) & 31u32)
+            fit = fit & (fit - 1u64)
+            let along = g.x[slot] * g.x[t] + g.y[slot] * g.y[t] + g.z[slot] * g.z[t]
+            if float.gt(along, 0.0) {
+                left = left ^ (1u64 << t)
+                faces.of[t] = face
+                on = on | g.corners[t]
+            }
         }
-        if face >= count {
-            face = count & 31u64
-            faces.x[face] = g.x[slot]
-            faces.y[face] = g.y[slot]
-            faces.z[face] = g.z[slot]
-            faces.offset[face] = g.offset[slot]
-            count += 1
-        }
-        faces.of[slot] = int.truncate(face)
-        let bit = 1u32 << int.truncate::[u64, u32](face & 31u64)
-        faces.at[a] = faces.at[a] | bit
-        faces.at[b] = faces.at[b] | bit
-        faces.at[c] = faces.at[c] | bit
+        thrice = thrice | (twice & on)
+        twice = twice | (once & on)
+        once = once | on
+        count += 1
     }
     faces.count = count
+    faces.corners = thrice
 }
 
 // The corners of all faces in one row: each face's boundary loop, then its first corner again.
@@ -1143,9 +1147,8 @@ fn face_planes(loops: HullLoops, mut hull: SmallHull) noalloc {
 // Each face's corner loop becomes its half-edge cycle. A new edge claims the pair (2k, 2k + 1), and
 // its twin waits for its own face. False when a half-edge gets two faces or none.
 fn link_edges(loops: HullLoops, mut hull: SmallHull) -> bool noalloc {
-    // The half-edge from one corner to another; one that has its face is out of reach.
+    // The half-edge from one corner to another: 0xff before it exists, 0xfe once it has its face.
     let mut edge_at: Inline[u8, 256] = [0xffu8; 256]
-    let mut taken: Inline[bool, 256] = [false; 256]
     let mut edges = 0u64
     let mut claimed = 0u64
     let mut i = 0u64
@@ -1161,6 +1164,7 @@ fn link_edges(loops: HullLoops, mut hull: SmallHull) -> bool noalloc {
             let to = loops.vertex[i + 1u64]
             let key = edge_key(from, to)
             let mut e = edge_at[key]
+            edge_at[key] = 0xfeu8
             if e == 0xffu8 {
                 if edges + 2 > MAX_SMALL_HULL_HALF_EDGES {
                     return false
@@ -1169,16 +1173,13 @@ fn link_edges(loops: HullLoops, mut hull: SmallHull) -> bool noalloc {
                 let twin: u8 = int.truncate(edges + 1)
                 hull.edges[edges + 1] = HullHalfEdge(origin: to, twin: e, face: 0u8, next: 0u8)
                 edge_at[edge_key(to, from)] = twin
-                edge_at[key] = e
                 hull.edges[edges] = HullHalfEdge(origin: from, twin, face, next: 0u8)
                 edges += 2
+            } else if e == 0xfeu8 {
+                return false
             } else {
                 hull.edges[e].face = face
             }
-            if taken[key] {
-                return false
-            }
-            taken[key] = true
             claimed += 1
             if hull.vertex_edges[from] == 0xffu8 {
                 hull.vertex_edges[from] = e
@@ -1225,38 +1226,46 @@ const NO_FANS: HullFans = HullFans(
     cz: [0.0; 64],
 )
 
-fn hull_fans(loops: HullLoops, faces: u64, origin: math.Vec3, mut fans: HullFans) -> u64 noalloc {
+fn hull_fans(
+    mut loops: HullLoops,
+    faces: u64,
+    origin: math.Vec3,
+    mut fans: HullFans,
+) -> u64 noalloc {
+    let end: u64 = int.widen(loops.ends[faces - 1u64])
+    let ox: Four = simd.splat(origin.x)
+    let oy: Four = simd.splat(origin.y)
+    let oz: Four = simd.splat(origin.z)
+    let mut at = 0u64
+    while at < end {
+        let x: Four = inline.lanes(loops.x, at)
+        let y: Four = inline.lanes(loops.y, at)
+        let z: Four = inline.lanes(loops.z, at)
+        inline.set_lanes(mut loops.x, at, simd.sub(x, ox))
+        inline.set_lanes(mut loops.y, at, simd.sub(y, oy))
+        inline.set_lanes(mut loops.z, at, simd.sub(z, oz))
+        at += 4u64
+    }
     let mut count = 0u64
-    let mut i = 0u64
+    let mut start = 0u64
     for f in 0u64 .. faces {
         let stop: u64 = int.widen(loops.ends[f] & 127u8)
-        let ax = loops.x[i] - origin.x
-        let ay = loops.y[i] - origin.y
-        let az = loops.z[i] - origin.z
-        let mut bx = loops.x[i + 1u64] - origin.x
-        let mut by = loops.y[i + 1u64] - origin.y
-        let mut bz = loops.z[i + 1u64] - origin.z
-        i += 2
+        let mut i = start + 2
         while i < stop {
-            let cx = loops.x[i] - origin.x
-            let cy = loops.y[i] - origin.y
-            let cz = loops.z[i] - origin.z
-            fans.ax[count & 63u64] = ax
-            fans.ay[count & 63u64] = ay
-            fans.az[count & 63u64] = az
-            fans.bx[count & 63u64] = bx
-            fans.by[count & 63u64] = by
-            fans.bz[count & 63u64] = bz
-            fans.cx[count & 63u64] = cx
-            fans.cy[count & 63u64] = cy
-            fans.cz[count & 63u64] = cz
+            let to = count & 63u64
+            fans.ax[to] = loops.x[start]
+            fans.ay[to] = loops.y[start]
+            fans.az[to] = loops.z[start]
+            fans.bx[to] = loops.x[i - 1u64]
+            fans.by[to] = loops.y[i - 1u64]
+            fans.bz[to] = loops.z[i - 1u64]
+            fans.cx[to] = loops.x[i]
+            fans.cy[to] = loops.y[i]
+            fans.cz[to] = loops.z[i]
             count += 1
-            bx = cx
-            by = cy
-            bz = cz
             i += 1
         }
-        i = stop + 1
+        start = stop + 1
     }
     count
 }
@@ -1402,11 +1411,11 @@ fn sum_fans(fans: HullFans, count: u64) -> HullSums noalloc {
 // Box3D b3UpdateHullBulkProperties (hull.c:2104, after Kallay): fan each face into tetrahedra
 // from points[0] for volume, center, and unit-density inertia about the center. The inner radius
 // is the distance from the center to the nearest face plane.
-fn set_bulk(mut h: SmallHull, loops: HullLoops) noalloc {
+fn set_bulk(mut h: SmallHull, mut loops: HullLoops) noalloc {
     let origin = corner(h.points, 0)
     let fc: u64 = int.widen(h.face_count)
     let mut fans = NO_FANS
-    let tetrahedra = hull_fans(loops, fc, origin, mut fans)
+    let tetrahedra = hull_fans(mut loops, fc, origin, mut fans)
     let s = sum_fans(fans, tetrahedra)
     let det_sum = s.det
     let csum = math3d.Vec3(x: s.x, y: s.y, z: s.z)
@@ -1522,8 +1531,8 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
     let _ = add_vertex(mut g, p1)
     let _ = add_vertex(mut g, p2)
     let _ = add_vertex(mut g, p3)
-    let mut first = NO_TRIS
-    first.count = 4
+    let mut new = NO_TRIS
+    new.count = 4
     let above = float.gt(math.plane_separation(base, p3), 0.0)
     let a: Inline[u8, 4] = if above {
         [0u8, 0, 1, 2]
@@ -1541,11 +1550,11 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         [2u8, 3, 3, 3]
     }
     for i in 0u64 .. 4u64 {
-        first.a[i] = a[i]
-        first.b[i] = b[i]
-        first.c[i] = c[i]
+        new.a[i] = a[i]
+        new.b[i] = b[i]
+        new.c[i] = c[i]
     }
-    add_tris(mut g, mut first)
+    add_tris(mut g, mut new)
     // Grow by the farthest point beyond the first face that has one; it is a corner of the hull.
     loop {
         settle(points, mut lanes, mut g, min_outside)
@@ -1567,7 +1576,7 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         if g.vertices == MAX_SMALL_HULL_VERTS {
             return Error(TooManyVertices)
         }
-        if !grow_hull(mut g, points[add], tol) {
+        if !grow_hull(mut g, mut new, points[add], tol) {
             return Error(Degenerate)
         }
     }
@@ -1575,12 +1584,12 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
     merge_faces(g, min_outside, mut faces)
     let mut hull = NO_HULL
     hull.face_count = int.truncate(faces.count)
-    // Corners touch at least three faces; other vertices sit inside a face or along an edge.
+    // Only corners become vertices, oldest first.
     let mut corner: Inline[u8, 16] = [0xffu8; 16]
     let mut out_v: u64 = 0
     for i in 0u64 .. g.vertices {
         let v = g.ages[i] & 15u8
-        if int.count_ones(faces.at[v]) >= 3u32 {
+        if (faces.corners >> int.widen(v)) & 1u32 != 0u32 {
             corner[v] = int.truncate(out_v)
             hull.points.x[out_v] = g.px[v]
             hull.points.y[out_v] = g.py[v]
@@ -1594,7 +1603,7 @@ pub fn make_convex_hull(points: List[math.Vec3]) -> Result[SmallHull, HullError]
         return Error(Degenerate)
     }
     face_planes(loops, mut hull)
-    set_bulk(mut hull, loops)
+    set_bulk(mut hull, mut loops)
     if !float.gt(hull.volume, 0.0) || !float.gt(hull.min_extent, 0.0) {
         return Error(Degenerate)
     }
