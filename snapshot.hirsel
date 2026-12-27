@@ -17,6 +17,7 @@ pub type PhysicsSnapshot {
     contacts: List[contact.ActiveContact],
     pairs: List[contact.CachedPair],
     loose: List[contact.CachedPair],
+    resting: List[contact.Resting],
     // The entries of the last stored generation. Nothing reads an older one.
     warm_entries: List[contact.WarmStartEntry],
     characters: List[character.Character],
@@ -104,6 +105,7 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         body_life: body.capture_life(w.bodies),
         contacts,
         loose,
+        resting: copy_first(w.contacts.pairs.resting, list.len(w.contacts.pairs.resting)),
         warm_entries,
         characters: copy_rows(w.characters, w.char_count),
         vehicles: copy_rows(w.vehicles, w.veh_count),
@@ -157,6 +159,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     }
     body.restore_life(mut w.bodies, snap.body_life)
     contact.restore_pairs(mut w.contacts.pairs, snap.pairs, snap.loose)
+    copy_over(mut w.contacts.pairs.resting, snap.resting)
     contact.reserve_contacts(mut w.contacts, int.narrow(list.len(snap.contacts)))
     w.contacts.count = int.narrow(list.len(snap.contacts))
     for i in 0u32 .. w.contacts.count {
@@ -269,6 +272,10 @@ pub fn hash_state_sha256(
     sha_add_u64(mut h, pairs.count)
     for i in 0u64 .. pairs.count {
         sha_add_pair(mut h, pairs.rows[pairs.order[i]])
+    }
+    for r in pairs.resting {
+        sha_add_u32(mut h, r.sleeper)
+        sha_add_u32(mut h, r.touched)
     }
     sha_add_u32(mut h, char_count)
     let mut ci: u32 = 0u32

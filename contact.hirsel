@@ -530,6 +530,15 @@ pub type PairCache {
     available: u64,
     loose: List[u64],
     loose_count: u64,
+    resting: List[Resting],
+}
+
+// What a body touched in the last step before it fell asleep. As in Box3D, a sleeping body keeps its
+// contacts wherever the other body is moved to, so removing that body still wakes it. An entry goes
+// when `sleeper` wakes or either body is removed.
+pub type Resting {
+    sleeper: u32,
+    touched: u32,
 }
 
 fn new_pair_cache(cap: u64) -> PairCache {
@@ -556,6 +565,7 @@ fn new_pair_cache(cap: u64) -> PairCache {
         available: cap,
         loose,
         loose_count: 0u64,
+        resting: list.with_capacity(2u64 * cap),
     )
 }
 
@@ -765,6 +775,49 @@ pkg fn reserve_row(mut pool: ContactPool) {
     }
 }
 
+// Keep the contacts of the bodies that fell asleep since the last step, before `reset_contacts`
+// drops them.
+pkg fn rest_contacts(mut pool: ContactPool, bodies: body.BodyStore) {
+    for i in 0u32 .. pool.count {
+        let a = pool.contacts.body_a[i]
+        let b = pool.contacts.body_b[i]
+        if a == BODY_INDEX_STATIC || b == BODY_INDEX_STATIC {
+            continue
+        }
+        if body.is_sleeping(bodies, a) {
+            list.push(mut pool.pairs.resting, Resting(sleeper: a, touched: b))
+        }
+        if body.is_sleeping(bodies, b) {
+            list.push(mut pool.pairs.resting, Resting(sleeper: b, touched: a))
+        }
+    }
+}
+
+// Drop the kept contacts of the bodies that woke, which collide again.
+pkg fn drop_woken(mut cache: PairCache, bodies: body.BodyStore) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(cache.resting) {
+        let r = cache.resting[i]
+        if body.is_sleeping(bodies, r.sleeper) {
+            cache.resting[kept] = r
+            kept += 1u64
+        }
+    }
+    list.truncate(mut cache.resting, kept)
+}
+
+fn forget_resting(mut cache: PairCache, idx: u32) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(cache.resting) {
+        let r = cache.resting[i]
+        if r.sleeper != idx && r.touched != idx {
+            cache.resting[kept] = r
+            kept += 1u64
+        }
+    }
+    list.truncate(mut cache.resting, kept)
+}
+
 pub fn reset_contacts(mut pool: ContactPool) noalloc {
     pool.count = 0u32
     release_loose(mut pool.pairs)
@@ -799,6 +852,7 @@ pub fn key_names_body(key: u64, body_index: u32) -> bool noalloc {
 // a body later placed in the slot starts with no contact history.
 pub fn forget_body(mut pool: ContactPool, body_index: u32) noalloc {
     forget_pairs(mut pool.pairs, body_index)
+    forget_resting(mut pool.pairs, body_index)
     let mut kept: u32 = 0u32
     let mut ci: u32 = 0u32
     while ci < pool.count {
@@ -826,14 +880,21 @@ fn forget_warm_start(mut tbl: WarmStartTable, body_index: u32) noalloc {
     }
 }
 
-// Drop every active contact and live warm-start entry naming `body_index`, waking every partner
-// body that shared a contact with it. `body.leave_island` wakes the sleeping bodies resting on it.
+// Drop every active contact, kept contact and live warm-start entry naming `body_index`, waking
+// every partner body that shared a contact with it.
 pkg fn forget_body_and_wake(
     mut pool: ContactPool,
     mut bodies: body.BodyStore,
     body_index: u32,
 ) noalloc {
     forget_pairs(mut pool.pairs, body_index)
+    for i in 0u64 .. list.len(pool.pairs.resting) {
+        let r = pool.pairs.resting[i]
+        if r.touched == body_index {
+            body.wake_index(mut bodies, r.sleeper)
+        }
+    }
+    forget_resting(mut pool.pairs, body_index)
     let mut kept: u32 = 0u32
     let mut ci: u32 = 0u32
     while ci < pool.count {

@@ -819,6 +819,10 @@ fn generate_contacts(
     grid: voxel_collide.VoxelGrid,
     mut ctx: solver.StepContext,
 ) -> solver.StepContext {
+    if w.bodies.slept {
+        contact.rest_contacts(mut w.contacts, w.bodies)
+        w.bodies.slept = false
+    }
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
     joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
@@ -1282,6 +1286,10 @@ fn solve_step(
         ctx.dt,
         mut w.projectile_hits,
     )
+    // Nothing later in the step wakes a body, and the island pass settles the islands.
+    if !w.bodies.settled {
+        contact.drop_woken(mut w.contacts.pairs, w.bodies)
+    }
     solver.finalize_bodies_with_joints(
         mut w.bodies,
         w.contacts,

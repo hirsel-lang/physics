@@ -71,6 +71,7 @@ jobs:
         hirsel.ai/physics@1/physics/law_prone_hit_shape_and_sweep_fit_sixty_cm_lintel
         hirsel.ai/physics@1/physics/law_removing_a_support_body_wakes_sleeping_stack
         hirsel.ai/physics@1/physics/law_removing_a_support_body_wakes_sleeping_vehicle
+        hirsel.ai/physics@1/physics/law_removing_a_teleported_support_wakes_what_slept_on_it
         hirsel.ai/physics@1/physics/law_resting_hull_voxel_tests_do_not_grow_with_the_patch
         hirsel.ai/physics@1/physics/law_restitution_keeps_unarmed_corrections_in_color_order
         hirsel.ai/physics@1/physics/law_rewind_uses_ricochet_legs_and_retains_wall_contact

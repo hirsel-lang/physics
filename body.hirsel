@@ -172,6 +172,8 @@ pub type BodyStore {
     // Every sleeping body links straight to a sleeping root, and no other body that is not awake and
     // dynamic links away from itself. Then sleeping bodies need no island work. False is always safe.
     settled: bool,
+    // A body may have fallen asleep since the contacts of the last step were looked at.
+    slept: bool,
     count: u32,
     capacity: u32,
 }
@@ -339,6 +341,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         sweeps,
         revision: 1u32,
         settled: false,
+        slept: false,
         count: 0u32,
         capacity: cap,
     )
@@ -654,6 +657,7 @@ pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
     match store.life.state[i64] {
         Awake => {
             store.settled = false
+            store.slept = true
             touch(mut store)
             store.life.state[i64] = Sleeping
             store.states.linear_velocity[idx] = math.VEC3_ZERO
@@ -695,20 +699,15 @@ pkg fn sleep_island(mut store: BodyStore, idx: u32) noalloc {
     }
 }
 
-// Take slot `idx` out of its island: the other members of the island and any sleeping body whose
-// bounds overlap it lose it as a support, so they wake, and every member becomes its own island
-// until the next step links them again.
+// Take slot `idx` out of its island: the other members wake, and every member becomes its own island
+// until the next step links them again. The caller wakes the bodies that touch it
+// (`contact.forget_body_and_wake`).
 fn leave_island(mut store: BodyStore, idx: u32) noalloc {
     store.settled = false
     let r = island_of(store, idx)
-    let aabb = store.metas.aabb[idx]
     let mut j: u32 = 0u32
     while j < store.count {
-        if j != idx
-            && (
-                island_of(store, j) == r
-                    || (is_sleeping(store, j) && math.aabb_overlaps(aabb, store.metas.aabb[j]))
-            ) {
+        if j != idx && island_of(store, j) == r {
             wake_index(mut store, j)
         }
         j += 1u32
@@ -800,6 +799,7 @@ pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
     store.life.free_count = life.free_count
     touch(mut store)
     store.settled = false
+    store.slept = true
 }
 
 pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {
