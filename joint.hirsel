@@ -2031,6 +2031,11 @@ pkg fn new_plan() -> SphericalPlan {
     )
 }
 
+// Whether no joint came or went and no body was added or removed since the plan was made.
+pkg fn plan_holds(plan: SphericalPlan, bodies: body.BodyStore) -> bool noalloc {
+    plan.current && plan.revision == bodies.revision
+}
+
 // Make room for `joints` joints, so that no step has to. Each color may leave one batch part empty.
 pkg fn reserve_plan(mut plan: SphericalPlan, mut rows: List[SphericalBatch], joints: u64) {
     plan.current = false
@@ -2249,7 +2254,7 @@ pkg fn prepare_spherical(
     enable_warm_start: bool,
     planned: u64,
 ) -> u64 noalloc {
-    let count = if plan.current && plan.revision == bodies.revision {
+    let count = if plan_holds(plan, bodies) {
         planned
     } else {
         plan_spherical(mut plan, mut rows, slots, order, bodies)

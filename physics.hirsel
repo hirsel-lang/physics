@@ -1398,7 +1398,10 @@ fn generate_contacts(
     }
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
-    joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
+    // The marks hold as long as the plan: both depend on the joints and the bodies' slots alone.
+    if !joint.plan_holds(w.spherical_plan, w.bodies) {
+        joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
+    }
     if collide_bodies(mut w) || !w.contacts.in_place {
         contact.list_pairs(mut w.contacts)
     } else {
