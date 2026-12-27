@@ -18,7 +18,7 @@ const MARGIN: f32 = 0.05
 const MARGIN_FRACTION: f32 = 0.125
 
 // Bounds reach this far ahead along the velocity, so a steady body is searched for once in a while.
-const LOOKAHEAD: f32 = 0.05
+const LOOKAHEAD: f32 = 0.1
 
 const NODE_FLOATS: u64 = 24
 
@@ -200,32 +200,36 @@ fn set_box(mut tree: Tree, node: u64, lane: u64, lo: math.Vec3, hi: math.Vec3) n
     tree.boxes[at + 20] = hi.z
 }
 
-fn least(boxes: List[f32], at: u64) -> f32 noalloc {
-    let v: contact.Lane = list.lanes(boxes, at)
-    let w = simd.min(v, simd.shuffle(v, v, [2, 3, 0, 1]))
-    simd.extract(simd.min(w, simd.shuffle(w, w, [1, 0, 3, 2])), 0)
+fn lower(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
+    simd.select(simd.lt(a, b), a, b)
 }
 
-fn most(boxes: List[f32], at: u64) -> f32 noalloc {
-    let v: contact.Lane = list.lanes(boxes, at)
-    let w = simd.max(v, simd.shuffle(v, v, [2, 3, 0, 1]))
-    simd.extract(simd.max(w, simd.shuffle(w, w, [1, 0, 3, 2])), 0)
+fn higher(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
+    simd.select(simd.gt(a, b), a, b)
+}
+
+// The three rows of four from `at` on, turned so that each lane set is one corner.
+fn corners(boxes: List[f32], at: u64) -> contact.Rows noalloc {
+    let x: contact.Lane = list.lanes(boxes, at)
+    let y: contact.Lane = list.lanes(boxes, at + 4)
+    let z: contact.Lane = list.lanes(boxes, at + 8)
+    contact.down(contact.Wide3(x, y, z), z)
 }
 
 fn refit_node(mut tree: Tree, level: u64, k: u64) noalloc {
     let at = (tree.first[level] + k) * NODE_FLOATS
-    let lo = math3d.Vec3(
-        x: least(tree.boxes, at),
-        y: least(tree.boxes, at + 4),
-        z: least(tree.boxes, at + 8),
-    )
-    let hi = math3d.Vec3(
-        x: most(tree.boxes, at + 12),
-        y: most(tree.boxes, at + 16),
-        z: most(tree.boxes, at + 20),
-    )
+    let low = corners(tree.boxes, at)
+    let high = corners(tree.boxes, at + 12)
+    let lo = lower(lower(low.a, low.b), lower(low.c, low.d))
+    let hi = higher(higher(high.a, high.b), higher(high.c, high.d))
     let parent = tree.first[level + 1] + k / 4
-    set_box(mut tree, parent, k % 4, lo, hi)
+    set_box(
+        mut tree,
+        parent,
+        k % 4,
+        math3d.Vec3(x: simd.extract(lo, 0), y: simd.extract(lo, 1), z: simd.extract(lo, 2)),
+        math3d.Vec3(x: simd.extract(hi, 0), y: simd.extract(hi, 1), z: simd.extract(hi, 2)),
+    )
 }
 
 fn refit(mut tree: Tree) noalloc {
@@ -571,24 +575,31 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         end
     }
     for s in 0u32 .. steps {
-        let i = if only_active {
-            bodies.active[int.widen(s)]
+        let mut i = s
+        let mut same_kind = true
+        let mut held = true
+        if only_active {
+            i = bodies.active[int.widen(s)]
         } else {
-            s
+            let kind = kind_of(bodies, i)
+            same_kind = kind == b.records[i].kind
+            held = kind != ABSENT
         }
+        if same_kind && (!held || is_inside(bodies.metas.aabb[i], b.records[i])) {
+            continue
+        }
+        b.changed[count] = i
+        count += 1
+    }
+    for c in 0u64 .. count {
+        let i = b.changed[c]
         // A kind cannot change while the revision holds.
         let kind = if only_active {
             b.records[i].kind
         } else {
             kind_of(bodies, i)
         }
-        if kind == b.records[i].kind
-            && (kind == ABSENT || is_inside(bodies.metas.aabb[i], b.records[i])) {
-            continue
-        }
         let old = b.records[i]
-        b.changed[count] = i
-        count += 1
         if kind != old.kind {
             if old.kind == MOVING {
                 leave(mut b.moving, old.slot)
@@ -809,6 +820,12 @@ pkg fn finish_live(mut b: Broadphase, revision: u32) noalloc {
 
 pkg fn hit_at(b: Broadphase, at: u64) -> u32 noalloc {
     b.hits[at]
+}
+
+// Whether the last update alone shows that nothing fixed lies in the bounds of body `i`, neither those
+// that update saw nor `now`.
+pkg fn clears_fixed(b: Broadphase, i: u32, now: math.Aabb) -> bool noalloc {
+    b.valid && b.records[i].clear_in == b.fixed_version && is_inside(now, b.records[i])
 }
 
 // Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order. The

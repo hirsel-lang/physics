@@ -806,23 +806,6 @@ pkg fn finalize_bodies_with_joints(
                 bodies.sweeps[
                     sweep_count
                 ] = body.Sweep(k: int.truncate(k), start: bodies.metas.aabb[i])
-                sweep_count += 1
-            } else {
-                bodies.sims.center0[
-                    i
-                ] = math3d.Vec3(
-                    x: row[finalize.CENTER_X],
-                    y: row[finalize.CENTER_Y],
-                    z: row[finalize.CENTER_Z],
-                )
-                bodies.sims.rotation0[
-                    i
-                ] = math3d.Quat(
-                    x: row[finalize.ROTATION],
-                    y: row[finalize.ROTATION + 1],
-                    z: row[finalize.ROTATION + 2],
-                    w: row[finalize.ROTATION + 3],
-                )
             }
             bodies.sims.flags[i] = next_flags
             bodies.metas.aabb[
@@ -838,6 +821,30 @@ pkg fn finalize_bodies_with_joints(
                     y: row[finalize.HIGH + 1],
                     z: row[finalize.HIGH + 2],
                 ),
+            )
+            // With nothing fixed near the way there is nothing to stop at.
+            if is_fast
+                && (
+                    !static_world.is_empty
+                        || !broadphase.clears_fixed(broad, i, bodies.metas.aabb[i])
+                ) {
+                sweep_count += 1
+                continue
+            }
+            bodies.sims.center0[
+                i
+            ] = math3d.Vec3(
+                x: row[finalize.CENTER_X],
+                y: row[finalize.CENTER_Y],
+                z: row[finalize.CENTER_Z],
+            )
+            bodies.sims.rotation0[
+                i
+            ] = math3d.Quat(
+                x: row[finalize.ROTATION],
+                y: row[finalize.ROTATION + 1],
+                z: row[finalize.ROTATION + 2],
+                w: row[finalize.ROTATION + 3],
             )
         }
         at = end
