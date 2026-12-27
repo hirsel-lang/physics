@@ -293,7 +293,15 @@ pkg fn integrate_positions(
             lanes += 1u32
         }
         first += 4u32
-        let mut m = contact.motion(bodies.states, ids)
+        // Written out: a call passes its lanes through memory.
+        let m0 = bodies.states.motion[ids[0]]
+        let m1 = bodies.states.motion[ids[1]]
+        let m2 = bodies.states.motion[ids[2]]
+        let m3 = bodies.states.motion[ids[3]]
+        let mut m = contact.Motion(
+            v: contact.across(m0.v, m1.v, m2.v, m3.v),
+            w: contact.across(m0.w, m1.w, m2.w, m3.w),
+        )
         let speed = simd.add(
             simd.add(simd.mul(m.v.x, m.v.x), simd.mul(m.v.y, m.v.y)),
             simd.mul(m.v.z, m.v.z),
@@ -308,7 +316,16 @@ pkg fn integrate_positions(
             }
             m = contact.motion(bodies.states, ids)
         }
-        let mut pose = contact.pose(bodies.states, ids)
+        let p0 = bodies.states.pose[ids[0]]
+        let p1 = bodies.states.pose[ids[1]]
+        let p2 = bodies.states.pose[ids[2]]
+        let p3 = bodies.states.pose[ids[3]]
+        let turned = contact.down(contact.Wide3(x: p0.q, y: p1.q, z: p2.q), p3.q)
+        let mut pose = contact.Pose(
+            p: contact.across(p0.p, p1.p, p2.p, p3.p),
+            q: contact.Wide3(x: turned.a, y: turned.b, z: turned.c),
+            qw: turned.d,
+        )
         pose
             .p = contact.Wide3(
             x: simd.add(pose.p.x, simd.mul(step, m.v.x)),
@@ -360,7 +377,16 @@ pkg fn integrate_positions(
             )
             pose.qw = simd.select(still, pose.qw, simd.select(sound, simd.mul(scale, w), one))
         }
-        contact.scatter_pose(mut bodies.states, ids, (1u32 << lanes) - 1u32, pose)
+        let ps = contact.down(pose.p, zero)
+        let qs = contact.down(pose.q, pose.qw)
+        if lanes == 4u32 {
+            bodies.states.pose[ids[0]] = body.BodyPose(p: ps.a, q: qs.a)
+            bodies.states.pose[ids[1]] = body.BodyPose(p: ps.b, q: qs.b)
+            bodies.states.pose[ids[2]] = body.BodyPose(p: ps.c, q: qs.c)
+            bodies.states.pose[ids[3]] = body.BodyPose(p: ps.d, q: qs.d)
+        } else {
+            contact.scatter_pose(mut bodies.states, ids, (1u32 << lanes) - 1u32, pose)
+        }
     }
 }
 
