@@ -507,13 +507,6 @@ fn union_joined(mut bodies: body.BodyStore, a: u32, b: u32) noalloc {
     }
 }
 
-fn active_or_last(bodies: body.BodyStore, k: u32) -> u32 noalloc {
-    if k < bodies.active_count {
-        return bodies.active[int.widen(k)]
-    }
-    bodies.active[int.widen(bodies.active_count - 1u32)]
-}
-
 // With no turn, the union of the endpoint bounds contains every intermediate
 // pose. Both boxes include a speculative margin. A time-of-impact query only
 // needs one slop plus a quarter slop of tolerance beyond the actual surfaces.
@@ -706,6 +699,7 @@ pkg fn finalize_bodies_with_joints(
     let mut moved = finalize.new_moved()
     let half_inv_dt = 0.5 * ctx.inv_dt
     let mut start_aabb = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
+    finalize.list_movers(mut bodies)
     for k in 0u32 .. bodies.active_count {
         let lane_bit = k & 3u32
         let lane: u64 = int.widen(lane_bit)
@@ -716,11 +710,11 @@ pkg fn finalize_bodies_with_joints(
                 4,
             ] = [
                 bodies.active[int.widen(k)],
-                active_or_last(bodies, k + 1u32),
-                active_or_last(bodies, k + 2u32),
-                active_or_last(bodies, k + 3u32),
+                finalize.active_or_last(bodies, k + 1u32),
+                finalize.active_or_last(bodies, k + 2u32),
+                finalize.active_or_last(bodies, k + 3u32),
             ]
-            finalize.move_four(bodies, ids, half_inv_dt, mut moved)
+            finalize.move_four(mut bodies, int.widen(k / 4u32), ids, half_inv_dt, mut moved)
         }
         let i = bodies.active[int.widen(k)]
         let flags = bodies.sims.flags[i]
@@ -791,6 +785,7 @@ pkg fn finalize_bodies_with_joints(
                     ctx,
                 )
                 if stopped {
+                    finalize.stop_mover(mut bodies, k)
                     next_flags = next_flags | body.BODY_FLAG_HAD_TOI
                 }
             }

@@ -744,6 +744,30 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
             assert(remove_spherical_joint(mut w, id))
             assert(remove_spherical_joint(mut oracle, id))
         }
+        if tick < 60u32 && tick % 8u32 == 5u32 {
+            let some = ids[int.widen(tick % 48u32)]
+            let inertia = math.Mat3(
+                cx: math3d.Vec3(x: 0.02, y: 0.0, z: 0.0),
+                cy: math3d.Vec3(x: 0.0, y: 0.05, z: 0.0),
+                cz: math3d.Vec3(x: 0.0, y: 0.0, z: 0.1),
+            )
+            body.set_mass_and_inertia(mut w.bodies, some, 0.3, inertia)
+            body.set_mass_and_inertia(mut oracle.bodies, some, 0.3, inertia)
+        }
+        // A fast body in the open, and then a fixed one put where its next step takes it.
+        if tick == 270u32 {
+            let to = math3d.Vec3(x: 0.0, y: 0.0, z: 50.0)
+            let fast = math3d.Vec3(x: 0.0, y: 0.0, z: 60.0)
+            body.set_transform(mut w.bodies, ids[1], to, math.QUAT_IDENTITY)
+            body.set_transform(mut oracle.bodies, ids[1], to, math.QUAT_IDENTITY)
+            body.set_velocity(mut w.bodies, ids[1], fast, math.VEC3_ZERO)
+            body.set_velocity(mut oracle.bodies, ids[1], fast, math.VEC3_ZERO)
+        }
+        if tick == 271u32 {
+            let to = math3d.Vec3(x: 0.0, y: 0.0, z: 52.6)
+            body.set_transform(mut w.bodies, ids[36], to, math.QUAT_IDENTITY)
+            body.set_transform(mut oracle.bodies, ids[36], to, math.QUAT_IDENTITY)
+        }
         result.unwrap(
             bound bytes 0 {
                 step_world(mut w, 1.0 / 60.0)

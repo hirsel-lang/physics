@@ -117,6 +117,27 @@ pub type Integration {
     dw: math.Vec3,
 }
 
+// What finalize needs of four awake bodies and only `touch` can change, by lanes, with the pose it
+// left them in.
+pub type Mover {
+    // Both ends of a sphere or capsule and its radius, or a box's half extents and `IS_BOX`.
+    a: contact.Wide3,
+    b: contact.Wide3,
+    reach: contact.Lane,
+    extent: contact.Wide3,
+    local_center: contact.Wide3,
+    inv_inertia: contact.WideInertia,
+    q_x: contact.Lane,
+    q_y: contact.Lane,
+    q_z: contact.Lane,
+    q_w: contact.Lane,
+    center: contact.Wide3,
+    // Lanes that hold a hull.
+    hulls: u32,
+    boxes: u32,
+    spheres: u32,
+}
+
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
@@ -132,6 +153,9 @@ pub type BodyStore {
     active: List[u32],
     active_count: u32,
     listed: u32,
+    // A row for every four bodies of `active`, as of `movers_listed`.
+    movers: List[Mover],
+    movers_listed: u32,
     // Changes whenever a body is added, removed, moved by hand, or starts or stops being awake. While
     // it holds, only the bodies in `active` move. Direct writes to a row must call `touch`.
     revision: u32,
@@ -205,6 +229,34 @@ fn empty_meta() -> BodyMeta noalloc {
     )
 }
 
+fn empty_mover() -> Mover noalloc {
+    let zero: contact.Lane = simd.splat(0.0)
+    let zero3 = contact.Wide3(x: zero, y: zero, z: zero)
+    Mover(
+        a: zero3,
+        b: zero3,
+        reach: zero,
+        extent: zero3,
+        local_center: zero3,
+        inv_inertia: contact.WideInertia(
+            xx: zero,
+            xy: zero,
+            xz: zero,
+            yy: zero,
+            yz: zero,
+            zz: zero,
+        ),
+        q_x: zero,
+        q_y: zero,
+        q_z: zero,
+        q_w: zero,
+        center: zero3,
+        hulls: 0u32,
+        boxes: 0u32,
+        spheres: 0u32,
+    )
+}
+
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64 + 1u64)
@@ -251,6 +303,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut contact_colors, cap64, 0u32)
     let mut active: List[u32] = list.with_capacity(cap64)
     list.fill(mut active, cap64, 0u32)
+    let mut movers: List[Mover] = list.with_capacity(cap64 / 4 + 1)
+    list.fill(mut movers, cap64 / 4 + 1, empty_mover())
     BodyStore(
         sims,
         states,
@@ -263,6 +317,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         active,
         active_count: 0u32,
         listed: 0u32,
+        movers,
+        movers_listed: 0u32,
         revision: 1u32,
         settled: false,
         count: 0u32,
@@ -833,6 +889,7 @@ pub fn set_mass_and_inertia(
     if !is_dynamic(store, idx) {
         return
     }
+    touch(mut store)
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     store.sims.mass[idx] = mass
     store.sims.inv_mass[idx] = if float.gt(mass, 0.0) {

@@ -42,19 +42,157 @@ pkg fn quat_at(m: Moved, field: u64, lane: u64) -> math.Quat noalloc {
     math3d.Quat(x: m.lanes[at], y: m.lanes[at + 4], z: m.lanes[at + 8], w: m.lanes[at + 12])
 }
 
-fn put_end(mut ends: Inline[f32, 28], at: u64, v: math.Vec3) noalloc {
-    ends[at] = v.x
-    ends[at + 4] = v.y
-    ends[at + 8] = v.z
+// The fields of a `body.Mover` while its lanes are gathered.
+const END_A: u64 = 0
+
+const END_B: u64 = 12
+
+const REACH: u64 = 24
+
+const EXTENT: u64 = 28
+
+const LOCAL_CENTER: u64 = 40
+
+const INV_INERTIA: u64 = 52
+
+const OLD_ROTATION: u64 = 76
+
+const OLD_CENTER: u64 = 92
+
+fn put3(mut to: Inline[f32, 104], at: u64, v: math.Vec3) noalloc {
+    to[at] = v.x
+    to[at + 4] = v.y
+    to[at + 8] = v.z
+}
+
+fn wide3(from: Inline[f32, 104], at: u64) -> contact.Wide3 noalloc {
+    contact.Wide3(
+        x: inline.lanes(from, at),
+        y: inline.lanes(from, at + 4),
+        z: inline.lanes(from, at + 8),
+    )
 }
 
 // In place of a radius.
 const IS_BOX: f32 = -math.FLT_MAX
 
-// Integrate four bodies' poses and find their new inertia and bounds, writing nothing to the store.
+pkg fn active_or_last(bodies: body.BodyStore, k: u32) -> u32 noalloc {
+    if k < bodies.active_count {
+        return bodies.active[int.widen(k)]
+    }
+    bodies.active[int.widen(bodies.active_count - 1u32)]
+}
+
+// Bring the rows of `bodies.movers` up to date with the awake list.
+pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
+    if bodies.movers_listed == bodies.listed && bodies.listed == bodies.revision {
+        return
+    }
+    bodies.movers_listed = bodies.listed
+    let mut k = 0u32
+    while k < bodies.active_count {
+        // The last body is repeated to fill the lanes.
+        let mut v: Inline[f32, 104] = [0.0f32; 104]
+        let mut hulls = 0u32
+        let mut boxes = 0u32
+        let mut spheres = 0u32
+        for lane in 0u64 .. 4u64 {
+            let i = active_or_last(bodies, k + int.truncate(lane))
+            match bodies.metas.shape[i].kind {
+                Sphere(center, radius) => {
+                    put3(mut v, END_A + lane, center)
+                    put3(mut v, END_B + lane, center)
+                    v[REACH + lane] = radius
+                    spheres += 1u32
+                },
+                Capsule(cap) => {
+                    put3(mut v, END_A + lane, cap.a)
+                    put3(mut v, END_B + lane, cap.b)
+                    v[REACH + lane] = cap.radius
+                },
+                Box(half_extents) => {
+                    put3(mut v, END_A + lane, half_extents)
+                    v[REACH + lane] = IS_BOX
+                    boxes += 1u32
+                },
+                Hull(_) => {
+                    hulls = hulls | (1u32 << int.truncate(lane))
+                },
+            }
+            put3(mut v, EXTENT + lane, bodies.sims.max_extent[i])
+            put3(mut v, LOCAL_CENTER + lane, bodies.sims.local_center[i])
+            put3(mut v, OLD_CENTER + lane, bodies.sims.center[i])
+            let inertia = bodies.sims.inv_inertia_local[i]
+            v[INV_INERTIA + lane] = inertia.xx
+            v[INV_INERTIA + 4 + lane] = inertia.xy
+            v[INV_INERTIA + 8 + lane] = inertia.xz
+            v[INV_INERTIA + 12 + lane] = inertia.yy
+            v[INV_INERTIA + 16 + lane] = inertia.yz
+            v[INV_INERTIA + 20 + lane] = inertia.zz
+            let q = bodies.sims.transform[i].q
+            v[OLD_ROTATION + lane] = q.x
+            v[OLD_ROTATION + 4 + lane] = q.y
+            v[OLD_ROTATION + 8 + lane] = q.z
+            v[OLD_ROTATION + 12 + lane] = q.w
+        }
+        bodies.movers[
+            int.widen(k / 4u32)
+        ] = body.Mover(
+            a: wide3(v, END_A),
+            b: wide3(v, END_B),
+            reach: inline.lanes(v, REACH),
+            extent: wide3(v, EXTENT),
+            local_center: wide3(v, LOCAL_CENTER),
+            inv_inertia: contact.WideInertia(
+                xx: inline.lanes(v, INV_INERTIA),
+                xy: inline.lanes(v, INV_INERTIA + 4),
+                xz: inline.lanes(v, INV_INERTIA + 8),
+                yy: inline.lanes(v, INV_INERTIA + 12),
+                yz: inline.lanes(v, INV_INERTIA + 16),
+                zz: inline.lanes(v, INV_INERTIA + 20),
+            ),
+            q_x: inline.lanes(v, OLD_ROTATION),
+            q_y: inline.lanes(v, OLD_ROTATION + 4),
+            q_z: inline.lanes(v, OLD_ROTATION + 8),
+            q_w: inline.lanes(v, OLD_ROTATION + 12),
+            center: wide3(v, OLD_CENTER),
+            hulls,
+            boxes,
+            spheres,
+        )
+        k += 4u32
+    }
+}
+
+fn with_lane(v: contact.Lane, lane: u64, x: f32) -> contact.Lane noalloc {
+    let mut each: Inline[f32, 4] = [0.0f32; 4]
+    inline.set_lanes(mut each, 0, v)
+    each[lane] = x
+    inline.lanes(each, 0)
+}
+
+// Keep the pose body `k` of the awake list was stopped in.
+pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
+    let i = bodies.active[int.widen(k)]
+    let g: u64 = int.widen(k / 4u32)
+    let lane: u64 = int.widen(k % 4u32)
+    let q = bodies.sims.transform[i].q
+    let c = bodies.sims.center[i]
+    bodies.movers[g].q_x = with_lane(bodies.movers[g].q_x, lane, q.x)
+    bodies.movers[g].q_y = with_lane(bodies.movers[g].q_y, lane, q.y)
+    bodies.movers[g].q_z = with_lane(bodies.movers[g].q_z, lane, q.z)
+    bodies.movers[g].q_w = with_lane(bodies.movers[g].q_w, lane, q.w)
+    bodies.movers[g].center.x = with_lane(bodies.movers[g].center.x, lane, c.x)
+    bodies.movers[g].center.y = with_lane(bodies.movers[g].center.y, lane, c.y)
+    bodies.movers[g].center.z = with_lane(bodies.movers[g].center.z, lane, c.z)
+}
+
+// Integrate the poses of four bodies of the awake list and find their new inertia and bounds. Only
+// their row of `movers` is written.
 // The vector math is written out: calls would pass every lane through memory.
 pkg fn move_four(
-    bodies: body.BodyStore,
+    mut bodies: body.BodyStore,
+    g: u64,
     ids: Inline[u32, 4],
     half_inv_dt: f32,
     mut m: Moved,
@@ -63,46 +201,17 @@ pkg fn move_four(
     let b = ids[1]
     let c = ids[2]
     let d = ids[3]
-    let mut ends: Inline[f32, 28] = [0.0f32; 28]
-    let mut hulls = 0u32
-    let mut boxes = 0u32
-    let mut spheres = 0u32
-    // A sphere is a capsule whose ends meet.
-    for lane in 0u64 .. 4u64 {
-        match bodies.metas.shape[ids[lane]].kind {
-            Sphere(center, radius) => {
-                put_end(mut ends, lane, center)
-                put_end(mut ends, 12 + lane, center)
-                ends[24 + lane] = radius
-                spheres += 1u32
-            },
-            Capsule(cap) => {
-                put_end(mut ends, lane, cap.a)
-                put_end(mut ends, 12 + lane, cap.b)
-                ends[24 + lane] = cap.radius
-            },
-            Box(half_extents) => {
-                put_end(mut ends, lane, half_extents)
-                ends[24 + lane] = IS_BOX
-                boxes += 1u32
-            },
-            Hull(_) => {
-                hulls = hulls | (1u32 << int.truncate(lane))
-            },
-        }
-    }
+    let hulls = bodies.movers[g].hulls
+    let boxes = bodies.movers[g].boxes
+    let spheres = bodies.movers[g].spheres
     m.hulls = hulls
     let two: contact.Lane = simd.splat(2.0)
     let one: contact.Lane = simd.splat(1.0)
     let zero: contact.Lane = simd.splat(0.0)
-    let old_a = bodies.sims.transform[a].q
-    let old_b = bodies.sims.transform[b].q
-    let old_c = bodies.sims.transform[c].q
-    let old_d = bodies.sims.transform[d].q
-    let old_x: contact.Lane = inline.lanes([old_a.x, old_b.x, old_c.x, old_d.x], 0u64)
-    let old_y: contact.Lane = inline.lanes([old_a.y, old_b.y, old_c.y, old_d.y], 0u64)
-    let old_z: contact.Lane = inline.lanes([old_a.z, old_b.z, old_c.z, old_d.z], 0u64)
-    let old_w: contact.Lane = inline.lanes([old_a.w, old_b.w, old_c.w, old_d.w], 0u64)
+    let old_x = bodies.movers[g].q_x
+    let old_y = bodies.movers[g].q_y
+    let old_z = bodies.movers[g].q_z
+    let old_w = bodies.movers[g].q_w
     let dq_a = bodies.states.delta_rotation[a]
     let dq_b = bodies.states.delta_rotation[b]
     let dq_c = bodies.states.delta_rotation[c]
@@ -132,22 +241,9 @@ pkg fn move_four(
     let w_x: contact.Lane = inline.lanes([w_a.x, w_b.x, w_c.x, w_d.x], 0u64)
     let w_y: contact.Lane = inline.lanes([w_a.y, w_b.y, w_c.y, w_d.y], 0u64)
     let w_z: contact.Lane = inline.lanes([w_a.z, w_b.z, w_c.z, w_d.z], 0u64)
-    let extent_a = bodies.sims.max_extent[a]
-    let extent_b = bodies.sims.max_extent[b]
-    let extent_c = bodies.sims.max_extent[c]
-    let extent_d = bodies.sims.max_extent[d]
-    let extent_x: contact.Lane = inline.lanes(
-        [extent_a.x, extent_b.x, extent_c.x, extent_d.x],
-        0u64,
-    )
-    let extent_y: contact.Lane = inline.lanes(
-        [extent_a.y, extent_b.y, extent_c.y, extent_d.y],
-        0u64,
-    )
-    let extent_z: contact.Lane = inline.lanes(
-        [extent_a.z, extent_b.z, extent_c.z, extent_d.z],
-        0u64,
-    )
+    let extent_x = bodies.movers[g].extent.x
+    let extent_y = bodies.movers[g].extent.y
+    let extent_z = bodies.movers[g].extent.z
     // How fast the farthest corner moves, and how far it moved.
     let spin_t_x = simd.sub(
         simd.sub(simd.mul(old_y, w_z), simd.mul(old_z, w_y)),
@@ -269,38 +365,28 @@ pkg fn move_four(
     let q_z = simd.select(whole, simd.mul(scale, raw_z), zero)
     let q_w = simd.select(whole, simd.mul(scale, raw_w), one)
     inline.set_lanes(mut m.lanes, ROTATION, q_x)
+    bodies.movers[g].q_x = q_x
     inline.set_lanes(mut m.lanes, ROTATION + 4, q_y)
+    bodies.movers[g].q_y = q_y
     inline.set_lanes(mut m.lanes, ROTATION + 8, q_z)
+    bodies.movers[g].q_z = q_z
     inline.set_lanes(mut m.lanes, ROTATION + 12, q_w)
-    let center_a = bodies.sims.center[a]
-    let center_b = bodies.sims.center[b]
-    let center_c = bodies.sims.center[c]
-    let center_d = bodies.sims.center[d]
-    let center_x: contact.Lane = inline.lanes(
-        [center_a.x, center_b.x, center_c.x, center_d.x],
-        0u64,
-    )
-    let center_y: contact.Lane = inline.lanes(
-        [center_a.y, center_b.y, center_c.y, center_d.y],
-        0u64,
-    )
-    let center_z: contact.Lane = inline.lanes(
-        [center_a.z, center_b.z, center_c.z, center_d.z],
-        0u64,
-    )
-    let local_a = bodies.sims.local_center[a]
-    let local_b = bodies.sims.local_center[b]
-    let local_c = bodies.sims.local_center[c]
-    let local_d = bodies.sims.local_center[d]
-    let local_x: contact.Lane = inline.lanes([local_a.x, local_b.x, local_c.x, local_d.x], 0u64)
-    let local_y: contact.Lane = inline.lanes([local_a.y, local_b.y, local_c.y, local_d.y], 0u64)
-    let local_z: contact.Lane = inline.lanes([local_a.z, local_b.z, local_c.z, local_d.z], 0u64)
+    bodies.movers[g].q_w = q_w
+    let center_x = bodies.movers[g].center.x
+    let center_y = bodies.movers[g].center.y
+    let center_z = bodies.movers[g].center.z
+    let local_x = bodies.movers[g].local_center.x
+    let local_y = bodies.movers[g].local_center.y
+    let local_z = bodies.movers[g].local_center.z
     let new_x = simd.add(center_x, dp_x)
     let new_y = simd.add(center_y, dp_y)
     let new_z = simd.add(center_z, dp_z)
     inline.set_lanes(mut m.lanes, CENTER, new_x)
+    bodies.movers[g].center.x = new_x
     inline.set_lanes(mut m.lanes, CENTER + 4, new_y)
+    bodies.movers[g].center.y = new_y
     inline.set_lanes(mut m.lanes, CENTER + 8, new_z)
+    bodies.movers[g].center.z = new_z
     let arm_t_x = simd.add(
         simd.sub(simd.mul(q_y, local_z), simd.mul(q_z, local_y)),
         simd.mul(q_w, local_x),
@@ -351,16 +437,12 @@ pkg fn move_four(
     let rz_y = simd.mul(two, simd.sub(yz, xw))
     let rz_z = simd.sub(one, simd.mul(two, simd.add(xx, yy)))
     // R * I * R^T, of which the upper triangle is kept.
-    let i_a = bodies.sims.inv_inertia_local[a]
-    let i_b = bodies.sims.inv_inertia_local[b]
-    let i_c = bodies.sims.inv_inertia_local[c]
-    let i_d = bodies.sims.inv_inertia_local[d]
-    let i_xx: contact.Lane = inline.lanes([i_a.xx, i_b.xx, i_c.xx, i_d.xx], 0u64)
-    let i_xy: contact.Lane = inline.lanes([i_a.xy, i_b.xy, i_c.xy, i_d.xy], 0u64)
-    let i_xz: contact.Lane = inline.lanes([i_a.xz, i_b.xz, i_c.xz, i_d.xz], 0u64)
-    let i_yy: contact.Lane = inline.lanes([i_a.yy, i_b.yy, i_c.yy, i_d.yy], 0u64)
-    let i_yz: contact.Lane = inline.lanes([i_a.yz, i_b.yz, i_c.yz, i_d.yz], 0u64)
-    let i_zz: contact.Lane = inline.lanes([i_a.zz, i_b.zz, i_c.zz, i_d.zz], 0u64)
+    let i_xx = bodies.movers[g].inv_inertia.xx
+    let i_xy = bodies.movers[g].inv_inertia.xy
+    let i_xz = bodies.movers[g].inv_inertia.xz
+    let i_yy = bodies.movers[g].inv_inertia.yy
+    let i_yz = bodies.movers[g].inv_inertia.yz
+    let i_zz = bodies.movers[g].inv_inertia.zz
     let tx_x = simd.add(simd.add(simd.mul(rx_x, i_xx), simd.mul(ry_x, i_xy)), simd.mul(rz_x, i_xz))
     let tx_y = simd.add(simd.add(simd.mul(rx_x, i_xy), simd.mul(ry_x, i_yy)), simd.mul(rz_x, i_yz))
     let tx_z = simd.add(simd.add(simd.mul(rx_x, i_xz), simd.mul(ry_x, i_yz)), simd.mul(rz_x, i_zz))
@@ -405,10 +487,10 @@ pkg fn move_four(
         return
     }
     let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
-    let reach: contact.Lane = inline.lanes(ends, 24)
-    let a_x: contact.Lane = inline.lanes(ends, 0)
-    let a_y: contact.Lane = inline.lanes(ends, 4)
-    let a_z: contact.Lane = inline.lanes(ends, 8)
+    let reach: contact.Lane = bodies.movers[g].reach
+    let a_x: contact.Lane = bodies.movers[g].a.x
+    let a_y: contact.Lane = bodies.movers[g].a.y
+    let a_z: contact.Lane = bodies.movers[g].a.z
     if spheres == 4u32 {
         // Both ends are the centre, and no lane is a box.
         let start_r_t_x = simd.add(
@@ -473,9 +555,9 @@ pkg fn move_four(
         high_z = simd.add(p_z, half_z)
     }
     if boxes < 4u32 {
-        let b_x: contact.Lane = inline.lanes(ends, 12)
-        let b_y: contact.Lane = inline.lanes(ends, 16)
-        let b_z: contact.Lane = inline.lanes(ends, 20)
+        let b_x: contact.Lane = bodies.movers[g].b.x
+        let b_y: contact.Lane = bodies.movers[g].b.y
+        let b_z: contact.Lane = bodies.movers[g].b.z
         let start_r_t_x = simd.add(
             simd.sub(simd.mul(q_y, a_z), simd.mul(q_z, a_y)),
             simd.mul(q_w, a_x),
