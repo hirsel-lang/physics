@@ -611,7 +611,6 @@ pub type ContactPool {
     wide4: List[ContactWide4],
     batch_count: u32,
     order: List[u32],
-    heads: List[Inline[u32, 4]],
     count: u32,
     capacity: u32,
     warm_start: WarmStartTable,
@@ -625,15 +624,12 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
     list.fill(mut wide4, cap64, CONTACT_WIDE4_ZERO)
     let mut order: List[u32] = list.with_capacity(cap64)
     list.fill(mut order, cap64, 0u32)
-    let mut heads: List[Inline[u32, 4]] = list.with_capacity(cap64)
-    list.fill(mut heads, cap64, [0u32; 4])
     ContactPool(
         pairs: new_pair_cache(cap64),
         contacts,
         wide4,
         batch_count: 0u32,
         order,
-        heads,
         count: 0u32,
         capacity: cap,
         warm_start: new_warm_start_table(),
@@ -1217,64 +1213,97 @@ fn pack_batch(
     prepare_masses(mut batch)
 }
 
-// Track the earliest batch each body may enter. A full batch (or one of
-// another manifold size) points to the next candidate for that size.
+// Greedy colors in canonical pair order, as in Box3D's constraint graph. Dynamic
+// pairs go first, then static supports. A body can be written only once per color.
+// Color 31 keeps excess constraints in order, one per batch.
 pkg fn pack_wide4_bundles(mut pool: ContactPool, mut bodies: body.BodyStore) -> u32 noalloc {
     pool.batch_count = 0u32
-    if pool.count == 0u32 {
+    let end = pool.count
+    if end == 0u32 {
         return 0u32
     }
-    for i in 0u32 .. bodies.count {
-        bodies.contact_depth[int.widen(i)] = 0u32
+    body.list_awake(mut bodies)
+    if bodies.active_count < bodies.count / 2u32 {
+        for k in 0u32 .. bodies.active_count {
+            bodies.contact_depth[int.widen(bodies.active[int.widen(k)])] = 0u32
+        }
+    } else {
+        for i in 0u32 .. bodies.count {
+            bodies.contact_depth[int.widen(i)] = 0u32
+        }
     }
-    let mut n = 0u32
-    for i in 0u32 .. pool.count {
+    let mut first: Inline[u32, 32] = [end; 32]
+    let mut last: Inline[u32, 32] = [end; 32]
+    let mut colors = 0u32
+    for i in 0u32 .. end {
         let a = pool.contacts.body_a[i]
         let b = pool.contacts.body_b[i]
         let dyn_a = a != BODY_INDEX_STATIC && body.is_dynamic(bodies, a)
         let dyn_b = b != BODY_INDEX_STATIC && body.is_dynamic(bodies, b)
-        let mut depth = 0u32
+        let mut used = 0u32
         if dyn_a {
-            depth = bodies.contact_depth[int.widen(a)]
-        }
-        if dyn_b && bodies.contact_depth[int.widen(b)] > depth {
-            depth = bodies.contact_depth[int.widen(b)]
-        }
-        let kind = pool.contacts.point_count[i] - 1u32
-        while depth < n {
-            let next = pool.heads[int.widen(depth)][kind]
-            if next == depth {
-                break
-            }
-            if next < n {
-                pool.heads[int.widen(depth)][kind] = pool.heads[int.widen(next)][kind]
-            }
-            depth = next
-        }
-        let k: u64 = int.widen(depth)
-        let following = depth + 1u32
-        if depth == n {
-            pool.heads[k] = [following; 4]
-            pool.heads[k][kind] = depth
-            pool.wide4[k].rows = [i; 4]
-            pool.wide4[k].lane_count = 0u32
-            pool.wide4[k].write_a = 0u32
-            pool.wide4[k].write_b = 0u32
-            n = following
-        }
-        let lane = pool.wide4[k].lane_count
-        pool.wide4[k].rows[lane] = i
-        pool.wide4[k].lane_count = lane + 1u32
-        if lane == 3u32 {
-            pool.heads[k][kind] = following
-        }
-        if dyn_a {
-            bodies.contact_depth[int.widen(a)] = following
-            pool.wide4[k].write_a = pool.wide4[k].write_a | (1u32 << lane)
+            used = bodies.contact_depth[int.widen(a)]
         }
         if dyn_b {
-            bodies.contact_depth[int.widen(b)] = following
-            pool.wide4[k].write_b = pool.wide4[k].write_b | (1u32 << lane)
+            used |= bodies.contact_depth[int.widen(b)]
+        }
+        let allowed = if dyn_a && dyn_b {
+            0x000f_ffffu32
+        } else {
+            0x7ff0_0000u32
+        }
+        let color = int.trailing_zeros((~used & allowed) | 0x8000_0000u32)
+        let bit = 1u32 << color
+        if dyn_a {
+            bodies.contact_depth[int.widen(a)] |= bit
+        }
+        if dyn_b {
+            bodies.contact_depth[int.widen(b)] |= bit
+        }
+        if (colors & bit) == 0u32 {
+            first[color] = i
+            colors |= bit
+        } else {
+            pool.order[int.widen(last[color])] = i
+        }
+        last[color] = i
+    }
+    let mut n = 0u32
+    while colors != 0u32 {
+        let color = int.trailing_zeros(colors)
+        colors &= colors - 1u32
+        let mut open: Inline[u32, 4] = [end; 4]
+        let mut i = first[color]
+        loop {
+            let kind = pool.contacts.point_count[i] - 1u32
+            let mut k = open[kind]
+            if k == end {
+                k = n
+                n += 1u32
+                open[kind] = k
+                pool.wide4[k].rows = [i; 4]
+                pool.wide4[k].lane_count = 0u32
+                pool.wide4[k].write_a = 0u32
+                pool.wide4[k].write_b = 0u32
+            }
+            let lane = pool.wide4[k].lane_count
+            pool.wide4[k].rows[lane] = i
+            pool.wide4[k].lane_count = lane + 1u32
+            if lane == 3u32 || color == 31u32 {
+                open[kind] = end
+            }
+            let a = pool.contacts.body_a[i]
+            let b = pool.contacts.body_b[i]
+            if a != BODY_INDEX_STATIC && body.is_dynamic(bodies, a) {
+                pool.wide4[k].write_a |= 1u32 << lane
+            }
+            if b != BODY_INDEX_STATIC && body.is_dynamic(bodies, b) {
+                pool.wide4[k].write_b |= 1u32 << lane
+            }
+            if i == last[color] {
+                break
+            }
+            i = pool.order[int.widen(i)]
         }
     }
     for k in 0u64 .. int.widen(n) {

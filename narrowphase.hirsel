@@ -890,7 +890,7 @@ fn face_normal(planes: FaceNormals, face: u8) -> math.Vec3 noalloc {
 
 // Minimizing each dot is equivalent to maximizing the dot with the negated normal.
 // Keep the first vertex on ties (including signed zeros) and on unordered comparisons.
-fn support_four(hull: shape.SmallHull, normals: FourVectors) -> Inline[u32, 4] noalloc {
+fn support_four(hull: shape.SmallHull, normals: FourVectors) -> (Inline[u32, 4], Four) noalloc {
     let x = normals.x
     let y = normals.y
     let z = normals.z
@@ -912,19 +912,21 @@ fn support_four(hull: shape.SmallHull, normals: FourVectors) -> Inline[u32, 4] n
         best = simd.select(better, d, best)
         index = simd.select(better, simd.splat(float.from_bits32(i)), index)
     }
-    [
-        float.to_bits32(simd.extract(index, 0)),
-        float.to_bits32(simd.extract(index, 1)),
-        float.to_bits32(simd.extract(index, 2)),
-        float.to_bits32(simd.extract(index, 3)),
-    ]
+    (
+        [
+            float.to_bits32(simd.extract(index, 0)),
+            float.to_bits32(simd.extract(index, 1)),
+            float.to_bits32(simd.extract(index, 2)),
+            float.to_bits32(simd.extract(index, 3)),
+        ],
+        best,
+    )
 }
 
 fn query_faces(
     faces: shape.SmallHull,
     vertices: shape.SmallHull,
     transform: math.Transform,
-    rotation: math.Quat,
     inverse: bool,
     mut normals_b: FaceNormals,
 ) -> (f32, u32, u32) noalloc {
@@ -933,22 +935,17 @@ fn query_faces(
     let mut vertex = 0u32
     let n: u32 = int.widen(faces.face_count)
     let mut base = 0u32
-    let x: Four = simd.splat(rotation.x)
-    let y: Four = simd.splat(rotation.y)
-    let z: Four = simd.splat(rotation.z)
-    // q_inv_rotate subtracts w*v in the inner cross. The support point below
-    // uses the forward rotation of transform, even for the inverse normal query.
+    let x: Four = simd.splat(transform.q.x)
+    let y: Four = simd.splat(transform.q.y)
+    let z: Four = simd.splat(transform.q.z)
+    // The first query uses the inverse rotation for the normals.
     let w: Four = simd.splat(
         if inverse {
-            -rotation.w
+            -transform.q.w
         } else {
-            rotation.w
+            transform.q.w
         },
     )
-    let rw: Four = simd.splat(transform.q.w)
-    let rx: Four = simd.splat(transform.q.x)
-    let ry: Four = simd.splat(transform.q.y)
-    let rz: Four = simd.splat(transform.q.z)
     let two: Four = simd.splat(2.0f32)
     while base < n {
         // The 28 plane slots are initialized. Ignore unused lanes in the last group.
@@ -984,38 +981,25 @@ fn query_faces(
             inline.set_lanes(mut normals_b.y, at, normals.y)
             inline.set_lanes(mut normals_b.z, at, normals.z)
         }
-        let indices = support_four(vertices, normals)
-        let p0 = vertices.points[indices[0]]
-        let p1 = vertices.points[indices[1]]
-        let p2 = vertices.points[indices[2]]
-        let p3 = vertices.points[indices[3]]
-        let points = FourVectors(
-            x: simd.from([p0.x, p1.x, p2.x, p3.x]),
-            y: simd.from([p0.y, p1.y, p2.y, p3.y]),
-            z: simd.from([p0.z, p1.z, p2.z, p3.z]),
-        )
-        let sx = simd.add(
-            simd.sub(simd.mul(ry, points.z), simd.mul(rz, points.y)),
-            simd.mul(rw, points.x),
-        )
-        let sy = simd.add(
-            simd.sub(simd.mul(rz, points.x), simd.mul(rx, points.z)),
-            simd.mul(rw, points.y),
-        )
-        let sz = simd.add(
-            simd.sub(simd.mul(rx, points.y), simd.mul(ry, points.x)),
-            simd.mul(rw, points.z),
-        )
-        let r = FourVectors(
-            x: simd.add(points.x, simd.mul(two, simd.sub(simd.mul(ry, sz), simd.mul(rz, sy)))),
-            y: simd.add(points.y, simd.mul(two, simd.sub(simd.mul(rz, sx), simd.mul(rx, sz)))),
-            z: simd.add(points.z, simd.mul(two, simd.sub(simd.mul(rx, sy), simd.mul(ry, sx)))),
-        )
-        let dx = simd.mul(local.x, simd.add(r.x, simd.splat(transform.p.x)))
-        let dy = simd.mul(local.y, simd.add(r.y, simd.splat(transform.p.y)))
-        let dz = simd.mul(local.z, simd.add(r.z, simd.splat(transform.p.z)))
+        let (indices, support) = support_four(vertices, normals)
+        // Box3D subtracts the plane offset before the support. Transforming the support
+        // point first rounds differently and can reverse a tie between reference faces.
+        let axis = if inverse {
+            local
+        } else {
+            normals
+        }
+        let dx = simd.mul(axis.x, simd.splat(transform.p.x))
+        let dy = simd.mul(axis.y, simd.splat(transform.p.y))
+        let dz = simd.mul(axis.z, simd.splat(transform.p.z))
+        let translation = simd.add(simd.add(dx, dy), dz)
+        let plane = if inverse {
+            translation
+        } else {
+            simd.neg(translation)
+        }
         let offset: Four = simd.from([a.offset, b.offset, c.offset, d.offset])
-        let sep = simd.sub(simd.add(simd.add(dx, dy), dz), offset)
+        let sep = simd.add(simd.sub(plane, offset), support)
         let values: Inline[
             f32,
             4,
@@ -1050,7 +1034,7 @@ fn hull_sat(
         best_face_a_sep,
         best_face_a,
         best_support_b,
-    ) = query_faces(hull_a, hull_b, xf_b_to_a, xf_b_to_a.q, true, mut normals_b)
+    ) = query_faces(hull_a, hull_b, xf_b_to_a, true, mut normals_b)
     if float.gt(best_face_a_sep, spec) {
         cache = SatCache(
             kind: FACE_A,
@@ -1064,7 +1048,7 @@ fn hull_sat(
         best_face_b_sep,
         best_face_b,
         best_support_a,
-    ) = query_faces(hull_b, hull_a, math.tf_invert(xf_b_to_a), xf_b_to_a.q, false, mut normals_b)
+    ) = query_faces(hull_b, hull_a, xf_b_to_a, false, mut normals_b)
     if float.gt(best_face_b_sep, spec) {
         cache = SatCache(
             kind: FACE_B,
@@ -1355,7 +1339,7 @@ pkg fn collide_hulls_cached(
     let Some(sat) = hull_sat(hull_a, hull_b, xf_b_to_a, mut cache) else {
         return LOCAL_MANIFOLD_EMPTY
     }
-    let face_a = float.ge(sat.face_a_sep + 1.0e-5, sat.face_b_sep)
+    let face_a = float.gt(sat.face_a_sep, sat.face_b_sep)
     let (face, clip_sep, ok) = if face_a {
         build_face_a_contact(hull_a, hull_b, xf_b_to_a, sat.face_a, sat.support_b)
     } else {

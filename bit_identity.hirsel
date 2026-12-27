@@ -1,5 +1,5 @@
 // Bit identity with a recorded revision. Each scenario digests what a caller can read after every
-// tick, and its running digest at each checkpoint is the one recorded from revision 44d54ba on
+// tick, and its running digest at each checkpoint is the one recorded with contact coloring on
 // x86-64. A change that alters any result bit fails the scenario it reaches and prints the digests,
 // so the first differing word names the tick range. Solver internals (warm-start entries, wide
 // bundles, iteration and narrow-phase counts) are left out: they may change freely.
@@ -263,12 +263,12 @@ fn bits_mixed_bodies_on_carved_voxel_terrain() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            1383443429184841733u64,
-            14005820025512427367u64,
-            10449748162554721828u64,
-            7213921679312569856u64,
-            15056892084866838460u64,
-            6234340200910336555u64,
+            13510897034674449218u64,
+            14616429822803249954u64,
+            6013808279278769349u64,
+            4012768620286633703u64,
+            10707704123986685895u64,
+            4146789794006522435u64,
         ],
     )
     Ok(())
@@ -325,12 +325,12 @@ fn bits_stacks_sleep_and_are_struck() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            1504450244665850266u64,
-            12776780581728597143u64,
-            8872467562319404922u64,
-            1614123866057869087u64,
-            10590265923701515403u64,
-            15947446051237592679u64,
+            8134578694674895746u64,
+            10233174168171019088u64,
+            861628492932488742u64,
+            6096930538340711144u64,
+            4593458571807197729u64,
+            7692894587949139941u64,
         ],
     )
     Ok(())
@@ -522,14 +522,14 @@ fn bits_continuous_sweeps_and_gyroscopic_spin() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            9435335692283977061u64,
-            7222088607909165008u64,
-            12637496335007245745u64,
-            449746288682862371u64,
-            17166080534724015015u64,
-            2155748354076056071u64,
-            9581152692289490209u64,
-            14702215472888063442u64,
+            18404189890940618911u64,
+            15449185678495527140u64,
+            2318175531619576526u64,
+            1966561146048492983u64,
+            9110968302312011732u64,
+            6953517092602353320u64,
+            11644466109281130366u64,
+            4400539958918244400u64,
         ],
     )
     Ok(())
@@ -643,12 +643,12 @@ fn bits_character_crowd_in_an_arena() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            8824054055155613993u64,
-            2955788713456378961u64,
-            4651376473302461333u64,
-            7921088557627423634u64,
-            11973661630825549268u64,
-            10249151796243601955u64,
+            4959797596260216724u64,
+            17651202056695000607u64,
+            8878756732598360255u64,
+            5314044049551766720u64,
+            1230965069811298069u64,
+            15691680664285471198u64,
         ],
     )
     Ok(())
@@ -743,11 +743,11 @@ fn bits_vehicles_over_bumps_and_crates() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            13560445783382736530u64,
-            13229951628713019252u64,
-            17974162031596615059u64,
-            16229300355195835834u64,
-            3966237259513821997u64,
+            12132877017981036809u64,
+            8467978172521719992u64,
+            11114982463450239084u64,
+            7793423110481097033u64,
+            13862245915806181883u64,
         ],
     )
     Ok(())
@@ -812,10 +812,10 @@ fn bits_projectiles_through_materials_and_bodies() -> Result[(), ()] {
     matches_recording(
         r,
         [
-            1444309501516805670u64,
-            17936337071554619641u64,
-            10953655414165484750u64,
-            14565828725831273666u64,
+            2656754223398572420u64,
+            17754902704024449734u64,
+            15445496351235875694u64,
+            9981759035900519467u64,
         ],
     )
     Ok(())
