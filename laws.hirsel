@@ -1796,6 +1796,37 @@ fn law_a_hung_pair_sleeps_and_wakes_together() -> Result[(), ()] {
     Ok(())
 }
 
+/// Waking the end of a chain in reverse joint order reaches every sleeper
+/// in one step, but cannot cross the stationary anchor into a second chain.
+@test
+fn law_waking_backwards_through_joints_stops_at_a_fixed_support() -> Result[(), ()] {
+    let mut rig = new_joint_rig()
+    let mut ids: List[body.BodyId] = list.new()
+    let zero = math.VEC3_ZERO
+    for i in 0u32 .. 10u32 {
+        let kind: body.BodyKind = if i == 7u32 {
+            Static
+        } else {
+            Dynamic
+        }
+        let y: f32 = float.from_int(i)
+        let id = rig_box(mut rig, kind, true, v3(0.0, -y, 0.0), zero, zero)
+        list.push(mut ids, id)
+        if i != 0u32 && i != 7u32 {
+            sleep_body(mut rig.world, id)
+        }
+    }
+    for k in 0u32 .. 9u32 {
+        let i = 8u32 - k
+        hang(mut rig.world, 0u32, ids[i], ids[i + 1u32])
+    }
+    step_world(mut rig.world, 1.0 / 60.0)
+    for i in 0u32 .. 10u32 {
+        assert(body.is_sleeping(rig.world.bodies, ids[i].index) == (i > 7u32))
+    }
+    Ok(())
+}
+
 fn same_body_bits(wa: World, a: body.BodyId, wb: World, b: body.BodyId) -> bool noalloc {
     let xa = body.get_transform(wa.bodies, a)
     let xb = body.get_transform(wb.bodies, b)
