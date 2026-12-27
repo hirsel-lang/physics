@@ -370,7 +370,11 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
     true
 }
 
-fn each_joint(mut w: World, visit: scoped fn(mut body.BodyStore, u32, u32) -> () noalloc) noalloc {
+fn each_joint(
+    mut w: World,
+    spherical: bool,
+    visit: scoped fn(mut body.BodyStore, u32, u32) -> () noalloc,
+) noalloc {
     for j in w.distance_joints {
         if j.active {
             visit(mut w.bodies, j.body_a, j.body_b)
@@ -385,6 +389,9 @@ fn each_joint(mut w: World, visit: scoped fn(mut body.BodyStore, u32, u32) -> ()
         if j.active {
             visit(mut w.bodies, j.body_a, j.body_b)
         }
+    }
+    if !spherical {
+        return
     }
     for slot in w.spherical_joints {
         if let Some(j) = slot.joint {
@@ -421,8 +428,11 @@ fn wake_member(mut bodies: body.BodyStore, i: u32) noalloc {
 
 fn wake_across_joints(mut w: World) noalloc {
     let mut woke = false
+    // While the plan holds no body falls asleep, so a plan with no sleeping body has none to wake.
+    let sleepers = w.spherical_plan.asleep || !joint.plan_holds(w.spherical_plan, w.bodies)
     each_joint(
         mut w,
+        sleepers,
         fn(mut bodies, a, b) noalloc {
             if joint.wake_pair(mut bodies, a, b) {
                 woke = true
@@ -438,6 +448,7 @@ fn wake_across_joints(mut w: World) noalloc {
     woke = false
     each_joint(
         mut w,
+        true,
         fn(mut bodies, a, b) noalloc {
             bodies.contact_depth[a] = a
             bodies.contact_depth[b] = b
@@ -447,9 +458,10 @@ fn wake_across_joints(mut w: World) noalloc {
         },
     )
     if woke {
-        each_joint(mut w, link_sleepers)
+        each_joint(mut w, true, link_sleepers)
         each_joint(
             mut w,
+            true,
             fn(mut bodies, a, b) noalloc {
                 wake_member(mut bodies, a)
                 wake_member(mut bodies, b)

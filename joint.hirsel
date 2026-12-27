@@ -1966,12 +1966,14 @@ pub type SphericalPlan {
     // The plan holds while this is the revision of the bodies and no joint came or went.
     revision: u32,
     current: bool,
+    // Some joint holds a sleeping body.
+    asleep: bool,
     softness: math.Softness,
     work_a: Inline[EndWork, 4],
     work_b: Inline[EndWork, 4],
     push: Inline[contact.Wide8, 4],
-    turn_a: Inline[Inline[f32, 32], 4],
-    turn_b: Inline[Inline[f32, 32], 4],
+    turn_a: Inline[Inline[f32, 56], 4],
+    turn_b: Inline[Inline[f32, 56], 4],
 }
 
 const EMPTY_END: JointEnd = JointEnd(
@@ -2022,12 +2024,13 @@ pkg fn new_plan() -> SphericalPlan {
         singles: list.new(),
         revision: 0u32,
         current: false,
+        asleep: false,
         softness: math.SOFTNESS_ZERO,
         work_a: [NO_END_WORK; 4],
         work_b: [NO_END_WORK; 4],
         push: [contact.ZERO8; 4],
-        turn_a: [[0.0f32; 32]; 4],
-        turn_b: [[0.0f32; 32]; 4],
+        turn_a: [[0.0f32; 56]; 4],
+        turn_b: [[0.0f32; 56]; 4],
     )
 }
 
@@ -2108,6 +2111,7 @@ fn plan_spherical(
     let mut k = 0u64
     let mut spans = 0u64
     let mut singles = 0u64
+    plan.asleep = false
     while i < n {
         let Some(head) = slots[order[i]].joint else {
             fail("empty slot in joint order")
@@ -2125,6 +2129,9 @@ fn plan_spherical(
                 break
             }
             i += 1u64
+            if body.is_sleeping(bodies, j.body_a) || body.is_sleeping(bodies, j.body_b) {
+                plan.asleep = true
+            }
             if !pair_awake(bodies, j.body_a, j.body_b) {
                 continue
             }
@@ -2189,7 +2196,7 @@ fn plan_spherical(
 
 fn load_end(
     mut end: JointEnd,
-    mut turn: Inline[f32, 32],
+    mut turn: Inline[f32, 56],
     sims: Columns[body.BodySim],
     used: u64,
 ) noalloc {
@@ -2200,6 +2207,10 @@ fn load_end(
         turn[lane + 8u64] = q.y
         turn[lane + 16u64] = q.z
         turn[lane + 24u64] = q.w
+        let c = sims.center[i]
+        turn[lane + 32u64] = c.x
+        turn[lane + 40u64] = c.y
+        turn[lane + 48u64] = c.z
         let m = sims.inv_inertia_world[i]
         end.inertia[lane] = m.xx
         end.inertia[lane + 8u64] = m.xy
@@ -2218,9 +2229,35 @@ fn wide_at(from: Inline[f32, 24]) -> contact.Wide8 noalloc {
     )
 }
 
+// How far apart the centers of the two bodies start.
+fn part_centers(
+    mut rows: List[SphericalBatch],
+    turns_a: Inline[Inline[f32, 56], 4],
+    turns_b: Inline[Inline[f32, 56], 4],
+    at: u64,
+    end: u64,
+) noalloc {
+    for k in at .. end {
+        let a = contact.Wide8(
+            x: inline.lanes(turns_a[k - at], 32u64),
+            y: inline.lanes(turns_a[k - at], 40u64),
+            z: inline.lanes(turns_a[k - at], 48u64),
+        )
+        let b = contact.Wide8(
+            x: inline.lanes(turns_b[k - at], 32u64),
+            y: inline.lanes(turns_b[k - at], 40u64),
+            z: inline.lanes(turns_b[k - at], 48u64),
+        )
+        let d = contact.sub8(b, a)
+        inline.set_lanes(mut rows[k].delta, 0u64, d.x)
+        inline.set_lanes(mut rows[k].delta, 8u64, d.y)
+        inline.set_lanes(mut rows[k].delta, 16u64, d.z)
+    }
+}
+
 fn frame_ends(
     mut ends: List[JointEnd],
-    turns: Inline[Inline[f32, 32], 4],
+    turns: Inline[Inline[f32, 56], 4],
     at: u64,
     end: u64,
 ) noalloc {
@@ -2275,15 +2312,8 @@ pkg fn prepare_spherical(
             load_end(mut plan.a[k], mut plan.turn_a[k - span.at], bodies.sims, used)
             load_end(mut plan.b[k], mut plan.turn_b[k - span.at], bodies.sims, used)
             let mut point: Inline[f32, 24] = [0.0f32; 24]
-            for lane in 0u64 .. used {
-                let d = math.v3_sub(
-                    bodies.sims.center[plan.b[k].ids[lane]],
-                    bodies.sims.center[plan.a[k].ids[lane]],
-                )
-                rows[k].delta[lane] = d.x
-                rows[k].delta[lane + 8u64] = d.y
-                rows[k].delta[lane + 16u64] = d.z
-                if enable_warm_start {
+            if enable_warm_start {
+                for lane in 0u64 .. used {
                     if let Some(j) = slots[rows[k].slots[lane]].joint {
                         point[lane] = j.point_impulse.x
                         point[lane + 8u64] = j.point_impulse.y
@@ -2293,6 +2323,7 @@ pkg fn prepare_spherical(
             }
             rows[k].point = wide_at(point)
         }
+        part_centers(mut rows, plan.turn_a, plan.turn_b, span.at, span.end)
         frame_ends(mut plan.a, plan.turn_a, span.at, span.end)
         frame_ends(mut plan.b, plan.turn_b, span.at, span.end)
         // The anchors that will not turn again are turned here once.
