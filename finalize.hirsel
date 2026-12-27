@@ -6,26 +6,15 @@
 // How many rows one pass moves before the next pass starts. `bodies.moves` has as many.
 pkg const SPAN: u64 = 4
 
-pkg const POSITION: u64 = 0
-
-pkg const SLEEP: u64 = 3
-
-pkg const ROTATION: u64 = 4
+pkg const TURNED: u64 = 0
 
 pkg const UPPER: u64 = 8
 
-pkg const LOWER: u64 = 12
-
 pkg const LOW: u64 = 16
 
+pkg const SLEEP: u64 = 19
+
 pkg const HIGH: u64 = 20
-
-// The centre lies in the last place of the two inertia rows and of the low corner.
-pkg const CENTER_X: u64 = 11
-
-pkg const CENTER_Y: u64 = 15
-
-pkg const CENTER_Z: u64 = 19
 
 fn put3(mut to: Inline[f32, 24], lane: u64, v: math.Vec3) noalloc {
     to[lane] = v.x
@@ -70,7 +59,15 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
         let mut extent: Inline[f32, 24] = [0.0f32; 24]
         let mut local: Inline[f32, 24] = [0.0f32; 24]
         let mut reach: Inline[f32, 8] = [0.0f32; 8]
+        let mut inv_mass: Inline[f32, 8] = [0.0f32; 8]
+        let mut linear_damping: Inline[f32, 8] = [0.0f32; 8]
+        let mut angular_damping: Inline[f32, 8] = [0.0f32; 8]
+        let mut gravity_scale: Inline[f32, 8] = [0.0f32; 8]
+        let mut sleep_threshold: Inline[f32, 8] = [0.0f32; 8]
         let mut fast_motion: Inline[f32, 8] = [0.0f32; 8]
+        let mut gyro_mask = 0u64
+        let mut sleep_mask = 0u64
+        let mut bullet_mask = 0u64
         let mut hulls = 0u32
         let mut boxes = 0u32
         let mut spheres = 0u32
@@ -109,10 +106,33 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
                     hulls += 1u32
                 },
             }
+            let dm = view bodies.damping_mass[int.widen(i)]
+            let im = dm[2]
+            linear_damping[lane] = dm[0]
+            angular_damping[lane] = dm[1]
+            inv_mass[lane] = im
+            gravity_scale[lane] = if float.gt(im, 0.0) {
+                dm[3]
+            } else {
+                0.0
+            }
+            sleep_threshold[lane] = bodies.metas.sleep_threshold[i]
+            let flags = bodies.sims.flags[i]
+            if k < count {
+                if (flags & body.BODY_FLAG_ENABLE_GYRO) != 0u32 {
+                    gyro_mask |= 1u64 << lane
+                }
+                if (flags & body.BODY_FLAG_ENABLE_SLEEP) != 0u32 {
+                    sleep_mask |= 1u64 << lane
+                }
+                if (flags & body.BODY_FLAG_IS_BULLET) != 0u32 {
+                    bullet_mask |= 1u64 << lane
+                }
+            }
             fast_motion[lane] = bodies.metas.safety_factor[i] * bodies.sims.min_extent[i]
             put3(mut extent, lane, bodies.sims.max_extent[i])
-            put3(mut local, lane, bodies.sims.local_center[i])
-            put_pose(mut pose, lane, bodies.sims.transform[i].q, bodies.sims.center[i])
+            put3(mut local, lane, body.body_local_center(bodies, i))
+            put_pose(mut pose, lane, body.body_rotation(bodies, i), body.body_center(bodies, i))
             let m = bodies.sims.inv_inertia_local[i]
             inertia[lane] = m.xx
             inertia[lane + 8] = m.xy
@@ -121,10 +141,20 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
             inertia[lane + 32] = m.yz
             inertia[lane + 40] = m.zz
         }
+        let inv_mass8: contact.Lane8 = inline.lanes(inv_mass, 0u64)
+        bodies.mover_ids[g] = ids
+        bodies.mover_gains[
+            g
+        ] = body.MoverGain(
+            inv_mass: inv_mass8,
+            linear_damping: inline.lanes(linear_damping, 0u64),
+            angular_damping: inline.lanes(angular_damping, 0u64),
+            gravity_scale: inline.lanes(gravity_scale, 0u64),
+            gyro_mask,
+        )
         bodies.movers[
             g
         ] = body.Mover(
-            ids,
             a: wide8(a),
             b: wide8(b),
             reach: inline.lanes(reach, 0u64),
@@ -139,7 +169,11 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
                 zz: inline.lanes(inertia, 40u64),
             ),
             pose,
+            inv_mass: inv_mass8,
+            sleep_threshold: inline.lanes(sleep_threshold, 0u64),
             fast_motion: inline.lanes(fast_motion, 0u64),
+            sleep_mask,
+            bullet_mask,
             hulls,
             boxes,
             spheres,
@@ -167,8 +201,8 @@ pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
     } else {
         first + 1u64
     }
-    let q = bodies.sims.transform[i].q
-    let c = bodies.sims.center[i]
+    let q = body.body_rotation(bodies, i)
+    let c = body.body_center(bodies, i)
     for lane in first .. end {
         put_pose(mut bodies.movers[g].pose, lane, q, c)
     }
@@ -178,16 +212,20 @@ pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
 // are not written. Each pass is a loop without calls or branches, so that it runs eight lanes wide.
 pkg fn move_rows(
     mut movers: List[body.Mover],
+    mover_ids: List[Inline[u32, 8]],
     states: Columns[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
     dt: f32,
     half_inv_dt: f32,
+    enable_sleep: bool,
+    enable_continuous: bool,
 ) noalloc {
-    load_rows(movers, states, mut moves, at, end)
+    load_rows_motion(mover_ids, states, mut moves, at, end)
+    load_rows_pose(mover_ids, states, mut moves, at, end)
     find_speeds(movers, mut moves, at, end)
-    find_motions(movers, mut moves, at, end, dt, half_inv_dt)
+    find_motions(movers, mut moves, at, end, dt, half_inv_dt, enable_sleep, enable_continuous)
     turn_rows(mut movers, mut moves, at, end)
     turn_inertia(movers, mut moves, at, end)
     let mut spheres = 0u32
@@ -212,29 +250,29 @@ pkg fn move_rows(
     spread(movers, mut moves, at, end)
 }
 
-fn load_rows(
-    movers: List[body.Mover],
+fn load_rows_motion(
+    mover_ids: List[Inline[u32, 8]],
     states: Columns[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
 ) noalloc {
     for g in at .. end {
-        let row = view movers[g]
-        let l0: contact.Lane8 = inline.lanes(states.motion[row.ids[0]].row, 0u64)
-        let h0: contact.Lane8 = inline.lanes(states.motion[row.ids[4]].row, 0u64)
+        let ids = view mover_ids[g]
+        let l0: contact.Lane8 = inline.lanes(states.motion[ids[0]].row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(states.motion[ids[4]].row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(states.motion[row.ids[1]].row, 0u64)
-        let h1: contact.Lane8 = inline.lanes(states.motion[row.ids[5]].row, 0u64)
+        let l1: contact.Lane8 = inline.lanes(states.motion[ids[1]].row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(states.motion[ids[5]].row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(states.motion[row.ids[2]].row, 0u64)
-        let h2: contact.Lane8 = inline.lanes(states.motion[row.ids[6]].row, 0u64)
+        let l2: contact.Lane8 = inline.lanes(states.motion[ids[2]].row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(states.motion[ids[6]].row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(states.motion[row.ids[3]].row, 0u64)
-        let h3: contact.Lane8 = inline.lanes(states.motion[row.ids[7]].row, 0u64)
+        let l3: contact.Lane8 = inline.lanes(states.motion[ids[3]].row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(states.motion[ids[7]].row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let v = contact.across8(p0, p1, p2, p3)
@@ -242,22 +280,31 @@ fn load_rows(
         moves[g - at].v = v
         moves[g - at].w = w
     }
+}
+
+fn load_rows_pose(
+    mover_ids: List[Inline[u32, 8]],
+    states: Columns[body.BodyState],
+    mut moves: List[body.Move],
+    at: u64,
+    end: u64,
+) noalloc {
     for g in at .. end {
-        let row = view movers[g]
-        let l0: contact.Lane8 = inline.lanes(states.pose[row.ids[0]].row, 0u64)
-        let h0: contact.Lane8 = inline.lanes(states.pose[row.ids[4]].row, 0u64)
+        let ids = view mover_ids[g]
+        let l0: contact.Lane8 = inline.lanes(states.pose[ids[0]].row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(states.pose[ids[4]].row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(states.pose[row.ids[1]].row, 0u64)
-        let h1: contact.Lane8 = inline.lanes(states.pose[row.ids[5]].row, 0u64)
+        let l1: contact.Lane8 = inline.lanes(states.pose[ids[1]].row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(states.pose[ids[5]].row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(states.pose[row.ids[2]].row, 0u64)
-        let h2: contact.Lane8 = inline.lanes(states.pose[row.ids[6]].row, 0u64)
+        let l2: contact.Lane8 = inline.lanes(states.pose[ids[2]].row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(states.pose[ids[6]].row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(states.pose[row.ids[3]].row, 0u64)
-        let h3: contact.Lane8 = inline.lanes(states.pose[row.ids[7]].row, 0u64)
+        let l3: contact.Lane8 = inline.lanes(states.pose[ids[3]].row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(states.pose[ids[7]].row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let shift = contact.across8(p0, p1, p2, p3)
@@ -305,10 +352,22 @@ fn find_motions(
     end: u64,
     dt: f32,
     half_inv_dt: f32,
+    enable_sleep: bool,
+    enable_continuous: bool,
 ) noalloc {
     let two: contact.Lane8 = simd.splat(2.0)
     let half_inv: contact.Lane8 = simd.splat(half_inv_dt)
     let step: contact.Lane8 = simd.splat(dt)
+    let sleep_on = if enable_sleep {
+        255u64
+    } else {
+        0u64
+    }
+    let fast_on = if enable_continuous {
+        255u64
+    } else {
+        0u64
+    }
     for g in at .. end {
         let row = view movers[g]
         let old = contact.Wide8(
@@ -338,8 +397,15 @@ fn find_motions(
         let half_rate = simd.mul(half_inv, motion)
         let ahead = simd.mul(speed, step)
         let farthest = simd.select(simd.gt(motion, ahead), motion, ahead)
-        moves[g - at].fast = simd.bitmask(simd.gt(farthest, row.fast_motion))
-        moves[g - at].sleep = simd.select(simd.gt(speed, half_rate), speed, half_rate)
+        let sleep = simd.select(simd.gt(speed, half_rate), speed, half_rate)
+        let below = ~simd.bitmask(simd.gt(sleep, row.sleep_threshold)) & 255u64
+        let sleeping = below & row.sleep_mask & sleep_on
+        let fast = (simd.bitmask(simd.gt(farthest, row.fast_motion)) | row.bullet_mask)
+            & fast_on
+            & ~sleeping
+        moves[g - at].sleeping = sleeping
+        moves[g - at].fast = fast
+        moves[g - at].sleep = sleep
     }
 }
 
@@ -619,8 +685,9 @@ fn shift_hulls(movers: List[body.Mover], mut moves: List[body.Move], at: u64, en
     }
 }
 
-// Turn the results of each row into one row per body.
+// Turn the results of each row into whole-lane rows per body.
 fn spread(movers: List[body.Mover], mut moves: List[body.Move], at: u64, end: u64) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0)
     for g in at .. end {
         let q = contact.Wide8(
             x: inline.lanes(movers[g].pose, 0u64),
@@ -628,54 +695,57 @@ fn spread(movers: List[body.Mover], mut moves: List[body.Move], at: u64, end: u6
             z: inline.lanes(movers[g].pose, 16u64),
         )
         let q_w: contact.Lane8 = inline.lanes(movers[g].pose, 24u64)
-        let first = contact.down8(moves[g - at].p, moves[g - at].sleep)
-        let second = contact.down8(q, q_w)
+        let c = contact.Wide8(
+            x: inline.lanes(movers[g].pose, 32u64),
+            y: inline.lanes(movers[g].pose, 40u64),
+            z: inline.lanes(movers[g].pose, 48u64),
+        )
+        let first = contact.down8(q, q_w)
+        let second = contact.down8(c, zero)
         inline.set_lanes(
             mut moves[g - at].rows[0],
-            POSITION,
+            TURNED,
             simd.shuffle(first.a, second.a, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[4],
-            POSITION,
+            TURNED,
             simd.shuffle(first.a, second.a, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[1],
-            POSITION,
+            TURNED,
             simd.shuffle(first.b, second.b, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[5],
-            POSITION,
+            TURNED,
             simd.shuffle(first.b, second.b, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[2],
-            POSITION,
+            TURNED,
             simd.shuffle(first.c, second.c, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[6],
-            POSITION,
+            TURNED,
             simd.shuffle(first.c, second.c, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[3],
-            POSITION,
+            TURNED,
             simd.shuffle(first.d, second.d, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
             mut moves[g - at].rows[7],
-            POSITION,
+            TURNED,
             simd.shuffle(first.d, second.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
     }
     for g in at .. end {
-        let x: contact.Lane8 = inline.lanes(movers[g].pose, 32u64)
-        let y: contact.Lane8 = inline.lanes(movers[g].pose, 40u64)
-        let first = contact.down8(moves[g - at].upper, x)
-        let second = contact.down8(moves[g - at].lower, y)
+        let first = contact.down8(moves[g - at].upper, movers[g].inv_mass)
+        let second = contact.down8(moves[g - at].lower, zero)
         inline.set_lanes(
             mut moves[g - at].rows[0],
             UPPER,
@@ -717,10 +787,8 @@ fn spread(movers: List[body.Mover], mut moves: List[body.Move], at: u64, end: u6
             simd.shuffle(first.d, second.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
     }
-    let zero: contact.Lane8 = simd.splat(0.0)
     for g in at .. end {
-        let z: contact.Lane8 = inline.lanes(movers[g].pose, 48u64)
-        let first = contact.down8(moves[g - at].low, z)
+        let first = contact.down8(moves[g - at].low, moves[g - at].sleep)
         let second = contact.down8(moves[g - at].high, zero)
         inline.set_lanes(
             mut moves[g - at].rows[0],
@@ -762,5 +830,127 @@ fn spread(movers: List[body.Mover], mut moves: List[body.Move], at: u64, end: u6
             LOW,
             simd.shuffle(first.d, second.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
+    }
+    for g in at .. end {
+        let p = contact.down8(moves[g - at].p, zero)
+        inline.set_lanes(mut moves[g - at].positions[0], 0u64, p.a)
+        inline.set_lanes(mut moves[g - at].positions[1], 0u64, p.b)
+        inline.set_lanes(mut moves[g - at].positions[2], 0u64, p.c)
+        inline.set_lanes(mut moves[g - at].positions[3], 0u64, p.d)
+    }
+}
+
+// Copy full groups of eight finalized bodies back into the body rows in whole lanes.
+// One flat loop with no branches or calls, so AVX2 runs across the whole span in one dispatch.
+pkg fn store_rows_plain(
+    mover_ids: List[Inline[u32, 8]],
+    moves: List[body.Move],
+    mut turned: List[Inline[f32, 8]],
+    mut positions: List[Inline[f32, 4]],
+    mut turns: List[Inline[f32, 8]],
+    mut states: Columns[body.BodyState],
+    mut metas: Columns[body.BodyMeta],
+    at: u64,
+    full_end: u64,
+) noalloc {
+    let rest: contact.Lane8 = inline.lanes(body.REST_POSE.row, 0u64)
+    for step in 0u64 .. (full_end - at) * 4u64 {
+        let dg = step >> 2u64
+        let k = step & 3u64
+        let move = view moves[dg]
+        let ids = view mover_ids[at + dg]
+
+        let i0 = ids[k]
+        let i0_64: u64 = int.widen(i0)
+        let row0 = view move.rows[k]
+        let t0: contact.Lane8 = inline.lanes(row0, TURNED)
+        let u0: contact.Lane8 = inline.lanes(row0, UPPER)
+        let p0: contact.Lane = inline.lanes(move.positions[k], 0u64)
+        inline.set_lanes(mut turned[i0_64], 0u64, t0)
+        inline.set_lanes(mut positions[i0_64], 0u64, p0)
+        inline.set_lanes(mut turns[i0_64], 0u64, u0)
+        inline.set_lanes(mut states.pose[i0].row, 0u64, rest)
+        metas.sleep_velocity[i0] = row0[SLEEP]
+        metas.aabb[i0].min = math3d.Vec3(x: row0[LOW], y: row0[LOW + 1], z: row0[LOW + 2])
+        metas.aabb[i0].max = math3d.Vec3(x: row0[HIGH], y: row0[HIGH + 1], z: row0[HIGH + 2])
+
+        let k4 = k + 4u64
+        let i4 = ids[k4]
+        let i4_64: u64 = int.widen(i4)
+        let row4 = view move.rows[k4]
+        let t4: contact.Lane8 = inline.lanes(row4, TURNED)
+        let u4: contact.Lane8 = inline.lanes(row4, UPPER)
+        let p4: contact.Lane = inline.lanes(move.positions[k], 4u64)
+        inline.set_lanes(mut turned[i4_64], 0u64, t4)
+        inline.set_lanes(mut positions[i4_64], 0u64, p4)
+        inline.set_lanes(mut turns[i4_64], 0u64, u4)
+        inline.set_lanes(mut states.pose[i4].row, 0u64, rest)
+        metas.sleep_velocity[i4] = row4[SLEEP]
+        metas.aabb[i4].min = math3d.Vec3(x: row4[LOW], y: row4[LOW + 1], z: row4[LOW + 2])
+        metas.aabb[i4].max = math3d.Vec3(x: row4[HIGH], y: row4[HIGH + 1], z: row4[HIGH + 2])
+    }
+}
+
+pkg fn clear_fast_flags(
+    mover_ids: List[Inline[u32, 8]],
+    mut sims: Columns[body.BodySim],
+    at: u64,
+    full_end: u64,
+) noalloc {
+    let clear_flags = ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
+    for g in at .. full_end {
+        let ids = view mover_ids[g]
+        for lane in 0u64 .. 8u64 {
+            let i = ids[lane]
+            sims.flags[i] = sims.flags[i] & clear_flags
+        }
+    }
+}
+
+pkg fn clear_wrenches(mut bodies: body.BodyStore) noalloc {
+    let zero8: contact.Lane8 = simd.splat(0.0f32)
+    let count: u64 = int.widen(bodies.active_count)
+    for k in 0u64 .. count {
+        inline.set_lanes(mut bodies.wrenches[int.widen(bodies.active[k])], 0u64, zero8)
+    }
+    bodies.has_wrench = false
+}
+
+// Copy the trailing partial group of fewer than eight finalized bodies.
+pkg fn store_tail(
+    ids: Inline[u32, 8],
+    move: body.Move,
+    mut sims: Columns[body.BodySim],
+    mut turned: List[Inline[f32, 8]],
+    mut positions: List[Inline[f32, 4]],
+    mut turns: List[Inline[f32, 8]],
+    mut states: Columns[body.BodyState],
+    mut metas: Columns[body.BodyMeta],
+    width: u64,
+    clear_flags: bool,
+) noalloc {
+    let rest: contact.Lane8 = inline.lanes(body.REST_POSE.row, 0u64)
+    let mask = ~(body.BODY_FLAG_HAD_TOI | body.BODY_FLAG_IS_FAST)
+    for lane in 0u64 .. width {
+        let i = ids[lane]
+        let i64: u64 = int.widen(i)
+        let row = view move.rows[lane]
+        let t: contact.Lane8 = inline.lanes(row, TURNED)
+        let u: contact.Lane8 = inline.lanes(row, UPPER)
+        let p: contact.Lane = if lane < 4u64 {
+            inline.lanes(move.positions[lane], 0u64)
+        } else {
+            inline.lanes(move.positions[lane - 4u64], 4u64)
+        }
+        if clear_flags {
+            sims.flags[i] = sims.flags[i] & mask
+        }
+        inline.set_lanes(mut turned[i64], 0u64, t)
+        inline.set_lanes(mut positions[i64], 0u64, p)
+        inline.set_lanes(mut turns[i64], 0u64, u)
+        inline.set_lanes(mut states.pose[i].row, 0u64, rest)
+        metas.sleep_velocity[i] = row[SLEEP]
+        metas.aabb[i].min = math3d.Vec3(x: row[LOW], y: row[LOW + 1], z: row[LOW + 2])
+        metas.aabb[i].max = math3d.Vec3(x: row[HIGH], y: row[HIGH + 1], z: row[HIGH + 2])
     }
 }

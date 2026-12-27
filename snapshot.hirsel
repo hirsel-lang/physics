@@ -4,6 +4,11 @@
 // carries to the next one, belongs here too.
 pub type BodySnapshot {
     sim: body.BodySim,
+    turned: Inline[f32, 8],
+    position: Inline[f32, 4],
+    damping_mass: Inline[f32, 8],
+    turn: Inline[f32, 8],
+    wrench: Inline[f32, 8],
     state: body.BodyState,
     meta: body.BodyMeta,
     shape: shape.Shape,
@@ -65,7 +70,20 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
         let Some(meta) = columns.get(w.bodies.metas, at) else {
             break
         }
-        list.push(mut bodies, BodySnapshot(sim, state, meta, shape: w.bodies.shapes[at]))
+        list.push(
+            mut bodies,
+            BodySnapshot(
+                sim,
+                turned: w.bodies.turned[at],
+                position: w.bodies.positions[at],
+                damping_mass: w.bodies.damping_mass[at],
+                turn: w.bodies.turns[at],
+                wrench: w.bodies.wrenches[at],
+                state,
+                meta,
+                shape: w.bodies.shapes[at],
+            ),
+        )
     }
     let capacity = contact.warm_capacity(w.contacts.warm_start)
     let mut warm_entries: List[
@@ -153,12 +171,18 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     for i in 0u32 .. w.bodies.count {
         let at: u64 = int.widen(i)
         body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
+        w.bodies.turned[at] = snap.bodies[at].turned
+        w.bodies.positions[at] = snap.bodies[at].position
+        w.bodies.damping_mass[at] = snap.bodies[at].damping_mass
+        w.bodies.turns[at] = snap.bodies[at].turn
+        w.bodies.wrenches[at] = snap.bodies[at].wrench
         body.set_body_state(mut w.bodies.states, i, snap.bodies[at].state)
         body.set_body_meta(mut w.bodies.metas, i, snap.bodies[at].meta)
         w.bodies.shapes[at] = snap.bodies[at].shape
         w.bodies.sims.contact_revision[i] = snap.bodies[at].sim.contact_revision
         w.bodies.metas.contact_revision[i] = snap.bodies[at].meta.contact_revision
     }
+    w.bodies.has_wrench = true
     body.restore_life(mut w.bodies, snap.body_life)
     contact.restore_pairs(mut w.contacts.pairs, snap.pairs, snap.loose)
     copy_over(mut w.contacts.pairs.resting, snap.resting)
@@ -276,7 +300,7 @@ pub fn hash_state_sha256(
     sha_add_u32(mut h, bodies.count)
     let mut bi: u32 = 0u32
     while bi < bodies.count {
-        let xf = bodies.sims.transform[bi]
+        let xf = body.body_transform(bodies, bi)
         sha_add_v3(mut h, xf.p)
         sha_add_quat(mut h, xf.q)
         sha_add_v3(mut h, body.linear_velocity(bodies.states, bi))

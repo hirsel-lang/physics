@@ -485,7 +485,7 @@ pkg fn raycast_bodies(
         if bi != skip
             && body.is_enabled(bodies, bi)
             && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
-            let xf = bodies.sims.transform[bi]
+            let xf = body.body_transform(bodies, bi)
             let found = match bodies.shapes[int.widen(bi)].kind {
                 Sphere(center: c, radius: r) => {
                     let wc = math.tf_point(xf, c)

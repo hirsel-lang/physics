@@ -742,8 +742,8 @@ fn refill_pair(
     j: u32,
     mut work: narrowphase.HullWork,
 ) noalloc {
-    let a = bodies.sims.transform[i]
-    let b = bodies.sims.transform[j]
+    let a = body.body_transform(bodies, i)
+    let b = body.body_transform(bodies, j)
     let relative = math.tf_inv_mul(a, b)
     let revision_a = body.contact_revision(bodies, i)
     let revision_b = body.contact_revision(bodies, j)
@@ -782,7 +782,13 @@ fn refill_pair(
     }
     let drift = contact.drift_row(manifold.point_count)
     contact.set_drift(mut pair, drift)
-    contact.keep_local_manifold(mut pair, manifold, a, bodies.sims.center[i], bodies.sims.center[j])
+    contact.keep_local_manifold(
+        mut pair,
+        manifold,
+        a,
+        body.body_center(bodies, i),
+        body.body_center(bodies, j),
+    )
     pair.axis = axis
     if manifold.point_count == 0u32 {
         return
@@ -1132,12 +1138,10 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
         )
         flags |= w.bodies.sims.flags[i]
         // `body.pack_pose`, written out: a call per body doubles the cost of the loop.
-        let q = w.bodies.sims.transform[i].q
-        inline.set_lanes(mut w.bodies.poses[i].turned, 0u64, simd.from([q.x, q.y, q.z, q.w]))
-        let c = w.bodies.sims.center[i]
-        inline.set_lanes(mut w.bodies.poses[i].turned, 4u64, simd.from([c.x, c.y, c.z, 0.0f32]))
-        let p = w.bodies.sims.transform[i].p
-        w.bodies.poses[i].position = simd.from([p.x, p.y, p.z, 0.0f32])
+        let i64: u64 = int.widen(i)
+        let turned: contact.Lane8 = inline.lanes(w.bodies.turned[i64], 0u64)
+        inline.set_lanes(mut w.bodies.poses[i].turned, 0u64, turned)
+        w.bodies.poses[i].position = inline.lanes(w.bodies.positions[i64], 0u64)
         let low = w.bodies.metas.aabb[i].min
         w.bodies.poses[i].min = simd.from([low.x, low.y, low.z, 0.0f32])
         let high = w.bodies.metas.aabb[i].max
@@ -1515,8 +1519,8 @@ fn generate_contacts(
                     grid,
                     w.config.voxel_size_m,
                     sh.kind,
-                    w.bodies.sims.transform[bi],
-                    w.bodies.sims.center[bi],
+                    body.body_transform(w.bodies, bi),
+                    body.body_center(w.bodies, bi),
                     mut scratch,
                 )
                 let mut mi: u32 = 0u32

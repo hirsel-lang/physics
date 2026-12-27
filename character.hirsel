@@ -457,8 +457,8 @@ fn gather_capsule_contacts(
         if body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb, bodies.metas.aabb[bi]) {
             let wm = narrowphase.collide_shapes(
                 bodies.shapes[int.widen(bi)].kind,
-                bodies.sims.transform[bi],
-                bodies.sims.center[bi],
+                body.body_transform(bodies, bi),
+                body.body_center(bodies, bi),
                 kind,
                 xf,
                 pos,
@@ -857,7 +857,7 @@ pub fn step_character(
     ch.yaw = input.yaw
     ch.step_height_offset = 0.0
     if ch.seated_body_id != contact.BODY_INDEX_STATIC {
-        let veh_xf = bodies.sims.transform[ch.seated_body_id]
+        let veh_xf = body.body_transform(bodies, ch.seated_body_id)
         let world_seat = math.tf_mul(veh_xf, ch.seat_local_pose)
         ch.position = world_seat.p
         ch.velocity = body.linear_velocity(bodies.states, ch.seated_body_id)
@@ -910,7 +910,7 @@ pub fn step_character(
         if body.is_enabled(bodies, bid) {
             let v_body = body.linear_velocity(bodies.states, bid)
             let w_body = body.angular_velocity(bodies.states, bid)
-            let c_body = bodies.sims.center[bid]
+            let c_body = body.body_center(bodies, bid)
             let r_feet = math.v3_sub(ch.position, c_body)
             let v_ground = math.v3_add(v_body, math.v3_cross(w_body, r_feet))
             // Carry player smoothly with platform + yaw rotation around COM

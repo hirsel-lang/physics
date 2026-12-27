@@ -127,7 +127,7 @@ fn checkpoint(w: physics.World) -> Bytes {
     list.put_word_le(mut b, points)
     list.put_word_le(mut b, 0u64)
     for i in 0u32 .. w.bodies.count {
-        let t = w.bodies.sims.transform[i]
+        let t = physics.body.body_transform(w.bodies, i)
         list.put_word_le(mut b, float.to_bits32(w.bodies.sims.mass[i]))
         put_vec(mut b, t.p)
         list.put_word_le(mut b, float.to_bits32(t.q.x))

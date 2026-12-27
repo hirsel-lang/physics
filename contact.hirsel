@@ -2348,8 +2348,8 @@ pub fn sort_contacts(mut pool: ContactPool) noalloc {
     shell_sort_by_key(mut pool)
 }
 
-fn rolling_mass(sims: Columns[body.BodySim], a: u32, b: u32) -> math.Mat3 noalloc {
-    let inertia = math.sym3_add(sims.inv_inertia_world[a], sims.inv_inertia_world[b])
+fn rolling_mass(turns: List[Inline[f32, 8]], a: u32, b: u32) -> math.Mat3 noalloc {
+    let inertia = math.sym3_add(body.inv_inertia_world(turns, a), body.inv_inertia_world(turns, b))
     math.b3_invert3(math.sym3_to_mat3(inertia))
 }
 
@@ -3122,12 +3122,12 @@ fn load_impulses(
     }
 }
 
-fn load_rolling(mut rare: ContactRare8, batch: ContactWide8, sims: Columns[body.BodySim]) noalloc {
+fn load_rolling(mut rare: ContactRare8, batch: ContactWide8, turns: List[Inline[f32, 8]]) noalloc {
     let mut x: Inline[f32, 24] = [0.0f32; 24]
     let mut y: Inline[f32, 24] = [0.0f32; 24]
     let mut z: Inline[f32, 24] = [0.0f32; 24]
     for lane in 0u64 .. 8u64 {
-        let m = rolling_mass(sims, batch.body_a[lane], batch.body_b[lane])
+        let m = rolling_mass(turns, batch.body_a[lane], batch.body_b[lane])
         x[lane] = m.cx.x
         x[lane + 8u64] = m.cx.y
         x[lane + 16u64] = m.cx.z
@@ -3778,7 +3778,7 @@ pkg fn pack_wide8_bundles(
         if pool.spans[s].rolling {
             for k in at .. end {
                 if simd.any(simd.gt(pool.rare8[k].rolling, zero)) {
-                    load_rolling(mut pool.rare8[k], pool.wide8[k], bodies.sims)
+                    load_rolling(mut pool.rare8[k], pool.wide8[k], bodies.turns)
                 }
             }
         }

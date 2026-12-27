@@ -403,7 +403,7 @@ pub fn wheel_support(
     static_world: shape.StaticWorld,
 ) -> WheelSupport noalloc {
     assert(wheel < veh.wheel_count && veh.body_id < bodies.count)
-    let xf = bodies.sims.transform[veh.body_id]
+    let xf = body.body_transform(bodies, veh.body_id)
     let down_dir = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
     let wc = veh.wheel_configs[wheel]
     let mount_world = math.tf_point(xf, wc.mount_local)
@@ -504,7 +504,7 @@ pkg fn wheel_ray_bounds(veh: Vehicle, bodies: body.BodyStore) -> Option[math.Aab
     if !veh.active || veh.wheel_count == 0u32 || veh.body_id == contact.BODY_INDEX_STATIC {
         return None
     }
-    let xf = bodies.sims.transform[veh.body_id]
+    let xf = body.body_transform(bodies, veh.body_id)
     let down_dir = math.v3_neg(math.q_rotate(xf.q, math.VEC3_AXIS_Y))
     let mut bounds: Option[math.Aabb] = None
     let mut wi: u32 = 0u32
@@ -541,7 +541,7 @@ pub fn pre_step_vehicle(
         return veh
     }
     let bid = veh.body_id
-    let xf = bodies.sims.transform[bid]
+    let xf = body.body_transform(bodies, bid)
     let lin_vel = body.linear_velocity(bodies.states, bid)
     let ang_vel = body.angular_velocity(bodies.states, bid)
     // Helicopter 6-DOF flight model
@@ -703,7 +703,7 @@ pub fn pre_step_vehicle(
             } else {
                 v_right_target
             }
-            let r_wheel = math.v3_sub(mount_world, bodies.sims.center[bid])
+            let r_wheel = math.v3_sub(mount_world, body.body_center(bodies, bid))
             let v_wheel = math.v3_add(lin_vel, math.v3_cross(ang_vel, r_wheel))
             let v_track = math.v3_dot(v_wheel, chassis_fwd)
             let err = v_target - v_track
@@ -751,7 +751,7 @@ pub fn pre_step_vehicle(
                 // The joint keeps its support point and normal in the supporting body's frame, and
                 // the support takes the equal and opposite impulse; the tire is an island edge, so
                 // a sleeping support wakes (`wake_across_tires`).
-                let xf_a = bodies.sims.transform[a]
+                let xf_a = body.body_transform(bodies, a)
                 tj.local_point_a = math.tf_inv_point(xf_a, support.point)
                 tj.local_normal = math.q_inv_rotate(xf_a.q, support.normal)
             }

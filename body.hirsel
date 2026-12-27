@@ -55,22 +55,12 @@ pub type BodyDef {
 
 pub type BodySim {
     contact_revision: u32,
-    transform: math.Transform,
-    center: math.Vec3,
-    local_center: math.Vec3,
-    force: math.Vec3,
-    torque: math.Vec3,
-    inv_mass: f32,
+    flags: u32,
     mass: f32,
+    min_extent: f32,
     inertia_local: math.SymMat3,
     inv_inertia_local: math.SymMat3,
-    inv_inertia_world: math.SymMat3,
-    linear_damping: f32,
-    angular_damping: f32,
-    gravity_scale: f32,
-    min_extent: f32,
     max_extent: math.Vec3,
-    flags: u32,
 }
 
 // A body's linear velocity in lanes 0 to 2 and its angular velocity in lanes 4 to 6. The solver
@@ -112,6 +102,7 @@ pub opaque type BodyLife {
     island_id: List[u32],
     free_slots: List[u32],
     free_count: u32,
+    any_sleep_time: bool,
 }
 
 pub type Integration {
@@ -138,10 +129,19 @@ pub type Sweep {
     rotation: math.Quat,
 }
 
-// What finalize needs of eight awake bodies and only `touch` can change, by lanes, with the pose it
-// left them in.
+// Integration parameters of eight awake bodies, kept apart from `Mover` so `prepare_integration`
+// does not pull shape and inertia rows into cache.
+pub type MoverGain {
+    inv_mass: contact.Lane8,
+    linear_damping: contact.Lane8,
+    angular_damping: contact.Lane8,
+    gravity_scale: contact.Lane8,
+    gyro_mask: u64,
+}
+
+// What finalize needs of eight awake bodies and only `touch` can change, by lanes,
+// with the pose finalize left them in.
 pub type Mover {
-    ids: Inline[u32, 8],
     // Both ends of a sphere or capsule and its radius, or the half extents of a box or of the box
     // around a hull, its centre and `IS_BOX`.
     a: contact.Wide8,
@@ -152,8 +152,12 @@ pub type Mover {
     inv_inertia: contact.Inertia8,
     // The rotation and the centre, one field of eight lanes after another.
     pose: Inline[f32, 56],
+    inv_mass: contact.Lane8,
+    sleep_threshold: contact.Lane8,
     // A body that moves farther than this in a step is swept.
     fast_motion: contact.Lane8,
+    sleep_mask: u64,
+    bullet_mask: u64,
     // How many lanes hold a hull, a box or hull, and a sphere.
     hulls: u32,
     boxes: u32,
@@ -180,9 +184,13 @@ pub type Move {
     lower: contact.Wide8,
     low: contact.Wide8,
     high: contact.Wide8,
+    // The world positions of lanes (0, 4), (1, 5), (2, 6), (3, 7), four floats per body.
+    positions: Inline[Inline[f32, 8], 4],
     // The results of each body, in the order `finalize` gives.
     rows: Inline[Inline[f32, 24], 8],
-    // Lanes that moved far enough to be swept.
+    // Lanes that stayed below their sleep threshold and allow sleep.
+    sleeping: u64,
+    // Lanes that moved far enough to be swept (or are bullets) and are not sleeping.
     fast: u64,
 }
 
@@ -225,9 +233,21 @@ const NO_POSE_ROW: PoseRow = PoseRow(
 // `count` is the high-water mark of used slots: every index below it is a body or a Free slot.
 pub type BodyStore {
     sims: Columns[BodySim],
+    // Rotation in lanes 0 to 3 and centre of mass in lanes 4 to 6.
+    turned: List[Inline[f32, 8]],
+    // World position in lanes 0 to 2, zero in lane 3.
+    positions: List[Inline[f32, 4]],
+    // Linear damping, angular damping, inverse mass, gravity scale; local centre in lanes 4 to 6.
+    damping_mass: List[Inline[f32, 8]],
     // The inverse mass and inertia of each body once more, as the contact solver reads them: xx, xy,
     // xz, the inverse mass, yy, yz and zz. `list_awake` fills the rows and finalize keeps them.
     turns: List[Inline[f32, 8]],
+    // Accumulated force (lanes 0 to 2) and torque (lanes 4 to 6) per body.
+    wrenches: List[Inline[f32, 8]],
+    // Whether any body has non-zero force or torque applied since the last step.
+    has_wrench: bool,
+    // Whether any body may carry BODY_FLAG_HAD_TOI or BODY_FLAG_IS_FAST to clear on finalize.
+    has_fast_flags: bool,
     states: Columns[BodyState],
     metas: Columns[BodyMeta],
     // Apart from `metas`: a hull takes several kilobytes, and a step that reuses its contacts reads
@@ -253,6 +273,8 @@ pub type BodyStore {
     listed: u32,
     // A row for every eight bodies of `active`, as of `movers_listed`.
     movers: List[Mover],
+    mover_ids: List[Inline[u32, 8]],
+    mover_gains: List[MoverGain],
     movers_listed: u32,
     // Scratch of finalize.
     moves: List[Move],
@@ -293,23 +315,15 @@ pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
 
 const EMPTY_SIM: BodySim = BodySim(
     contact_revision: 0u32,
-    transform: math.TRANSFORM_IDENTITY,
-    center: math.VEC3_ZERO,
-    local_center: math.VEC3_ZERO,
-    force: math.VEC3_ZERO,
-    torque: math.VEC3_ZERO,
-    inv_mass: 0.0,
+    flags: 0u32,
     mass: 0.0,
+    min_extent: 0.5,
     inertia_local: math.SYM_MAT3_ZERO,
     inv_inertia_local: math.SYM_MAT3_ZERO,
-    inv_inertia_world: math.SYM_MAT3_ZERO,
-    linear_damping: 0.0,
-    angular_damping: 0.0,
-    gravity_scale: 0.0,
-    min_extent: 0.5,
     max_extent: math3d.Vec3(x: 0.5, y: 0.5, z: 0.5),
-    flags: 0u32,
 )
+
+const REST_TURNED: Inline[f32, 8] = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
 
 fn two_lanes(first: contact.Lane, second: contact.Lane) -> Inline[f32, 8] noalloc {
     let mut row: Inline[f32, 8] = [0.0f32; 8]
@@ -344,8 +358,15 @@ fn empty_shape() -> shape.Shape noalloc {
     shape.make_sphere(0.5, shape.default_material())
 }
 
+const NO_MOVER_GAIN: MoverGain = MoverGain(
+    inv_mass: simd.splat(0.0f32),
+    linear_damping: simd.splat(0.0f32),
+    angular_damping: simd.splat(0.0f32),
+    gravity_scale: simd.splat(0.0f32),
+    gyro_mask: 0u64,
+)
+
 const NO_MOVER: Mover = Mover(
-    ids: [0u32; 8],
     a: contact.ZERO8,
     b: contact.ZERO8,
     reach: simd.splat(0.0f32),
@@ -353,7 +374,11 @@ const NO_MOVER: Mover = Mover(
     local_center: contact.ZERO8,
     inv_inertia: contact.NO_INERTIA8,
     pose: [0.0f32; 56],
+    inv_mass: simd.splat(0.0f32),
+    sleep_threshold: simd.splat(0.0f32),
     fast_motion: simd.splat(0.0f32),
+    sleep_mask: 0u64,
+    bullet_mask: 0u64,
     hulls: 0u32,
     boxes: 0u32,
     spheres: 0u32,
@@ -375,7 +400,9 @@ const NO_MOVE: Move = Move(
     lower: contact.ZERO8,
     low: contact.ZERO8,
     high: contact.ZERO8,
+    positions: [[0.0f32; 8]; 4],
     rows: [[0.0f32; 24]; 8],
+    sleeping: 0u64,
     fast: 0u64,
 )
 
@@ -408,11 +435,20 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         island_id,
         free_slots,
         free_count: 0u32,
+        any_sleep_time: false,
     )
     let mut integration: List[Integration] = list.with_capacity(cap64 + 1u64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
+    let mut turned: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut turned, cap64 + 1u64, REST_TURNED)
+    let mut positions: List[Inline[f32, 4]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut positions, cap64 + 1u64, [0.0f32; 4])
+    let mut damping_mass: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut damping_mass, cap64 + 1u64, [0.0f32; 8])
     let mut turns: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
     list.fill(mut turns, cap64 + 1u64, [0.0f32; 8])
+    let mut wrenches: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut wrenches, cap64 + 1u64, [0.0f32; 8])
     let mut awake_rows: List[Inline[u32, 8]] = list.with_capacity(cap64 / 8 + 1)
     list.fill(mut awake_rows, cap64 / 8 + 1, [cap; 8])
     // The last row stands for the world, like the last rows of `sims` and `states`.
@@ -426,6 +462,10 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut active, cap64, 0u32)
     let mut movers: List[Mover] = list.with_capacity(cap64 / 8 + 1)
     list.fill(mut movers, cap64 / 8 + 1, NO_MOVER)
+    let mut mover_ids: List[Inline[u32, 8]] = list.with_capacity(cap64 / 8 + 1)
+    list.fill(mut mover_ids, cap64 / 8 + 1, [0u32; 8])
+    let mut mover_gains: List[MoverGain] = list.with_capacity(cap64 / 8 + 1)
+    list.fill(mut mover_gains, cap64 / 8 + 1, NO_MOVER_GAIN)
     let mut moves: List[Move] = list.with_capacity(4)
     list.fill(mut moves, 4, NO_MOVE)
     let mut sweeps: List[Sweep] = list.with_capacity(cap64)
@@ -445,7 +485,13 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.push(mut hold, contact.NO_HOLD)
     BodyStore(
         sims,
+        turned,
+        positions,
+        damping_mass,
         turns,
+        wrenches,
+        has_wrench: false,
+        has_fast_flags: true,
         states,
         metas,
         shapes,
@@ -462,6 +508,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         active_count: 0u32,
         listed: 0u32,
         movers,
+        mover_ids,
+        mover_gains,
         movers_listed: 0u32,
         moves,
         sweeps,
@@ -476,6 +524,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
 
 pkg fn touch(mut store: BodyStore) noalloc {
     store.revision = int.wrapping_add(store.revision, 1u32)
+    store.has_fast_flags = true
 }
 
 // Add a body in the most recently freed slot, or else in the next unused one.
@@ -535,32 +584,23 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     if def.enable_gyroscopic_torque {
         flags = flags | BODY_FLAG_ENABLE_GYRO
     }
+    let g_scale: f32 = if is_dyn {
+        def.gravity_scale
+    } else {
+        0.0
+    }
     let sim = BodySim(
         contact_revision: 0u32,
-        transform: xf,
-        center,
-        local_center: props.center,
-        force: math.VEC3_ZERO,
-        torque: math.VEC3_ZERO,
-        inv_mass,
+        flags,
         mass: if is_dyn {
             props.mass
         } else {
             0.0
         },
+        min_extent: props.min_extent,
         inertia_local,
         inv_inertia_local,
-        inv_inertia_world,
-        linear_damping: def.linear_damping,
-        angular_damping: def.angular_damping,
-        gravity_scale: if is_dyn {
-            def.gravity_scale
-        } else {
-            0.0
-        },
-        min_extent: props.min_extent,
         max_extent: props.max_extent,
-        flags,
     )
     let state = BodyState(
         motion: motion_row(vector(def.linear_velocity), vector(def.angular_velocity)),
@@ -576,13 +616,29 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         time_to_sleep: def.time_to_sleep,
         safety_factor: def.safety_factor,
     )
+    let i64: u64 = int.widen(idx)
     set_body_sim(mut store.sims, idx, sim)
+    store.turned[i64] = [q.x, q.y, q.z, q.w, center.x, center.y, center.z, 0.0f32]
+    store.positions[i64] = [xf.p.x, xf.p.y, xf.p.z, 0.0f32]
+    store.damping_mass[
+        i64
+    ] = [
+        def.linear_damping,
+        def.angular_damping,
+        inv_mass,
+        g_scale,
+        props.center.x,
+        props.center.y,
+        props.center.z,
+        0.0f32,
+    ]
+    set_turn(mut store, idx, inv_inertia_world, inv_mass)
+    store.wrenches[i64] = [0.0f32; 8]
     set_body_state(mut store.states, idx, state)
     set_body_meta(mut store.metas, idx, meta)
-    store.shapes[int.widen(idx)] = def.shape
+    store.shapes[i64] = def.shape
     store.sims.contact_revision[idx] = 0u32
     store.metas.contact_revision[idx] = 0u32
-    let i64: u64 = int.widen(idx)
     let generation = store.life.generation[i64] + 1u32
     store.life.state[i64] = Awake
     store.life.generation[i64] = generation
@@ -592,24 +648,61 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     BodyId(index: idx, generation)
 }
 
+pub fn body_position(store: BodyStore, idx: u32) -> math.Vec3 noalloc {
+    let p = view store.positions[int.widen(idx)]
+    math3d.Vec3(x: p[0], y: p[1], z: p[2])
+}
+
+pub fn body_rotation(store: BodyStore, idx: u32) -> math.Quat noalloc {
+    let t = view store.turned[int.widen(idx)]
+    math3d.Quat(x: t[0], y: t[1], z: t[2], w: t[3])
+}
+
+pub fn body_transform(store: BodyStore, idx: u32) -> math.Transform noalloc {
+    math.Transform(p: body_position(store, idx), q: body_rotation(store, idx))
+}
+
+pub fn body_center(store: BodyStore, idx: u32) -> math.Vec3 noalloc {
+    let t = view store.turned[int.widen(idx)]
+    math3d.Vec3(x: t[4], y: t[5], z: t[6])
+}
+
+pub fn body_local_center(store: BodyStore, idx: u32) -> math.Vec3 noalloc {
+    let dm = view store.damping_mass[int.widen(idx)]
+    math3d.Vec3(x: dm[4], y: dm[5], z: dm[6])
+}
+
+pub fn body_inv_mass(store: BodyStore, idx: u32) -> f32 noalloc {
+    store.damping_mass[int.widen(idx)][2]
+}
+
+pub fn body_gravity_scale(store: BodyStore, idx: u32) -> f32 noalloc {
+    store.damping_mass[int.widen(idx)][3]
+}
+
+pkg fn inv_inertia_world(turns: List[Inline[f32, 8]], idx: u32) -> math.SymMat3 noalloc {
+    let row = view turns[int.widen(idx)]
+    math.SymMat3(xx: row[0], xy: row[1], xz: row[2], yy: row[4], yz: row[5], zz: row[6])
+}
+
+pkg fn set_turn(mut store: BodyStore, idx: u32, m: math.SymMat3, inv_mass: f32) noalloc {
+    store.turns[int.widen(idx)] = [m.xx, m.xy, m.xz, inv_mass, m.yy, m.yz, m.zz, 0.0f32]
+}
+
+pkg fn set_pose(mut store: BodyStore, idx: u32, xf: math.Transform, center: math.Vec3) noalloc {
+    let i: u64 = int.widen(idx)
+    store.turned[i] = [xf.q.x, xf.q.y, xf.q.z, xf.q.w, center.x, center.y, center.z, 0.0f32]
+    store.positions[i] = [xf.p.x, xf.p.y, xf.p.z, 0.0f32]
+}
+
 pub fn set_body_sim(mut sims: Columns[BodySim], idx: u32, sim: BodySim) noalloc {
     sims.contact_revision[idx] = int.wrapping_add(sims.contact_revision[idx], 1u32)
-    sims.transform[idx] = sim.transform
-    sims.center[idx] = sim.center
-    sims.local_center[idx] = sim.local_center
-    sims.force[idx] = sim.force
-    sims.torque[idx] = sim.torque
-    sims.inv_mass[idx] = sim.inv_mass
+    sims.flags[idx] = sim.flags
     sims.mass[idx] = sim.mass
+    sims.min_extent[idx] = sim.min_extent
     sims.inertia_local[idx] = sim.inertia_local
     sims.inv_inertia_local[idx] = sim.inv_inertia_local
-    sims.inv_inertia_world[idx] = sim.inv_inertia_world
-    sims.linear_damping[idx] = sim.linear_damping
-    sims.angular_damping[idx] = sim.angular_damping
-    sims.gravity_scale[idx] = sim.gravity_scale
-    sims.min_extent[idx] = sim.min_extent
     sims.max_extent[idx] = sim.max_extent
-    sims.flags[idx] = sim.flags
 }
 
 pkg fn vector(v: math.Vec3) -> contact.Lane noalloc {
@@ -771,11 +864,11 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
 
 // Pack the pose and the bounds of a body for this step's pair walk.
 pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
-    let xf = store.sims.transform[idx]
-    let c = store.sims.center[idx]
+    let i: u64 = int.widen(idx)
     let box = store.metas.aabb[idx]
-    store.poses[idx].turned = [xf.q.x, xf.q.y, xf.q.z, xf.q.w, c.x, c.y, c.z, 0.0f32]
-    store.poses[idx].position = inline.lanes([xf.p.x, xf.p.y, xf.p.z, 0.0f32], 0u64)
+    let turned: contact.Lane8 = inline.lanes(store.turned[i], 0u64)
+    inline.set_lanes(mut store.poses[idx].turned, 0u64, turned)
+    store.poses[idx].position = inline.lanes(store.positions[i], 0u64)
     store.poses[idx].min = inline.lanes([box.min.x, box.min.y, box.min.z, 0.0f32], 0u64)
     store.poses[idx].max = inline.lanes([box.max.x, box.max.y, box.max.z, 0.0f32], 0u64)
 }
@@ -787,14 +880,6 @@ pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {
     }
 }
 
-// Copy the inverse mass and inertia of a body to where the contact solver reads them.
-pkg fn note_turn(mut store: BodyStore, idx: u32) noalloc {
-    let m = store.sims.inv_inertia_world[idx]
-    store.turns[
-        int.widen(idx)
-    ] = [m.xx, m.xy, m.xz, store.sims.inv_mass[idx], m.yy, m.yz, m.zz, 0.0f32]
-}
-
 // List this step's awake dynamic bodies, in slot order.
 pkg fn list_awake(mut store: BodyStore) noalloc {
     if store.listed == store.revision {
@@ -803,8 +888,9 @@ pkg fn list_awake(mut store: BodyStore) noalloc {
     store.listed = store.revision
     let mut count = 0u64
     for i in 0u32 .. store.count {
-        note_turn(mut store, i)
-        match store.life.state[int.widen(i)] {
+        let i64: u64 = int.widen(i)
+        store.turns[i64][3] = store.damping_mass[i64][2]
+        match store.life.state[i64] {
             Awake => {
                 if (store.sims.flags[i] & BODY_FLAG_DYNAMIC) != 0u32 {
                     store.active[count] = i
@@ -846,6 +932,43 @@ pkg fn sleep_time(store: BodyStore, idx: u32) -> f32 noalloc {
 
 pkg fn set_sleep_time(mut store: BodyStore, idx: u32, t: f32) noalloc {
     store.life.sleep_time[int.widen(idx)] = t
+    if !float.eq(t, 0.0) {
+        store.life.any_sleep_time = true
+    }
+}
+
+pkg fn clear_sleep_times(mut store: BodyStore, ids: Inline[u32, 8], width: u64) noalloc {
+    for lane in 0u64 .. width {
+        store.life.sleep_time[int.widen(ids[lane])] = 0.0
+    }
+}
+
+pkg fn advance_sleep_times(
+    mut store: BodyStore,
+    ids: Inline[u32, 8],
+    width: u64,
+    sleeping: u64,
+    dt: f32,
+) noalloc {
+    if sleeping != 0u64 {
+        store.life.any_sleep_time = true
+    }
+    for lane in 0u64 .. width {
+        let idx: u64 = int.widen(ids[lane])
+        if ((sleeping >> lane) & 1u64) != 0u64 {
+            store.life.sleep_time[idx] = store.life.sleep_time[idx] + dt
+        } else {
+            store.life.sleep_time[idx] = 0.0
+        }
+    }
+}
+
+pkg fn mark_sleep_times_clear(mut store: BodyStore) noalloc {
+    store.life.any_sleep_time = false
+}
+
+pkg fn has_sleep_times(store: BodyStore) -> bool noalloc {
+    store.life.any_sleep_time
 }
 
 pkg fn island_link(store: BodyStore, idx: u32) -> u32 noalloc {
@@ -938,6 +1061,7 @@ pkg fn disable_index(mut store: BodyStore, idx: u32) noalloc {
 // Enable a disabled body, awake.
 pkg fn enable_index(mut store: BodyStore, idx: u32) noalloc {
     touch(mut store)
+    store.has_wrench = true
     let i64: u64 = int.widen(idx)
     store.life.state[i64] = Awake
     store.life.sleep_time[i64] = 0.0
@@ -950,10 +1074,15 @@ pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
     if is_enabled(store, idx) {
         leave_island(mut store, idx)
     }
+    let i64: u64 = int.widen(idx)
     set_body_sim(mut store.sims, idx, EMPTY_SIM)
+    store.turned[i64] = REST_TURNED
+    store.positions[i64] = [0.0f32; 4]
+    store.damping_mass[i64] = [0.0f32; 8]
+    store.turns[i64] = [0.0f32; 8]
+    store.wrenches[i64] = [0.0f32; 8]
     set_body_state(mut store.states, idx, empty_state())
     set_body_meta(mut store.metas, idx, empty_meta())
-    let i64: u64 = int.widen(idx)
     store.shapes[i64] = empty_shape()
     store.life.state[i64] = Free
     store.life.sleep_time[i64] = 0.0
@@ -986,6 +1115,7 @@ pkg fn capture_life(store: BodyStore) -> BodyLife {
         island_id,
         free_slots,
         free_count: store.life.free_count,
+        any_sleep_time: store.life.any_sleep_time,
     )
 }
 
@@ -1003,6 +1133,7 @@ pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
         i += 1u64
     }
     store.life.free_count = life.free_count
+    store.life.any_sleep_time = true
     touch(mut store)
     store.settled = false
     store.slept = true
@@ -1010,14 +1141,22 @@ pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
 
 pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {
     let idx = id.index
+    let i: u64 = int.widen(idx)
     wake_index(mut store, idx)
-    store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
+    store.wrenches[i][0] = store.wrenches[i][0] + force.x
+    store.wrenches[i][1] = store.wrenches[i][1] + force.y
+    store.wrenches[i][2] = store.wrenches[i][2] + force.z
+    store.has_wrench = true
 }
 
 pub fn apply_torque(mut store: BodyStore, id: BodyId, torque: math.Vec3) noalloc {
     let idx = id.index
+    let i: u64 = int.widen(idx)
     wake_index(mut store, idx)
-    store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], torque)
+    store.wrenches[i][4] = store.wrenches[i][4] + torque.x
+    store.wrenches[i][5] = store.wrenches[i][5] + torque.y
+    store.wrenches[i][6] = store.wrenches[i][6] + torque.z
+    store.has_wrench = true
 }
 
 pub fn apply_force_at_point(
@@ -1027,10 +1166,17 @@ pub fn apply_force_at_point(
     world_point: math.Vec3,
 ) noalloc {
     let idx = id.index
+    let i: u64 = int.widen(idx)
     wake_index(mut store, idx)
-    store.sims.force[idx] = math.v3_add(store.sims.force[idx], force)
-    let r = math.v3_sub(world_point, store.sims.center[idx])
-    store.sims.torque[idx] = math.v3_add(store.sims.torque[idx], math.v3_cross(r, force))
+    store.wrenches[i][0] = store.wrenches[i][0] + force.x
+    store.wrenches[i][1] = store.wrenches[i][1] + force.y
+    store.wrenches[i][2] = store.wrenches[i][2] + force.z
+    let r = math.v3_sub(world_point, body_center(store, idx))
+    let t = math.v3_cross(r, force)
+    store.wrenches[i][4] = store.wrenches[i][4] + t.x
+    store.wrenches[i][5] = store.wrenches[i][5] + t.y
+    store.wrenches[i][6] = store.wrenches[i][6] + t.z
+    store.has_wrench = true
 }
 
 pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noalloc {
@@ -1039,7 +1185,7 @@ pub fn apply_impulse(mut store: BodyStore, id: BodyId, impulse: math.Vec3) noall
         return
     }
     wake_index(mut store, idx)
-    let m = store.sims.inv_mass[idx]
+    let m = body_inv_mass(store, idx)
     let new_v = math.v3_mul_add(linear_velocity(store.states, idx), m, impulse)
     set_linear_velocity(mut store.states, idx, new_v)
 }
@@ -1055,11 +1201,11 @@ pub fn apply_impulse_at_point(
         return
     }
     wake_index(mut store, idx)
-    let m = store.sims.inv_mass[idx]
+    let m = body_inv_mass(store, idx)
     let new_v = math.v3_mul_add(linear_velocity(store.states, idx), m, impulse)
     set_linear_velocity(mut store.states, idx, new_v)
-    let r = math.v3_sub(world_point, store.sims.center[idx])
-    let i_world = store.sims.inv_inertia_world[idx]
+    let r = math.v3_sub(world_point, body_center(store, idx))
+    let i_world = inv_inertia_world(store.turns, idx)
     let new_w = math.v3_add(
         angular_velocity(store.states, idx),
         math.sym3_mul_v(i_world, math.v3_cross(r, impulse)),
@@ -1085,11 +1231,11 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     let q = math.q_normalize(rot)
     let xf = math.Transform(p: pos, q)
-    let center = math.tf_point(xf, store.sims.local_center[idx])
-    store.sims.transform[idx] = xf
-    store.sims.center[idx] = center
+    let center = math.tf_point(xf, body_local_center(store, idx))
+    set_pose(mut store, idx, xf, center)
     if is_dynamic(store, idx) {
-        store.sims.inv_inertia_world[idx] = math.sym3_rotate(q, store.sims.inv_inertia_local[idx])
+        let inv_mass = body_inv_mass(store, idx)
+        set_turn(mut store, idx, math.sym3_rotate(q, store.sims.inv_inertia_local[idx]), inv_mass)
     }
     let sh = store.shapes[int.widen(idx)]
     store.metas.aabb[
@@ -1111,20 +1257,22 @@ pub fn set_mass_and_inertia(
     touch(mut store)
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
     store.sims.mass[idx] = mass
-    store.sims.inv_mass[idx] = if float.gt(mass, 0.0) {
+    let inv_mass = if float.gt(mass, 0.0) {
         1.0 / mass
     } else {
         0.0
     }
+    store.damping_mass[int.widen(idx)][2] = inv_mass
     let sym_i = math.sym3_from_mat3(local_inertia)
     let sym_inv = math.sym3_from_mat3(math.b3_invert3(local_inertia))
     store.sims.inertia_local[idx] = sym_i
     store.sims.inv_inertia_local[idx] = sym_inv
-    store.sims.inv_inertia_world[idx] = math.sym3_rotate(store.sims.transform[idx].q, sym_inv)
+    let q = body_rotation(store, idx)
+    set_turn(mut store, idx, math.sym3_rotate(q, sym_inv), inv_mass)
 }
 
 pub fn get_transform(store: BodyStore, id: BodyId) -> math.Transform noalloc {
-    store.sims.transform[id.index]
+    body_transform(store, id.index)
 }
 
 pub fn get_linear_velocity(store: BodyStore, id: BodyId) -> math.Vec3 noalloc {

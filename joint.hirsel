@@ -180,17 +180,17 @@ pkg fn prepare_tire_joint_in_place(
     let mut c_a = math.VEC3_ZERO
     let mut lc_a = math.VEC3_ZERO
     if j.body_a != contact.BODY_INDEX_STATIC {
-        m_a = bodies.sims.inv_mass[j.body_a]
-        i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
-        q_a = bodies.sims.transform[j.body_a].q
-        c_a = bodies.sims.center[j.body_a]
-        lc_a = bodies.sims.local_center[j.body_a]
+        m_a = body.body_inv_mass(bodies, j.body_a)
+        i_a = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_a))
+        q_a = body.body_rotation(bodies, j.body_a)
+        c_a = body.body_center(bodies, j.body_a)
+        lc_a = body.body_local_center(bodies, j.body_a)
     }
-    let m_b = bodies.sims.inv_mass[j.body_b]
-    let i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
-    let q_b = bodies.sims.transform[j.body_b].q
-    let c_b = bodies.sims.center[j.body_b]
-    let lc_b = bodies.sims.local_center[j.body_b]
+    let m_b = body.body_inv_mass(bodies, j.body_b)
+    let i_b = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_b))
+    let q_b = body.body_rotation(bodies, j.body_b)
+    let c_b = body.body_center(bodies, j.body_b)
+    let lc_b = body.body_local_center(bodies, j.body_b)
     j.inv_mass_a = m_a
     j.inv_mass_b = m_b
     j.inv_i_a = i_a
@@ -654,25 +654,29 @@ pkg fn prepare_distance_joint_in_place(
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    let m_a = bodies.sims.inv_mass[j.body_a]
-    let m_b = bodies.sims.inv_mass[j.body_b]
-    let i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
-    let i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
+    let m_a = body.body_inv_mass(bodies, j.body_a)
+    let m_b = body.body_inv_mass(bodies, j.body_b)
+    let i_a = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_a))
+    let i_b = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_b))
     j.inv_mass_a = m_a
     j.inv_mass_b = m_b
     j.inv_i_a = i_a
     j.inv_i_b = i_b
     j
         .anchor_a = math.q_rotate(
-        bodies.sims.transform[j.body_a].q,
-        math.v3_sub(j.local_anchor_a, bodies.sims.local_center[j.body_a]),
+        body.body_rotation(bodies, j.body_a),
+        math.v3_sub(j.local_anchor_a, body.body_local_center(bodies, j.body_a)),
     )
     j
         .anchor_b = math.q_rotate(
-        bodies.sims.transform[j.body_b].q,
-        math.v3_sub(j.local_anchor_b, bodies.sims.local_center[j.body_b]),
+        body.body_rotation(bodies, j.body_b),
+        math.v3_sub(j.local_anchor_b, body.body_local_center(bodies, j.body_b)),
     )
-    j.delta_center = math.v3_sub(bodies.sims.center[j.body_b], bodies.sims.center[j.body_a])
+    j
+        .delta_center = math.v3_sub(
+        body.body_center(bodies, j.body_b),
+        body.body_center(bodies, j.body_a),
+    )
     let sep = math.v3_add(math.v3_sub(j.anchor_b, j.anchor_a), j.delta_center)
     let axis = math.v3_normalize(sep)
     j.axial_mass = compute_axial_mass(m_a, m_b, i_a, i_b, j.anchor_a, j.anchor_b, axis)
@@ -913,25 +917,35 @@ pkg fn prepare_weld_joint_in_place(
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
-    j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
-    j.inv_i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
-    j.inv_i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
+    j.inv_mass_a = body.body_inv_mass(bodies, j.body_a)
+    j.inv_mass_b = body.body_inv_mass(bodies, j.body_b)
+    j.inv_i_a = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_a))
+    j.inv_i_b = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_b))
     let inv_sum = math.m3_add(j.inv_i_a, j.inv_i_b)
     j.fixed_rotation = float.lt(math.m3_det(inv_sum), 1000.0 * math.FLT_MIN)
-    let qa = bodies.sims.transform[j.body_a].q
-    let qb = bodies.sims.transform[j.body_b].q
+    let qa = body.body_rotation(bodies, j.body_a)
+    let qb = body.body_rotation(bodies, j.body_b)
     j
         .frame_a = math.Transform(
-        p: math.q_rotate(qa, math.v3_sub(j.local_frame_a.p, bodies.sims.local_center[j.body_a])),
+        p: math.q_rotate(
+            qa,
+            math.v3_sub(j.local_frame_a.p, body.body_local_center(bodies, j.body_a)),
+        ),
         q: math.q_mul(qa, j.local_frame_a.q),
     )
     j
         .frame_b = math.Transform(
-        p: math.q_rotate(qb, math.v3_sub(j.local_frame_b.p, bodies.sims.local_center[j.body_b])),
+        p: math.q_rotate(
+            qb,
+            math.v3_sub(j.local_frame_b.p, body.body_local_center(bodies, j.body_b)),
+        ),
         q: math.q_mul(qb, j.local_frame_b.q),
     )
-    j.delta_center = math.v3_sub(bodies.sims.center[j.body_b], bodies.sims.center[j.body_a])
+    j
+        .delta_center = math.v3_sub(
+        body.body_center(bodies, j.body_b),
+        body.body_center(bodies, j.body_a),
+    )
     j.angular_mass = math.b3_invert3(inv_sum)
     j.linear_spring = if float.eq(j.linear_hertz, 0.0) {
         constraint_softness
@@ -1127,25 +1141,35 @@ pkg fn prepare_revolute_joint_in_place(
     if !j.active || !pair_awake(bodies, j.body_a, j.body_b) {
         return
     }
-    j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
-    j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
-    j.inv_i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
-    j.inv_i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
+    j.inv_mass_a = body.body_inv_mass(bodies, j.body_a)
+    j.inv_mass_b = body.body_inv_mass(bodies, j.body_b)
+    j.inv_i_a = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_a))
+    j.inv_i_b = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_b))
     let inv_sum = math.m3_add(j.inv_i_a, j.inv_i_b)
     j.fixed_rotation = float.lt(math.m3_det(inv_sum), 1000.0 * math.FLT_MIN)
-    let qa = bodies.sims.transform[j.body_a].q
-    let qb = bodies.sims.transform[j.body_b].q
+    let qa = body.body_rotation(bodies, j.body_a)
+    let qb = body.body_rotation(bodies, j.body_b)
     j
         .frame_a = math.Transform(
-        p: math.q_rotate(qa, math.v3_sub(j.local_frame_a.p, bodies.sims.local_center[j.body_a])),
+        p: math.q_rotate(
+            qa,
+            math.v3_sub(j.local_frame_a.p, body.body_local_center(bodies, j.body_a)),
+        ),
         q: math.q_mul(qa, j.local_frame_a.q),
     )
     j
         .frame_b = math.Transform(
-        p: math.q_rotate(qb, math.v3_sub(j.local_frame_b.p, bodies.sims.local_center[j.body_b])),
+        p: math.q_rotate(
+            qb,
+            math.v3_sub(j.local_frame_b.p, body.body_local_center(bodies, j.body_b)),
+        ),
         q: math.q_mul(qb, j.local_frame_b.q),
     )
-    j.delta_center = math.v3_sub(bodies.sims.center[j.body_b], bodies.sims.center[j.body_a])
+    j
+        .delta_center = math.v3_sub(
+        body.body_center(bodies, j.body_b),
+        body.body_center(bodies, j.body_a),
+    )
     let axis_z = math.q_rotate(j.frame_a.q, math.VEC3_AXIS_Z)
     j.rotation_axis_z = axis_z
     let k = math.v3_dot(axis_z, math.m3_mul_v(inv_sum, axis_z))
@@ -1648,9 +1672,9 @@ fn spherical_frame(
     i: u32,
     local: math.Transform,
 ) -> math.Transform noalloc {
-    let q = bodies.sims.transform[i].q
+    let q = body.body_rotation(bodies, i)
     math.Transform(
-        p: math.q_rotate(q, math.v3_sub(local.p, bodies.sims.local_center[i])),
+        p: math.q_rotate(q, math.v3_sub(local.p, body.body_local_center(bodies, i))),
         q: math.q_mul(q, local.q),
     )
 }
@@ -1676,11 +1700,15 @@ pkg fn prepare_spherical_joint(
     }
     j.frame_a = spherical_frame(bodies, j.body_a, j.def.local_frame_a)
     j.frame_b = spherical_frame(bodies, j.body_b, j.def.local_frame_b)
-    j.delta_center = math.v3_sub(bodies.sims.center[j.body_b], bodies.sims.center[j.body_a])
-    j.inv_mass_a = bodies.sims.inv_mass[j.body_a]
-    j.inv_mass_b = bodies.sims.inv_mass[j.body_b]
-    j.inv_i_a = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_a])
-    j.inv_i_b = math.sym3_to_mat3(bodies.sims.inv_inertia_world[j.body_b])
+    j
+        .delta_center = math.v3_sub(
+        body.body_center(bodies, j.body_b),
+        body.body_center(bodies, j.body_a),
+    )
+    j.inv_mass_a = body.body_inv_mass(bodies, j.body_a)
+    j.inv_mass_b = body.body_inv_mass(bodies, j.body_b)
+    j.inv_i_a = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_a))
+    j.inv_i_b = math.sym3_to_mat3(body.inv_inertia_world(bodies.turns, j.body_b))
     j.softness = softness
     j.moves_a = body.is_awake_dynamic(bodies, j.body_a)
     j.moves_b = body.is_awake_dynamic(bodies, j.body_b)
@@ -2405,7 +2433,7 @@ fn lot_for(
             p.b
         }
         plan.lots[l].ids[lane] = i
-        plan.lots[l].mass[lane] = bodies.sims.inv_mass[i]
+        plan.lots[l].mass[lane] = body.body_inv_mass(bodies, i)
         if body.is_dynamic(bodies, i) {
             plan.lots[l].out[lane] = i
             moving += 1u64
@@ -2468,8 +2496,8 @@ fn add_batch(
             plan.spans[s].moves_b = true
         }
         if let Some(j) = slots[p.slot].joint {
-            let center_a = bodies.sims.local_center[p.a]
-            let center_b = bodies.sims.local_center[p.b]
+            let center_a = body.body_local_center(bodies, p.a)
+            let center_b = body.body_local_center(bodies, p.b)
             set_lane(mut local_a, lane, math.v3_sub(j.def.local_frame_a.p, center_a))
             set_lane(mut local_b, lane, math.v3_sub(j.def.local_frame_b.p, center_b))
         }
@@ -2863,28 +2891,66 @@ fn plan_spherical(
     k
 }
 
-fn load_lot(mut lot: JointLot, sims: Columns[body.BodySim], capacity: u32) noalloc {
-    for lane in 0u64 .. 8u64 {
-        let i = lot.ids[lane]
-        if i == capacity {
-            break
-        }
-        let q = sims.transform[i].q
-        lot.turn[lane] = q.x
-        lot.turn[lane + 8u64] = q.y
-        lot.turn[lane + 16u64] = q.z
-        lot.turn[lane + 24u64] = q.w
-        let c = sims.center[i]
-        lot.turn[lane + 32u64] = c.x
-        lot.turn[lane + 40u64] = c.y
-        lot.turn[lane + 48u64] = c.z
-        let m = sims.inv_inertia_world[i]
-        lot.inertia[lane] = m.xx
-        lot.inertia[lane + 8u64] = m.xy
-        lot.inertia[lane + 16u64] = m.xz
-        lot.inertia[lane + 24u64] = m.yy
-        lot.inertia[lane + 32u64] = m.yz
-        lot.inertia[lane + 40u64] = m.zz
+// Load rotation and centre for every lot in one 256-bit pass.
+fn load_lot_turns(mut lots: List[JointLot], turned: List[Inline[f32, 8]], lot_count: u64) noalloc {
+    for l in 0u64 .. lot_count {
+        let ids = view lots[l].ids
+        let l0: contact.Lane8 = inline.lanes(turned[int.widen(ids[0])], 0u64)
+        let h0: contact.Lane8 = inline.lanes(turned[int.widen(ids[4])], 0u64)
+        let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l1: contact.Lane8 = inline.lanes(turned[int.widen(ids[1])], 0u64)
+        let h1: contact.Lane8 = inline.lanes(turned[int.widen(ids[5])], 0u64)
+        let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l2: contact.Lane8 = inline.lanes(turned[int.widen(ids[2])], 0u64)
+        let h2: contact.Lane8 = inline.lanes(turned[int.widen(ids[6])], 0u64)
+        let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l3: contact.Lane8 = inline.lanes(turned[int.widen(ids[3])], 0u64)
+        let h3: contact.Lane8 = inline.lanes(turned[int.widen(ids[7])], 0u64)
+        let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let rot = contact.down8(contact.Wide8(x: p0, y: p1, z: p2), p3)
+        let ctr = contact.across8(q0, q1, q2, q3)
+        inline.set_lanes(mut lots[l].turn, 0u64, rot.a)
+        inline.set_lanes(mut lots[l].turn, 8u64, rot.b)
+        inline.set_lanes(mut lots[l].turn, 16u64, rot.c)
+        inline.set_lanes(mut lots[l].turn, 24u64, rot.d)
+        inline.set_lanes(mut lots[l].turn, 32u64, ctr.x)
+        inline.set_lanes(mut lots[l].turn, 40u64, ctr.y)
+        inline.set_lanes(mut lots[l].turn, 48u64, ctr.z)
+    }
+}
+
+// Load world inverse inertia for every lot in one 256-bit pass.
+fn load_lot_inertia(mut lots: List[JointLot], turns: List[Inline[f32, 8]], lot_count: u64) noalloc {
+    for l in 0u64 .. lot_count {
+        let ids = view lots[l].ids
+        let l0: contact.Lane8 = inline.lanes(turns[int.widen(ids[0])], 0u64)
+        let h0: contact.Lane8 = inline.lanes(turns[int.widen(ids[4])], 0u64)
+        let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l1: contact.Lane8 = inline.lanes(turns[int.widen(ids[1])], 0u64)
+        let h1: contact.Lane8 = inline.lanes(turns[int.widen(ids[5])], 0u64)
+        let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l2: contact.Lane8 = inline.lanes(turns[int.widen(ids[2])], 0u64)
+        let h2: contact.Lane8 = inline.lanes(turns[int.widen(ids[6])], 0u64)
+        let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let l3: contact.Lane8 = inline.lanes(turns[int.widen(ids[3])], 0u64)
+        let h3: contact.Lane8 = inline.lanes(turns[int.widen(ids[7])], 0u64)
+        let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let up = contact.across8(p0, p1, p2, p3)
+        let lo = contact.across8(q0, q1, q2, q3)
+        inline.set_lanes(mut lots[l].inertia, 0u64, up.x)
+        inline.set_lanes(mut lots[l].inertia, 8u64, up.y)
+        inline.set_lanes(mut lots[l].inertia, 16u64, up.z)
+        inline.set_lanes(mut lots[l].inertia, 24u64, lo.x)
+        inline.set_lanes(mut lots[l].inertia, 32u64, lo.y)
+        inline.set_lanes(mut lots[l].inertia, 40u64, lo.z)
     }
 }
 
@@ -2953,9 +3019,8 @@ pkg fn prepare_spherical(
         plan_spherical(mut plan, mut rows, slots, order, bodies)
     }
     plan.softness = softness
-    for l in 0u64 .. plan.lot_count {
-        load_lot(mut plan.lots[l], bodies.sims, bodies.capacity)
-    }
+    load_lot_turns(mut plan.lots, bodies.turned, plan.lot_count)
+    load_lot_inertia(mut plan.lots, bodies.turns, plan.lot_count)
     for s in 0u64 .. plan.span_count {
         let span = plan.spans[s]
         for k in span.at .. span.end {
@@ -3468,11 +3533,13 @@ pkg fn can_hold_lots(
     true
 }
 
-// Pack forces, damping and initial speeds into the held lots. Empty lanes read `bodies.capacity`,
-// whose row holds zeros, so this loop has no branch and runs in 256-bit registers.
-pkg fn prepare_lot_gains(
-    mut plan: SphericalPlan,
-    bodies: body.BodyStore,
+fn prepare_lot_gains_plain(
+    mut gains: List[LotGain],
+    lots: List[JointLot],
+    moves: List[u32],
+    damping_mass: List[Inline[f32, 8]],
+    at: u64,
+    end: u64,
     gravity: math.Vec3,
     h: f32,
 ) noalloc {
@@ -3482,96 +3549,95 @@ pkg fn prepare_lot_gains(
     let gx: contact.Lane8 = simd.splat(gravity.x)
     let gy: contact.Lane8 = simd.splat(gravity.y)
     let gz: contact.Lane8 = simd.splat(gravity.z)
-    let sims = view bodies.sims
-    let at = plan.last_save
-    for m in at .. plan.last_end {
-        let l = plan.moves[m]
-        let lot = view plan.lots[l]
-        let i0 = lot.ids[0]
-        let i1 = lot.ids[1]
-        let i2 = lot.ids[2]
-        let i3 = lot.ids[3]
-        let i4 = lot.ids[4]
-        let i5 = lot.ids[5]
-        let i6 = lot.ids[6]
-        let i7 = lot.ids[7]
-        let ld = simd
-            .from([
-            sims.linear_damping[i0],
-            sims.linear_damping[i1],
-            sims.linear_damping[i2],
-            sims.linear_damping[i3],
-            sims.linear_damping[i4],
-            sims.linear_damping[i5],
-            sims.linear_damping[i6],
-            sims.linear_damping[i7],
-        ])
-        let ad = simd
-            .from([
-            sims.angular_damping[i0],
-            sims.angular_damping[i1],
-            sims.angular_damping[i2],
-            sims.angular_damping[i3],
-            sims.angular_damping[i4],
-            sims.angular_damping[i5],
-            sims.angular_damping[i6],
-            sims.angular_damping[i7],
-        ])
-        let im = simd
-            .from([
-            sims.inv_mass[i0],
-            sims.inv_mass[i1],
-            sims.inv_mass[i2],
-            sims.inv_mass[i3],
-            sims.inv_mass[i4],
-            sims.inv_mass[i5],
-            sims.inv_mass[i6],
-            sims.inv_mass[i7],
-        ])
-        let raw_gs = simd
-            .from([
-            sims.gravity_scale[i0],
-            sims.gravity_scale[i1],
-            sims.gravity_scale[i2],
-            sims.gravity_scale[i3],
-            sims.gravity_scale[i4],
-            sims.gravity_scale[i5],
-            sims.gravity_scale[i6],
-            sims.gravity_scale[i7],
-        ])
-        let gs = simd.select(simd.gt(im, zero), raw_gs, zero)
-        let f0 = sims.force[i0]
-        let f1 = sims.force[i1]
-        let f2 = sims.force[i2]
-        let f3 = sims.force[i3]
-        let f4 = sims.force[i4]
-        let f5 = sims.force[i5]
-        let f6 = sims.force[i6]
-        let f7 = sims.force[i7]
-        let fx = simd.from([f0.x, f1.x, f2.x, f3.x, f4.x, f5.x, f6.x, f7.x])
-        let fy = simd.from([f0.y, f1.y, f2.y, f3.y, f4.y, f5.y, f6.y, f7.y])
-        let fz = simd.from([f0.z, f1.z, f2.z, f3.z, f4.z, f5.z, f6.z, f7.z])
-        let t0 = sims.torque[i0]
-        let t1 = sims.torque[i1]
-        let t2 = sims.torque[i2]
-        let t3 = sims.torque[i3]
-        let t4 = sims.torque[i4]
-        let t5 = sims.torque[i5]
-        let t6 = sims.torque[i6]
-        let t7 = sims.torque[i7]
-        let torque = contact.Wide8(
-            x: simd.from([t0.x, t1.x, t2.x, t3.x, t4.x, t5.x, t6.x, t7.x]),
-            y: simd.from([t0.y, t1.y, t2.y, t3.y, t4.y, t5.y, t6.y, t7.y]),
-            z: simd.from([t0.z, t1.z, t2.z, t3.z, t4.z, t5.z, t6.z, t7.z]),
-        )
-        let lin_damp = simd.div(one, simd.add(one, simd.mul(step, ld)))
-        let ang_damp = simd.div(one, simd.add(one, simd.mul(step, ad)))
-        let push = simd.mul(step, im)
+    for m in at .. end {
+        let l = moves[m]
+        let ids = view lots[l].ids
+        let d0: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[0])], 0u64)
+        let d4: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[4])], 0u64)
+        let dp0 = simd.shuffle(d0, d4, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d1: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[1])], 0u64)
+        let d5: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[5])], 0u64)
+        let dp1 = simd.shuffle(d1, d5, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d2: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[2])], 0u64)
+        let d6: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[6])], 0u64)
+        let dp2 = simd.shuffle(d2, d6, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d3: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[3])], 0u64)
+        let d7: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[7])], 0u64)
+        let dp3 = simd.shuffle(d3, d7, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let dm = contact.down8(contact.Wide8(x: dp0, y: dp1, z: dp2), dp3)
+        let gs = simd.select(simd.gt(dm.c, zero), dm.d, zero)
+        let lin_damp = simd.div(one, simd.add(one, simd.mul(step, dm.a)))
+        let ang_damp = simd.div(one, simd.add(one, simd.mul(step, dm.b)))
+        let fall = simd.mul(step, gs)
+        let dv = contact.Wide8(x: simd.mul(fall, gx), y: simd.mul(fall, gy), z: simd.mul(fall, gz))
+        gains[m - at].lin_damp = lin_damp
+        gains[m - at].ang_damp = ang_damp
+        gains[m - at].dv = dv
+        gains[m - at].dw = contact.ZERO8
+    }
+}
+
+fn prepare_lot_gains_wrench(
+    mut gains: List[LotGain],
+    lots: List[JointLot],
+    moves: List[u32],
+    damping_mass: List[Inline[f32, 8]],
+    wrenches: List[Inline[f32, 8]],
+    at: u64,
+    end: u64,
+    gravity: math.Vec3,
+    h: f32,
+) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let one: contact.Lane8 = simd.splat(1.0f32)
+    let step: contact.Lane8 = simd.splat(h)
+    let gx: contact.Lane8 = simd.splat(gravity.x)
+    let gy: contact.Lane8 = simd.splat(gravity.y)
+    let gz: contact.Lane8 = simd.splat(gravity.z)
+    for m in at .. end {
+        let l = moves[m]
+        let lot = view lots[l]
+        let ids = view lot.ids
+        let d0: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[0])], 0u64)
+        let d4: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[4])], 0u64)
+        let dp0 = simd.shuffle(d0, d4, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d1: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[1])], 0u64)
+        let d5: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[5])], 0u64)
+        let dp1 = simd.shuffle(d1, d5, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d2: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[2])], 0u64)
+        let d6: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[6])], 0u64)
+        let dp2 = simd.shuffle(d2, d6, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let d3: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[3])], 0u64)
+        let d7: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[7])], 0u64)
+        let dp3 = simd.shuffle(d3, d7, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let dm = contact.down8(contact.Wide8(x: dp0, y: dp1, z: dp2), dp3)
+        let gs = simd.select(simd.gt(dm.c, zero), dm.d, zero)
+        let w0: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[0])], 0u64)
+        let w4: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[4])], 0u64)
+        let fp0 = simd.shuffle(w0, w4, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let tp0 = simd.shuffle(w0, w4, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let w1: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[1])], 0u64)
+        let w5: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[5])], 0u64)
+        let fp1 = simd.shuffle(w1, w5, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let tp1 = simd.shuffle(w1, w5, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let w2: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[2])], 0u64)
+        let w6: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[6])], 0u64)
+        let fp2 = simd.shuffle(w2, w6, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let tp2 = simd.shuffle(w2, w6, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let w3: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[3])], 0u64)
+        let w7: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[7])], 0u64)
+        let fp3 = simd.shuffle(w3, w7, [0u8, 1, 2, 3, 8, 9, 10, 11])
+        let tp3 = simd.shuffle(w3, w7, [4u8, 5, 6, 7, 12, 13, 14, 15])
+        let force = contact.across8(fp0, fp1, fp2, fp3)
+        let torque = contact.across8(tp0, tp1, tp2, tp3)
+        let lin_damp = simd.div(one, simd.add(one, simd.mul(step, dm.a)))
+        let ang_damp = simd.div(one, simd.add(one, simd.mul(step, dm.b)))
+        let push = simd.mul(step, dm.c)
         let fall = simd.mul(step, gs)
         let dv = contact.Wide8(
-            x: simd.add(simd.mul(push, fx), simd.mul(fall, gx)),
-            y: simd.add(simd.mul(push, fy), simd.mul(fall, gy)),
-            z: simd.add(simd.mul(push, fz), simd.mul(fall, gz)),
+            x: simd.add(simd.mul(push, force.x), simd.mul(fall, gx)),
+            y: simd.add(simd.mul(push, force.y), simd.mul(fall, gy)),
+            z: simd.add(simd.mul(push, force.z), simd.mul(fall, gz)),
         )
         let ixx: contact.Lane8 = inline.lanes(lot.inertia, 0u64)
         let ixy: contact.Lane8 = inline.lanes(lot.inertia, 8u64)
@@ -3590,7 +3656,44 @@ pkg fn prepare_lot_gains(
                 z: contact.dot8(iz, torque),
             ),
         )
-        plan.gains[m - at] = LotGain(lin_damp, ang_damp, dv, dw)
+        gains[m - at].lin_damp = lin_damp
+        gains[m - at].ang_damp = ang_damp
+        gains[m - at].dv = dv
+        gains[m - at].dw = dw
+    }
+}
+
+// Pack forces, damping and initial speeds into the held lots. Empty lanes read `bodies.capacity`,
+// whose row holds zeros, so each pass has no branch and runs in 256-bit registers.
+pkg fn prepare_lot_gains(
+    mut plan: SphericalPlan,
+    bodies: body.BodyStore,
+    gravity: math.Vec3,
+    h: f32,
+) noalloc {
+    if bodies.has_wrench {
+        prepare_lot_gains_wrench(
+            mut plan.gains,
+            plan.lots,
+            plan.moves,
+            bodies.damping_mass,
+            bodies.wrenches,
+            plan.last_save,
+            plan.last_end,
+            gravity,
+            h,
+        )
+    } else {
+        prepare_lot_gains_plain(
+            mut plan.gains,
+            plan.lots,
+            plan.moves,
+            bodies.damping_mass,
+            plan.last_save,
+            plan.last_end,
+            gravity,
+            h,
+        )
     }
     load_speeds(mut plan.lots, plan.moves, bodies.states, plan.last_save, plan.last_end)
     plan.held = true
