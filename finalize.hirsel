@@ -230,87 +230,6 @@ pkg fn move_four(
     let extent_x = bodies.movers[g].extent.x
     let extent_y = bodies.movers[g].extent.y
     let extent_z = bodies.movers[g].extent.z
-    let center_x = bodies.movers[g].center.x
-    let center_y = bodies.movers[g].center.y
-    let center_z = bodies.movers[g].center.z
-    let local_x = bodies.movers[g].local_center.x
-    let local_y = bodies.movers[g].local_center.y
-    let local_z = bodies.movers[g].local_center.z
-    let a_x: contact.Lane = bodies.movers[g].a.x
-    let a_y: contact.Lane = bodies.movers[g].a.y
-    let a_z: contact.Lane = bodies.movers[g].a.z
-    let reach: contact.Lane = bodies.movers[g].reach
-    if spheres == 4u32 {
-        // Spheres with no angular motion keep the identity rotation. Avoid the quaternion,
-        // support rotation and inertia rotation work while retaining the exact scalar pose.
-        let zero_bits: Simd[u32, 4] = simd.splat(0u32)
-        let one_bits: Simd[u32, 4] = simd.splat(0x3f800000u32)
-        let identity = simd.eq(simd.to_bits(w_x), zero_bits)
-            & simd.eq(simd.to_bits(w_y), zero_bits)
-            & simd.eq(simd.to_bits(w_z), zero_bits)
-            & simd.eq(simd.to_bits(old_x), zero_bits)
-            & simd.eq(simd.to_bits(old_y), zero_bits)
-            & simd.eq(simd.to_bits(old_z), zero_bits)
-            & simd.eq(simd.to_bits(old_w), one_bits)
-            & simd.eq(simd.to_bits(dq_x), zero_bits)
-            & simd.eq(simd.to_bits(dq_y), zero_bits)
-            & simd.eq(simd.to_bits(dq_z), zero_bits)
-            & simd.eq(simd.to_bits(dq_w), one_bits)
-        if simd.bitmask(identity) == 15u64 {
-        let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
-        let new_x = simd.add(center_x, dp_x)
-        let new_y = simd.add(center_y, dp_y)
-        let new_z = simd.add(center_z, dp_z)
-        let p_x = simd.sub(new_x, local_x)
-        let p_y = simd.sub(new_y, local_y)
-        let p_z = simd.sub(new_z, local_z)
-        let start_x = simd.add(p_x, a_x)
-        let start_y = simd.add(p_y, a_y)
-        let start_z = simd.add(p_z, a_z)
-        let speed = simd.sqrt(simd.add(simd.add(simd.mul(v_x, v_x), simd.mul(v_y, v_y)), simd.mul(v_z, v_z)))
-        let motion = simd.sqrt(simd.add(simd.add(simd.mul(dp_x, dp_x), simd.mul(dp_y, dp_y)), simd.mul(dp_z, dp_z)))
-        let half_inv: contact.Lane = simd.splat(half_inv_dt)
-        let step: contact.Lane = simd.splat(dt)
-        let half_rate = simd.mul(half_inv, motion)
-        let ahead = simd.mul(speed, step)
-        let farthest = simd.select(simd.gt(motion, ahead), motion, ahead)
-        m.fast = int.truncate(simd.bitmask(simd.gt(farthest, bodies.movers[g].fast_motion)))
-        let sleep = simd.select(simd.gt(speed, half_rate), speed, half_rate)
-        m.low = contact.Wide3(
-            x: simd.sub(simd.sub(start_x, reach), margin),
-            y: simd.sub(simd.sub(start_y, reach), margin),
-            z: simd.sub(simd.sub(start_z, reach), margin),
-        )
-        m.high = contact.Wide3(
-            x: simd.add(simd.add(start_x, reach), margin),
-            y: simd.add(simd.add(start_y, reach), margin),
-            z: simd.add(simd.add(start_z, reach), margin),
-        )
-        bodies.movers[g].center = contact.Wide3(x: new_x, y: new_y, z: new_z)
-        bodies.movers[g].q_x = simd.splat(0.0)
-        bodies.movers[g].q_y = simd.splat(0.0)
-        bodies.movers[g].q_z = simd.splat(0.0)
-        bodies.movers[g].q_w = simd.splat(1.0)
-        bodies.sims.center[a] = math3d.Vec3(x: simd.extract(new_x, 0), y: simd.extract(new_y, 0), z: simd.extract(new_z, 0))
-        bodies.sims.transform[a] = math.Transform(p: math3d.Vec3(x: simd.extract(p_x, 0), y: simd.extract(p_y, 0), z: simd.extract(p_z, 0)), q: math.QUAT_IDENTITY)
-        bodies.sims.inv_inertia_world[a] = bodies.sims.inv_inertia_local[a]
-        bodies.metas.sleep_velocity[a] = simd.extract(sleep, 0)
-        bodies.sims.center[b] = math3d.Vec3(x: simd.extract(new_x, 1), y: simd.extract(new_y, 1), z: simd.extract(new_z, 1))
-        bodies.sims.transform[b] = math.Transform(p: math3d.Vec3(x: simd.extract(p_x, 1), y: simd.extract(p_y, 1), z: simd.extract(p_z, 1)), q: math.QUAT_IDENTITY)
-        bodies.sims.inv_inertia_world[b] = bodies.sims.inv_inertia_local[b]
-        bodies.metas.sleep_velocity[b] = simd.extract(sleep, 1)
-        bodies.sims.center[c] = math3d.Vec3(x: simd.extract(new_x, 2), y: simd.extract(new_y, 2), z: simd.extract(new_z, 2))
-        bodies.sims.transform[c] = math.Transform(p: math3d.Vec3(x: simd.extract(p_x, 2), y: simd.extract(p_y, 2), z: simd.extract(p_z, 2)), q: math.QUAT_IDENTITY)
-        bodies.sims.inv_inertia_world[c] = bodies.sims.inv_inertia_local[c]
-        bodies.metas.sleep_velocity[c] = simd.extract(sleep, 2)
-        bodies.sims.center[d] = math3d.Vec3(x: simd.extract(new_x, 3), y: simd.extract(new_y, 3), z: simd.extract(new_z, 3))
-        bodies.sims.transform[d] = math.Transform(p: math3d.Vec3(x: simd.extract(p_x, 3), y: simd.extract(p_y, 3), z: simd.extract(p_z, 3)), q: math.QUAT_IDENTITY)
-        bodies.sims.inv_inertia_world[d] = bodies.sims.inv_inertia_local[d]
-        bodies.metas.sleep_velocity[d] = simd.extract(sleep, 3)
-            return
-        }
-    }
-
     // How fast the farthest corner moves, and how far it moved.
     let spin_t_x = simd.sub(
         simd.sub(simd.mul(old_y, w_z), simd.mul(old_z, w_y)),
@@ -432,6 +351,12 @@ pkg fn move_four(
     bodies.movers[g].q_y = q_y
     bodies.movers[g].q_z = q_z
     bodies.movers[g].q_w = q_w
+    let center_x = bodies.movers[g].center.x
+    let center_y = bodies.movers[g].center.y
+    let center_z = bodies.movers[g].center.z
+    let local_x = bodies.movers[g].local_center.x
+    let local_y = bodies.movers[g].local_center.y
+    let local_z = bodies.movers[g].local_center.z
     let new_x = simd.add(center_x, dp_x)
     let new_y = simd.add(center_y, dp_y)
     let new_z = simd.add(center_z, dp_z)
@@ -485,6 +410,10 @@ pkg fn move_four(
     let rz_y = simd.mul(two, simd.sub(yz, xw))
     let rz_z = simd.sub(one, simd.mul(two, simd.add(xx, yy)))
     let margin: contact.Lane = simd.splat(math.SPECULATIVE_DISTANCE)
+    let reach: contact.Lane = bodies.movers[g].reach
+    let a_x: contact.Lane = bodies.movers[g].a.x
+    let a_y: contact.Lane = bodies.movers[g].a.y
+    let a_z: contact.Lane = bodies.movers[g].a.z
     if spheres == 4u32 {
         // Both ends are the centre, and no lane is a box.
         let start_r_t_x = simd.add(
