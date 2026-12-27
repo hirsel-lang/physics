@@ -153,6 +153,8 @@ pub const STATIC_CONTACT_BATCH_EMPTY: StaticContactBatch = StaticContactBatch(
 )
 
 pub scoped type StaticWorld {
+    // Nothing is solid anywhere. May be false for such a world, never true for another.
+    is_empty: bool,
     // Edge length of one voxel: `is_solid` and `material_at` take world position / voxel_size_m,
     // floored.
     voxel_size_m: f32,

@@ -3077,6 +3077,7 @@ fn character_query_matches_brute_force() {
         // The oracle world answers every box query "maybe" and takes contacts from the brute-force
         // query. Vault probes are rays, which the equivalence does not cover.
         let oracle = shape.StaticWorld(
+            is_empty: false,
             voxel_size_m: size,
             is_solid: fn(x: i32, y: i32, z: i32) -> bool noalloc {
                 eq_solid(cells, x, y, z)

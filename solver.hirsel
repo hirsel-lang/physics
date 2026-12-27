@@ -557,7 +557,7 @@ fn stop_at_impact(
     let mut best_frac: f32 = 1.0
     let mut world_normal: Option[math.Vec3] = None
     let swept_aabb = math.aabb_union(start_aabb, bodies.metas.aabb[i])
-    let fixed = broadphase.find_fixed(mut broad, swept_aabb)
+    let fixed = broadphase.find_fixed(mut broad, i, swept_aabb)
     let mut end: u64 = int.widen(bodies.count)
     if let Some(count) = fixed {
         end = count
@@ -597,7 +597,7 @@ fn stop_at_impact(
     // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
     let disp = math.v3_sub(c1, c0)
     let disp_len = math.v3_len(disp)
-    if float.gt(disp_len, 1.0e-5) {
+    if !static_world.is_empty && float.gt(disp_len, 1.0e-5) {
         let dir = math.v3_scale(1.0 / disp_len, disp)
         let ray = math3d.Ray(origin: c0, dir)
         // No surface leads the centre by more than the bounds do, so a ray that misses

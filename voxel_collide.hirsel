@@ -2677,6 +2677,7 @@ fn with_collider[R](
     f: scoped fn(shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
     f(shape.StaticWorld(
+        is_empty: voxel.world_chunk_count(grid) == 0u64,
         voxel_size_m,
         is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
             voxel.world_is_solid(grid, vx, vy, vz)

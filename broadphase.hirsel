@@ -32,6 +32,8 @@ type Record {
     max: math.Vec3,
     kind: u32,
     slot: u32,
+    // The `fixed_version` in which this box overlapped nothing fixed.
+    clear_in: u64,
 }
 
 // Level 0 nodes hold body boxes; a node of level L holds the boxes of four nodes of level L - 1.
@@ -52,6 +54,8 @@ pub opaque type Broadphase {
     tracked: u32,
     moving: Tree,
     fixed: Tree,
+    // Changes with `fixed`. Never zero.
+    fixed_version: u64,
     pairs: List[u64],
     pair_count: u64,
     fresh: List[u64],
@@ -98,7 +102,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(
         mut records,
         n,
-        Record(min: math.VEC3_ZERO, max: math.VEC3_ZERO, kind: ABSENT, slot: 0u32),
+        Record(min: math.VEC3_ZERO, max: math.VEC3_ZERO, kind: ABSENT, slot: 0u32, clear_in: 0),
     )
     let mut pairs: List[u64] = list.with_capacity(cap)
     list.fill(mut pairs, cap, 0u64)
@@ -119,6 +123,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         tracked: 0u32,
         moving: new_tree(n),
         fixed: new_tree(n),
+        fixed_version: 1,
         pairs,
         pair_count: 0,
         fresh,
@@ -143,6 +148,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         tracked: 0u32,
         moving: no_tree(),
         fixed: no_tree(),
+        fixed_version: 1,
         pairs: list.new(),
         pair_count: 0,
         fresh: list.new(),
@@ -537,6 +543,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     let only_active = was_valid && b.seen == bodies.revision
     b.seen = bodies.revision
     if !was_valid {
+        b.fixed_version += 1
         b.live_valid = false
         b.pair_count = 0
         b.moving.count = 0
@@ -580,6 +587,10 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             }
         }
         b.records[i].kind = kind
+        b.records[i].clear_in = 0
+        if kind == FIXED || old.kind == FIXED {
+            b.fixed_version += 1
+        }
         if kind == ABSENT {
             continue
         }
@@ -656,6 +667,9 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
                 query(b.fixed, r.min, r.max, mut b.hits, mut b.stack)
             } else {
                 query(b.moving, r.min, r.max, mut b.hits, mut b.stack)
+            }
+            if search_fixed && found == 0 {
+                b.records[i].clear_in = b.fixed_version
             }
             for h in 0u64 .. found {
                 let j = b.hits[h]
@@ -776,11 +790,14 @@ pkg fn hit_at(b: Broadphase, at: u64) -> u32 noalloc {
     b.hits[at]
 }
 
-// Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order.
-// None when the last update kept nothing.
-pkg fn find_fixed(mut b: Broadphase, box: math.Aabb) -> Option[u64] noalloc {
+// Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order. The
+// box is one that body `i` moves in. None when the last update kept nothing.
+pkg fn find_fixed(mut b: Broadphase, i: u32, box: math.Aabb) -> Option[u64] noalloc {
     if !b.valid {
         return None
+    }
+    if b.records[i].clear_in == b.fixed_version && is_inside(box, b.records[i]) {
+        return Some(0)
     }
     Some(query(b.fixed, box.min, box.max, mut b.hits, mut b.stack))
 }
