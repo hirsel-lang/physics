@@ -169,8 +169,8 @@ pub fn prepare_single_contact(
         pi += 1u32
     }
     if enable_warm_start {
-        if let Some(entry) = contact.warm_start_lookup(warm_tbl, c.sort_key) {
-            contact.match_warm_start(mut c, entry)
+        if let Some(slot) = contact.warm_start_slot(warm_tbl, c.sort_key) {
+            contact.match_warm_start(mut c, warm_tbl.entries, slot)
         }
     }
     c
@@ -368,40 +368,35 @@ pkg fn integrate_positions(
 // Store solved impulses back into persistent warm-start cache (world-space friction impulse).
 pub fn store_impulses(mut pool: contact.ContactPool) noalloc {
     contact.unpack_impulses(mut pool)
-    let n = pool.count
-    let mut ci: u32 = 0u32
-    while ci < n {
-        let point_count = pool.contacts.point_count[ci]
-        let mut fids: Inline[
-            u32,
-            4,
-        ] = [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32]
-        let mut nimps: Inline[f32, 4] = [0.0, 0.0, 0.0, 0.0]
-        let mut j: u32 = 0u32
-        while j < point_count {
-            fids[j] = pool.contacts.points[ci][j].feature_id
-            nimps[j] = pool.contacts.points[ci][j].normal_impulse
-            j += 1u32
+    for ci in 0u32 .. pool.count {
+        let key = pool.contacts.sort_key[ci] & 0x0fff_ffff_ffff_ffffu64
+        let slot = contact.warm_start_destination(pool.warm_start, key)
+        if slot == contact.WARM_START_CAP {
+            continue
         }
+        let count = pool.contacts.point_count[ci]
+        pool.warm_start.entries.key[slot] = key
+        pool.warm_start.entries.stamp[slot] = pool.warm_start.stamp + 1u32
+        pool.warm_start.entries.point_count[slot] = count
+        let mut ids: Inline[u32, 4] = [0xffff_ffffu32; 4]
+        let mut impulses: Inline[f32, 4] = [0.0; 4]
+        for j in 0u32 .. count {
+            ids[j] = pool.contacts.points[ci][j].feature_id
+            impulses[j] = pool.contacts.points[ci][j].normal_impulse
+        }
+        pool.warm_start.entries.feature_ids[slot] = ids
+        pool.warm_start.entries.normal_impulses[slot] = impulses
         let friction = pool.contacts.friction_impulse[ci]
-        let world_fric = math.v3_blend2(
+        pool.warm_start.entries.friction_impulse[
+            slot
+        ] = math.v3_blend2(
             friction.x,
             pool.contacts.tangent1[ci],
             friction.y,
             pool.contacts.tangent2[ci],
         )
-        let mut entry = contact.WarmStartEntry(
-            key: pool.contacts.sort_key[ci],
-            stamp: 0u32,
-            point_count: point_count,
-            feature_ids: fids,
-            normal_impulses: nimps,
-            friction_impulse: world_fric,
-            twist_impulse: pool.contacts.twist_impulse[ci],
-            rolling_impulse: pool.contacts.rolling_impulse[ci],
-        )
-        contact.warm_start_store(mut pool.warm_start, mut entry)
-        ci += 1u32
+        pool.warm_start.entries.twist_impulse[slot] = pool.contacts.twist_impulse[ci]
+        pool.warm_start.entries.rolling_impulse[slot] = pool.contacts.rolling_impulse[ci]
     }
     contact.warm_start_advance_stamp(mut pool.warm_start)
 }

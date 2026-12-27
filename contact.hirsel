@@ -380,6 +380,13 @@ pub fn set_contact(mut contacts: Columns[ActiveContact], idx: u32, c: ActiveCont
 }
 
 pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartEntry] noalloc {
+    if let Some(slot) = warm_start_slot(tbl, raw_key) {
+        return Some(get_warm_start_entry(tbl.entries, slot))
+    }
+    None
+}
+
+pkg fn warm_start_slot(tbl: WarmStartTable, raw_key: u64) -> Option[u32] noalloc {
     let key = raw_key & 0x0fff_ffff_ffff_ffffu64
     let start = hash_key(key)
     let mut probe: u32 = 0u32
@@ -387,7 +394,7 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
         let slot = (start + probe) & WARM_START_MASK
         let k = tbl.entries.key[slot]
         if k == key && tbl.entries.stamp[slot] == tbl.stamp {
-            return Some(get_warm_start_entry(tbl.entries, slot))
+            return Some(slot)
         }
         if k == 0u64 {
             return None
@@ -397,8 +404,7 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
     None
 }
 
-pkg fn warm_start_store(mut tbl: WarmStartTable, mut entry: WarmStartEntry) noalloc {
-    let key = entry.key & 0x0fff_ffff_ffff_ffffu64
+pkg fn warm_start_destination(tbl: WarmStartTable, key: u64) -> u32 noalloc {
     let start = hash_key(key)
     let mut dst = WARM_START_CAP
     for probe in 0u32 .. 32u32 {
@@ -415,41 +421,49 @@ pkg fn warm_start_store(mut tbl: WarmStartTable, mut entry: WarmStartEntry) noal
             break
         }
     }
-    if dst < WARM_START_CAP {
-        entry.key = key
-        entry.stamp = tbl.stamp + 1u32
-        set_warm_start_entry(mut tbl.entries, dst, entry)
-    }
+    dst
 }
 
 pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
     tbl.stamp = tbl.stamp + 1u32
 }
 
-// Match manifold points against cached entry using claimed sentinel 0xFFFF_FFFF (Box3D contact.c:660-686).
-pkg fn match_warm_start(mut contact: ActiveContact, entry: WarmStartEntry) noalloc {
-    let mut used: Inline[bool, 4] = [false, false, false, false]
-    let mut i: u32 = 0u32
-    while i < contact.point_count {
-        let fid = contact.points[i].feature_id
-        let mut j: u32 = 0u32
-        while j < entry.point_count {
-            if !used[j] && entry.feature_ids[j] == fid {
-                contact.points[i].normal_impulse = entry.normal_impulses[j]
-                used[j] = true
-                break
-            }
-            j += 1u32
-        }
-        i += 1u32
+// A recycled manifold has the same feature order. Claim that prefix
+// directly, then search the unmatched suffix in the original order.
+pkg fn match_warm_start(
+    mut contact: ActiveContact,
+    entries: Columns[WarmStartEntry],
+    slot: u32,
+) noalloc {
+    let count = entries.point_count[slot]
+    let mut matched = 0u32
+    while matched < contact.point_count
+        && matched < count
+        && entries.feature_ids[slot][matched] == contact.points[matched].feature_id {
+        contact.points[matched].normal_impulse = entries.normal_impulses[slot][matched]
+        matched += 1u32
     }
+    if matched < count && matched < contact.point_count {
+        let mut used: Inline[bool, 4] = [false; 4]
+        for i in matched .. contact.point_count {
+            let fid = contact.points[i].feature_id
+            for j in matched .. count {
+                if !used[j] && entries.feature_ids[slot][j] == fid {
+                    contact.points[i].normal_impulse = entries.normal_impulses[slot][j]
+                    used[j] = true
+                    break
+                }
+            }
+        }
+    }
+    let friction = entries.friction_impulse[slot]
     contact
         .friction_impulse = math3d.Vec2(
-        x: math.v3_dot(entry.friction_impulse, contact.tangent1),
-        y: math.v3_dot(entry.friction_impulse, contact.tangent2),
+        x: math.v3_dot(friction, contact.tangent1),
+        y: math.v3_dot(friction, contact.tangent2),
     )
-    contact.twist_impulse = entry.twist_impulse
-    contact.rolling_impulse = entry.rolling_impulse
+    contact.twist_impulse = entries.twist_impulse[slot]
+    contact.rolling_impulse = entries.rolling_impulse[slot]
 }
 
 // The reference pose and manifold are from the last full collision, never the last refresh.
