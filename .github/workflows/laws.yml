@@ -65,6 +65,7 @@ jobs:
         hirsel.ai/physics@1/physics/law_removing_a_support_body_wakes_sleeping_vehicle
         hirsel.ai/physics@1/physics/law_resting_hull_voxel_tests_do_not_grow_with_the_patch
         hirsel.ai/physics@1/physics/law_rewind_uses_ricochet_legs_and_retains_wall_contact
+        hirsel.ai/physics@1/physics/law_singular_contact_does_not_zero_its_neighbours_friction
         hirsel.ai/physics@1/physics/law_speed_caps_apply_each_substep_and_only_to_their_own_body
         hirsel.ai/physics@1/physics/law_spherical_anchors_swing_twist_and_lifecycle
         hirsel.ai/physics@1/physics/law_spherical_collision_filter_applies_to_continuous_sweeps

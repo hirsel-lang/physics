@@ -130,6 +130,44 @@ fn law_wide_impulses_keep_body_order_across_lanes_and_static_partners() -> Resul
 }
 
 @test
+fn law_singular_contact_does_not_zero_its_neighbours_friction() -> Result[(), ()] {
+    let mut bodies = body.new_body_store(2u32)
+    let ball = shape.make_sphere(0.5, shape.default_material())
+    let mut pool = contact.new_contact_pool(2u32)
+    for i in 0u32 .. 2u32 {
+        let _ = body.add_body(mut bodies, body.default_body_def(Dynamic, ball))
+        let mut row = contact.ACTIVE_CONTACT_ZERO
+        row.body_a = i
+        row.body_b = contact.BODY_INDEX_STATIC
+        row.normal = math.VEC3_AXIS_X
+        row.tangent1 = math.VEC3_AXIS_Y
+        row.tangent2 = math.VEC3_AXIS_Z
+        row.point_count = 1u32
+        row.points[0].r_a = math3d.Vec3(x: 0.0, y: 1.0, z: 1.0)
+        row.points[0].friction_weight = 1.0
+        if i == 0u32 {
+            row.inv_mass_a = 1.0
+            row.inv_i_a = math.SymMat3(xx: 1.0, xy: 0.0, xz: 0.0, yy: 1.0, yz: 0.0, zz: 1.0)
+        }
+        contact.push_contact(mut pool, row)
+    }
+    let _ = contact.pack_wide4_bundles(mut pool, mut bodies)
+    let batch = pool.wide4[0]
+    // Unit mass and inertia at (0,1,1) give the tangent matrix [[2,-1],[-1,2]].
+    assert(float.eq(simd.extract(batch.tangent_xx, 0), 2.0 / 3.0))
+    assert(float.eq(simd.extract(batch.tangent_xy, 0), 1.0 / 3.0))
+    assert(float.eq(simd.extract(batch.tangent_yy, 0), 2.0 / 3.0))
+    assert(float.eq(simd.extract(batch.points[0].neg_mass, 0), -1.0 / 3.0))
+    assert(float.eq(simd.extract(batch.neg_twist_mass, 0), -1.0))
+    assert(bits_eq(simd.extract(batch.tangent_xx, 1), 0u32))
+    assert(bits_eq(simd.extract(batch.tangent_xy, 1), 0u32))
+    assert(bits_eq(simd.extract(batch.tangent_yy, 1), 0u32))
+    assert(bits_eq(simd.extract(batch.points[0].neg_mass, 1), 0x8000_0000u32))
+    assert(bits_eq(simd.extract(batch.neg_twist_mass, 1), 0x8000_0000u32))
+    Ok(())
+}
+
+@test
 fn law_speed_caps_apply_each_substep_and_only_to_their_own_body() -> Result[(), ()] {
     let mut cfg = solver.default_solver_config()
     cfg.substep_count = 2u32

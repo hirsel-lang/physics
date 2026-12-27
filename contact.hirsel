@@ -11,12 +11,11 @@ pub type ContactPointState {
     r_a: math.Vec3,
     r_b: math.Vec3,
     base_separation: f32,
-    normal_mass: f32,
     normal_impulse: f32,
     total_normal_impulse: f32,
     restitution_impulse: f32,
     relative_velocity: f32,
-    lever_arm: f32,
+    friction_weight: f32,
     feature_id: u32,
 }
 
@@ -24,12 +23,11 @@ pub const CONTACT_POINT_STATE_ZERO: ContactPointState = ContactPointState(
     r_a: math.VEC3_ZERO,
     r_b: math.VEC3_ZERO,
     base_separation: 0.0,
-    normal_mass: 0.0,
     normal_impulse: 0.0,
     total_normal_impulse: 0.0,
     restitution_impulse: 0.0,
     relative_velocity: 0.0,
-    lever_arm: 0.0,
+    friction_weight: 0.0,
     feature_id: 0u32,
 )
 
@@ -44,14 +42,11 @@ pub type ActiveContact {
     normal: math.Vec3,
     tangent1: math.Vec3,
     tangent2: math.Vec3,
-    center_a: math.Vec3,
-    center_b: math.Vec3,
+
     inv_mass_a: f32,
     inv_mass_b: f32,
     inv_i_a: math.SymMat3,
     inv_i_b: math.SymMat3,
-    tangent_mass: math.SymMat2,
-    twist_mass: f32,
     friction_impulse: math.Vec2,
     twist_impulse: f32,
     rolling_impulse: math.Vec3,
@@ -71,14 +66,11 @@ pub const ACTIVE_CONTACT_ZERO: ActiveContact = ActiveContact(
     normal: math.VEC3_AXIS_Y,
     tangent1: math.VEC3_AXIS_X,
     tangent2: math.VEC3_AXIS_Z,
-    center_a: math.VEC3_ZERO,
-    center_b: math.VEC3_ZERO,
+
     inv_mass_a: 0.0,
     inv_mass_b: 0.0,
     inv_i_a: math.SYM_MAT3_ZERO,
     inv_i_b: math.SYM_MAT3_ZERO,
-    tangent_mass: math.SYM_MAT2_ZERO,
-    twist_mass: 0.0,
     friction_impulse: math.VEC2_ZERO,
     twist_impulse: 0.0,
     rolling_impulse: math.VEC3_ZERO,
@@ -349,14 +341,11 @@ pub fn get_contact(contacts: Columns[ActiveContact], idx: u32) -> ActiveContact 
         normal: contacts.normal[idx],
         tangent1: contacts.tangent1[idx],
         tangent2: contacts.tangent2[idx],
-        center_a: contacts.center_a[idx],
-        center_b: contacts.center_b[idx],
+
         inv_mass_a: contacts.inv_mass_a[idx],
         inv_mass_b: contacts.inv_mass_b[idx],
         inv_i_a: contacts.inv_i_a[idx],
         inv_i_b: contacts.inv_i_b[idx],
-        tangent_mass: contacts.tangent_mass[idx],
-        twist_mass: contacts.twist_mass[idx],
         friction_impulse: contacts.friction_impulse[idx],
         twist_impulse: contacts.twist_impulse[idx],
         rolling_impulse: contacts.rolling_impulse[idx],
@@ -377,14 +366,11 @@ pub fn set_contact(mut contacts: Columns[ActiveContact], idx: u32, c: ActiveCont
     contacts.normal[idx] = c.normal
     contacts.tangent1[idx] = c.tangent1
     contacts.tangent2[idx] = c.tangent2
-    contacts.center_a[idx] = c.center_a
-    contacts.center_b[idx] = c.center_b
+
     contacts.inv_mass_a[idx] = c.inv_mass_a
     contacts.inv_mass_b[idx] = c.inv_mass_b
     contacts.inv_i_a[idx] = c.inv_i_a
     contacts.inv_i_b[idx] = c.inv_i_b
-    contacts.tangent_mass[idx] = c.tangent_mass
-    contacts.twist_mass[idx] = c.twist_mass
     contacts.friction_impulse[idx] = c.friction_impulse
     contacts.twist_impulse[idx] = c.twist_impulse
     contacts.rolling_impulse[idx] = c.rolling_impulse
@@ -737,14 +723,11 @@ fn move_contact(mut rows: Columns[ActiveContact], dst: u32, src: u32) noalloc {
     rows.normal[dst] = rows.normal[src]
     rows.tangent1[dst] = rows.tangent1[src]
     rows.tangent2[dst] = rows.tangent2[src]
-    rows.center_a[dst] = rows.center_a[src]
-    rows.center_b[dst] = rows.center_b[src]
+
     rows.inv_mass_a[dst] = rows.inv_mass_a[src]
     rows.inv_mass_b[dst] = rows.inv_mass_b[src]
     rows.inv_i_a[dst] = rows.inv_i_a[src]
     rows.inv_i_b[dst] = rows.inv_i_b[src]
-    rows.tangent_mass[dst] = rows.tangent_mass[src]
-    rows.twist_mass[dst] = rows.twist_mass[src]
     rows.friction_impulse[dst] = rows.friction_impulse[src]
     rows.twist_impulse[dst] = rows.twist_impulse[src]
     rows.rolling_impulse[dst] = rows.rolling_impulse[src]
@@ -891,6 +874,113 @@ fn rolling_mass(rows: Columns[ActiveContact], i: u32) -> math.Mat3 noalloc {
     math.b3_invert3(math.sym3_to_mat3(math.sym3_add(rows.inv_i_a[i], rows.inv_i_b[i])))
 }
 
+fn angular_term(i: WideInertia, anchor: Wide3, n: Wide3) -> Lane noalloc {
+    let a = Wide3(
+        x: simd.sub(simd.mul(anchor.y, n.z), simd.mul(anchor.z, n.y)),
+        y: simd.sub(simd.mul(anchor.z, n.x), simd.mul(anchor.x, n.z)),
+        z: simd.sub(simd.mul(anchor.x, n.y), simd.mul(anchor.y, n.x)),
+    )
+    let b = Wide3(
+        x: simd.add(simd.add(simd.mul(i.xx, a.x), simd.mul(i.xy, a.y)), simd.mul(i.xz, a.z)),
+        y: simd.add(simd.add(simd.mul(i.xy, a.x), simd.mul(i.yy, a.y)), simd.mul(i.yz, a.z)),
+        z: simd.add(simd.add(simd.mul(i.xz, a.x), simd.mul(i.yz, a.y)), simd.mul(i.zz, a.z)),
+    )
+    simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
+}
+
+type TangentTerm {
+    xx: Lane,
+    xy: Lane,
+    yy: Lane,
+}
+
+fn tangent_term(i: WideInertia, center: Wide3, t1: Wide3, t2: Wide3) -> TangentTerm noalloc {
+    let a = Wide3(
+        x: simd.sub(simd.mul(center.y, t1.z), simd.mul(center.z, t1.y)),
+        y: simd.sub(simd.mul(center.z, t1.x), simd.mul(center.x, t1.z)),
+        z: simd.sub(simd.mul(center.x, t1.y), simd.mul(center.y, t1.x)),
+    )
+    let b = Wide3(
+        x: simd.sub(simd.mul(center.y, t2.z), simd.mul(center.z, t2.y)),
+        y: simd.sub(simd.mul(center.z, t2.x), simd.mul(center.x, t2.z)),
+        z: simd.sub(simd.mul(center.x, t2.y), simd.mul(center.y, t2.x)),
+    )
+    let ia = Wide3(
+        x: simd.add(simd.add(simd.mul(i.xx, a.x), simd.mul(i.xy, a.y)), simd.mul(i.xz, a.z)),
+        y: simd.add(simd.add(simd.mul(i.xy, a.x), simd.mul(i.yy, a.y)), simd.mul(i.yz, a.z)),
+        z: simd.add(simd.add(simd.mul(i.xz, a.x), simd.mul(i.yz, a.y)), simd.mul(i.zz, a.z)),
+    )
+    let ib = Wide3(
+        x: simd.add(simd.add(simd.mul(i.xx, b.x), simd.mul(i.xy, b.y)), simd.mul(i.xz, b.z)),
+        y: simd.add(simd.add(simd.mul(i.xy, b.x), simd.mul(i.yy, b.y)), simd.mul(i.yz, b.z)),
+        z: simd.add(simd.add(simd.mul(i.xz, b.x), simd.mul(i.yz, b.y)), simd.mul(i.zz, b.z)),
+    )
+    TangentTerm(
+        xx: simd.add(simd.add(simd.mul(a.x, ia.x), simd.mul(a.y, ia.y)), simd.mul(a.z, ia.z)),
+        xy: simd.add(simd.add(simd.mul(a.x, ib.x), simd.mul(a.y, ib.y)), simd.mul(a.z, ib.z)),
+        yy: simd.add(simd.add(simd.mul(b.x, ib.x), simd.mul(b.y, ib.y)), simd.mul(b.z, ib.z)),
+    )
+}
+
+// Keep the two angular contributions separate to preserve the scalar summation order.
+fn prepare_masses(mut batch: ContactWide4) noalloc {
+    let zero: Lane = simd.splat(0.0)
+    let one: Lane = simd.splat(1.0)
+    let minus: Lane = simd.splat(-1.0)
+    let neg_zero: Lane = simd.splat(-0.0)
+    let m = simd.add(batch.m_a, batch.m_b)
+    for j in 0u32 .. batch.point_count {
+        let dx = simd.sub(batch.center_a.x, batch.points[j].r_a.x)
+        let dy = simd.sub(batch.center_a.y, batch.points[j].r_a.y)
+        let dz = simd.sub(batch.center_a.z, batch.points[j].r_a.z)
+        batch.points[j]
+            .lever = simd
+            .sqrt(simd.add(simd.add(simd.mul(dx, dx), simd.mul(dy, dy)), simd.mul(dz, dz)))
+        let ka = angular_term(batch.i_a, batch.points[j].r_a, batch.normal)
+        let kb = angular_term(batch.i_b, batch.points[j].r_b, batch.normal)
+        let k = simd.add(simd.add(m, ka), kb)
+        batch.points[j].neg_mass = simd.select(simd.gt(k, zero), simd.div(minus, k), neg_zero)
+    }
+    let a = tangent_term(batch.i_a, batch.center_a, batch.t1, batch.t2)
+    let b = tangent_term(batch.i_b, batch.center_b, batch.t1, batch.t2)
+    let xx = simd.add(simd.add(m, a.xx), b.xx)
+    let yy = simd.add(simd.add(m, a.yy), b.yy)
+    let xy = simd.add(a.xy, b.xy)
+    let det = simd.sub(simd.mul(xx, yy), simd.mul(xy, xy))
+    let ok = simd.gt(simd.abs(det), simd.splat(1000.0 * math.FLT_MIN))
+    let inv = simd.div(one, det)
+    batch.tangent_xx = simd.select(ok, simd.mul(inv, yy), zero)
+    batch.tangent_xy = simd.select(ok, simd.mul(simd.neg(inv), xy), zero)
+    batch.tangent_yy = simd.select(ok, simd.mul(inv, xx), zero)
+    let sum = WideInertia(
+        xx: simd.add(batch.i_a.xx, batch.i_b.xx),
+        xy: simd.add(batch.i_a.xy, batch.i_b.xy),
+        xz: simd.add(batch.i_a.xz, batch.i_b.xz),
+        yy: simd.add(batch.i_a.yy, batch.i_b.yy),
+        yz: simd.add(batch.i_a.yz, batch.i_b.yz),
+        zz: simd.add(batch.i_a.zz, batch.i_b.zz),
+    )
+    let i_twist = Wide3(
+        x: simd.add(
+            simd.add(simd.mul(sum.xx, batch.normal.x), simd.mul(sum.xy, batch.normal.y)),
+            simd.mul(sum.xz, batch.normal.z),
+        ),
+        y: simd.add(
+            simd.add(simd.mul(sum.xy, batch.normal.x), simd.mul(sum.yy, batch.normal.y)),
+            simd.mul(sum.yz, batch.normal.z),
+        ),
+        z: simd.add(
+            simd.add(simd.mul(sum.xz, batch.normal.x), simd.mul(sum.yz, batch.normal.y)),
+            simd.mul(sum.zz, batch.normal.z),
+        ),
+    )
+    let twist = simd.add(
+        simd.add(simd.mul(batch.normal.x, i_twist.x), simd.mul(batch.normal.y, i_twist.y)),
+        simd.mul(batch.normal.z, i_twist.z),
+    )
+    batch.neg_twist_mass = simd.select(simd.gt(twist, zero), simd.div(minus, twist), neg_zero)
+}
+
 fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u32) noalloc {
     let ids = batch.rows
     for lane in 0u32 .. 4u32 {
@@ -916,8 +1006,7 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
     batch.normal = pack3(rows.normal[a], rows.normal[b], rows.normal[c], rows.normal[d])
     batch.t1 = pack3(rows.tangent1[a], rows.tangent1[b], rows.tangent1[c], rows.tangent1[d])
     batch.t2 = pack3(rows.tangent2[a], rows.tangent2[b], rows.tangent2[c], rows.tangent2[d])
-    batch.center_a = pack3(rows.center_a[a], rows.center_a[b], rows.center_a[c], rows.center_a[d])
-    batch.center_b = pack3(rows.center_b[a], rows.center_b[b], rows.center_b[c], rows.center_b[d])
+
     batch
         .roll = pack3(
         rows.rolling_impulse[a],
@@ -972,33 +1061,6 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
         rows.rolling_resistance[d],
     ])
     batch
-        .tangent_xx = simd
-        .from([
-        rows.tangent_mass[a].xx,
-        rows.tangent_mass[b].xx,
-        rows.tangent_mass[c].xx,
-        rows.tangent_mass[d].xx,
-    ])
-    batch
-        .tangent_xy = simd
-        .from([
-        rows.tangent_mass[a].xy,
-        rows.tangent_mass[b].xy,
-        rows.tangent_mass[c].xy,
-        rows.tangent_mass[d].xy,
-    ])
-    batch
-        .tangent_yy = simd
-        .from([
-        rows.tangent_mass[a].yy,
-        rows.tangent_mass[b].yy,
-        rows.tangent_mass[c].yy,
-        rows.tangent_mass[d].yy,
-    ])
-    let twist_mass: Lane = simd
-        .from([rows.twist_mass[a], rows.twist_mass[b], rows.twist_mass[c], rows.twist_mass[d]])
-    batch.neg_twist_mass = simd.neg(twist_mass)
-    batch
         .friction_x = simd
         .from([
         rows.friction_impulse[a].x,
@@ -1031,6 +1093,9 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
         batch.rolling_y = pack3(ra.cy, rb.cy, rc.cy, rd.cy)
         batch.rolling_z = pack3(ra.cz, rb.cz, rc.cz, rd.cz)
     }
+    let mut total: Lane = simd.splat(0.0)
+    let mut ca = ZERO3
+    let mut cb = ZERO3
     for j in 0u32 .. batch.point_count {
         batch.points[j]
             .r_a = pack3(
@@ -1054,14 +1119,6 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
             rows.points[c][j].base_separation,
             rows.points[d][j].base_separation,
         ])
-        let mass: Lane = simd
-            .from([
-            rows.points[a][j].normal_mass,
-            rows.points[b][j].normal_mass,
-            rows.points[c][j].normal_mass,
-            rows.points[d][j].normal_mass,
-        ])
-        batch.points[j].neg_mass = simd.neg(mass)
         batch.points[j]
             .impulse = simd
             .from([
@@ -1078,18 +1135,31 @@ fn pack_batch(mut batch: ContactWide4, rows: Columns[ActiveContact], terrain: u3
             rows.points[c][j].relative_velocity,
             rows.points[d][j].relative_velocity,
         ])
-        batch.points[j]
-            .lever = simd
+        let weight: Lane = simd
             .from([
-            rows.points[a][j].lever_arm,
-            rows.points[b][j].lever_arm,
-            rows.points[c][j].lever_arm,
-            rows.points[d][j].lever_arm,
+            rows.points[a][j].friction_weight,
+            rows.points[b][j].friction_weight,
+            rows.points[c][j].friction_weight,
+            rows.points[d][j].friction_weight,
         ])
+        let ra = batch.points[j].r_a
+        let rb = batch.points[j].r_b
+        ca.x = simd.add(ca.x, simd.mul(weight, ra.x))
+        ca.y = simd.add(ca.y, simd.mul(weight, ra.y))
+        ca.z = simd.add(ca.z, simd.mul(weight, ra.z))
+        cb.x = simd.add(cb.x, simd.mul(weight, rb.x))
+        cb.y = simd.add(cb.y, simd.mul(weight, rb.y))
+        cb.z = simd.add(cb.z, simd.mul(weight, rb.z))
+        total = simd.add(total, weight)
         batch.points[j].total = simd.splat(0.0f32)
         batch.points[j].restitution = simd.splat(0.0f32)
         batch.points[j].separation = simd.splat(0.0f32)
     }
+    let one: Lane = simd.splat(1.0)
+    let inv = simd.select(simd.gt(total, simd.splat(0.0f32)), simd.div(one, total), one)
+    batch.center_a = Wide3(x: simd.mul(inv, ca.x), y: simd.mul(inv, ca.y), z: simd.mul(inv, ca.z))
+    batch.center_b = Wide3(x: simd.mul(inv, cb.x), y: simd.mul(inv, cb.y), z: simd.mul(inv, cb.z))
+    prepare_masses(mut batch)
 }
 
 // Track the earliest batch each body may enter. A full batch (or one of
