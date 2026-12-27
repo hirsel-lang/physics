@@ -902,7 +902,7 @@ fn law_edits_between_steps_reach_kept_pairs() -> Result[(), ()] {
     let ground = build_flat_voxel_floor(-8i32, 8i32, -8i32, 8i32, 1u8)
     let no_chars: List[character.CharacterInput] = list.new()
     let no_vehicles: List[vehicle.VehicleInput] = list.new()
-    for edit in 0u32 .. 5u32 {
+    for edit in 0u32 .. 6u32 {
         let mut worlds = [
             new_world(default_world_config(0.25)),
             new_world(default_world_config(0.25)),
@@ -976,6 +976,9 @@ fn law_edits_between_steps_reach_kept_pairs() -> Result[(), ()] {
                             v3(0.0, -4.0, 0.0),
                             math.VEC3_ZERO,
                         )
+                    }
+                    if edit == 5u32 {
+                        worlds[side].config.solver.enable_warm_starting = false
                     }
                 }
                 if side == 1u64 {
