@@ -64,8 +64,8 @@ pub fn make_step_context(cfg: SolverConfig, dt: f32) -> StepContext noalloc {
 
 // Prepare one contact constraint from a WorldManifold (exact Box3D contact_solver.c:50-276).
 pub fn prepare_single_contact(
+    mut pool: contact.ContactPool,
     bodies: body.BodyStore,
-    warm_tbl: contact.WarmStartTable,
     body_a: u32,
     body_b: u32,
     sub_key: u32,
@@ -76,10 +76,12 @@ pub fn prepare_single_contact(
     manifold: narrowphase.WorldManifold,
     ctx: StepContext,
     enable_warm_start: bool,
-) -> contact.ActiveContact noalloc {
+) noalloc {
     prepare_manifold(
+        mut pool.contacts,
+        mut pool.count,
         bodies,
-        warm_tbl,
+        pool.warm_start,
         body_a,
         body_b,
         contact.make_contact_key(body_a, body_b, sub_key, is_static),
@@ -98,6 +100,8 @@ pub fn prepare_single_contact(
 // Box3D b3UpdateRecycledManifolds. Keep the original anchors and frame.
 // Only separation uses the rotations accumulated since the full collision.
 pkg fn prepare_manifold(
+    mut rows: Columns[contact.ActiveContact],
+    mut count: u32,
     bodies: body.BodyStore,
     warm_tbl: contact.WarmStartTable,
     body_a: u32,
@@ -112,15 +116,19 @@ pkg fn prepare_manifold(
     rotations: Option[(math.Quat, math.Quat)],
     ctx: StepContext,
     enable_warm_start: bool,
-) -> contact.ActiveContact noalloc {
-    let mut c = contact.ACTIVE_CONTACT_ZERO
-    c.sort_key = sort_key
-    c.body_a = body_a
-    c.body_b = body_b
-    c.is_static = is_static
-    c.friction = friction
-    c.restitution = restitution
-    c.rolling_resistance = rolling_resistance
+) noalloc {
+    if int.widen(count) >= columns.len(rows) {
+        return
+    }
+    let row = count
+    count += 1u32
+    rows.sort_key[row] = sort_key
+    rows.body_a[row] = body_a
+    rows.body_b[row] = body_b
+    rows.is_static[row] = is_static
+    rows.friction[row] = friction
+    rows.restitution[row] = restitution
+    rows.rolling_resistance[row] = rolling_resistance
     let mut v_a = math.VEC3_ZERO
     let mut w_a = math.VEC3_ZERO
     let mut sim_flags: u32 = 0u32
@@ -146,15 +154,15 @@ pkg fn prepare_manifold(
     } else {
         -math.FLT_MAX
     }
-    c.softness = if is_static {
+    rows.softness[row] = if is_static {
         ctx.static_softness
     } else {
         ctx.contact_softness
     }
     let normal = manifold.normal
-    c.normal = normal
-    c.tangent1 = frame.tangent1
-    c.tangent2 = frame.tangent2
+    rows.normal[row] = normal
+    rows.tangent1[row] = frame.tangent1
+    rows.tangent2[row] = frame.tangent2
     let mut a = math.MAT3_IDENTITY
     let mut b = math.MAT3_IDENTITY
     let mut dc = math.VEC3_ZERO
@@ -165,7 +173,7 @@ pkg fn prepare_manifold(
         dc = math.v3_sub(bodies.sims.center[body_b], bodies.sims.center[body_a])
         refresh = true
     }
-    c.point_count = manifold.point_count
+    rows.point_count[row] = manifold.point_count
     let inv_tau: f32 = 1.0 / math.SPECULATIVE_DISTANCE
     let have_rest = float.gt(restitution, 0.0)
     let mut pi: u32 = 0u32
@@ -189,7 +197,7 @@ pkg fn prepare_manifold(
         } else {
             0.0
         }
-        c.points[
+        rows.points[row][
             pi
         ] = contact.ContactPointState(
             r_a,
@@ -204,12 +212,20 @@ pkg fn prepare_manifold(
         )
         pi += 1u32
     }
+    // The previous contact in this row may have had more points.
+    while pi < 4u32 {
+        rows.points[row][pi] = contact.CONTACT_POINT_STATE_ZERO
+        pi += 1u32
+    }
     if enable_warm_start {
-        if let Some(slot) = contact.warm_start_slot(warm_tbl, c.sort_key) {
-            contact.match_warm_start(mut c, warm_tbl.entries, slot)
+        if let Some(slot) = contact.warm_start_slot(warm_tbl, sort_key) {
+            contact.match_warm_start(mut rows, row, warm_tbl.entries, slot)
+            return
         }
     }
-    c
+    rows.friction_impulse[row] = math3d.Vec2(x: 0.0, y: 0.0)
+    rows.twist_impulse[row] = 0.0
+    rows.rolling_impulse[row] = math.VEC3_ZERO
 }
 
 // Forces, damping and world inertia remain constant throughout the substeps.

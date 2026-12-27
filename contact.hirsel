@@ -441,25 +441,26 @@ pub fn warm_start_advance_stamp(mut tbl: WarmStartTable) noalloc {
 // A recycled manifold has the same feature order. Claim that prefix
 // directly, then search the unmatched suffix in the original order.
 pkg fn match_warm_start(
-    mut contact: ActiveContact,
+    mut rows: Columns[ActiveContact],
+    row: u32,
     entries: Columns[WarmStartEntry],
     slot: u32,
 ) noalloc {
     let count = entries.point_count[slot]
     let mut matched = 0u32
-    while matched < contact.point_count
+    while matched < rows.point_count[row]
         && matched < count
-        && entries.feature_ids[slot][matched] == contact.points[matched].feature_id {
-        contact.points[matched].normal_impulse = entries.normal_impulses[slot][matched]
+        && entries.feature_ids[slot][matched] == rows.points[row][matched].feature_id {
+        rows.points[row][matched].normal_impulse = entries.normal_impulses[slot][matched]
         matched += 1u32
     }
-    if matched < count && matched < contact.point_count {
+    if matched < count && matched < rows.point_count[row] {
         let mut used: Inline[bool, 4] = [false; 4]
-        for i in matched .. contact.point_count {
-            let fid = contact.points[i].feature_id
+        for i in matched .. rows.point_count[row] {
+            let fid = rows.points[row][i].feature_id
             for j in matched .. count {
                 if !used[j] && entries.feature_ids[slot][j] == fid {
-                    contact.points[i].normal_impulse = entries.normal_impulses[slot][j]
+                    rows.points[row][i].normal_impulse = entries.normal_impulses[slot][j]
                     used[j] = true
                     break
                 }
@@ -467,13 +468,14 @@ pkg fn match_warm_start(
         }
     }
     let friction = entries.friction_impulse[slot]
-    contact
-        .friction_impulse = math3d.Vec2(
-        x: math.v3_dot(friction, contact.tangent1),
-        y: math.v3_dot(friction, contact.tangent2),
+    rows.friction_impulse[
+        row
+    ] = math3d.Vec2(
+        x: math.v3_dot(friction, rows.tangent1[row]),
+        y: math.v3_dot(friction, rows.tangent2[row]),
     )
-    contact.twist_impulse = entries.twist_impulse[slot]
-    contact.rolling_impulse = entries.rolling_impulse[slot]
+    rows.twist_impulse[row] = entries.twist_impulse[slot]
+    rows.rolling_impulse[row] = entries.rolling_impulse[slot]
 }
 
 // These quantities depend only on the saved manifold. Restore derives

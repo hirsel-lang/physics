@@ -633,7 +633,9 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
         } else {
             None
         }
-        let c = solver.prepare_manifold(
+        solver.prepare_manifold(
+            mut w.contacts.contacts,
+            mut w.contacts.count,
             w.bodies,
             w.contacts.warm_start,
             i,
@@ -649,7 +651,6 @@ fn collide_pair(mut w: World, mut ctx: solver.StepContext, i: u32, j: u32, sleep
             ctx,
             w.config.solver.enable_warm_starting,
         )
-        contact.push_contact(mut w.contacts, c)
     }
 }
 
@@ -759,9 +760,9 @@ fn generate_contacts(
                     if float.gt(rest, 0.0) {
                         ctx.any_restitution = true
                     }
-                    let c = solver.prepare_single_contact(
+                    solver.prepare_single_contact(
+                        mut w.contacts,
                         w.bodies,
-                        w.contacts.warm_start,
                         contact.BODY_INDEX_STATIC,
                         bi,
                         mm.sub_key,
@@ -773,7 +774,6 @@ fn generate_contacts(
                         ctx,
                         enable_ws,
                     )
-                    contact.push_contact(mut w.contacts, c)
                     mi += 1u32
                 }
             }
