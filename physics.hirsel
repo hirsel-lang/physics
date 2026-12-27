@@ -824,66 +824,47 @@ fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u
     pair.materials = inline.lanes([friction, restitution, rolling, 0.0f32], 0u64)
 }
 
-// Pack the pose of a body the walk meets for the first time, and note the body.
+// Pack a body when the walk first has a pair to test for it, and note it.
 fn meet_body(mut w: World, i: u32) noalloc {
     body.pack_pose(mut w.bodies, i)
     let revision = body.contact_revision(w.bodies, i)
     contact.add_walk_body(mut w.contacts.walk, i, revision)
-    w.bodies.poses[i].revision = if (w.bodies.sims.flags[i] & body.BODY_FLAG_IS_FAST) == 0u32 {
+    let flags = w.bodies.sims.flags[i]
+    w.bodies.poses[i].revision = if (flags & body.BODY_FLAG_IS_FAST) == 0u32 {
         revision
     } else {
         body.NO_REVISION
     }
+    let role = if (flags & body.BODY_FLAG_DYNAMIC) == 0u32 {
+        0u64
+    } else if body.is_sleeping(w.bodies, i) {
+        body.ROLE_ASLEEP
+    } else {
+        body.ROLE_AWAKE
+    }
+    w.bodies.poses[i].stamp = w.bodies.pose_step + role
 }
 
-fn collide_pair(mut w: World, mut open: OpenFour, key: u64, i: u32, j: u32, sleep_i: bool) {
-    let dyn_i = (w.bodies.sims.flags[i] & body.BODY_FLAG_DYNAMIC) != 0u32
-    let dyn_j = (w.bodies.sims.flags[j] & body.BODY_FLAG_DYNAMIC) != 0u32
-    let sleep_j = body.is_sleeping(w.bodies, j)
-    if !((dyn_i && !sleep_i) || (dyn_j && !sleep_j)) {
-        return
+// What became of a pair with a body the walk had not met: neither body is awake, the bounds are apart,
+// or both bodies are packed now.
+type Meeting = Idle | Apart | Met
+
+// Meet the bodies of a pair the walk may have to test. A body whose pairs are all idle or apart stays
+// unpacked, because the next steps pack every body of this walk.
+fn meet_pair(mut w: World, i: u32, j: u32, role_i: u64, role_j: u64) -> Meeting noalloc {
+    if (role_i & body.ROLE_AWAKE) == 0u64 && !body.is_awake_dynamic(w.bodies, j) {
+        return Idle
     }
-    if list.len(w.spherical_joints) > 0
-        && !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
-        contact.add_miss(mut w.contacts.walk, key)
-        return
+    if !math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
+        return Apart
     }
-    let at = contact.pair_slot(mut w.contacts.pairs, key)
-    let k = open.lanes
-    open.body_a[k] = i
-    open.body_b[k] = j
-    open.at[k] = int.truncate(at)
-    if !(dyn_i && dyn_j) {
-        open.is_static |= 1u32 << k
-    }
-    if w.bodies.poses[i].step != w.bodies.pose_step {
+    if role_i >= body.POSE_STEP {
         meet_body(mut w, i)
     }
-    if w.bodies.poses[j].step != w.bodies.pose_step {
+    if role_j >= body.POSE_STEP {
         meet_body(mut w, j)
     }
-    if w.contacts.pairs.rows[at].key == key
-        && w.contacts.pairs.rows[at].revision_a == w.bodies.poses[i].revision
-        && w.contacts.pairs.rows[at].revision_b == w.bodies.poses[j].revision {
-        open.fits[k] = 0xffff_ffffu32
-    }
-    open.lanes = k + 1u32
-    // A hit wakes a sleeping partner, which the pairs after it must see.
-    let wakes = (dyn_i && sleep_i) || (dyn_j && sleep_j)
-    if wakes {
-        open.met_sleeper = true
-    }
-    if open.lanes == 4u32 || wakes {
-        close_four(mut w, mut open)
-        if wakes && w.contacts.pairs.rows[at].point_count > 0u32 {
-            if dyn_i && sleep_i {
-                body.wake_index(mut w.bodies, i)
-            }
-            if dyn_j && sleep_j {
-                body.wake_index(mut w.bodies, j)
-            }
-        }
-    }
+    Met
 }
 
 // The last group of the walk, while it has room.
@@ -984,15 +965,15 @@ fn collide_four(
 }
 
 // Whether a pair of the walk no longer overlaps.
-fn any_apart(walk: contact.PairWalk, bounds: List[body.BoundsRow]) -> bool noalloc {
+fn any_apart(walk: contact.PairWalk, poses: List[body.PoseRow]) -> bool noalloc {
     let mut apart: Simd[u32, 4] = simd.splat(0u32)
     for f in 0u64 .. walk.count {
         for k in 0u32 .. 4u32 {
             let i = walk.fours[f].body_a[k]
             let j = walk.fours[f].body_b[k]
             apart = apart
-                | simd.lt(bounds[i].max, bounds[j].min)
-                | simd.gt(bounds[i].min, bounds[j].max)
+                | simd.lt(poses[i].max, poses[j].min)
+                | simd.gt(poses[i].min, poses[j].max)
         }
     }
     simd.bitmask(apart) != 0u64
@@ -1010,7 +991,6 @@ fn same_pairs(mut w: World) -> bool noalloc {
     for b in 0u64 .. w.contacts.walk.body_count {
         let i = w.contacts.walk.bodies[b]
         body.pack_pose(mut w.bodies, i)
-        body.pack_bounds(mut w.bodies, i)
         revisions = int.wrapping_add(revisions, body.contact_revision(w.bodies, i))
         flags |= w.bodies.sims.flags[i]
     }
@@ -1018,7 +998,7 @@ fn same_pairs(mut w: World) -> bool noalloc {
         return false
     }
     w.contacts.walk.any_fast = (flags & body.BODY_FLAG_IS_FAST) != 0u32
-    if any_apart(w.contacts.walk, w.bodies.bounds) {
+    if any_apart(w.contacts.walk, w.bodies.poses) {
         return false
     }
     if list.len(w.spherical_joints) > 0 {
@@ -1097,7 +1077,7 @@ fn collide_bodies(mut w: World) -> bool {
         return collide_same_pairs(mut w)
     }
     // The walk packs the bodies again as it meets them.
-    w.bodies.pose_step += 1u64
+    w.bodies.pose_step += body.POSE_STEP
     contact.begin_pairs(mut w.contacts.pairs)
     contact.start_walk(
         mut w.contacts.walk,
@@ -1109,7 +1089,7 @@ fn collide_bodies(mut w: World) -> bool {
     true
 }
 
-// Replay in slot order: a contact can wake a later body.
+// Replay in slot order: a contact can wake a later body. Without candidates, every pair is one.
 fn walk_pairs(mut w: World, candidates: Option[u64]) {
     let mut open = OpenFour(
         lanes: 0u32,
@@ -1120,78 +1100,177 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         fits: [0u32; 4],
         met_sleeper: false,
     )
-    if let Some(end) = candidates {
-        let revision = w.bodies.revision
-        let mut count = end
-        let mut listed = false
-        let mut listing = false
+    let revision = w.bodies.revision
+    let n = w.bodies.count
+    let mut end = 0u64
+    let mut every = false
+    let mut listed = false
+    let mut listing = false
+    match candidates {
+        Some(found) => {
+            end = found
+        },
+        None => {
+            every = true
+        },
+    }
+    let mut count = end
+    if !every {
         if let Some(live) = broadphase.live_count(w.broadphase, revision) {
             count = live
             listed = true
         } else {
             listing = broadphase.start_live(mut w.broadphase, w.bodies.active_count)
         }
-        let mut outer = contact.BODY_INDEX_STATIC
-        let mut sleep_i = false
-        let mut awake_i = false
-        let mut next = 0u64
-        while next < count {
-            let at = if listed {
-                broadphase.live_at(w.broadphase, next)
-            } else {
-                next
+    }
+    let mut outer = contact.BODY_INDEX_STATIC
+    let mut role_i = 0u64
+    let mut revision_i = 0u64
+    let mut min_i: contact.Lane = simd.splat(0.0)
+    let mut max_i: contact.Lane = simd.splat(0.0)
+    let mut next = 0u64
+    let mut first = 0u32
+    let mut second = 0u32
+    while true {
+        let mut at = next
+        let mut key = 0u64
+        if every {
+            second += 1u32
+            if second >= n {
+                first += 1u32
+                second = first + 1u32
+                if second >= n {
+                    break
+                }
             }
-            next += 1
-            let key = broadphase.pair_at(w.broadphase, at)
-            let i: u32 = int.truncate(key >> 32u64)
-            let j: u32 = int.truncate(key)
-            if i != outer {
-                // The all-pairs loop samples sleep once per outer body, even if a hit wakes it.
-                outer = i
-                sleep_i = body.is_sleeping(w.bodies, i)
-                awake_i = !sleep_i && body.is_dynamic(w.bodies, i)
-            }
-            if !awake_i && !body.is_awake_dynamic(w.bodies, j) {
+            if !body.is_enabled(w.bodies, first) || !body.is_enabled(w.bodies, second) {
                 continue
             }
-            if listing {
-                broadphase.add_live(mut w.broadphase, at)
+            key = broadphase.pair_key(first, second)
+        } else {
+            if next >= count {
+                break
             }
-            if math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
-                collide_pair(mut w, mut open, key, i, j, sleep_i)
+            if listed {
+                at = broadphase.live_at(w.broadphase, next)
+            }
+            next += 1
+            key = broadphase.pair_at(w.broadphase, at)
+        }
+        let i: u32 = int.truncate(key >> 32u64)
+        let j: u32 = int.truncate(key)
+        if i != outer {
+            // Every pair of the outer body sees the role it had before the first one.
+            outer = i
+            role_i = int.wrapping_sub(w.bodies.poses[i].stamp, w.bodies.pose_step)
+            if role_i >= body.POSE_STEP {
+                // It is met with the first pair to test for it.
+                role_i = body.POSE_STEP
+                if body.is_awake_dynamic(w.bodies, i) {
+                    role_i += body.ROLE_AWAKE
+                }
+            }
+            revision_i = w.bodies.poses[i].revision
+            min_i = w.bodies.poses[i].min
+            max_i = w.bodies.poses[i].max
+        }
+        let mut role_j = int.wrapping_sub(w.bodies.poses[j].stamp, w.bodies.pose_step)
+        let mut revision_j = w.bodies.poses[j].revision
+        let mut min_j = w.bodies.poses[j].min
+        let mut max_j = w.bodies.poses[j].max
+        if (role_i | role_j) >= body.POSE_STEP {
+            match meet_pair(mut w, i, j, role_i, role_j) {
+                Idle => {
+                    continue
+                },
+                Apart => {
+                    if listing {
+                        broadphase.add_live(mut w.broadphase, at)
+                    }
+                    contact.add_miss(mut w.contacts.walk, key)
+                    continue
+                },
+                Met => {},
+            }
+            if role_i >= body.POSE_STEP {
+                role_i = int.wrapping_sub(w.bodies.poses[i].stamp, w.bodies.pose_step)
+                revision_i = w.bodies.poses[i].revision
+                min_i = w.bodies.poses[i].min
+                max_i = w.bodies.poses[i].max
+            }
+            role_j = int.wrapping_sub(w.bodies.poses[j].stamp, w.bodies.pose_step)
+            revision_j = w.bodies.poses[j].revision
+            min_j = w.bodies.poses[j].min
+            max_j = w.bodies.poses[j].max
+        }
+        if role_i != body.ROLE_AWAKE && role_j != body.ROLE_AWAKE {
+            continue
+        }
+        if listing {
+            broadphase.add_live(mut w.broadphase, at)
+        }
+        if simd.bitmask(simd.lt(max_i, min_j) | simd.gt(min_i, max_j)) != 0u64 {
+            contact.add_miss(mut w.contacts.walk, key)
+            continue
+        }
+        if list.len(w.spherical_joints) > 0
+            && !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+            contact.add_miss(mut w.contacts.walk, key)
+            continue
+        }
+        let (row, fits) = contact.pair_slot(mut w.contacts.pairs, key, revision_i, revision_j)
+        let k = open.lanes
+        open.body_a[k] = i
+        open.body_b[k] = j
+        open.at[k] = int.truncate(row)
+        if fits {
+            open.fits[k] = 0xffff_ffffu32
+        }
+        if role_i == 0u64 || role_j == 0u64 {
+            open.is_static |= 1u32 << k
+        }
+        open.lanes = k + 1u32
+        // A hit wakes a sleeping partner, which the pairs after it must see.
+        if ((role_i | role_j) & body.ROLE_ASLEEP) != 0u64 {
+            open.met_sleeper = true
+            close_four(mut w, mut open)
+            if w.contacts.pairs.rows[row].point_count > 0u32 {
+                wake_pair(mut w, i, j, role_i, role_j)
                 if listed && w.bodies.revision != revision {
-                    // The hit woke a body, so any later candidate may have an awake one now.
+                    // Any later candidate may have an awake body now.
                     listed = false
                     next = at + 1
                     count = end
                 }
-            } else {
-                contact.add_miss(mut w.contacts.walk, key)
             }
-        }
-        close_four(mut w, mut open)
-        if listing {
-            broadphase.finish_live(mut w.broadphase, revision)
-        }
-        w.contacts.walk.valid = !open.met_sleeper
-        w.contacts.walk.version = broadphase.pairs_version(w.broadphase)
-        w.contacts.walk.revision = revision
-        return
-    }
-    let n = w.bodies.count
-    for i in 0u32 .. n {
-        if !body.is_enabled(w.bodies, i) {
-            continue
-        }
-        let sleep_i = body.is_sleeping(w.bodies, i)
-        let aabb_i = w.bodies.metas.aabb[i]
-        for j in i + 1u32 .. n {
-            if math.aabb_overlaps(aabb_i, w.bodies.metas.aabb[j]) && body.is_enabled(w.bodies, j) {
-                collide_pair(mut w, mut open, broadphase.pair_key(i, j), i, j, sleep_i)
-            }
+        } else if open.lanes == 4u32 {
+            close_four(mut w, mut open)
         }
     }
     close_four(mut w, mut open)
+    if every {
+        return
+    }
+    if listing {
+        broadphase.finish_live(mut w.broadphase, revision)
+    }
+    w.contacts.walk.valid = !open.met_sleeper
+    w.contacts.walk.version = broadphase.pairs_version(w.broadphase)
+    w.contacts.walk.revision = revision
+}
+
+// Wake the sleeping bodies of a hit. The walk meets every body again after it.
+fn wake_pair(mut w: World, i: u32, j: u32, role_i: u64, role_j: u64) noalloc {
+    let before = w.bodies.revision
+    if (role_i & body.ROLE_ASLEEP) != 0u64 {
+        body.wake_index(mut w.bodies, i)
+    }
+    if (role_j & body.ROLE_ASLEEP) != 0u64 {
+        body.wake_index(mut w.bodies, j)
+    }
+    if w.bodies.revision != before {
+        w.bodies.pose_step += body.POSE_STEP
+    }
 }
 
 // Broadphase + narrowphase contact generation (body-body + body-voxel). The one stage of a tick that
@@ -1207,7 +1286,6 @@ fn generate_contacts(
     }
     contact.reset_contacts(mut w.contacts)
     let n = w.bodies.count
-    w.bodies.pose_step += 1u64
     joint.mark_filtered(mut w.spherical_filtered, w.spherical_joints, n)
     if collide_bodies(mut w) || !w.contacts.in_place {
         contact.list_pairs(mut w.contacts)

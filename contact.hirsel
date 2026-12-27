@@ -797,7 +797,11 @@ pkg fn add_miss(mut walk: PairWalk, key: u64) noalloc {
     walk.miss_count += 1u64
 }
 
+// Note a body the walk meets. A walk that wakes a body meets the others again, and is not kept.
 pkg fn add_walk_body(mut walk: PairWalk, idx: u32, revision: u64) noalloc {
+    if walk.body_count == list.len(walk.bodies) {
+        return
+    }
     walk.bodies[walk.body_count] = idx
     walk.body_count += 1u64
     walk.revisions = int.wrapping_add(walk.revisions, revision)
@@ -934,7 +938,27 @@ pkg fn end_pairs(mut cache: PairCache) noalloc {
     }
 }
 
-pkg fn pair_slot(mut cache: PairCache, key: u64) -> u64 {
+// The row of a pair, and whether it still holds these revisions of the two shapes.
+pkg fn pair_slot(mut cache: PairCache, key: u64, revision_a: u64, revision_b: u64) -> (u64, bool) {
+    if cache.cursor < cache.end {
+        let slot = cache.previous[cache.cursor]
+        if cache.rows[slot].key == key {
+            let fits = cache.rows[slot].revision_a == revision_a
+                && cache.rows[slot].revision_b == revision_b
+            cache.cursor += 1u64
+            cache.order[cache.count] = slot
+            cache.count += 1u64
+            return (slot, fits)
+        }
+    }
+    let slot = next_slot(mut cache, key)
+    let fits = cache.rows[slot].key == key
+        && cache.rows[slot].revision_a == revision_a
+        && cache.rows[slot].revision_b == revision_b
+    (slot, fits)
+}
+
+fn next_slot(mut cache: PairCache, key: u64) -> u64 {
     while cache.cursor < cache.end {
         let slot = cache.previous[cache.cursor]
         let old = cache.rows[slot].key
