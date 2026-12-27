@@ -1623,6 +1623,38 @@ fn spherical_def(a: math.Vec3, b: math.Vec3, limit: bool) -> joint.SphericalJoin
     )
 }
 
+// Restoring the slots must recover occupied colors, including those whose
+// joints were removed after the snapshot. A reused slot is a new attachment.
+@test
+fn law_spherical_colors_follow_restore_and_slot_reuse() -> Result[(), ()] {
+    let mut w = new_world(default_world_config(0.25))
+    let def = body.default_body_def(Dynamic, shape.make_sphere(0.5, shape.default_material()))
+    let a = create_body(mut w, def)
+    let b = create_body(mut w, def)
+    let c = create_body(mut w, def)
+    let d = create_body(mut w, def)
+    let e = create_body(mut w, def)
+    let link = spherical_def(math.VEC3_ZERO, math.VEC3_ZERO, false)
+    let first = add_spherical_joint(mut w, a, b, link)
+    let second = add_spherical_joint(mut w, a, c, link)
+    let saved = capture_world_snapshot(w)
+    assert(remove_spherical_joint(mut w, first))
+    restore_world_snapshot(mut w, saved)
+    let third = add_spherical_joint(mut w, a, d, link)
+    assert(option.unwrap(w.spherical_joints[third.index].joint).color == 3u32)
+    assert(remove_spherical_joint(mut w, first))
+    let next = add_spherical_joint(mut w, a, e, link)
+    assert(next.index == first.index && next.generation != first.generation)
+    assert(option.unwrap(w.spherical_joints[next.index].joint).color == 1u32)
+    assert(w.spherical_order[0] == next.index && w.spherical_order[1] == second.index)
+    assert(w.spherical_order[2] == third.index)
+    restore_world_snapshot(mut w, saved)
+    let other = add_spherical_joint(mut w, d, e, link)
+    assert(option.unwrap(w.spherical_joints[other.index].joint).color == 1u32)
+    assert(w.spherical_order[0] == first.index && w.spherical_order[1] == other.index)
+    Ok(())
+}
+
 /// P0 scene — spherical joints: a free pendulum, one that twists and one that swings onto its limit,
 /// a tumbling pair and a square of four boxes hung from a corner, whose joints are solved in the
 /// order of Box3D's constraint colors and not in the order they were added.

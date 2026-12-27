@@ -188,6 +188,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
     copy_over(mut w.tire_joints, snap.tire_joints)
     copy_over(mut w.spherical_joints, snap.spherical_joints)
     copy_over(mut w.spherical_order, snap.spherical_order)
+    joint.restore_colors(mut w.spherical_colors, w.spherical_joints, w.bodies)
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {

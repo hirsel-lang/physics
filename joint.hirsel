@@ -1488,23 +1488,38 @@ const TOP_COLOR: u32 = 23
 
 const TOP_DYNAMIC_COLOR: u32 = 20
 
-fn colors_on(slots: List[SphericalSlot], bodies: body.BodyStore, i: u32) -> u32 noalloc {
-    if !body.is_dynamic(bodies, i) {
-        return 0u32
+// Each non-overflow color occurs at most once on a dynamic body. Static
+// and kinematic endpoints never reserve a color.
+fn reserve_color(mut colors: List[u32], bodies: body.BodyStore, j: SphericalJoint) noalloc {
+    if j.color == 0u32 {
+        return
     }
-    let mut used = 1u32
-    for slot in slots {
-        if let Some(j) = slot.joint {
-            if j.body_a == i || j.body_b == i {
-                used |= 1u32 << j.color
-            }
-        }
+    let bit = 1u32 << j.color
+    if body.is_dynamic(bodies, j.body_a) {
+        colors[j.body_a] |= bit
     }
-    used
+    if body.is_dynamic(bodies, j.body_b) {
+        colors[j.body_b] |= bit
+    }
 }
 
-fn free_color(slots: List[SphericalSlot], bodies: body.BodyStore, a: u32, b: u32) -> u32 noalloc {
-    let used = colors_on(slots, bodies, a) | colors_on(slots, bodies, b)
+pkg fn restore_colors(
+    mut colors: List[u32],
+    slots: List[SphericalSlot],
+    bodies: body.BodyStore,
+) noalloc {
+    for k in 0u64 .. list.len(colors) {
+        colors[k] = 0u32
+    }
+    for slot in slots {
+        if let Some(j) = slot.joint {
+            reserve_color(mut colors, bodies, j)
+        }
+    }
+}
+
+fn free_color(colors: List[u32], bodies: body.BodyStore, a: u32, b: u32) -> u32 noalloc {
+    let used = colors[a] | colors[b]
     if body.is_dynamic(bodies, a) && body.is_dynamic(bodies, b) {
         for c in 1u32 .. TOP_DYNAMIC_COLOR + 1u32 {
             if used & (1u32 << c) == 0u32 {
@@ -1528,30 +1543,42 @@ fn free_color(slots: List[SphericalSlot], bodies: body.BodyStore, a: u32, b: u32
 pkg fn attach_spherical(
     mut slots: List[SphericalSlot],
     mut order: List[u32],
+    mut colors: List[u32],
     bodies: body.BodyStore,
     i: u32,
     j: SphericalJoint,
 ) {
     let mut joined = j
-    joined.color = free_color(slots, bodies, j.body_a, j.body_b)
+    joined.color = free_color(colors, bodies, j.body_a, j.body_b)
+    reserve_color(mut colors, bodies, joined)
     slots[i].joint = Some(joined)
-    let mut at = list.len(order)
-    list.push(mut order, i)
-    while at > 0u64 {
-        let before = order[at - 1u64]
-        let Some(other) = slots[before].joint else {
-            break
+    // Insert after the last joint of this color to preserve age order.
+    let mut lo = 0u64
+    let mut hi = list.len(order)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let Some(other) = slots[order[mid]].joint else {
+            fail("empty slot in joint order")
         }
         if other.color <= joined.color {
-            break
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
-        order[at] = before
-        at -= 1u64
     }
-    order[at] = i
+    list.insert(mut order, lo, i)
 }
 
-pkg fn detach_spherical(mut slots: List[SphericalSlot], mut order: List[u32], i: u32) noalloc {
+pkg fn detach_spherical(
+    mut slots: List[SphericalSlot],
+    mut order: List[u32],
+    mut colors: List[u32],
+    i: u32,
+    j: SphericalJoint,
+) noalloc {
+    let keep = ~(1u32 << j.color)
+    colors[j.body_a] &= keep
+    colors[j.body_b] &= keep
     slots[i].joint = None
     let mut kept = 0u64
     for k in 0u64 .. list.len(order) {

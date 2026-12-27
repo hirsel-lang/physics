@@ -64,6 +64,8 @@ pub type World {
     spherical_joints: List[joint.SphericalSlot],
     // The live slots of `spherical_joints` in the order they are solved.
     spherical_order: List[u32],
+    // Occupied colors by body, derived from the live joint slots.
+    spherical_colors: List[u32],
     // Step scratch, rebuilt from spherical_order and the restored slots.
     spherical_batches: List[joint.SphericalBatch],
     spherical_batch_count: u64,
@@ -81,6 +83,8 @@ pub fn new_world(cfg: WorldConfig) -> World {
     list.fill(mut projectile_hits, proj_cap64, ballistics.PROJECTILE_HIT_NONE)
     let mut spherical_filtered: List[bool] = list.with_capacity(int.widen(cfg.body_capacity))
     list.fill(mut spherical_filtered, int.widen(cfg.body_capacity), false)
+    let mut spherical_colors: List[u32] = list.with_capacity(int.widen(cfg.body_capacity))
+    list.fill(mut spherical_colors, int.widen(cfg.body_capacity), 0u32)
     World(
         tick: 0u32,
         config: cfg,
@@ -103,6 +107,7 @@ pub fn new_world(cfg: WorldConfig) -> World {
         tire_joints: list.new(),
         spherical_joints: list.new(),
         spherical_order: list.new(),
+        spherical_colors,
         spherical_batches: joint.spherical_scratch(cfg.body_capacity),
         spherical_batch_count: 0u64,
     )
@@ -308,7 +313,11 @@ pub fn add_spherical_joint(
     assert(a.index != b.index && body.is_current(w.bodies, a) && body.is_current(w.bodies, b))
     let j = joint.spherical_joint(a.index, b.index, def)
     let n: u32 = int.narrow(list.len(w.spherical_joints))
-    let mut i = 0u32
+    let mut i = if list.len(w.spherical_order) == list.len(w.spherical_joints) {
+        n
+    } else {
+        0u32
+    }
     while i < n {
         if let None = w.spherical_joints[i].joint {
             break
@@ -319,7 +328,14 @@ pub fn add_spherical_joint(
         list.push(mut w.spherical_joints, joint.SphericalSlot(generation: 0, joint: None))
     }
     w.spherical_joints[i].generation += 1
-    joint.attach_spherical(mut w.spherical_joints, mut w.spherical_order, w.bodies, i, j)
+    joint.attach_spherical(
+        mut w.spherical_joints,
+        mut w.spherical_order,
+        mut w.spherical_colors,
+        w.bodies,
+        i,
+        j,
+    )
     joint.SphericalJointId(index: i, generation: w.spherical_joints[i].generation)
 }
 
@@ -331,7 +347,13 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
     let Some(j) = w.spherical_joints[i].joint else {
         return false
     }
-    joint.detach_spherical(mut w.spherical_joints, mut w.spherical_order, id.index)
+    joint.detach_spherical(
+        mut w.spherical_joints,
+        mut w.spherical_order,
+        mut w.spherical_colors,
+        id.index,
+        j,
+    )
     body.wake_index(mut w.bodies, j.body_a)
     body.wake_index(mut w.bodies, j.body_b)
     true
