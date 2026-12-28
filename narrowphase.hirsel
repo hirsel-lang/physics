@@ -1481,7 +1481,7 @@ fn edges_near(
         & (pairs_on(hull, near_q) | pairs_between(hull, level_q))
 }
 
-// One bit per face that has the point no deeper than `limit` below its plane, for two points.
+// One bit per face that has the point at least `limit` above its plane, for two points.
 fn faces_near(
     planes: shape.HullPlanes,
     count: u32,
@@ -2266,6 +2266,23 @@ pub fn collide_hull_capsule(
     let p2 = math.tf_point(xf_b_to_a, cap_b.b)
     let r = cap_b.radius
     let reach = r + math.SPECULATIVE_DISTANCE
+    // Both ends farther than `reach` beyond one face: no contact, and no need for the closest points.
+    let size = math.v3_len(p1)
+        + math.v3_len(p2)
+        + 2.0 * (math.v3_len(hull_a.center) + math.v3_len(hull_a.max_extent))
+    let (
+        beyond_p1,
+        beyond_p2,
+    ) = faces_near(
+        hull_a.planes,
+        int.widen(hull_a.face_count),
+        p1,
+        p2,
+        reach + hull_a.looseness * size,
+    )
+    if (beyond_p1 & beyond_p2) != 0u64 {
+        return out
+    }
     let mut ends = shape.NO_POINTS
     shape.set_corner(mut ends, 0, p1)
     shape.set_corner(mut ends, 1, p2)
