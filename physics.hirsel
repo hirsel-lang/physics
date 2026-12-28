@@ -1776,88 +1776,8 @@ fn in_fours(fours: List[contact.PairFour], count: u64, key: u64) -> bool noalloc
     false
 }
 
-// Merge sorted `misses[0..sorted_end]`, sorted parted tail `misses[sorted_end..total_old]`, and
-// `added[0..added_n]` while dropping `removed[0..removed_n]`. Separate arguments let the inner
-// copy loop stay in registers with zero struct reloads.
-fn merge_misses_inner(
-    misses: List[u64],
-    sorted_end: u64,
-    total_old: u64,
-    broad: broadphase.Broadphase,
-    added_n: u64,
-    removed_n: u64,
-    fours: List[contact.PairFour],
-    four_count: u64,
-    mut buf: List[u64],
-) -> (u64, bool) noalloc {
-    let sentinel = 0xffff_ffff_ffff_ffffu64
-    let mut pi = 0u64
-    let mut ti = sorted_end
-    let mut ai = 0u64
-    let mut ri = 0u64
-    let mut out = 0u64
-    let mut delta_ok = true
-    while true {
-        let mut stop = sentinel
-        if ti < total_old {
-            let kt = misses[ti]
-            if kt < stop {
-                stop = kt
-            }
-        }
-        if ai < added_n {
-            let ka = broadphase.added_at(broad, ai)
-            if ka < stop {
-                stop = ka
-            }
-        }
-        if ri < removed_n {
-            let kr = broadphase.removed_at(broad, ri)
-            if kr < stop {
-                stop = kr
-            }
-        }
-        if stop == sentinel {
-            break
-        }
-        while pi < sorted_end && misses[pi] < stop {
-            buf[out] = misses[pi]
-            out += 1u64
-            pi += 1u64
-        }
-        let in_p = pi < sorted_end && misses[pi] == stop
-        let in_t = ti < total_old && misses[ti] == stop
-        let in_a = ai < added_n && broadphase.added_at(broad, ai) == stop
-        let in_r = ri < removed_n && broadphase.removed_at(broad, ri) == stop
-        if in_p {
-            pi += 1u64
-        }
-        if in_t {
-            ti += 1u64
-        }
-        if in_a {
-            ai += 1u64
-        }
-        if in_r {
-            ri += 1u64
-            if !in_p && !in_t && delta_ok && in_fours(fours, four_count, stop) {
-                delta_ok = false
-            }
-        } else {
-            buf[out] = stop
-            out += 1u64
-        }
-    }
-    while pi < sorted_end {
-        buf[out] = misses[pi]
-        out += 1u64
-        pi += 1u64
-    }
-    (out, delta_ok)
-}
-
-// Advance `walk.misses` from `broad.delta_from` to `broad.version` by merging the sorted prefix,
-// any parted tail, and `broad.added` while dropping `broad.removed`. Existing misses already passed
+// Advance `walk.misses` from `broad.delta_from` to `broad.version`: take out what was removed, and put
+// the parted tail and what was added in their places. Existing misses already passed
 // the awake check at the same `bodies.revision`, so only newly added keys are checked.
 fn apply_miss_delta(
     mut walk: contact.PairWalk,
@@ -1879,37 +1799,59 @@ fn apply_miss_delta(
         return true
     }
     // Insertion-sort the small parted tail (typically 0..5 pairs).
-    let mut t = sorted_end + 1u64
-    while t < total_old {
-        let val = walk.misses[t]
-        let mut pos = t
+    for next in sorted_end + 1u64 .. total_old {
+        let val = walk.misses[next]
+        let mut pos = next
         while pos > sorted_end && walk.misses[pos - 1u64] > val {
             walk.misses[pos] = walk.misses[pos - 1u64]
             pos -= 1u64
         }
         walk.misses[pos] = val
+    }
+    // A removed candidate that is no miss was apart, or is still in a group.
+    let mut m = 0u64
+    let mut t = sorted_end
+    for ri in 0u64 .. removed_n {
+        let key = broadphase.removed_at(broad, ri)
+        m = broadphase.find_key(walk.misses, m, sorted_end, key)
+        while t < total_old && walk.misses[t] < key {
+            t += 1u64
+        }
+        if (m == sorted_end || walk.misses[m] != key)
+            && (t == total_old || walk.misses[t] != key)
+            && in_fours(walk.fours, walk.count, key) {
+            walk.delta_ok = false
+            break
+        }
+    }
+    // What joins the misses: the parted tail and the added candidates. A pair parted because it was no
+    // candidate any more stays listed, so one that comes back can be in both, or among the misses.
+    let mut n = 0u64
+    t = sorted_end
+    for ai in 0u64 .. added_n {
+        let key = broadphase.added_at(broad, ai)
+        while t < total_old && walk.misses[t] < key {
+            walk.misses_buf[n] = walk.misses[t]
+            n += 1u64
+            t += 1u64
+        }
+        if t < total_old && walk.misses[t] == key {
+            t += 1u64
+        }
+        walk.misses_buf[n] = key
+        n += 1u64
+    }
+    while t < total_old {
+        walk.misses_buf[n] = walk.misses[t]
+        n += 1u64
         t += 1u64
     }
-    let (
-        out,
-        delta_ok,
-    ) = merge_misses_inner(
-        walk.misses,
-        sorted_end,
-        total_old,
-        broad,
-        added_n,
-        removed_n,
-        walk.fours,
-        walk.count,
-        mut walk.misses_buf,
-    )
-    if out > 0u64 {
-        list.copy_from_slice(mut walk.misses, 0u64, list.slice(walk.misses_buf, 0u64, out))
-    }
-    walk.miss_count = out
-    walk.sorted_misses = out
-    walk.delta_ok = delta_ok
+    n = broadphase.drop_removed(mut walk.misses_buf, n, broad)
+    let mut kept = broadphase.drop_removed(mut walk.misses, sorted_end, broad)
+    kept = broadphase.drop_keys(mut walk.misses, kept, walk.misses_buf, n)
+    broadphase.insert_keys(mut walk.misses, kept, walk.misses_buf, n)
+    walk.miss_count = kept + n
+    walk.sorted_misses = kept + n
     true
 }
 

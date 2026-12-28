@@ -124,6 +124,7 @@ pub opaque type Broadphase {
     seen: u32,
     // The candidates with an awake dynamic body at body revision `live_seen`, while `live_valid`.
     live: List[u32],
+    live_pairs: List[u64],
     live_count: u64,
     live_seen: u32,
     live_valid: bool,
@@ -183,6 +184,8 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(mut places, n, 0u32)
     let mut live: List[u32] = list.with_capacity(cap)
     list.fill(mut live, cap, 0u32)
+    let mut live_pairs: List[u64] = list.with_capacity(cap)
+    list.fill(mut live_pairs, cap, 0u64)
     Broadphase(
         records,
         tracked: 0u32,
@@ -212,6 +215,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         places,
         seen: 0u32,
         live,
+        live_pairs,
         live_count: 0,
         live_seen: 0u32,
         live_valid: false,
@@ -250,6 +254,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         places: list.new(),
         seen: 0u32,
         live: list.new(),
+        live_pairs: list.new(),
         live_count: 0,
         live_seen: 0u32,
         live_valid: false,
@@ -609,36 +614,165 @@ fn settle(
     tree.touched = 0
 }
 
-fn same_live_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
-    let mut n = 0u64
-    for at in 0u64 .. b.live_count {
-        let key = b.pairs[b.live[at]]
-        let first: u32 = int.truncate(key >> 32u64)
-        let second: u32 = int.truncate(key)
-        if b.dirty[first] || b.dirty[second] {
-            if n == fresh || b.fresh[n] != key {
-                return false
-            }
-            n += 1
-        }
-    }
-    n == fresh
+// Above every pair.
+const NO_PAIR: u64 = 0xffff_ffff_ffff_ffffu64
+
+type Changes {
+    added: u64,
+    removed: u64,
 }
 
-fn same_all_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
-    let mut n = 0u64
-    for at in 0u64 .. b.pair_count {
-        let key = b.pairs[at]
-        let first: u32 = int.truncate(key >> 32u64)
-        let second: u32 = int.truncate(key)
-        if b.dirty[first] || b.dirty[second] {
-            if n == fresh || b.fresh[n] != key {
-                return false
+// The first place from `from` on where the sorted `pairs[0..count]` and `fresh` stop agreeing: a pair of
+// a dirty body that is not the next of `fresh`, or one past the next of `fresh`. `f` counts those of
+// `fresh` that were met.
+fn skip_same(
+    pairs: List[u64],
+    from: u64,
+    count: u64,
+    dirty: List[bool],
+    fresh: List[u64],
+    mut f: u64,
+) -> u64 noalloc {
+    let mut k = from
+    let mut next = fresh[f]
+    while k < count {
+        let key = pairs[k]
+        if key < next {
+            if dirty[key >> 32u64] || dirty[key & 0xffff_ffffu64] {
+                return k
             }
-            n += 1
+        } else if key == next {
+            f += 1
+            next = fresh[f]
+        } else {
+            return k
+        }
+        k += 1
+    }
+    k
+}
+
+// Compare the sorted `pairs[0..count]` of dirty bodies with the sorted `fresh[0..n]`, and list how they
+// differ in the same order. `fresh[n]` is above every pair.
+fn diff_pairs(
+    pairs: List[u64],
+    count: u64,
+    dirty: List[bool],
+    fresh: List[u64],
+    n: u64,
+    mut added: List[u64],
+    mut removed: List[u64],
+) -> Changes noalloc {
+    let mut f = 0u64
+    let mut more = 0u64
+    let mut gone = 0u64
+    let mut k = 0u64
+    while true {
+        k = skip_same(pairs, k, count, dirty, fresh, mut f)
+        if k == count {
+            break
+        }
+        let key = pairs[k]
+        if fresh[f] < key {
+            added[more] = fresh[f]
+            more += 1
+            f += 1
+        } else {
+            removed[gone] = key
+            gone += 1
+            k += 1
         }
     }
-    n == fresh
+    while f < n {
+        added[more] = fresh[f]
+        more += 1
+        f += 1
+    }
+    Changes(added: more, removed: gone)
+}
+
+// How many of the sorted `keys[from..end]` are below `key`, and `from`.
+pkg fn find_key(keys: List[u64], from: u64, end: u64, key: u64) -> u64 noalloc {
+    let mut low = from
+    let mut high = end
+    while low < high {
+        let mid = (low + high) >> 1u64
+        if keys[mid] < key {
+            low = mid + 1u64
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// Take the sorted keys `gone[0..n]` out of the sorted `keys[0..count]`, and return how many stay.
+pkg fn drop_keys(mut keys: List[u64], count: u64, gone: List[u64], n: u64) -> u64 noalloc {
+    let mut out = 0u64
+    let mut from = 0u64
+    for g in 0u64 .. n {
+        let at = find_key(keys, from, count, gone[g])
+        if at == count || keys[at] != gone[g] {
+            continue
+        }
+        if out != from {
+            list.copy_within(mut keys, from, out, at - from)
+        }
+        out += at - from
+        from = at + 1u64
+    }
+    if out != from {
+        list.copy_within(mut keys, from, out, count - from)
+    }
+    out + (count - from)
+}
+
+/// Put the sorted keys `more[0..n]` into the sorted `keys[0..count]`, which has none of them and room
+/// for all.
+pkg fn insert_keys(mut keys: List[u64], count: u64, more: List[u64], n: u64) noalloc {
+    let mut end = count
+    let mut left = n
+    while left > 0u64 {
+        let at = find_key(keys, 0u64, end, more[left - 1u64])
+        list.copy_within(mut keys, at, at + left, end - at)
+        keys[at + left - 1u64] = more[left - 1u64]
+        end = at
+        left -= 1u64
+    }
+}
+
+// Bring `live` to the places the candidates have without `removed`. Every one of those is live.
+fn drop_live(mut b: Broadphase) noalloc {
+    let mut out = 0u64
+    let mut gone = 0u64
+    for k in 0u64 .. b.live_count {
+        let at = b.live[k]
+        if gone < b.removed_count && b.pairs[at] == b.removed[gone] {
+            gone += 1
+        } else {
+            b.live[out] = at - int.truncate(gone)
+            out += 1
+        }
+    }
+    b.live_count = out
+}
+
+// Bring `live` to the places the first `count` candidates have after `added` joins them, and add those.
+fn insert_live(mut b: Broadphase, count: u64) noalloc {
+    let mut end = count
+    let mut from = b.live_count
+    let mut left = b.added_count
+    b.live_count += left
+    while left > 0 {
+        let at = find_key(b.pairs, 0u64, end, b.added[left - 1])
+        while from > 0 && int.widen(b.live[from - 1]) >= at {
+            from -= 1
+            b.live[from + left] = b.live[from] + int.truncate(left)
+        }
+        b.live[from + left - 1] = int.truncate(at + left - 1)
+        end = at
+        left -= 1
+    }
 }
 
 fn keep_reach(mut b: Broadphase, k: u32, i: u32) noalloc {
@@ -922,65 +1056,48 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             x < y
         },
     )
-    // A changed active body can only affect pairs in the awake list. When
-    // their keys match, both the ordered array and every live index still hold.
+    // A changed active body can only affect pairs in the awake list.
     let was_live = only_active && b.live_valid && b.live_seen == b.seen
-    let unchanged = if was_live {
-        same_live_pairs(b, fresh)
-    } else if was_valid {
-        same_all_pairs(b, fresh)
-    } else {
-        false
+    if b.pair_count > list.len(b.removed) {
+        list.fill(mut b.removed, b.pair_count - list.len(b.removed), 0u64)
     }
-    if unchanged {
-        if !was_live {
-            b.live_valid = false
-        }
-        for c in 0u64 .. count {
-            b.dirty[b.changed[c]] = false
-        }
-        b.valid = true
-        return Some(b.pair_count)
+    if fresh == list.len(b.fresh) {
+        list.fill(mut b.fresh, contact.larger(fresh) - fresh, 0u64)
     }
-    b.live_valid = false
-    let old_version = b.version
-    b.version += 1
-    let mut kept = 0u64
-    let mut live_kept = 0u64
-    if was_valid {
-        if b.pair_count > list.len(b.removed) {
-            list.fill(mut b.removed, b.pair_count - list.len(b.removed), 0u64)
+    if fresh > list.len(b.added) {
+        list.fill(mut b.added, fresh - list.len(b.added), 0u64)
+    }
+    b.fresh[fresh] = NO_PAIR
+    let changes = if was_live {
+        for k in 0u64 .. b.live_count {
+            b.live_pairs[k] = b.pairs[b.live[k]]
         }
-        if fresh > list.len(b.added) {
-            list.fill(mut b.added, fresh - list.len(b.added), 0u64)
-        }
-        if was_live {
-            let split = partition_pairs_live(
-                mut b.pairs,
-                b.pair_count,
-                b.dirty,
-                mut b.live,
-                b.live_count,
-                mut b.removed,
-            )
-            kept = split.kept
-            live_kept = split.live_kept
-        } else {
-            kept = partition_pairs(mut b.pairs, b.pair_count, b.dirty, mut b.removed)
-        }
-        let counts = diff_sorted(mut b.removed, b.pair_count - kept, b.fresh, fresh, mut b.added)
-        b.added_count = counts.added
-        b.removed_count = counts.removed
-        b.delta_from = old_version
+        diff_pairs(b.live_pairs, b.live_count, b.dirty, b.fresh, fresh, mut b.added, mut b.removed)
     } else {
-        b.added_count = 0
-        b.removed_count = 0
-        b.delta_from = 0
+        diff_pairs(b.pairs, b.pair_count, b.dirty, b.fresh, fresh, mut b.added, mut b.removed)
     }
     for c in 0u64 .. count {
         b.dirty[b.changed[c]] = false
     }
-    let total = kept + fresh
+    b.live_valid = was_live
+    b.valid = true
+    // `added` and `removed` stay as they were: a walk may still have to follow them.
+    if was_valid && changes.added == 0 && changes.removed == 0 {
+        return Some(b.pair_count)
+    }
+    b.added_count = changes.added
+    b.removed_count = changes.removed
+    b.delta_from = if was_valid {
+        b.version
+    } else {
+        0
+    }
+    b.version += 1
+    if was_live {
+        drop_live(mut b)
+    }
+    let kept = drop_keys(mut b.pairs, b.pair_count, b.removed, b.removed_count)
+    let total = kept + b.added_count
     let room = list.len(b.pairs)
     if total > room {
         let mut more = contact.larger(room) - room
@@ -989,155 +1106,14 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         }
         list.fill(mut b.pairs, more, 0u64)
         list.fill(mut b.live, more, 0u32)
+        list.fill(mut b.live_pairs, more, 0u64)
     }
-    let mut out = total
     if was_live {
-        let new_live_count = live_kept + fresh
-        let mut live_out = new_live_count
-        let mut lk = live_kept
-        while fresh > 0 {
-            out -= 1
-            if kept > 0 && b.pairs[kept - 1] > b.fresh[fresh - 1] {
-                kept -= 1
-                b.pairs[out] = b.pairs[kept]
-                if lk > 0 && int.widen(b.live[lk - 1]) == kept {
-                    lk -= 1
-                    live_out -= 1
-                    b.live[live_out] = int.truncate(out)
-                }
-            } else {
-                fresh -= 1
-                b.pairs[out] = b.fresh[fresh]
-                live_out -= 1
-                b.live[live_out] = int.truncate(out)
-            }
-        }
-        b.live_count = new_live_count
-        b.live_seen = b.seen
-        b.live_valid = true
-    } else {
-        while fresh > 0 {
-            out -= 1
-            if kept > 0 && b.pairs[kept - 1] > b.fresh[fresh - 1] {
-                kept -= 1
-                b.pairs[out] = b.pairs[kept]
-            } else {
-                fresh -= 1
-                b.pairs[out] = b.fresh[fresh]
-            }
-        }
+        insert_live(mut b, kept)
     }
+    insert_keys(mut b.pairs, kept, b.added, b.added_count)
     b.pair_count = total
-    b.valid = true
     Some(total)
-}
-
-type LiveSplit {
-    kept: u64,
-    live_kept: u64,
-}
-
-fn partition_pairs_live(
-    mut pairs: List[u64],
-    pair_count: u64,
-    dirty: List[bool],
-    mut live: List[u32],
-    live_count: u64,
-    mut dropped: List[u64],
-) -> LiveSplit noalloc {
-    let mut kept = 0u64
-    let mut drop = 0u64
-    let mut li = 0u64
-    let mut live_kept = 0u64
-    for at in 0u64 .. pair_count {
-        let key = pairs[at]
-        if li < live_count && at == int.widen(live[li]) {
-            li += 1
-            let first: u32 = int.truncate(key >> 32u64)
-            let second: u32 = int.truncate(key)
-            if !dirty[first] && !dirty[second] {
-                live[live_kept] = int.truncate(kept)
-                live_kept += 1
-                pairs[kept] = key
-                kept += 1
-            } else {
-                dropped[drop] = key
-                drop += 1
-            }
-        } else {
-            pairs[kept] = key
-            kept += 1
-        }
-    }
-    LiveSplit(kept, live_kept)
-}
-
-type DeltaCounts {
-    added: u64,
-    removed: u64,
-}
-
-fn partition_pairs(
-    mut pairs: List[u64],
-    pair_count: u64,
-    dirty: List[bool],
-    mut dropped: List[u64],
-) -> u64 noalloc {
-    let mut kept = 0u64
-    let mut drop = 0u64
-    for at in 0u64 .. pair_count {
-        let key = pairs[at]
-        let first: u32 = int.truncate(key >> 32u64)
-        let second: u32 = int.truncate(key)
-        if !dirty[first] && !dirty[second] {
-            pairs[kept] = key
-            kept += 1
-        } else {
-            dropped[drop] = key
-            drop += 1
-        }
-    }
-    kept
-}
-
-fn diff_sorted(
-    mut removed: List[u64],
-    dropped_count: u64,
-    fresh_list: List[u64],
-    fresh_count: u64,
-    mut added: List[u64],
-) -> DeltaCounts noalloc {
-    let mut di = 0u64
-    let mut fi = 0u64
-    let mut add_n = 0u64
-    let mut rem_n = 0u64
-    while di < dropped_count && fi < fresh_count {
-        let d = removed[di]
-        let f = fresh_list[fi]
-        if d == f {
-            di += 1
-            fi += 1
-        } else if d < f {
-            removed[rem_n] = d
-            rem_n += 1
-            di += 1
-        } else {
-            added[add_n] = f
-            add_n += 1
-            fi += 1
-        }
-    }
-    while di < dropped_count {
-        removed[rem_n] = removed[di]
-        rem_n += 1
-        di += 1
-    }
-    while fi < fresh_count {
-        added[add_n] = fresh_list[fi]
-        add_n += 1
-        fi += 1
-    }
-    DeltaCounts(added: add_n, removed: rem_n)
 }
 
 pkg fn pair_key(i: u32, j: u32) -> u64 noalloc {
@@ -1171,6 +1147,11 @@ pkg fn added_count(b: Broadphase) -> u64 noalloc {
 
 pkg fn added_at(b: Broadphase, at: u64) -> u64 noalloc {
     b.added[at]
+}
+
+/// Take the removed candidates out of the sorted `keys[0..count]`, and return how many stay.
+pkg fn drop_removed(mut keys: List[u64], count: u64, b: Broadphase) -> u64 noalloc {
+    drop_keys(mut keys, count, b.removed, b.removed_count)
 }
 
 pkg fn removed_count(b: Broadphase) -> u64 noalloc {
