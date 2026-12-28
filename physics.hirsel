@@ -596,13 +596,21 @@ fn test_four(
     let b1 = four.body_b[1]
     let b2 = four.body_b[2]
     let b3 = four.body_b[3]
+    let ra0 = view poses[a0]
+    let ra1 = view poses[a1]
+    let ra2 = view poses[a2]
+    let ra3 = view poses[a3]
+    let rb0 = view poses[b0]
+    let rb1 = view poses[b1]
+    let rb2 = view poses[b2]
+    let rb3 = view poses[b3]
     let two: contact.Lane = simd.splat(2.0)
     let quarter_turns: contact.Lane = simd.splat(4.0)
     let least: contact.Lane = simd.splat(0.99240388)
-    let qa_0: contact.Lane = inline.lanes(poses[a0].turned, 0u64)
-    let qa_1: contact.Lane = inline.lanes(poses[a1].turned, 0u64)
-    let qa_2: contact.Lane = inline.lanes(poses[a2].turned, 0u64)
-    let qa_3: contact.Lane = inline.lanes(poses[a3].turned, 0u64)
+    let qa_0: contact.Lane = inline.lanes(ra0.turned, 0u64)
+    let qa_1: contact.Lane = inline.lanes(ra1.turned, 0u64)
+    let qa_2: contact.Lane = inline.lanes(ra2.turned, 0u64)
+    let qa_3: contact.Lane = inline.lanes(ra3.turned, 0u64)
     let qa_02 = simd.shuffle(qa_0, qa_2, [0u8, 4, 1, 5])
     let qa_13 = simd.shuffle(qa_1, qa_3, [0u8, 4, 1, 5])
     let qax = simd.shuffle(qa_02, qa_13, [0u8, 4, 1, 5])
@@ -611,10 +619,10 @@ fn test_four(
     let qa_13_hi = simd.shuffle(qa_1, qa_3, [2u8, 6, 3, 7])
     let qaz = simd.shuffle(qa_02_hi, qa_13_hi, [0u8, 4, 1, 5])
     let qaw = simd.shuffle(qa_02_hi, qa_13_hi, [2u8, 6, 3, 7])
-    let qb_0: contact.Lane = inline.lanes(poses[b0].turned, 0u64)
-    let qb_1: contact.Lane = inline.lanes(poses[b1].turned, 0u64)
-    let qb_2: contact.Lane = inline.lanes(poses[b2].turned, 0u64)
-    let qb_3: contact.Lane = inline.lanes(poses[b3].turned, 0u64)
+    let qb_0: contact.Lane = inline.lanes(rb0.turned, 0u64)
+    let qb_1: contact.Lane = inline.lanes(rb1.turned, 0u64)
+    let qb_2: contact.Lane = inline.lanes(rb2.turned, 0u64)
+    let qb_3: contact.Lane = inline.lanes(rb3.turned, 0u64)
     let qb_02 = simd.shuffle(qb_0, qb_2, [0u8, 4, 1, 5])
     let qb_13 = simd.shuffle(qb_1, qb_3, [0u8, 4, 1, 5])
     let qbx = simd.shuffle(qb_02, qb_13, [0u8, 4, 1, 5])
@@ -639,10 +647,10 @@ fn test_four(
     )
     let level = simd.gt(simd.mul(da, da), least) & simd.gt(simd.mul(db, db), least)
     // The pose of the second body in the frame of the first.
-    let pa_0 = poses[a0].position
-    let pa_1 = poses[a1].position
-    let pa_2 = poses[a2].position
-    let pa_3 = poses[a3].position
+    let pa_0 = ra0.position
+    let pa_1 = ra1.position
+    let pa_2 = ra2.position
+    let pa_3 = ra3.position
     let pa_02 = simd.shuffle(pa_0, pa_2, [0u8, 4, 1, 5])
     let pa_13 = simd.shuffle(pa_1, pa_3, [0u8, 4, 1, 5])
     let pax = simd.shuffle(pa_02, pa_13, [0u8, 4, 1, 5])
@@ -650,10 +658,10 @@ fn test_four(
     let pa_02_hi = simd.shuffle(pa_0, pa_2, [2u8, 6, 3, 7])
     let pa_13_hi = simd.shuffle(pa_1, pa_3, [2u8, 6, 3, 7])
     let paz = simd.shuffle(pa_02_hi, pa_13_hi, [0u8, 4, 1, 5])
-    let pb_0 = poses[b0].position
-    let pb_1 = poses[b1].position
-    let pb_2 = poses[b2].position
-    let pb_3 = poses[b3].position
+    let pb_0 = rb0.position
+    let pb_1 = rb1.position
+    let pb_2 = rb2.position
+    let pb_3 = rb3.position
     let pb_02 = simd.shuffle(pb_0, pb_2, [0u8, 4, 1, 5])
     let pb_13 = simd.shuffle(pb_1, pb_3, [0u8, 4, 1, 5])
     let pbx = simd.shuffle(pb_02, pb_13, [0u8, 4, 1, 5])
@@ -714,14 +722,14 @@ fn test_four(
         simd.add(simd.add(simd.mul(arcx, arcx), simd.mul(arcy, arcy)), simd.mul(arcz, arcz)),
     )
     let small = simd.lt(arc, simd.mul(slack, slack))
-    let apart = simd.lt(poses[a0].max, poses[b0].min)
-        | simd.gt(poses[a0].min, poses[b0].max)
-        | simd.lt(poses[a1].max, poses[b1].min)
-        | simd.gt(poses[a1].min, poses[b1].max)
-        | simd.lt(poses[a2].max, poses[b2].min)
-        | simd.gt(poses[a2].min, poses[b2].max)
-        | simd.lt(poses[a3].max, poses[b3].min)
-        | simd.gt(poses[a3].min, poses[b3].max)
+    let apart = simd.lt(ra0.max, rb0.min)
+        | simd.gt(ra0.min, rb0.max)
+        | simd.lt(ra1.max, rb1.min)
+        | simd.gt(ra1.min, rb1.max)
+        | simd.lt(ra2.max, rb2.min)
+        | simd.gt(ra2.min, rb2.max)
+        | simd.lt(ra3.max, rb3.min)
+        | simd.gt(ra3.min, rb3.max)
     (level & near & small, apart)
 }
 

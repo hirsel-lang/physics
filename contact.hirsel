@@ -1800,6 +1800,7 @@ type Turned {
 type KeptGap {
     rest: Lane8,
     gap: Lane8,
+    reach: Lane8,
 }
 
 // What a batch keeps for the next step besides its own fields. Not simulation state: `pack_batch`
@@ -1817,7 +1818,9 @@ type KeptBatch {
 }
 
 const NOTHING_KEPT: KeptBatch = KeptBatch(
-    points: [KeptGap(rest: simd.splat(0.0f32), gap: simd.splat(0.0f32)); 4],
+    points: [
+        KeptGap(rest: simd.splat(0.0f32), gap: simd.splat(0.0f32), reach: simd.splat(0.0f32)); 4
+    ],
     turned_a: Turned(v: ZERO8, w: simd.splat(0.0f32)),
     turned_b: Turned(v: ZERO8, w: simd.splat(0.0f32)),
     fixed: simd.splat(0u32),
@@ -2416,6 +2419,9 @@ fn load_inertia(
                 rows[k].grip_a.turn1 = Wide8(x: zero, y: zero, z: zero)
                 rows[k].grip_a.turn2 = Wide8(x: zero, y: zero, z: zero)
                 rows[k].grip_a.spin = Wide8(x: zero, y: zero, z: zero)
+                for q in 0u32 .. 4u32 {
+                    rows[k].points[q].turn_a = Wide8(x: zero, y: zero, z: zero)
+                }
             }
         }
     }
@@ -2492,99 +2498,134 @@ fn turn_arms(
     let zero: Lane8 = simd.splat(0.0)
     let minus: Lane8 = simd.splat(-1.0)
     let neg_zero: Lane8 = simd.splat(-0.0)
-    for j in 0u32 .. span.points {
-        for k in at .. end {
-            let q = j & 3u32
-            let row = view rows[k]
-            let a = rows[k].points[q].arm_a
-            let ta = Wide8(
-                x: dot8(
-                    Wide8(x: hold[k - at].a.v.x, y: hold[k - at].a.v.y, z: hold[k - at].a.v.z),
-                    a,
-                ),
-                y: dot8(
-                    Wide8(x: hold[k - at].a.v.y, y: hold[k - at].a.w.x, z: hold[k - at].a.w.y),
-                    a,
-                ),
-                z: dot8(
-                    Wide8(x: hold[k - at].a.v.z, y: hold[k - at].a.w.y, z: hold[k - at].a.w.z),
-                    a,
-                ),
-            )
-            let with_a = simd.add(row.inv_mass, dot8(a, ta))
-            let b = rows[k].points[q].arm_b
-            let tb = Wide8(
-                x: dot8(
-                    Wide8(x: hold[k - at].b.v.x, y: hold[k - at].b.v.y, z: hold[k - at].b.v.z),
-                    b,
-                ),
-                y: dot8(
-                    Wide8(x: hold[k - at].b.v.y, y: hold[k - at].b.w.x, z: hold[k - at].b.w.y),
-                    b,
-                ),
-                z: dot8(
-                    Wide8(x: hold[k - at].b.v.z, y: hold[k - at].b.w.y, z: hold[k - at].b.w.z),
-                    b,
-                ),
-            )
-            let mass = simd.add(with_a, dot8(b, tb))
-            rows[k].points[q].turn_a = ta
-            rows[k].points[q].turn_b = tb
-            rows[k].points[q]
-                .neg_mass = simd.select(simd.gt(mass, zero), simd.div(minus, mass), neg_zero)
-        }
-    }
     if span.moves_a {
-        for k in at .. end {
-            let ix = Wide8(x: hold[k - at].a.v.x, y: hold[k - at].a.v.y, z: hold[k - at].a.v.z)
-            let iy = Wide8(x: hold[k - at].a.v.y, y: hold[k - at].a.w.x, z: hold[k - at].a.w.y)
-            let iz = Wide8(x: hold[k - at].a.v.z, y: hold[k - at].a.w.y, z: hold[k - at].a.w.z)
-            let arm1 = relax[k].grip_a.arm1
-            rows[k].grip_a.turn1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
-            let arm2 = relax[k].grip_a.arm2
-            rows[k].grip_a.turn2 = Wide8(x: dot8(ix, arm2), y: dot8(iy, arm2), z: dot8(iz, arm2))
-            let n = rows[k].normal
-            rows[k].grip_a.spin = Wide8(x: dot8(ix, n), y: dot8(iy, n), z: dot8(iz, n))
+        for j in 0u32 .. span.points {
+            for k in at .. end {
+                let q = j & 3u32
+                let work = view hold[k - at]
+                let a = rows[k].points[q].arm_a
+                let ta = Wide8(
+                    x: dot8(Wide8(x: work.a.v.x, y: work.a.v.y, z: work.a.v.z), a),
+                    y: dot8(Wide8(x: work.a.v.y, y: work.a.w.x, z: work.a.w.y), a),
+                    z: dot8(Wide8(x: work.a.v.z, y: work.a.w.y, z: work.a.w.z), a),
+                )
+                let with_a = simd.add(rows[k].inv_mass, dot8(a, ta))
+                let b = rows[k].points[q].arm_b
+                let tb = Wide8(
+                    x: dot8(Wide8(x: work.b.v.x, y: work.b.v.y, z: work.b.v.z), b),
+                    y: dot8(Wide8(x: work.b.v.y, y: work.b.w.x, z: work.b.w.y), b),
+                    z: dot8(Wide8(x: work.b.v.z, y: work.b.w.y, z: work.b.w.z), b),
+                )
+                let mass = simd.add(with_a, dot8(b, tb))
+                rows[k].points[q].turn_a = ta
+                rows[k].points[q].turn_b = tb
+                rows[k].points[q]
+                    .neg_mass = simd.select(simd.gt(mass, zero), simd.div(minus, mass), neg_zero)
+            }
         }
-    }
-    for k in at .. end {
-        let ix = Wide8(x: hold[k - at].b.v.x, y: hold[k - at].b.v.y, z: hold[k - at].b.v.z)
-        let iy = Wide8(x: hold[k - at].b.v.y, y: hold[k - at].b.w.x, z: hold[k - at].b.w.y)
-        let iz = Wide8(x: hold[k - at].b.v.z, y: hold[k - at].b.w.y, z: hold[k - at].b.w.z)
-        let arm1 = relax[k].grip_b.arm1
-        rows[k].grip_b.turn1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
-        let arm2 = relax[k].grip_b.arm2
-        rows[k].grip_b.turn2 = Wide8(x: dot8(ix, arm2), y: dot8(iy, arm2), z: dot8(iz, arm2))
-        let n = rows[k].normal
-        rows[k].grip_b.spin = Wide8(x: dot8(ix, n), y: dot8(iy, n), z: dot8(iz, n))
+    } else {
+        for j in 0u32 .. span.points {
+            for k in at .. end {
+                let q = j & 3u32
+                let work = view hold[k - at]
+                let b = rows[k].points[q].arm_b
+                let tb = Wide8(
+                    x: dot8(Wide8(x: work.b.v.x, y: work.b.v.y, z: work.b.v.z), b),
+                    y: dot8(Wide8(x: work.b.v.y, y: work.b.w.x, z: work.b.w.y), b),
+                    z: dot8(Wide8(x: work.b.v.z, y: work.b.w.y, z: work.b.w.z), b),
+                )
+                let mass = simd.add(rows[k].inv_mass, dot8(b, tb))
+                rows[k].points[q].turn_b = tb
+                rows[k].points[q]
+                    .neg_mass = simd.select(simd.gt(mass, zero), simd.div(minus, mass), neg_zero)
+            }
+        }
     }
     let one: Lane8 = simd.splat(1.0)
     let least: Lane8 = simd.splat(1000.0 * math.FLT_MIN)
-    for k in at .. end {
-        let xx = simd.add(
-            simd.add(rows[k].inv_mass, dot8(relax[k].grip_a.arm1, rows[k].grip_a.turn1)),
-            dot8(relax[k].grip_b.arm1, rows[k].grip_b.turn1),
-        )
-        let yy = simd.add(
-            simd.add(rows[k].inv_mass, dot8(relax[k].grip_a.arm2, rows[k].grip_a.turn2)),
-            dot8(relax[k].grip_b.arm2, rows[k].grip_b.turn2),
-        )
-        let xy = simd.add(
-            dot8(relax[k].grip_a.arm1, rows[k].grip_a.turn2),
-            dot8(relax[k].grip_b.arm1, rows[k].grip_b.turn2),
-        )
-        let det = simd.sub(simd.mul(xx, yy), simd.mul(xy, xy))
-        let ok = simd.gt(simd.abs(det), least)
-        let inv = simd.div(one, det)
-        relax[k].tangent_xx = simd.select(ok, simd.mul(inv, yy), zero)
-        relax[k].tangent_xy = simd.select(ok, simd.mul(simd.neg(inv), xy), zero)
-        relax[k].tangent_yy = simd.select(ok, simd.mul(inv, xx), zero)
-        let twist = simd.add(
-            dot8(rows[k].normal, rows[k].grip_a.spin),
-            dot8(rows[k].normal, rows[k].grip_b.spin),
-        )
-        relax[k]
-            .neg_twist_mass = simd.select(simd.gt(twist, zero), simd.div(minus, twist), neg_zero)
+    if span.moves_a {
+        for k in at .. end {
+            let work = view hold[k - at]
+            let ix = Wide8(x: work.a.v.x, y: work.a.v.y, z: work.a.v.z)
+            let iy = Wide8(x: work.a.v.y, y: work.a.w.x, z: work.a.w.y)
+            let iz = Wide8(x: work.a.v.z, y: work.a.w.y, z: work.a.w.z)
+            let arm1 = relax[k].grip_a.arm1
+            let t1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
+            rows[k].grip_a.turn1 = t1
+            relax[k].tangent_xx = simd.add(rows[k].inv_mass, dot8(arm1, t1))
+            let arm2 = relax[k].grip_a.arm2
+            let t2 = Wide8(x: dot8(ix, arm2), y: dot8(iy, arm2), z: dot8(iz, arm2))
+            rows[k].grip_a.turn2 = t2
+            relax[k].tangent_yy = simd.add(rows[k].inv_mass, dot8(arm2, t2))
+            relax[k].tangent_xy = dot8(arm1, t2)
+            let n = rows[k].normal
+            let sp = Wide8(x: dot8(ix, n), y: dot8(iy, n), z: dot8(iz, n))
+            rows[k].grip_a.spin = sp
+            relax[k].neg_twist_mass = dot8(n, sp)
+        }
+        for k in at .. end {
+            let work = view hold[k - at]
+            let ix = Wide8(x: work.b.v.x, y: work.b.v.y, z: work.b.v.z)
+            let iy = Wide8(x: work.b.v.y, y: work.b.w.x, z: work.b.w.y)
+            let iz = Wide8(x: work.b.v.z, y: work.b.w.y, z: work.b.w.z)
+            let arm1 = relax[k].grip_b.arm1
+            let t1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
+            rows[k].grip_b.turn1 = t1
+            let xx = simd.add(relax[k].tangent_xx, dot8(arm1, t1))
+            let arm2 = relax[k].grip_b.arm2
+            let t2 = Wide8(x: dot8(ix, arm2), y: dot8(iy, arm2), z: dot8(iz, arm2))
+            rows[k].grip_b.turn2 = t2
+            let yy = simd.add(relax[k].tangent_yy, dot8(arm2, t2))
+            let xy = simd.add(relax[k].tangent_xy, dot8(arm1, t2))
+            let n = rows[k].normal
+            let sp = Wide8(x: dot8(ix, n), y: dot8(iy, n), z: dot8(iz, n))
+            rows[k].grip_b.spin = sp
+            let twist = simd.add(relax[k].neg_twist_mass, dot8(n, sp))
+            let det = simd.sub(simd.mul(xx, yy), simd.mul(xy, xy))
+            let ok = simd.gt(simd.abs(det), least)
+            let inv = simd.div(one, det)
+            relax[k].tangent_xx = simd.select(ok, simd.mul(inv, yy), zero)
+            relax[k].tangent_xy = simd.select(ok, simd.mul(simd.neg(inv), xy), zero)
+            relax[k].tangent_yy = simd.select(ok, simd.mul(inv, xx), zero)
+            relax[k]
+                .neg_twist_mass = simd.select(
+                simd.gt(twist, zero),
+                simd.div(minus, twist),
+                neg_zero,
+            )
+        }
+    } else {
+        for k in at .. end {
+            let work = view hold[k - at]
+            let ix = Wide8(x: work.b.v.x, y: work.b.v.y, z: work.b.v.z)
+            let iy = Wide8(x: work.b.v.y, y: work.b.w.x, z: work.b.w.y)
+            let iz = Wide8(x: work.b.v.z, y: work.b.w.y, z: work.b.w.z)
+            let arm1 = relax[k].grip_b.arm1
+            let t1 = Wide8(x: dot8(ix, arm1), y: dot8(iy, arm1), z: dot8(iz, arm1))
+            rows[k].grip_b.turn1 = t1
+            let xx = simd.add(rows[k].inv_mass, dot8(arm1, t1))
+            let arm2 = relax[k].grip_b.arm2
+            let t2 = Wide8(x: dot8(ix, arm2), y: dot8(iy, arm2), z: dot8(iz, arm2))
+            rows[k].grip_b.turn2 = t2
+            let yy = simd.add(rows[k].inv_mass, dot8(arm2, t2))
+            let xy = simd.add(dot8(relax[k].grip_a.arm1, rows[k].grip_a.turn2), dot8(arm1, t2))
+            let n = rows[k].normal
+            let sp = Wide8(x: dot8(ix, n), y: dot8(iy, n), z: dot8(iz, n))
+            rows[k].grip_b.spin = sp
+            let twist = dot8(n, sp)
+            let det = simd.sub(simd.mul(xx, yy), simd.mul(xy, xy))
+            let ok = simd.gt(simd.abs(det), least)
+            let inv = simd.div(one, det)
+            relax[k].tangent_xx = simd.select(ok, simd.mul(inv, yy), zero)
+            relax[k].tangent_xy = simd.select(ok, simd.mul(simd.neg(inv), xy), zero)
+            relax[k].tangent_yy = simd.select(ok, simd.mul(inv, xx), zero)
+            relax[k]
+                .neg_twist_mass = simd.select(
+                simd.gt(twist, zero),
+                simd.div(minus, twist),
+                neg_zero,
+            )
+        }
     }
 }
 
@@ -2597,6 +2638,7 @@ fn refresh_manifolds(
     poses: List[body.PoseRow],
     mut hold: Hold,
     span: Span,
+    all_recycled: bool,
 ) noalloc {
     let at = span.at
     let end = span.end
@@ -2755,21 +2797,45 @@ fn refresh_manifolds(
         hold[k - at].b.w.z = simd.mul(two, simd.sub(yz, xw))
         hold[k - at].b.turn.y = simd.mul(two, simd.add(yz, xw))
     }
-    for j in 0u32 .. span.points {
-        for k in at .. end {
-            let q = j & 3u32
-            let row = view rows[k]
-            let work = view hold[k - at]
-            let ra = relax[k].points[q].r_a
-            let rb = relax[k].points[q].r_b
-            let p = Wide8(
-                x: simd.add(work.push.x, simd.sub(dot8(work.b.v, rb), dot8(work.a.v, ra))),
-                y: simd.add(work.push.y, simd.sub(dot8(work.b.w, rb), dot8(work.a.w, ra))),
-                z: simd.add(work.push.z, simd.sub(dot8(work.b.turn, rb), dot8(work.a.turn, ra))),
-            )
-            let s = kept[k].points[q].rest
-            let separation = simd.select(kept[k].moved, simd.add(s, dot8(p, row.normal)), s)
-            rows[k].solved[q].separation = separation
+    if all_recycled {
+        for j in 0u32 .. span.points {
+            for k in at .. end {
+                let q = j & 3u32
+                let row = view rows[k]
+                let work = view hold[k - at]
+                let ra = relax[k].points[q].r_a
+                let rb = relax[k].points[q].r_b
+                let p = Wide8(
+                    x: simd.add(work.push.x, simd.sub(dot8(work.b.v, rb), dot8(work.a.v, ra))),
+                    y: simd.add(work.push.y, simd.sub(dot8(work.b.w, rb), dot8(work.a.w, ra))),
+                    z: simd.add(
+                        work.push.z,
+                        simd.sub(dot8(work.b.turn, rb), dot8(work.a.turn, ra)),
+                    ),
+                )
+                rows[k].solved[q].separation = simd.add(kept[k].points[q].rest, dot8(p, row.normal))
+            }
+        }
+    } else {
+        for j in 0u32 .. span.points {
+            for k in at .. end {
+                let q = j & 3u32
+                let row = view rows[k]
+                let work = view hold[k - at]
+                let ra = relax[k].points[q].r_a
+                let rb = relax[k].points[q].r_b
+                let p = Wide8(
+                    x: simd.add(work.push.x, simd.sub(dot8(work.b.v, rb), dot8(work.a.v, ra))),
+                    y: simd.add(work.push.y, simd.sub(dot8(work.b.w, rb), dot8(work.a.w, ra))),
+                    z: simd.add(
+                        work.push.z,
+                        simd.sub(dot8(work.b.turn, rb), dot8(work.a.turn, ra)),
+                    ),
+                )
+                let s = kept[k].points[q].rest
+                let separation = simd.select(kept[k].moved, simd.add(s, dot8(p, row.normal)), s)
+                rows[k].solved[q].separation = separation
+            }
         }
     }
 }
@@ -2965,6 +3031,7 @@ fn load_manifolds(
             rows[k].points[q].arm_a = cross8(ra, n)
             rows[k].points[q].arm_b = cross8(rb, n)
             kept[k].points[q].gap = dot8(sub8(rb, ra), n)
+            kept[k].points[q].reach = simd.sub(dot8(n, rb), dot8(n, ra))
         }
     }
     for k in at .. end {
@@ -3332,13 +3399,40 @@ fn finish_span(
     let zero_bits: Simd[u32, 8] = simd.splat(0u32)
     // Non-zero lane means a point in the span is not touching.
     hold[0].odd = zero_bits
-    for j in 0u32 .. span.points {
+    if span.points == 4u32 {
         for k in at .. end {
-            let q = j & 3u32
-            let s = rows[k].solved[q].separation
-            let touches = simd.ge(simd.sub(two, simd.mul(s, inv_tau)), one)
-            hold[0].odd |= ~touches
-            relax[k].points[q].base = simd.sub(s, kept[k].points[q].gap)
+            let s0 = rows[k].solved[0].separation
+            let s1 = rows[k].solved[1].separation
+            let s2 = rows[k].solved[2].separation
+            let s3 = rows[k].solved[3].separation
+            let g0 = kept[k].points[0].gap
+            let g1 = kept[k].points[1].gap
+            let g2 = kept[k].points[2].gap
+            let g3 = kept[k].points[3].gap
+            let t0 = simd.ge(simd.sub(two, simd.mul(s0, inv_tau)), one)
+            let t1 = simd.ge(simd.sub(two, simd.mul(s1, inv_tau)), one)
+            let t2 = simd.ge(simd.sub(two, simd.mul(s2, inv_tau)), one)
+            let t3 = simd.ge(simd.sub(two, simd.mul(s3, inv_tau)), one)
+            let b0 = simd.sub(s0, g0)
+            let b1 = simd.sub(s1, g1)
+            let b2 = simd.sub(s2, g2)
+            let b3 = simd.sub(s3, g3)
+            hold[0].odd = hold[0].odd | ((~t0 | ~t1) | (~t2 | ~t3))
+            relax[k].points[0].base = b0
+            relax[k].points[1].base = b1
+            relax[k].points[2].base = b2
+            relax[k].points[3].base = b3
+        }
+    } else {
+        for j in 0u32 .. span.points {
+            for k in at .. end {
+                let q = j & 3u32
+                let s = rows[k].solved[q].separation
+                let g = kept[k].points[q].gap
+                let touches = simd.ge(simd.sub(two, simd.mul(s, inv_tau)), one)
+                hold[0].odd |= ~touches
+                relax[k].points[q].base = simd.sub(s, g)
+            }
         }
     }
     if span.bouncy {
@@ -3365,15 +3459,35 @@ fn finish_span(
     // When no body has moved, set the first push's separation right here so `push_span` does not
     // touch `relax` on the first substep.
     if span.unmoved {
-        for j in 0u32 .. span.points {
+        if span.points == 4u32 {
             for k in at .. end {
-                let q = j & 3u32
-                let reach = simd.sub(
-                    dot8(rows[k].normal, relax[k].points[q].r_b),
-                    dot8(rows[k].normal, relax[k].points[q].r_a),
-                )
-                rows[k].solved[q]
-                    .separation = simd.add(simd.add(zero, reach), relax[k].points[q].base)
+                let r0 = kept[k].points[0].reach
+                let r1 = kept[k].points[1].reach
+                let r2 = kept[k].points[2].reach
+                let r3 = kept[k].points[3].reach
+                let b0 = relax[k].points[0].base
+                let b1 = relax[k].points[1].base
+                let b2 = relax[k].points[2].base
+                let b3 = relax[k].points[3].base
+                let s0 = simd.add(simd.add(zero, r0), b0)
+                let s1 = simd.add(simd.add(zero, r1), b1)
+                let s2 = simd.add(simd.add(zero, r2), b2)
+                let s3 = simd.add(simd.add(zero, r3), b3)
+                rows[k].solved[0].separation = s0
+                rows[k].solved[1].separation = s1
+                rows[k].solved[2].separation = s2
+                rows[k].solved[3].separation = s3
+            }
+        } else {
+            for j in 0u32 .. span.points {
+                for k in at .. end {
+                    let q = j & 3u32
+                    rows[k].solved[q]
+                        .separation = simd.add(
+                        simd.add(zero, kept[k].points[q].reach),
+                        relax[k].points[q].base,
+                    )
+                }
             }
         }
     }
@@ -3798,6 +3912,7 @@ pkg fn pack_wide8_bundles(
                 bodies.poses,
                 mut bodies.hold[0],
                 pool.spans[s],
+                span_all_rec,
             )
         } else {
             for j in 0u32 .. pool.spans[s].points {
