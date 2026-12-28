@@ -1806,6 +1806,12 @@ const NOT_PLANNED: Planned = Planned(
     point_count: 0u32,
 )
 
+// Maximum number of disjoint island groups for cache-local sweeping.
+const MAX_GROUPS: u32 = 16u32
+
+// Minimum contacts before partitioning disjoint islands into cache-local groups.
+const GROUP_MIN_CONTACTS: u32 = 512u32
+
 // What the batches of `wide8` were last chosen from. The same rows and moving bodies give the same
 // batches. Not simulation state: a rebuilt schedule equals a kept one.
 type Schedule {
@@ -1820,6 +1826,13 @@ type Schedule {
     first: Inline[u32, 128],
     colors: u32,
     drafts: u32,
+    // Disjoint island groups when a large world splits into several components.
+    group_count: u32,
+    group_colors: Inline[u32, 16],
+    group_first: List[u32],
+    group_rows: List[u32],
+    group_parent: List[u32],
+    group_size: List[u32],
     // Whether the batches hold the contacts, not only their places, whether every lane was
     // marked recycled in `kept`, and whether `wide8` friction was already rounded through world
     // space for the next step.
@@ -1909,6 +1922,9 @@ pub type ContactPool {
     slots: List[Inline[u32, 8]],
     batch_count: u32,
     span_count: u32,
+    group_count: u32,
+    group_spans: Inline[u64, 17],
+    reverse_groups: bool,
     independent: bool,
     order: List[u32],
     drafts: List[Draft],
@@ -1931,6 +1947,12 @@ fn new_schedule(cap: u64) -> Schedule {
         first: [0u32; 128],
         colors: 0u32,
         drafts: 0u32,
+        group_count: 1u32,
+        group_colors: [0u32; 16],
+        group_first: list.new(),
+        group_rows: list.new(),
+        group_parent: list.new(),
+        group_size: list.new(),
         loaded: false,
         all_recycled_loaded: false,
         friction_turned: false,
@@ -1982,6 +2004,9 @@ pub fn new_contact_pool(cap: u32) -> ContactPool {
         slots,
         batch_count: 0u32,
         span_count: 0u32,
+        group_count: 0u32,
+        group_spans: [0u64; 17],
+        reverse_groups: false,
         independent: false,
         order,
         drafts,
@@ -3551,6 +3576,287 @@ fn is_scheduled(pool: ContactPool, revision: u32) -> bool noalloc {
     true
 }
 
+fn reserve_group_scratch(mut schedule: Schedule, bodies_count: u64, contacts_count: u64) {
+    if contacts_count < int.widen(GROUP_MIN_CONTACTS) {
+        return
+    }
+    let have_p = list.len(schedule.group_parent)
+    if bodies_count > have_p {
+        let more = larger(bodies_count) - have_p
+        list.fill(mut schedule.group_parent, more, 0u32)
+        list.fill(mut schedule.group_size, more, 0u32)
+    }
+    let have_r = list.len(schedule.group_rows)
+    if contacts_count > have_r {
+        list.fill(mut schedule.group_rows, larger(contacts_count) - have_r, 0u32)
+    }
+    let need_f = int.widen(MAX_GROUPS) * 128u64
+    let have_f = list.len(schedule.group_first)
+    if need_f > have_f {
+        list.fill(mut schedule.group_first, need_f - have_f, 0u32)
+    }
+}
+
+fn uf_find(mut parent: List[u32], x: u32) -> u32 noalloc {
+    let mut r = x
+    while parent[int.widen(r)] != r {
+        r = parent[int.widen(r)]
+    }
+    let mut cur = x
+    while cur != r {
+        let next = parent[int.widen(cur)]
+        parent[int.widen(cur)] = r
+        cur = next
+    }
+    r
+}
+
+fn draft_rows_group(
+    mut schedule: Schedule,
+    mut drafts: List[Draft],
+    contacts: Columns[ActiveContact],
+    sims: Columns[body.BodySim],
+    mut taken: List[u32],
+    g: u32,
+    start: u32,
+    stop: u32,
+    start_count: u32,
+) -> (u32, u32) noalloc {
+    let end = schedule.count
+    let mut first: Inline[u32, 128] = [end; 128]
+    let mut last: Inline[u32, 128] = [end; 128]
+    let mut open: Inline[u32, 128] = [end; 128]
+    let mut count = start_count
+    let mut colors = 0u32
+    for pos in start .. stop {
+        let i = schedule.group_rows[int.widen(pos)]
+        let a = contacts.body_a[i]
+        let b = contacts.body_b[i]
+        let points = contacts.point_count[i]
+        schedule.rows[i] = Planned(body_a: a, body_b: b, point_count: points)
+        let moves_a = if a == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            sims.flags[a] & body.BODY_FLAG_DYNAMIC
+        }
+        let moves_b = if b == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            sims.flags[b] & body.BODY_FLAG_DYNAMIC
+        }
+        let used_a = if moves_a != 0u32 {
+            taken[a]
+        } else {
+            0u32
+        }
+        let used_b = if moves_b != 0u32 {
+            taken[b]
+        } else {
+            0u32
+        }
+        let allowed = if (moves_a & moves_b) != 0u32 {
+            0x000f_ffffu32
+        } else {
+            0x7ff0_0000u32
+        }
+        let color = int.trailing_zeros((~(used_a | used_b) & allowed) | 0x8000_0000u32)
+        let bit = 1u32 << color
+        colors |= bit
+        if moves_a != 0u32 {
+            taken[a] = used_a | bit
+        }
+        if moves_b != 0u32 {
+            taken[b] = used_b | bit
+        }
+        let slot = if color == 31u32 {
+            124u32
+        } else {
+            (4u32 * color + points - 1u32) & 127u32
+        }
+        let mut k = open[slot]
+        let mut lane = 0u32
+        if k == end {
+            k = count
+            count += 1u32
+            drafts[k] = Draft(rows: [i; 8], used: 0u32, write_a: 0u32, write_b: 0u32, next: end)
+            if first[slot] == end {
+                first[slot] = k
+            } else {
+                drafts[last[slot]].next = k
+            }
+            last[slot] = k
+            open[slot] = k
+        } else {
+            lane = drafts[k].used & 7u32
+        }
+        draft_lane(mut drafts[k], lane, i, moves_a, moves_b)
+        if lane == 7u32 || color == 31u32 {
+            open[slot] = end
+        }
+    }
+    let base = int.widen(g) * 128u64
+    for slot in 0u64 .. 128u64 {
+        schedule.group_first[base + slot] = first[slot]
+    }
+    schedule.group_colors[int.widen(g)] = colors
+    (count, colors)
+}
+
+// Partition a large contact set into disjoint super-islands of dynamic bodies so each sweep can
+// stay cache-local and alternate group order between passes without changing any body's order.
+fn try_draft_groups(mut pool: ContactPool, mut bodies: body.BodyStore) -> bool noalloc {
+    let end = pool.count
+    let nb = bodies.count
+    if end < GROUP_MIN_CONTACTS
+        || list.len(pool.schedule.group_parent) < int.widen(nb)
+        || list.len(pool.schedule.group_rows) < int.widen(end)
+        || list.len(pool.schedule.group_first) < int.widen(MAX_GROUPS) * 128u64 {
+        return false
+    }
+    for i in 0u32 .. nb {
+        pool.schedule.group_parent[int.widen(i)] = i
+        pool.schedule.group_size[int.widen(i)] = 0u32
+    }
+    for i in 0u32 .. end {
+        let a = pool.contacts.body_a[i]
+        let b = pool.contacts.body_b[i]
+        let moves_a = if a == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[a] & body.BODY_FLAG_DYNAMIC
+        }
+        let moves_b = if b == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[b] & body.BODY_FLAG_DYNAMIC
+        }
+        if (moves_a & moves_b) != 0u32 {
+            let ra = uf_find(mut pool.schedule.group_parent, a)
+            let rb = uf_find(mut pool.schedule.group_parent, b)
+            if ra < rb {
+                pool.schedule.group_parent[int.widen(rb)] = ra
+            } else if rb < ra {
+                pool.schedule.group_parent[int.widen(ra)] = rb
+            }
+        }
+    }
+    let mut static_only = 0u32
+    for i in 0u32 .. end {
+        let a = pool.contacts.body_a[i]
+        let b = pool.contacts.body_b[i]
+        let moves_a = if a == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[a] & body.BODY_FLAG_DYNAMIC
+        }
+        let moves_b = if b == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[b] & body.BODY_FLAG_DYNAMIC
+        }
+        if moves_a != 0u32 {
+            let r = uf_find(mut pool.schedule.group_parent, a)
+            pool.schedule.group_size[int.widen(r)] += 1u32
+        } else if moves_b != 0u32 {
+            let r = uf_find(mut pool.schedule.group_parent, b)
+            pool.schedule.group_size[int.widen(r)] += 1u32
+        } else {
+            static_only += 1u32
+        }
+    }
+    let mut target = 600u32
+    let min_target = (end + MAX_GROUPS - 1u32) / MAX_GROUPS
+    if min_target > target {
+        target = min_target
+    }
+    let mut counts: Inline[u32, 16] = [0u32; 16]
+    counts[0] = static_only
+    let mut cur_g = 0u32
+    let mut cur_n = static_only
+    let mut islands = 0u32
+    for i in 0u32 .. nb {
+        let sz = pool.schedule.group_size[int.widen(i)]
+        if sz == 0u32 {
+            continue
+        }
+        islands += 1u32
+        if cur_n > 0u32 && cur_n + sz > target && cur_g + 1u32 < MAX_GROUPS {
+            cur_g += 1u32
+            cur_n = 0u32
+        }
+        pool.schedule.group_size[int.widen(i)] = cur_g + 1u32
+        cur_n += sz
+        counts[int.widen(cur_g)] = cur_n
+    }
+    let g_count = if cur_n > 0u32 || cur_g > 0u32 {
+        cur_g + 1u32
+    } else {
+        0u32
+    }
+    if islands < 2u32 || g_count < 2u32 {
+        return false
+    }
+    let mut starts: Inline[u32, 17] = [0u32; 17]
+    let mut cursor: Inline[u32, 16] = [0u32; 16]
+    let mut acc = 0u32
+    for g in 0u32 .. g_count {
+        starts[int.widen(g)] = acc
+        cursor[int.widen(g)] = acc
+        acc += counts[int.widen(g)]
+    }
+    starts[int.widen(g_count)] = acc
+    for i in 0u32 .. end {
+        let a = pool.contacts.body_a[i]
+        let b = pool.contacts.body_b[i]
+        let moves_a = if a == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[a] & body.BODY_FLAG_DYNAMIC
+        }
+        let moves_b = if b == BODY_INDEX_STATIC {
+            0u32
+        } else {
+            bodies.sims.flags[b] & body.BODY_FLAG_DYNAMIC
+        }
+        let g = if moves_a != 0u32 {
+            let r = uf_find(mut pool.schedule.group_parent, a)
+            pool.schedule.group_size[int.widen(r)] - 1u32
+        } else if moves_b != 0u32 {
+            let r = uf_find(mut pool.schedule.group_parent, b)
+            pool.schedule.group_size[int.widen(r)] - 1u32
+        } else {
+            0u32
+        }
+        let pos = cursor[int.widen(g)]
+        pool.schedule.group_rows[int.widen(pos)] = i
+        cursor[int.widen(g)] = pos + 1u32
+    }
+    let mut draft_count = 0u32
+    let mut all_colors = 0u32
+    for g in 0u32 .. g_count {
+        let (
+            next_count,
+            g_colors,
+        ) = draft_rows_group(
+            mut pool.schedule,
+            mut pool.drafts,
+            pool.contacts,
+            bodies.sims,
+            mut bodies.contact_colors,
+            g,
+            starts[int.widen(g)],
+            starts[int.widen(g + 1u32)],
+            draft_count,
+        )
+        draft_count = next_count
+        all_colors |= g_colors
+    }
+    pool.schedule.group_count = g_count
+    pool.schedule.drafts = draft_count
+    pool.schedule.colors = all_colors
+    true
+}
+
 // Greedy colors in canonical pair order, as in Box3D's constraint graph. Dynamic
 // pairs go first, then static supports. A body can be written only once per color, so the batches
 // of a color go by their number of points. Color 31 keeps excess constraints in order, one per batch.
@@ -3560,6 +3866,7 @@ fn draft_batches(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
     pool.schedule.count = end
     pool.schedule.drafts = 0u32
     pool.schedule.colors = 0u32
+    pool.schedule.group_count = 1u32
     if end == 0u32 {
         return
     }
@@ -3572,6 +3879,9 @@ fn draft_batches(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
         for i in 0u32 .. bodies.count {
             bodies.contact_colors[int.widen(i)] = 0u32
         }
+    }
+    if try_draft_groups(mut pool, mut bodies) {
+        return
     }
     draft_rows(
         mut pool.schedule,
@@ -3696,7 +4006,7 @@ fn lay_lanes(mut batch: ContactWide8, draft: Draft, rows: List[Planned], spare: 
 // Lay the drafted batches out by color and number of points. There must be room for them.
 fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
     let end = pool.schedule.count
-    let mut colors = pool.schedule.colors
+    let all_colors = pool.schedule.colors
     pool.schedule.loaded = false
     pool.schedule.all_recycled_loaded = false
     pool.schedule.friction_turned = false
@@ -3704,41 +4014,89 @@ fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
     let mut n = 0u64
     let mut spans = 0u64
     pool
-        .independent = colors != 0u32
-        && colors < 0x8000_0000u32
-        && (colors & (colors - 1u32)) == 0u32
-    while colors != 0u32 {
-        let color = int.trailing_zeros(colors)
-        colors &= colors - 1u32
-        let mut room = 0u64
-        let mut points = 0u32
-        for slot in 4u32 * color .. 4u32 * color + 4u32 {
-            let mut k = pool.schedule.first[slot]
-            while k != end {
-                let draft = pool.drafts[int.widen(k)]
-                lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
-                let more = pool.schedule.rows[draft.rows[0]].point_count
-                if room == 0u64 || more != points || color == 31u32 {
-                    pool.spans[spans] = NO_SPAN
-                    pool.spans[spans].at = n
-                    pool.spans[spans].points = more
-                    spans += 1u64
-                    room = SPAN
-                    points = more
+        .independent = all_colors != 0u32
+        && all_colors < 0x8000_0000u32
+        && (all_colors & (all_colors - 1u32)) == 0u32
+    let g_count = pool.schedule.group_count
+    if g_count > 1u32 {
+        for g in 0u32 .. g_count {
+            pool.group_spans[int.widen(g)] = spans
+            let base = int.widen(g) * 128u64
+            let mut colors = pool.schedule.group_colors[int.widen(g)]
+            while colors != 0u32 {
+                let color = int.trailing_zeros(colors)
+                colors &= colors - 1u32
+                let mut room = 0u64
+                let mut points = 0u32
+                for slot in 4u32 * color .. 4u32 * color + 4u32 {
+                    let mut k = pool.schedule.group_first[base + int.widen(slot)]
+                    while k != end {
+                        let draft = pool.drafts[int.widen(k)]
+                        lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
+                        let more = pool.schedule.rows[draft.rows[0]].point_count
+                        if room == 0u64 || more != points || color == 31u32 {
+                            pool.spans[spans] = NO_SPAN
+                            pool.spans[spans].at = n
+                            pool.spans[spans].points = more
+                            spans += 1u64
+                            room = SPAN
+                            points = more
+                        }
+                        n += 1u64
+                        room -= 1u64
+                        pool.spans[spans - 1u64].end = n
+                        if draft.write_a != 0u32 {
+                            pool.spans[spans - 1u64].moves_a = true
+                        }
+                        if draft.write_b != 0u32 {
+                            pool.spans[spans - 1u64].moves_b = true
+                        }
+                        k = draft.next
+                    }
                 }
-                n += 1u64
-                room -= 1u64
-                pool.spans[spans - 1u64].end = n
-                if draft.write_a != 0u32 {
-                    pool.spans[spans - 1u64].moves_a = true
-                }
-                if draft.write_b != 0u32 {
-                    pool.spans[spans - 1u64].moves_b = true
-                }
-                k = draft.next
             }
         }
+        pool.group_spans[int.widen(g_count)] = spans
+        pool.group_count = g_count
+    } else {
+        let mut colors = all_colors
+        while colors != 0u32 {
+            let color = int.trailing_zeros(colors)
+            colors &= colors - 1u32
+            let mut room = 0u64
+            let mut points = 0u32
+            for slot in 4u32 * color .. 4u32 * color + 4u32 {
+                let mut k = pool.schedule.first[slot]
+                while k != end {
+                    let draft = pool.drafts[int.widen(k)]
+                    lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
+                    let more = pool.schedule.rows[draft.rows[0]].point_count
+                    if room == 0u64 || more != points || color == 31u32 {
+                        pool.spans[spans] = NO_SPAN
+                        pool.spans[spans].at = n
+                        pool.spans[spans].points = more
+                        spans += 1u64
+                        room = SPAN
+                        points = more
+                    }
+                    n += 1u64
+                    room -= 1u64
+                    pool.spans[spans - 1u64].end = n
+                    if draft.write_a != 0u32 {
+                        pool.spans[spans - 1u64].moves_a = true
+                    }
+                    if draft.write_b != 0u32 {
+                        pool.spans[spans - 1u64].moves_b = true
+                    }
+                    k = draft.next
+                }
+            }
+        }
+        pool.group_spans[0] = 0u64
+        pool.group_spans[1] = spans
+        pool.group_count = 1u32
     }
+    pool.reverse_groups = false
     pool.batch_count = int.narrow(n)
     pool.span_count = int.narrow(spans)
 }
@@ -3848,6 +4206,7 @@ fn is_still(
 // neither the contacts nor which bodies move, so it needs no more batches than these.
 pkg fn plan_batches(mut pool: ContactPool, mut bodies: body.BodyStore) {
     if !is_scheduled(pool, bodies.revision) {
+        reserve_group_scratch(mut pool.schedule, int.widen(bodies.count), int.widen(pool.count))
         draft_batches(mut pool, mut bodies)
         reserve_batches(mut pool, int.widen(pool.schedule.drafts))
         lay_batches(mut pool, bodies)
@@ -3986,6 +4345,7 @@ pkg fn pack_wide8_bundles(
     pool.schedule.all_recycled_loaded = all_recycled_spans
     pool.schedule.friction_turned = false
     pool.unpacked = false
+    pool.reverse_groups = pool.group_count > 1u32
     n
 }
 
@@ -5406,24 +5766,55 @@ fn relax_span(
 
 pkg fn warm_start_contacts(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
     let no_soft = math.Softness(bias_rate: 0.0, mass_scale: 0.0, impulse_scale: 0.0)
-    for s in 0u64 .. int.widen(pool.span_count) {
-        push_span(
-            mut pool.wide8,
-            pool.relax8,
-            pool.rare8,
-            mut bodies.states,
-            mut bodies.hold[0],
-            pool.spans,
-            s,
-            0.0,
-            0.0,
-            no_soft,
-            no_soft,
-            false,
-            true,
-            false,
-        )
+    let g_count: u64 = int.widen(pool.group_count)
+    if g_count <= 1u64 {
+        for s in 0u64 .. int.widen(pool.span_count) {
+            push_span(
+                mut pool.wide8,
+                pool.relax8,
+                pool.rare8,
+                mut bodies.states,
+                mut bodies.hold[0],
+                pool.spans,
+                s,
+                0.0,
+                0.0,
+                no_soft,
+                no_soft,
+                false,
+                true,
+                false,
+            )
+        }
+        return
     }
+    let rev = pool.reverse_groups
+    for idx in 0u64 .. g_count {
+        let g = if rev {
+            g_count - 1u64 - idx
+        } else {
+            idx
+        }
+        for s in pool.group_spans[g] .. pool.group_spans[g + 1u64] {
+            push_span(
+                mut pool.wide8,
+                pool.relax8,
+                pool.rare8,
+                mut bodies.states,
+                mut bodies.hold[0],
+                pool.spans,
+                s,
+                0.0,
+                0.0,
+                no_soft,
+                no_soft,
+                false,
+                true,
+                false,
+            )
+        }
+    }
+    pool.reverse_groups = !rev
 }
 
 // Solve the normal constraints with bias. With `warm`, apply the impulses of the last substep first:
@@ -5438,24 +5829,55 @@ pkg fn push_contacts(
     first: bool,
     warm: bool,
 ) noalloc {
-    for s in 0u64 .. int.widen(pool.span_count) {
-        push_span(
-            mut pool.wide8,
-            pool.relax8,
-            pool.rare8,
-            mut bodies.states,
-            mut bodies.hold[0],
-            pool.spans,
-            s,
-            inv_h,
-            speed,
-            contact_softness,
-            static_softness,
-            first,
-            warm,
-            true,
-        )
+    let g_count: u64 = int.widen(pool.group_count)
+    if g_count <= 1u64 {
+        for s in 0u64 .. int.widen(pool.span_count) {
+            push_span(
+                mut pool.wide8,
+                pool.relax8,
+                pool.rare8,
+                mut bodies.states,
+                mut bodies.hold[0],
+                pool.spans,
+                s,
+                inv_h,
+                speed,
+                contact_softness,
+                static_softness,
+                first,
+                warm,
+                true,
+            )
+        }
+        return
     }
+    let rev = pool.reverse_groups
+    for idx in 0u64 .. g_count {
+        let g = if rev {
+            g_count - 1u64 - idx
+        } else {
+            idx
+        }
+        for s in pool.group_spans[g] .. pool.group_spans[g + 1u64] {
+            push_span(
+                mut pool.wide8,
+                pool.relax8,
+                pool.rare8,
+                mut bodies.states,
+                mut bodies.hold[0],
+                pool.spans,
+                s,
+                inv_h,
+                speed,
+                contact_softness,
+                static_softness,
+                first,
+                warm,
+                true,
+            )
+        }
+    }
+    pool.reverse_groups = !rev
 }
 
 pkg fn relax_contacts(
@@ -5464,20 +5886,48 @@ pkg fn relax_contacts(
     inv_h: f32,
     store: bool,
 ) noalloc {
-    for s in 0u64 .. int.widen(pool.span_count) {
-        relax_span(
-            mut pool.wide8,
-            pool.relax8,
-            mut pool.rare8,
-            pool.slots,
-            mut pool.pairs.rows,
-            mut bodies.states,
-            mut bodies.hold[0],
-            pool.spans,
-            s,
-            inv_h,
-            store,
-        )
+    let g_count: u64 = int.widen(pool.group_count)
+    if g_count <= 1u64 {
+        for s in 0u64 .. int.widen(pool.span_count) {
+            relax_span(
+                mut pool.wide8,
+                pool.relax8,
+                mut pool.rare8,
+                pool.slots,
+                mut pool.pairs.rows,
+                mut bodies.states,
+                mut bodies.hold[0],
+                pool.spans,
+                s,
+                inv_h,
+                store,
+            )
+        }
+    } else {
+        let rev = pool.reverse_groups
+        for idx in 0u64 .. g_count {
+            let g = if rev {
+                g_count - 1u64 - idx
+            } else {
+                idx
+            }
+            for s in pool.group_spans[g] .. pool.group_spans[g + 1u64] {
+                relax_span(
+                    mut pool.wide8,
+                    pool.relax8,
+                    mut pool.rare8,
+                    pool.slots,
+                    mut pool.pairs.rows,
+                    mut bodies.states,
+                    mut bodies.hold[0],
+                    pool.spans,
+                    s,
+                    inv_h,
+                    store,
+                )
+            }
+        }
+        pool.reverse_groups = !rev
     }
     if store {
         pool.unpacked = true
