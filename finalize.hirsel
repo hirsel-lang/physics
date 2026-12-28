@@ -856,45 +856,129 @@ pkg fn store_rows_plain(
     mut turned: List[Inline[f32, 8]],
     mut positions: List[Inline[f32, 4]],
     mut turns: List[Inline[f32, 8]],
+    mut boxes: List[Inline[f32, 8]],
     mut states: Columns[body.BodyState],
-    mut metas: Columns[body.BodyMeta],
     at: u64,
     full_end: u64,
 ) noalloc {
     let rest: contact.Lane8 = inline.lanes(body.REST_POSE.row, 0u64)
-    for step in 0u64 .. (full_end - at) * 4u64 {
-        let dg = step >> 2u64
-        let k = step & 3u64
-        let move = view moves[dg]
-        let ids = view mover_ids[at + dg]
+    let zero_u: Simd[u32, 8] = simd.splat(0u32)
+    for g in at .. full_end {
+        let move = view moves[g - at]
+        let ids = view mover_ids[g]
+        let rest_w: contact.Lane8 = simd.from_bits(simd.to_bits(rest) | zero_u)
 
-        let i0 = ids[k]
+        let i0 = ids[0]
         let i0_64: u64 = int.widen(i0)
-        let row0 = view move.rows[k]
+        let row0 = view move.rows[0]
         let t0: contact.Lane8 = inline.lanes(row0, TURNED)
         let u0: contact.Lane8 = inline.lanes(row0, UPPER)
-        let mp = view move.positions[k]
-        inline.set_lanes(mut turned[i0_64], 0u64, t0)
+        let b0: contact.Lane8 = inline.lanes(row0, LOW)
+        inline.set_lanes(mut turned[i0_64], 0u64, simd.from_bits(simd.to_bits(t0) | zero_u))
         inline.set_lanes(mut turns[i0_64], 0u64, u0)
-        inline.set_lanes(mut states.pose[i0].row, 0u64, rest)
-        positions[i0_64] = [mp[0], mp[1], mp[2], 0.0f32]
-        metas.sleep_velocity[i0] = row0[SLEEP]
-        metas.aabb[i0].min = math3d.Vec3(x: row0[LOW], y: row0[LOW + 1], z: row0[LOW + 2])
-        metas.aabb[i0].max = math3d.Vec3(x: row0[HIGH], y: row0[HIGH + 1], z: row0[HIGH + 2])
+        inline.set_lanes(mut boxes[i0_64], 0u64, b0)
+        inline.set_lanes(mut states.pose[i0].row, 0u64, rest_w)
 
-        let k4 = k + 4u64
-        let i4 = ids[k4]
+        let i1 = ids[1]
+        let i1_64: u64 = int.widen(i1)
+        let row1 = view move.rows[1]
+        let t1: contact.Lane8 = inline.lanes(row1, TURNED)
+        let u1: contact.Lane8 = inline.lanes(row1, UPPER)
+        let b1: contact.Lane8 = inline.lanes(row1, LOW)
+        inline.set_lanes(mut turned[i1_64], 0u64, t1)
+        inline.set_lanes(mut turns[i1_64], 0u64, u1)
+        inline.set_lanes(mut boxes[i1_64], 0u64, b1)
+        inline.set_lanes(mut states.pose[i1].row, 0u64, rest_w)
+
+        let i2 = ids[2]
+        let i2_64: u64 = int.widen(i2)
+        let row2 = view move.rows[2]
+        let t2: contact.Lane8 = inline.lanes(row2, TURNED)
+        let u2: contact.Lane8 = inline.lanes(row2, UPPER)
+        let b2: contact.Lane8 = inline.lanes(row2, LOW)
+        inline.set_lanes(mut turned[i2_64], 0u64, t2)
+        inline.set_lanes(mut turns[i2_64], 0u64, u2)
+        inline.set_lanes(mut boxes[i2_64], 0u64, b2)
+        inline.set_lanes(mut states.pose[i2].row, 0u64, rest_w)
+
+        let i3 = ids[3]
+        let i3_64: u64 = int.widen(i3)
+        let row3 = view move.rows[3]
+        let t3: contact.Lane8 = inline.lanes(row3, TURNED)
+        let u3: contact.Lane8 = inline.lanes(row3, UPPER)
+        let b3: contact.Lane8 = inline.lanes(row3, LOW)
+        inline.set_lanes(mut turned[i3_64], 0u64, t3)
+        inline.set_lanes(mut turns[i3_64], 0u64, u3)
+        inline.set_lanes(mut boxes[i3_64], 0u64, b3)
+        inline.set_lanes(mut states.pose[i3].row, 0u64, rest_w)
+
+        let i4 = ids[4]
         let i4_64: u64 = int.widen(i4)
-        let row4 = view move.rows[k4]
+        let row4 = view move.rows[4]
         let t4: contact.Lane8 = inline.lanes(row4, TURNED)
         let u4: contact.Lane8 = inline.lanes(row4, UPPER)
+        let b4: contact.Lane8 = inline.lanes(row4, LOW)
         inline.set_lanes(mut turned[i4_64], 0u64, t4)
         inline.set_lanes(mut turns[i4_64], 0u64, u4)
-        inline.set_lanes(mut states.pose[i4].row, 0u64, rest)
-        positions[i4_64] = [mp[4], mp[5], mp[6], 0.0f32]
-        metas.sleep_velocity[i4] = row4[SLEEP]
-        metas.aabb[i4].min = math3d.Vec3(x: row4[LOW], y: row4[LOW + 1], z: row4[LOW + 2])
-        metas.aabb[i4].max = math3d.Vec3(x: row4[HIGH], y: row4[HIGH + 1], z: row4[HIGH + 2])
+        inline.set_lanes(mut boxes[i4_64], 0u64, b4)
+        inline.set_lanes(mut states.pose[i4].row, 0u64, rest_w)
+
+        let i5 = ids[5]
+        let i5_64: u64 = int.widen(i5)
+        let row5 = view move.rows[5]
+        let t5: contact.Lane8 = inline.lanes(row5, TURNED)
+        let u5: contact.Lane8 = inline.lanes(row5, UPPER)
+        let b5: contact.Lane8 = inline.lanes(row5, LOW)
+        inline.set_lanes(mut turned[i5_64], 0u64, t5)
+        inline.set_lanes(mut turns[i5_64], 0u64, u5)
+        inline.set_lanes(mut boxes[i5_64], 0u64, b5)
+        inline.set_lanes(mut states.pose[i5].row, 0u64, rest_w)
+
+        let i6 = ids[6]
+        let i6_64: u64 = int.widen(i6)
+        let row6 = view move.rows[6]
+        let t6: contact.Lane8 = inline.lanes(row6, TURNED)
+        let u6: contact.Lane8 = inline.lanes(row6, UPPER)
+        let b6: contact.Lane8 = inline.lanes(row6, LOW)
+        inline.set_lanes(mut turned[i6_64], 0u64, t6)
+        inline.set_lanes(mut turns[i6_64], 0u64, u6)
+        inline.set_lanes(mut boxes[i6_64], 0u64, b6)
+        inline.set_lanes(mut states.pose[i6].row, 0u64, rest_w)
+
+        let i7 = ids[7]
+        let i7_64: u64 = int.widen(i7)
+        let row7 = view move.rows[7]
+        let t7: contact.Lane8 = inline.lanes(row7, TURNED)
+        let u7: contact.Lane8 = inline.lanes(row7, UPPER)
+        let b7: contact.Lane8 = inline.lanes(row7, LOW)
+        inline.set_lanes(mut turned[i7_64], 0u64, t7)
+        inline.set_lanes(mut turns[i7_64], 0u64, u7)
+        inline.set_lanes(mut boxes[i7_64], 0u64, b7)
+        inline.set_lanes(mut states.pose[i7].row, 0u64, rest_w)
+    }
+    for g in at .. full_end {
+        let move = view moves[g - at]
+        let ids = view mover_ids[g]
+        let mp0 = view move.positions[0]
+        let mp1 = view move.positions[1]
+        let mp2 = view move.positions[2]
+        let mp3 = view move.positions[3]
+        let p0: contact.Lane = inline.lanes(mp0, 0u64)
+        let p4: contact.Lane = inline.lanes(mp0, 4u64)
+        let p1: contact.Lane = inline.lanes(mp1, 0u64)
+        let p5: contact.Lane = inline.lanes(mp1, 4u64)
+        let p2: contact.Lane = inline.lanes(mp2, 0u64)
+        let p6: contact.Lane = inline.lanes(mp2, 4u64)
+        let p3: contact.Lane = inline.lanes(mp3, 0u64)
+        let p7: contact.Lane = inline.lanes(mp3, 4u64)
+        inline.set_lanes(mut positions[int.widen(ids[0])], 0u64, p0)
+        inline.set_lanes(mut positions[int.widen(ids[4])], 0u64, p4)
+        inline.set_lanes(mut positions[int.widen(ids[1])], 0u64, p1)
+        inline.set_lanes(mut positions[int.widen(ids[5])], 0u64, p5)
+        inline.set_lanes(mut positions[int.widen(ids[2])], 0u64, p2)
+        inline.set_lanes(mut positions[int.widen(ids[6])], 0u64, p6)
+        inline.set_lanes(mut positions[int.widen(ids[3])], 0u64, p3)
+        inline.set_lanes(mut positions[int.widen(ids[7])], 0u64, p7)
     }
 }
 
@@ -931,8 +1015,8 @@ pkg fn store_tail(
     mut turned: List[Inline[f32, 8]],
     mut positions: List[Inline[f32, 4]],
     mut turns: List[Inline[f32, 8]],
+    mut boxes: List[Inline[f32, 8]],
     mut states: Columns[body.BodyState],
-    mut metas: Columns[body.BodyMeta],
     width: u64,
     clear_flags: bool,
 ) noalloc {
@@ -944,6 +1028,7 @@ pkg fn store_tail(
         let row = view move.rows[lane]
         let t: contact.Lane8 = inline.lanes(row, TURNED)
         let u: contact.Lane8 = inline.lanes(row, UPPER)
+        let b: contact.Lane8 = inline.lanes(row, LOW)
         let p: contact.Lane = if lane < 4u64 {
             inline.lanes(move.positions[lane], 0u64)
         } else {
@@ -955,9 +1040,7 @@ pkg fn store_tail(
         inline.set_lanes(mut turned[i64], 0u64, t)
         inline.set_lanes(mut positions[i64], 0u64, p)
         inline.set_lanes(mut turns[i64], 0u64, u)
+        inline.set_lanes(mut boxes[i64], 0u64, b)
         inline.set_lanes(mut states.pose[i].row, 0u64, rest)
-        metas.sleep_velocity[i] = row[SLEEP]
-        metas.aabb[i].min = math3d.Vec3(x: row[LOW], y: row[LOW + 1], z: row[LOW + 2])
-        metas.aabb[i].max = math3d.Vec3(x: row[HIGH], y: row[HIGH + 1], z: row[HIGH + 2])
     }
 }

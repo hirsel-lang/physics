@@ -1846,7 +1846,14 @@ pkg fn skip_misses(walk: PairWalk, bodies: body.BodyStore, from: u64) -> u64 noa
         let roles = int.wrapping_sub(bodies.poses[i].stamp, bodies.pose_step)
             | int.wrapping_sub(bodies.poses[j].stamp, bodies.pose_step)
         if roles >= body.POSE_STEP {
-            if math.aabb_overlaps(bodies.metas.aabb[i], bodies.metas.aabb[j]) {
+            let bi = view bodies.boxes[i]
+            let bj = view bodies.boxes[j]
+            let lo_i: Lane = inline.lanes(bi, 0u64)
+            let hi_i: Lane = inline.lanes(bi, 4u64)
+            let lo_j: Lane = inline.lanes(bj, 0u64)
+            let hi_j: Lane = inline.lanes(bj, 4u64)
+            let apart = simd.lt(hi_i, lo_j) | simd.gt(lo_i, hi_j)
+            if (simd.bitmask(apart) & 7u64) == 0u64 {
                 break
             }
         } else {

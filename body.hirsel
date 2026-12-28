@@ -83,8 +83,6 @@ pub type BodyState {
 pub type BodyMeta {
     contact_revision: u32,
     kind: BodyKind,
-    aabb: math.Aabb,
-    sleep_velocity: f32,
     sleep_threshold: f32,
     time_to_sleep: f32,
     safety_factor: f32,
@@ -237,6 +235,8 @@ pub type BodyStore {
     turned: List[Inline[f32, 8]],
     // World position in lanes 0 to 2, zero in lane 3.
     positions: List[Inline[f32, 4]],
+    // Bounds min (lanes 0 to 2), sleep velocity (lane 3), bounds max (lanes 4 to 6), zero (lane 7).
+    boxes: List[Inline[f32, 8]],
     // Linear damping, angular damping, inverse mass, gravity scale; local centre in lanes 4 to 6.
     damping_mass: List[Inline[f32, 8]],
     // The inverse mass and inertia of each body once more, as the contact solver reads them: xx, xy,
@@ -346,8 +346,6 @@ fn empty_meta() -> BodyMeta noalloc {
     BodyMeta(
         contact_revision: 0u32,
         kind: Static,
-        aabb: math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO),
-        sleep_velocity: 0.0,
         sleep_threshold: math.SLEEP_THRESHOLD,
         time_to_sleep: 0.5,
         safety_factor: 0.5,
@@ -443,6 +441,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut turned, cap64 + 1u64, REST_TURNED)
     let mut positions: List[Inline[f32, 4]] = list.with_capacity(cap64 + 1u64)
     list.fill(mut positions, cap64 + 1u64, [0.0f32; 4])
+    let mut boxes: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    list.fill(mut boxes, cap64 + 1u64, [0.0f32; 8])
     let mut damping_mass: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
     list.fill(mut damping_mass, cap64 + 1u64, [0.0f32; 8])
     let mut turns: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
@@ -487,6 +487,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         sims,
         turned,
         positions,
+        boxes,
         damping_mass,
         turns,
         wrenches,
@@ -610,8 +611,6 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     let meta = BodyMeta(
         contact_revision: 0u32,
         kind: def.kind,
-        aabb,
-        sleep_velocity: 0.0,
         sleep_threshold: def.sleep_threshold,
         time_to_sleep: def.time_to_sleep,
         safety_factor: def.safety_factor,
@@ -620,6 +619,9 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     set_body_sim(mut store.sims, idx, sim)
     store.turned[i64] = [q.x, q.y, q.z, q.w, center.x, center.y, center.z, 0.0f32]
     store.positions[i64] = [xf.p.x, xf.p.y, xf.p.z, 0.0f32]
+    store.boxes[
+        i64
+    ] = [aabb.min.x, aabb.min.y, aabb.min.z, 0.0f32, aabb.max.x, aabb.max.y, aabb.max.z, 0.0f32]
     store.damping_mass[
         i64
     ] = [
@@ -771,11 +773,33 @@ pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) n
 pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {
     metas.contact_revision[idx] = int.wrapping_add(metas.contact_revision[idx], 1u32)
     metas.kind[idx] = meta.kind
-    metas.aabb[idx] = meta.aabb
-    metas.sleep_velocity[idx] = meta.sleep_velocity
     metas.sleep_threshold[idx] = meta.sleep_threshold
     metas.time_to_sleep[idx] = meta.time_to_sleep
     metas.safety_factor[idx] = meta.safety_factor
+}
+
+pub fn body_aabb(store: BodyStore, idx: u32) -> math.Aabb noalloc {
+    let b = view store.boxes[int.widen(idx)]
+    math3d.Aabb(
+        min: math3d.Vec3(x: b[0], y: b[1], z: b[2]),
+        max: math3d.Vec3(x: b[4], y: b[5], z: b[6]),
+    )
+}
+
+pub fn set_body_aabb(mut store: BodyStore, idx: u32, box: math.Aabb) noalloc {
+    let i64: u64 = int.widen(idx)
+    let sv = store.boxes[i64][3]
+    store.boxes[
+        i64
+    ] = [box.min.x, box.min.y, box.min.z, sv, box.max.x, box.max.y, box.max.z, 0.0f32]
+}
+
+pub fn body_sleep_velocity(store: BodyStore, idx: u32) -> f32 noalloc {
+    store.boxes[int.widen(idx)][3]
+}
+
+pub fn set_body_sleep_velocity(mut store: BodyStore, idx: u32, v: f32) noalloc {
+    store.boxes[int.widen(idx)][3] = v
 }
 
 /// Give a body another shape. Its bounds, mass and inertia stay as they are.
@@ -865,12 +889,13 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
 // Pack the pose and the bounds of a body for this step's pair walk.
 pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
     let i: u64 = int.widen(idx)
-    let box = store.metas.aabb[idx]
+    let zero4: contact.Lane = simd.splat(0.0f32)
     let turned: contact.Lane8 = inline.lanes(store.turned[i], 0u64)
+    let lo: contact.Lane = inline.lanes(store.boxes[i], 0u64)
     inline.set_lanes(mut store.poses[idx].turned, 0u64, turned)
     store.poses[idx].position = inline.lanes(store.positions[i], 0u64)
-    store.poses[idx].min = inline.lanes([box.min.x, box.min.y, box.min.z, 0.0f32], 0u64)
-    store.poses[idx].max = inline.lanes([box.max.x, box.max.y, box.max.z, 0.0f32], 0u64)
+    store.poses[idx].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
+    store.poses[idx].max = inline.lanes(store.boxes[i], 4u64)
 }
 
 pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {
@@ -1093,6 +1118,7 @@ pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
     set_body_sim(mut store.sims, idx, EMPTY_SIM)
     store.turned[i64] = REST_TURNED
     store.positions[i64] = [0.0f32; 4]
+    store.boxes[i64] = [0.0f32; 8]
     store.damping_mass[i64] = [0.0f32; 8]
     store.turns[i64] = [0.0f32; 8]
     store.wrenches[i64] = [0.0f32; 8]
@@ -1253,9 +1279,11 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
         set_turn(mut store, idx, math.sym3_rotate(q, store.sims.inv_inertia_local[idx]), inv_mass)
     }
     let sh = store.shapes[int.widen(idx)]
-    store.metas.aabb[
-        idx
-    ] = math.aabb_inflate(shape.shape_aabb(sh.kind, xf), math.SPECULATIVE_DISTANCE)
+    set_body_aabb(
+        mut store,
+        idx,
+        math.aabb_inflate(shape.shape_aabb(sh.kind, xf), math.SPECULATIVE_DISTANCE),
+    )
     wake_index(mut store, idx)
 }
 

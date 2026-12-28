@@ -484,7 +484,7 @@ pkg fn raycast_bodies(
     while bi < bodies.count {
         if bi != skip
             && body.is_enabled(bodies, bi)
-            && math.aabb_overlaps(seg_box, bodies.metas.aabb[bi]) {
+            && math.aabb_overlaps(seg_box, body.body_aabb(bodies, bi)) {
             let xf = body.body_transform(bodies, bi)
             let found = match bodies.shapes[int.widen(bi)].kind {
                 Sphere(center: c, radius: r) => {

@@ -771,11 +771,13 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
             let y: f32 = float.from_int((i * 7u32 + seed) % 5u32)
             let z: f32 = float.from_int((i + seed) % 3u32)
             let width: f32 = float.from_int((i + seed) % 6u32)
-            w.bodies.metas.aabb[
-                i
-            ] = math3d.Aabb(
-                min: math3d.Vec3(x: x - 15.0, y, z),
-                max: math3d.Vec3(x: x - 15.0 + width, y: y + 1.0, z: z + 1.0),
+            body.set_body_aabb(
+                mut w.bodies,
+                i,
+                math3d.Aabb(
+                    min: math3d.Vec3(x: x - 15.0, y, z),
+                    max: math3d.Vec3(x: x - 15.0 + width, y: y + 1.0, z: z + 1.0),
+                ),
             )
         }
         if seed == 20u32 {
@@ -791,7 +793,10 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
                 if body.is_enabled(w.bodies, i)
                     && body.is_enabled(w.bodies, j)
                     && (body.is_dynamic(w.bodies, i) || body.is_dynamic(w.bodies, j))
-                    && math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
+                    && math.aabb_overlaps(
+                        body.body_aabb(w.bodies, i),
+                        body.body_aabb(w.bodies, j),
+                    ) {
                     loop {
                         assert(at < count)
                         let key = broadphase.pair_at(w.broadphase, at)
@@ -801,7 +806,12 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
                         if a == i && b == j {
                             break
                         }
-                        assert(!math.aabb_overlaps(w.bodies.metas.aabb[a], w.bodies.metas.aabb[b]))
+                        assert(
+                            !math.aabb_overlaps(
+                                body.body_aabb(w.bodies, a),
+                                body.body_aabb(w.bodies, b),
+                            ),
+                        )
                     }
                 }
             }
@@ -810,7 +820,7 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
             let key = broadphase.pair_at(w.broadphase, at)
             let a: u32 = int.truncate(key >> 32u64)
             let b: u32 = int.truncate(key)
-            assert(!math.aabb_overlaps(w.bodies.metas.aabb[a], w.bodies.metas.aabb[b]))
+            assert(!math.aabb_overlaps(body.body_aabb(w.bodies, a), body.body_aabb(w.bodies, b)))
             at += 1
         }
     }
@@ -917,10 +927,10 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
     // Put one static body out of reach of both. A bound that is not finite sends the oracle to the
     // all-pairs loop.
     let out = math3d.Vec3(x: 1000.0, y: 0.0, z: 0.0)
-    w.bodies.metas.aabb[45] = math3d.Aabb(min: out, max: out)
+    body.set_body_aabb(mut w.bodies, 45u32, math3d.Aabb(min: out, max: out))
     body.touch(mut w.bodies)
     let never = math3d.Vec3(x: float.from_bits32(0x7f80_0000u32), y: 0.0, z: 0.0)
-    oracle.bodies.metas.aabb[45] = math3d.Aabb(min: never, max: never)
+    body.set_body_aabb(mut oracle.bodies, 45u32, math3d.Aabb(min: never, max: never))
     body.touch(mut oracle.bodies)
     assert(option.is_some(broadphase.update_pairs(mut w.broadphase, w.bodies)))
     assert(option.is_none(broadphase.update_pairs(mut oracle.broadphase, oracle.bodies)))

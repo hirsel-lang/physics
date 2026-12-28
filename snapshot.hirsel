@@ -6,6 +6,7 @@ pub type BodySnapshot {
     sim: body.BodySim,
     turned: Inline[f32, 8],
     position: Inline[f32, 4],
+    box: Inline[f32, 8],
     damping_mass: Inline[f32, 8],
     turn: Inline[f32, 8],
     wrench: Inline[f32, 8],
@@ -76,6 +77,7 @@ pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
                 sim,
                 turned: w.bodies.turned[at],
                 position: w.bodies.positions[at],
+                box: w.bodies.boxes[at],
                 damping_mass: w.bodies.damping_mass[at],
                 turn: w.bodies.turns[at],
                 wrench: w.bodies.wrenches[at],
@@ -173,6 +175,7 @@ pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
         body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
         w.bodies.turned[at] = snap.bodies[at].turned
         w.bodies.positions[at] = snap.bodies[at].position
+        w.bodies.boxes[at] = snap.bodies[at].box
         w.bodies.damping_mass[at] = snap.bodies[at].damping_mass
         w.bodies.turns[at] = snap.bodies[at].turn
         w.bodies.wrenches[at] = snap.bodies[at].wrench

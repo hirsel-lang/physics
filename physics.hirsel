@@ -226,7 +226,8 @@ pub fn notify_voxel_edit(
     let expanded = math.aabb_inflate(edit, math.VOXEL_REST_OFFSET)
     let mut i: u32 = 0u32
     while i < w.bodies.count {
-        if body.is_sleeping(w.bodies, i) && math.aabb_overlaps(w.bodies.metas.aabb[i], expanded) {
+        if body.is_sleeping(w.bodies, i)
+            && math.aabb_overlaps(body.body_aabb(w.bodies, i), expanded) {
             body.wake_index(mut w.bodies, i)
         }
         i += 1u32
@@ -905,7 +906,7 @@ fn meet_pair(mut w: World, i: u32, j: u32, role_i: u64, role_j: u64) -> Meeting 
     if (role_i & body.ROLE_AWAKE) == 0u64 && !body.is_awake_dynamic(w.bodies, j) {
         return Idle
     }
-    if !math.aabb_overlaps(w.bodies.metas.aabb[i], w.bodies.metas.aabb[j]) {
+    if !math.aabb_overlaps(body.body_aabb(w.bodies, i), body.body_aabb(w.bodies, j)) {
         return Apart
     }
     if role_i >= body.POSE_STEP {
@@ -1820,12 +1821,14 @@ fn pack_poses_full_safe(
     sims: Columns[body.BodySim],
     turned_list: List[Inline[f32, 8]],
     positions: List[Inline[f32, 4]],
+    boxes: List[Inline[f32, 8]],
     mut poses: List[body.PoseRow],
 ) -> (u64, u32, bool, f64, f64) noalloc {
     let mut revisions = 0u64
     let mut flags = 0u32
     let mut max_diff: contact.Lane8 = simd.splat(0.0)
     let mut nan_trap: contact.Lane8 = simd.splat(0.0)
+    let zero4: contact.Lane = simd.splat(0.0f32)
     for b in 0u64 .. packed {
         let i = met[b]
         revisions = int.wrapping_add(
@@ -1838,10 +1841,9 @@ fn pack_poses_full_safe(
         let old_t: contact.Lane8 = inline.lanes(poses[i].turned, 0u64)
         inline.set_lanes(mut poses[i].turned, 0u64, turned)
         poses[i].position = inline.lanes(positions[i64], 0u64)
-        let low = metas.aabb[i].min
-        poses[i].min = simd.from([low.x, low.y, low.z, 0.0f32])
-        let high = metas.aabb[i].max
-        poses[i].max = simd.from([high.x, high.y, high.z, 0.0f32])
+        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
+        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
+        poses[i].max = inline.lanes(boxes[i64], 4u64)
         let diff = simd.abs(simd.sub(turned, old_t))
         max_diff = simd.select(simd.gt(diff, max_diff), diff, max_diff)
         nan_trap = simd.add(nan_trap, diff)
@@ -1866,10 +1868,12 @@ fn pack_poses_full(
     sims: Columns[body.BodySim],
     turned_list: List[Inline[f32, 8]],
     positions: List[Inline[f32, 4]],
+    boxes: List[Inline[f32, 8]],
     mut poses: List[body.PoseRow],
 ) -> (u64, u32) noalloc {
     let mut revisions = 0u64
     let mut flags = 0u32
+    let zero4: contact.Lane = simd.splat(0.0f32)
     for b in 0u64 .. packed {
         let i = met[b]
         revisions = int.wrapping_add(
@@ -1881,10 +1885,9 @@ fn pack_poses_full(
         let turned: contact.Lane8 = inline.lanes(turned_list[i64], 0u64)
         inline.set_lanes(mut poses[i].turned, 0u64, turned)
         poses[i].position = inline.lanes(positions[i64], 0u64)
-        let low = metas.aabb[i].min
-        poses[i].min = simd.from([low.x, low.y, low.z, 0.0f32])
-        let high = metas.aabb[i].max
-        poses[i].max = simd.from([high.x, high.y, high.z, 0.0f32])
+        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
+        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
+        poses[i].max = inline.lanes(boxes[i64], 4u64)
     }
     (revisions, flags)
 }
@@ -1893,18 +1896,18 @@ fn pack_poses_full(
 fn pack_poses_rest(
     met: List[u32],
     packed: u64,
-    metas: Columns[body.BodyMeta],
     positions: List[Inline[f32, 4]],
+    boxes: List[Inline[f32, 8]],
     mut poses: List[body.PoseRow],
 ) noalloc {
+    let zero4: contact.Lane = simd.splat(0.0f32)
     for b in 0u64 .. packed {
         let i = met[b]
         let i64: u64 = int.widen(i)
         poses[i].position = inline.lanes(positions[i64], 0u64)
-        let low = metas.aabb[i].min
-        poses[i].min = simd.from([low.x, low.y, low.z, 0.0f32])
-        let high = metas.aabb[i].max
-        poses[i].max = simd.from([high.x, high.y, high.z, 0.0f32])
+        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
+        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
+        poses[i].max = inline.lanes(boxes[i64], 4u64)
     }
 }
 
@@ -1965,6 +1968,7 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
             w.bodies.sims,
             w.bodies.turned,
             w.bodies.positions,
+            w.bodies.boxes,
             mut w.bodies.poses,
         )
         revisions = r
@@ -1986,6 +1990,7 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
             w.bodies.sims,
             w.bodies.turned,
             w.bodies.positions,
+            w.bodies.boxes,
             mut w.bodies.poses,
         )
         revisions = r
@@ -2074,8 +2079,8 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
         pack_poses_rest(
             w.contacts.walk.bodies,
             packed,
-            w.bodies.metas,
             w.bodies.positions,
+            w.bodies.boxes,
             mut w.bodies.poses,
         )
     }
@@ -2320,6 +2325,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
             count = live
             listed = true
         } else {
+            body.list_awake(mut w.bodies)
             listing = broadphase.start_live(mut w.broadphase, w.bodies.active_count)
         }
     }

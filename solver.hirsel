@@ -2016,10 +2016,11 @@ fn stop_at_impact(
         } else if body.is_dynamic(bodies, sj) || !body.is_enabled(bodies, sj) {
             continue
         }
-        if math.aabb_overlaps(swept_aabb, bodies.metas.aabb[sj])
+        let sj_aabb = body.body_aabb(bodies, sj)
+        if math.aabb_overlaps(swept_aabb, sj_aabb)
             && joint.spherical_pair_collides(spherical, filtered, i, sj) {
             let sj_xf = body.body_transform(bodies, sj)
-            if translation_clears(swept_aabb, bodies.metas.aabb[sj], sweep, sj_xf) {
+            if translation_clears(swept_aabb, sj_aabb, sweep, sj_xf) {
                 continue
             }
             // Always over the whole step, so the earliest hit does not depend on the
@@ -2112,12 +2113,11 @@ fn stop_at_impact(
     body.set_linear_velocity(mut bodies.states, i, v_toi)
     let inv_m = body.body_inv_mass(bodies, i)
     body.set_turn(mut bodies, i, math.sym3_rotate(q_toi, bodies.sims.inv_inertia_local[i]), inv_m)
-    bodies.metas.aabb[
-        i
-    ] = math.aabb_inflate(
+    let stopped_aabb = math.aabb_inflate(
         shape.shape_aabb(bodies.shapes[int.widen(i)].kind, xf),
         math.SPECULATIVE_DISTANCE,
     )
+    body.set_body_aabb(mut bodies, i, stopped_aabb)
     true
 }
 
@@ -2207,7 +2207,7 @@ pkg fn finalize_bodies_with_joints(
                             sweep_count
                         ] = body.Sweep(
                             k: int.truncate(first + lane),
-                            bounds: bodies.metas.aabb[i],
+                            bounds: body.body_aabb(bodies, i),
                             center: body.body_center(bodies, i),
                             rotation: body.body_rotation(bodies, i),
                         )
@@ -2230,8 +2230,8 @@ pkg fn finalize_bodies_with_joints(
                     mut bodies.turned,
                     mut bodies.positions,
                     mut bodies.turns,
+                    mut bodies.boxes,
                     mut bodies.states,
-                    mut bodies.metas,
                     at,
                     full_end,
                 )
@@ -2245,8 +2245,8 @@ pkg fn finalize_bodies_with_joints(
                     mut bodies.turned,
                     mut bodies.positions,
                     mut bodies.turns,
+                    mut bodies.boxes,
                     mut bodies.states,
-                    mut bodies.metas,
                     tail_width,
                     clear_flags,
                 )
@@ -2289,17 +2289,18 @@ pkg fn finalize_bodies_with_joints(
     for at in 0u64 .. sweep_count {
         let k = bodies.sweeps[at].k
         let i = bodies.active[int.widen(k)]
-        let swept_aabb = math.aabb_union(bodies.sweeps[at].bounds, bodies.metas.aabb[i])
+        let swept_aabb = math.aabb_union(bodies.sweeps[at].bounds, body.body_aabb(bodies, i))
         let fixed = broadphase.find_fixed(mut broad, i, swept_aabb)
         if let Some(found) = fixed {
             if found == 0 && static_world.is_empty {
                 continue
             }
         }
+        let sw = bodies.sweeps[at]
         if stop_at_impact(
             mut bodies,
             i,
-            bodies.sweeps[at],
+            sw,
             swept_aabb,
             fixed,
             spherical,

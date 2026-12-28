@@ -349,7 +349,7 @@ fn find_near_bodies(box: math.Aabb, bodies: body.BodyStore) -> NearBodies noallo
     let mut near = NearBodies(box, complete: true, count: 0u32, index: [0u32; 32])
     let mut bi: u32 = 0u32
     while bi < bodies.count {
-        if math.aabb_overlaps(box, bodies.metas.aabb[bi]) && body.is_enabled(bodies, bi) {
+        if math.aabb_overlaps(box, body.body_aabb(bodies, bi)) && body.is_enabled(bodies, bi) {
             if near.count == NEAR_BODIES_CAP {
                 near.complete = false
                 return near
@@ -454,7 +454,7 @@ fn gather_capsule_contacts(
         } else {
             ni
         }
-        if body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb, bodies.metas.aabb[bi]) {
+        if body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb, body.body_aabb(bodies, bi)) {
             let wm = narrowphase.collide_shapes(
                 bodies.shapes[int.widen(bi)].kind,
                 body.body_transform(bodies, bi),
@@ -505,7 +505,7 @@ fn any_body_in(box: math.Aabb, bodies: body.BodyStore, near: NearBodies) -> bool
         } else {
             ni
         }
-        if body.is_enabled(bodies, bi) && math.aabb_overlaps(box, bodies.metas.aabb[bi]) {
+        if body.is_enabled(bodies, bi) && math.aabb_overlaps(box, body.body_aabb(bodies, bi)) {
             return true
         }
         ni += 1u32
