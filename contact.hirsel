@@ -1378,10 +1378,10 @@ fn write_ball_pair(
     inline.set_lanes(mut row.turned, 4u64, qb)
     row.relative_p = rp
     row.relative_q = rq
-    let update_four = !four.outdated
-        && (four.lanes == 15u32 || lane_u32 != int.trailing_zeros(four.lanes))
-    if !four.outdated && !update_four {
-        four.outdated = true
+    let update_four = four.marks[OUTDATED] == 0u32
+        && (four.marks[LANES] == 15u32 || lane_u32 != int.trailing_zeros(four.marks[LANES]))
+    if four.marks[OUTDATED] == 0u32 && !update_four {
+        four.marks[OUTDATED] = 1u32
     }
     if update_four {
         match lane_u32 {
@@ -1639,6 +1639,28 @@ const QUAD_ZERO: Quad = Quad(
     w: simd.splat(0.0f32),
 )
 
+// The places in `PairFour.marks`. A bit for each lane that holds a pair. The others repeat one that does.
+pkg const LANES: u64 = 0u64
+
+// A bit for each pair that overlaps again in this step.
+pkg const JOINED: u64 = 1u64
+
+// A bit for each pair with only one dynamic body, that touches, and that touches with restitution.
+pkg const STATIC: u64 = 2u64
+
+pkg const TOUCHES: u64 = 3u64
+
+pkg const BOUNCES: u64 = 4u64
+
+// Not zero when every manifold of the group is from an earlier step.
+pkg const ALL_RECYCLED: u64 = 5u64
+
+// Not zero when `recycled` changed in this step. Only set for a group in `moved`.
+pkg const SWITCHED: u64 = 6u64
+
+// Not zero when a cache row changed after `load_four` read it.
+pkg const OUTDATED: u64 = 7u64
+
 // Four pairs of the last pair walk, with what their cache rows give the reuse test.
 pub type PairFour {
     body_a: Inline[u32, 4],
@@ -1649,19 +1671,9 @@ pub type PairFour {
     point_count: Inline[u32, 4],
     // All ones when the manifold is from an earlier step.
     recycled: Inline[u32, 4],
-    // A bit for each lane that holds a pair. The others repeat one that does.
-    lanes: u32,
-    // A bit for each pair that overlaps again in this step.
-    joined: u32,
-    // A bit for each pair with only one dynamic body, that touches, and that touches with restitution.
-    is_static: u32,
-    touches: u32,
-    bounces: u32,
-    all_recycled: bool,
-    // Whether `recycled` changed in this step. Only set for a group in `moved`.
-    switched: bool,
-    // Whether a cache row changed after `load_four` read it.
-    outdated: bool,
+    // The numbers at `LANES` and the other places below. As fields of their own they would make the
+    // list store its rows unlike an argument, and each call would copy the whole group.
+    marks: Inline[u32, 8],
     // All ones when the manifold still holds in this step. Only set for a group in `moved`.
     holds: Inline[u32, 4],
     // SoA reuse data: rotation_a (0..16), rotation_b (16..32), relative_q (32..48),
@@ -1676,14 +1688,7 @@ const NO_FOUR: PairFour = PairFour(
     row: [0u32; 4],
     point_count: [0u32; 4],
     recycled: [0u32; 4],
-    lanes: 0u32,
-    joined: 0u32,
-    is_static: 0u32,
-    touches: 0u32,
-    bounces: 0u32,
-    all_recycled: false,
-    switched: false,
-    outdated: false,
+    marks: [0u32; 8],
     holds: [0u32; 4],
     reuse: [0.0f32; 80],
 )
@@ -1925,23 +1930,23 @@ pkg fn add_four(
     walk.fours[f].body_a = body_a
     walk.fours[f].body_b = body_b
     walk.fours[f].at = at
-    walk.fours[f].is_static = is_static
-    walk.fours[f].lanes = (1u32 << used) - 1u32
-    walk.fours[f].joined = 0u32
-    walk.fours[f].outdated = true
+    walk.fours[f].marks[STATIC] = is_static
+    walk.fours[f].marks[LANES] = (1u32 << used) - 1u32
+    walk.fours[f].marks[JOINED] = 0u32
+    walk.fours[f].marks[OUTDATED] = 1u32
 }
 
 // Let the lanes without a pair repeat one with a pair. A group without pairs repeats a body with itself,
 // which is never apart.
 fn repeat_lanes(mut four: PairFour) noalloc {
     let mut from = 0u32
-    if four.lanes == 0u32 {
+    if four.marks[LANES] == 0u32 {
         four.body_b[0] = four.body_a[0]
     } else {
-        from = int.trailing_zeros(four.lanes)
+        from = int.trailing_zeros(four.marks[LANES])
     }
     for k in 0u32 .. 4u32 {
-        if (four.lanes >> k & 1u32) == 0u32 {
+        if (four.marks[LANES] >> k & 1u32) == 0u32 {
             four.body_a[k] = four.body_a[from]
             four.body_b[k] = four.body_b[from]
             four.at[k] = four.at[from]
@@ -1954,7 +1959,7 @@ fn repeat_lanes(mut four: PairFour) noalloc {
 
 // Take the pairs of group `f` that are now apart out of the walk and the cache.
 pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noalloc {
-    let mut lanes = pool.walk.fours[f].lanes
+    let mut lanes = pool.walk.fours[f].marks[LANES]
     for k in 0u32 .. 4u32 {
         let i = pool.walk.fours[f].body_a[k]
         let j = pool.walk.fours[f].body_b[k]
@@ -1966,12 +1971,12 @@ pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noal
         add_miss(mut pool.walk, (int.widen(i) << 32u64) | int.widen(j))
         release_pair(mut pool.pairs, int.widen(pool.walk.fours[f].at[k]))
     }
-    if (pool.walk.fours[f].touches & ~lanes) != 0u32 {
+    if (pool.walk.fours[f].marks[TOUCHES] & ~lanes) != 0u32 {
         pool.walk.parted = true
     }
-    pool.walk.fours[f].touches &= lanes
-    pool.walk.fours[f].bounces &= lanes
-    pool.walk.fours[f].lanes = lanes
+    pool.walk.fours[f].marks[TOUCHES] &= lanes
+    pool.walk.fours[f].marks[BOUNCES] &= lanes
+    pool.walk.fours[f].marks[LANES] = lanes
     pool.walk.reordered = true
     repeat_lanes(mut pool.walk.fours[f])
     load_four(mut pool.walk.fours[f], pool.pairs.rows)
@@ -1979,18 +1984,18 @@ pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noal
 
 // Whether lane `k` of a group holds a pair that comes before `key`.
 fn is_before(four: PairFour, k: u32, key: u64) -> bool noalloc {
-    (four.lanes >> k & 1u32) != 0u32
+    (four.marks[LANES] >> k & 1u32) != 0u32
         && ((int.widen(four.body_a[k]) << 32u64) | int.widen(four.body_b[k])) < key
 }
 
 // Keep only some pairs of a group.
 fn keep_lanes(mut four: PairFour, lanes: u32) noalloc {
-    four.lanes &= lanes
-    four.joined &= lanes
-    four.touches &= lanes
-    four.bounces &= lanes
-    four.all_recycled = false
-    four.outdated = true
+    four.marks[LANES] &= lanes
+    four.marks[JOINED] &= lanes
+    four.marks[TOUCHES] &= lanes
+    four.marks[BOUNCES] &= lanes
+    four.marks[ALL_RECYCLED] = 0u32
+    four.marks[OUTDATED] = 1u32
     repeat_lanes(mut four)
 }
 
@@ -2003,48 +2008,10 @@ fn shift_pair_lane(mut four: PairFour, dst: u32, src: u32) noalloc {
     four.point_count[dst] = four.point_count[src]
     four.recycled[dst] = four.recycled[src]
     four.holds[dst] = four.holds[src]
-    let dbit = 1u32 << dst
-    let sbit = 1u32 << src
-    four.lanes = (four.lanes & ~dbit)
-        | (
-            if (four.lanes & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    four.joined = (four.joined & ~dbit)
-        | (
-            if (four.joined & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    four.is_static = (four.is_static & ~dbit)
-        | (
-            if (four.is_static & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    four.touches = (four.touches & ~dbit)
-        | (
-            if (four.touches & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    four.bounces = (four.bounces & ~dbit)
-        | (
-            if (four.bounces & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
+    for m in LANES ..= BOUNCES {
+        let bit = four.marks[m] >> src & 1u32
+        four.marks[m] = (four.marks[m] & ~(1u32 << dst)) | (bit << dst)
+    }
 }
 
 // Copy one lane from `src` into lane `dst_lane` of `dst`.
@@ -2056,57 +2023,16 @@ fn copy_pair_lane(mut dst: PairFour, dst_lane: u32, src: PairFour, src_lane: u32
     dst.point_count[dst_lane] = src.point_count[src_lane]
     dst.recycled[dst_lane] = src.recycled[src_lane]
     dst.holds[dst_lane] = src.holds[src_lane]
-    let dbit = 1u32 << dst_lane
-    let sbit = 1u32 << src_lane
-    dst.lanes = (dst.lanes & ~dbit)
-        | (
-            if (src.lanes & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    dst.joined = (dst.joined & ~dbit)
-        | (
-            if (src.joined & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    dst.is_static = (dst.is_static & ~dbit)
-        | (
-            if (src.is_static & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    dst.touches = (dst.touches & ~dbit)
-        | (
-            if (src.touches & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
-    dst.bounces = (dst.bounces & ~dbit)
-        | (
-            if (src.bounces & sbit) != 0u32 {
-                dbit
-            } else {
-                0u32
-            }
-        )
+    for m in LANES ..= BOUNCES {
+        let bit = src.marks[m] >> src_lane & 1u32
+        dst.marks[m] = (dst.marks[m] & ~(1u32 << dst_lane)) | (bit << dst_lane)
+    }
 }
 
 fn clear_pair_lane(mut four: PairFour, lane: u32) noalloc {
-    let mask = ~(1u32 << lane)
-    four.lanes &= mask
-    four.joined &= mask
-    four.is_static &= mask
-    four.touches &= mask
-    four.bounces &= mask
+    for m in LANES ..= BOUNCES {
+        four.marks[m] &= ~(1u32 << lane)
+    }
     four.recycled[lane] = 0u32
     four.holds[lane] = 0u32
 }
@@ -2120,12 +2046,16 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1u64)
         let mut g = mid
-        while g < hi && pool.walk.fours[g].lanes == 0u32 {
+        while g < hi && pool.walk.fours[g].marks[LANES] == 0u32 {
             g += 1u64
         }
         if g == hi {
             hi = mid
-        } else if is_before(pool.walk.fours[g], int.trailing_zeros(pool.walk.fours[g].lanes), key) {
+        } else if is_before(
+            pool.walk.fours[g],
+            int.trailing_zeros(pool.walk.fours[g].marks[LANES]),
+            key,
+        ) {
             lo = g + 1u64
         } else {
             hi = mid
@@ -2135,7 +2065,7 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
     let mut scan = lo
     while scan > from {
         scan -= 1u64
-        if pool.walk.fours[scan].lanes != 0u32 {
+        if pool.walk.fours[scan].marks[LANES] != 0u32 {
             f = scan
             break
         }
@@ -2147,12 +2077,14 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
             k = lane + 1u32
         }
     }
-    if k == 4u32 && f + 1u64 < pool.walk.count && (pool.walk.fours[f + 1u64].lanes & 1u32) == 0u32 {
+    if k == 4u32
+        && f + 1u64 < pool.walk.count
+        && (pool.walk.fours[f + 1u64].marks[LANES] & 1u32) == 0u32 {
         f += 1u64
         k = 0u32
     }
-    if k == 4u32 || (pool.walk.fours[f].lanes >> k & 1u32) != 0u32 {
-        let lanes = pool.walk.fours[f].lanes
+    if k == 4u32 || (pool.walk.fours[f].marks[LANES] >> k & 1u32) != 0u32 {
+        let lanes = pool.walk.fours[f].marks[LANES]
         if lanes != 15u32 {
             // Room in group `f`: shift right into an empty lane above `k`, or left below `k`.
             let hi_empty = if k < 4u32 {
@@ -2178,9 +2110,9 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
                 k -= 1u32
                 clear_pair_lane(mut pool.walk.fours[f], k)
             }
-        } else if f + 1u64 < pool.walk.count && pool.walk.fours[f + 1u64].lanes != 15u32 {
+        } else if f + 1u64 < pool.walk.count && pool.walk.fours[f + 1u64].marks[LANES] != 15u32 {
             // Group `f` is full, but `f + 1` has room: make lane 0 of `f + 1` free.
-            let next_lanes = pool.walk.fours[f + 1u64].lanes
+            let next_lanes = pool.walk.fours[f + 1u64].marks[LANES]
             if (next_lanes & 1u32) != 0u32 {
                 let mut j = int.trailing_zeros((~next_lanes) & 15u32)
                 while j > 0u32 {
@@ -2195,7 +2127,7 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
             } else {
                 let spilled = pool.walk.fours[f]
                 copy_pair_lane(mut pool.walk.fours[f + 1u64], 0u32, spilled, 3u32)
-                keep_lanes(mut pool.walk.fours[f + 1u64], pool.walk.fours[f + 1u64].lanes)
+                keep_lanes(mut pool.walk.fours[f + 1u64], pool.walk.fours[f + 1u64].marks[LANES])
                 let mut j = 3u32
                 while j > k {
                     shift_pair_lane(mut pool.walk.fours[f], j, j - 1u32)
@@ -2228,15 +2160,15 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
     pool.walk.fours[f].point_count[k] = 0u32
     pool.walk.fours[f].recycled[k] = 0u32
     pool.walk.fours[f].holds[k] = 0u32
-    pool.walk.fours[f].touches &= ~bit
-    pool.walk.fours[f].bounces &= ~bit
-    pool.walk.fours[f].joined |= bit
-    pool.walk.fours[f].is_static &= ~bit
+    pool.walk.fours[f].marks[TOUCHES] &= ~bit
+    pool.walk.fours[f].marks[BOUNCES] &= ~bit
+    pool.walk.fours[f].marks[JOINED] |= bit
+    pool.walk.fours[f].marks[STATIC] &= ~bit
     if is_static {
-        pool.walk.fours[f].is_static |= bit
+        pool.walk.fours[f].marks[STATIC] |= bit
     }
-    pool.walk.fours[f].lanes |= bit
-    keep_lanes(mut pool.walk.fours[f], pool.walk.fours[f].lanes)
+    pool.walk.fours[f].marks[LANES] |= bit
+    keep_lanes(mut pool.walk.fours[f], pool.walk.fours[f].marks[LANES])
     pool.walk.reordered = true
     f
 }
@@ -2250,7 +2182,7 @@ pkg fn reorder_pairs(mut pool: ContactPool) noalloc {
     let mut count = 0u64
     for f in 0u64 .. pool.walk.count {
         for k in 0u32 .. 4u32 {
-            if (pool.walk.fours[f].lanes >> k & 1u32) != 0u32 {
+            if (pool.walk.fours[f].marks[LANES] >> k & 1u32) != 0u32 {
                 pool.pairs.order[count] = int.widen(pool.walk.fours[f].at[k])
                 count += 1u64
             }
@@ -2317,7 +2249,7 @@ pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
     inline.set_lanes(mut four.reuse, 68u64, simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7]))
     inline.set_lanes(mut four.reuse, 72u64, simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5]))
     inline.set_lanes(mut four.reuse, 76u64, simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7]))
-    four.outdated = false
+    four.marks[OUTDATED] = 0u32
 }
 
 fn new_pair_cache(cap: u64) -> PairCache {
@@ -2927,17 +2859,17 @@ pkg fn list_pairs(mut pool: ContactPool) {
     let mut touches = 0u32
     let mut bounces = 0u32
     for f in 0u64 .. pool.walk.count {
-        let bits = pool.walk.fours[f].touches
+        let bits = pool.walk.fours[f].marks[TOUCHES]
         touches += int.count_ones(bits)
-        both += int.count_ones(bits & ~pool.walk.fours[f].is_static)
-        bounces |= pool.walk.fours[f].bounces
+        both += int.count_ones(bits & ~pool.walk.fours[f].marks[STATIC])
+        bounces |= pool.walk.fours[f].marks[BOUNCES]
     }
     while touches > pool.capacity {
         reserve_contacts(mut pool, int.narrow(larger(int.widen(pool.capacity))))
     }
     let mut next = 0u32
     for f in 0u64 .. pool.walk.count {
-        if pool.walk.fours[f].touches != 0u32 {
+        if pool.walk.fours[f].marks[TOUCHES] != 0u32 {
             list_four(mut pool.walk.fours[f], mut pool.contacts, mut next, mut both)
         }
     }
@@ -2954,11 +2886,11 @@ fn list_four(
     mut next: u32,
     mut next_static: u32,
 ) noalloc {
-    let mut left = four.touches
+    let mut left = four.marks[TOUCHES]
     while left != 0u32 {
         let k = int.trailing_zeros(left)
         left &= left - 1u32
-        let is_static = (four.is_static >> k & 1u32) != 0u32
+        let is_static = (four.marks[STATIC] >> k & 1u32) != 0u32
         let mut row = next
         if is_static {
             row = next_static

@@ -996,14 +996,22 @@ fn collide_four(
 ) noalloc {
     let holds: Simd[u32, 4] = inline.lanes(kept, 0u64)
     let held: Simd[u32, 4] = inline.lanes(fours[f].recycled, 0u64)
-    fours[f].switched = simd.bitmask(simd.eq(holds, held)) != 15u64
+    fours[f].marks[contact.SWITCHED] = if simd.bitmask(simd.eq(holds, held)) != 15u64 {
+        1u32
+    } else {
+        0u32
+    }
     fours[f].recycled = kept
     let all_recycled = (kept[0] & kept[1] & kept[2] & kept[3]) != 0u32
-    fours[f].all_recycled = all_recycled
+    fours[f].marks[contact.ALL_RECYCLED] = if all_recycled {
+        1u32
+    } else {
+        0u32
+    }
     if all_recycled {
         return
     }
-    let mut left = fours[f].lanes & ~int.truncate(simd.bitmask(holds))
+    let mut left = fours[f].marks[contact.LANES] & ~int.truncate(simd.bitmask(holds))
     let mut ran_refill = false
     while left != 0u32 {
         let k = int.trailing_zeros(left)
@@ -1028,7 +1036,7 @@ fn collide_four(
         }
     }
     if ran_refill {
-        fours[f].outdated = true
+        fours[f].marks[contact.OUTDATED] = 1u32
     }
 }
 
@@ -1056,8 +1064,8 @@ fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) noallo
     inline.set_lanes(mut four.point_count, 0u64, counts)
     let touches: u32 = int.truncate(~simd.bitmask(simd.eq(counts, simd.splat(0u32))))
     let bounces: u32 = int.truncate(simd.bitmask(simd.gt(restitution, simd.splat(0.0))))
-    four.touches = touches & four.lanes
-    four.bounces = touches & four.lanes & bounces
+    four.marks[contact.TOUCHES] = touches & four.marks[contact.LANES]
+    four.marks[contact.BOUNCES] = touches & four.marks[contact.LANES] & bounces
 }
 
 // Minimum positive overlap depth across x, y, z between two packed AABBs, or negative if any axis <= eps.
@@ -1455,7 +1463,7 @@ fn compute_world_bound(mut walk: contact.PairWalk, bodies: body.BodyStore) noall
     let mut max_c_rate = 0.0f64
     let mut max_q_rate = 0.0f64
     for f in 0u64 .. walk.count {
-        if walk.fours[f].lanes == 0u32 {
+        if walk.fours[f].marks[contact.LANES] == 0u32 {
             continue
         }
         let (ok, cr, qr) = compute_four_bound(walk.fours[f], walk.body_lc, walk.body_spin, bodies)
@@ -1489,13 +1497,18 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
     let any_fast = pool.walk.any_fast
     let mut moved = 0u64
     for f in 0u64 .. pool.walk.count {
-        if pool.walk.fours[f].outdated {
+        if pool.walk.fours[f].marks[contact.OUTDATED] != 0u32 {
             contact.load_four(mut pool.walk.fours[f], pool.pairs.rows)
         }
         let (holds, gaps) = test_four(pool.walk.fours[f], bodies.poses)
         let apart = simd.bitmask(gaps) != 0u64
-        if (any_fast || apart || !pool.walk.fours[f].all_recycled || simd.bitmask(holds) != 15u64)
-            && pool.walk.fours[f].lanes != 0u32 {
+        if (
+            any_fast
+                || apart
+                || pool.walk.fours[f].marks[contact.ALL_RECYCLED] == 0u32
+                || simd.bitmask(holds) != 15u64
+        )
+            && pool.walk.fours[f].marks[contact.LANES] != 0u32 {
             inline.set_lanes(mut pool.walk.fours[f].holds, 0u64, holds)
             pool.walk.moved[moved] = f
             moved += 1u64
@@ -1528,7 +1541,7 @@ fn list_misses(
     let mut f = 0u64
     let mut lanes = 0u32
     if walk.count > 0u64 {
-        lanes = walk.fours[0].lanes
+        lanes = walk.fours[0].marks[contact.LANES]
     }
     // The pair of the lowest lane left, or 0 before the first.
     let mut kept = 0u64
@@ -1542,7 +1555,7 @@ fn list_misses(
                     | int.widen(walk.fours[f].body_b[k])
             } else if f + 1u64 < walk.count {
                 f += 1u64
-                lanes = walk.fours[f].lanes
+                lanes = walk.fours[f].marks[contact.LANES]
             } else {
                 kept = 0xffff_ffff_ffff_ffffu64
             }
@@ -1568,13 +1581,13 @@ fn in_fours(fours: List[contact.PairFour], count: u64, key: u64) -> bool noalloc
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1u64)
         let mut g = mid
-        while g < hi && fours[g].lanes == 0u32 {
+        while g < hi && fours[g].marks[contact.LANES] == 0u32 {
             g += 1u64
         }
         if g == hi {
             hi = mid
         } else {
-            let k = int.trailing_zeros(fours[g].lanes)
+            let k = int.trailing_zeros(fours[g].marks[contact.LANES])
             let first = (int.widen(fours[g].body_a[k]) << 32u64) | int.widen(fours[g].body_b[k])
             if first <= key {
                 lo = g + 1u64
@@ -1586,7 +1599,7 @@ fn in_fours(fours: List[contact.PairFour], count: u64, key: u64) -> bool noalloc
     let mut scan = lo
     while scan > 0u64 {
         scan -= 1u64
-        let lanes = fours[scan].lanes
+        let lanes = fours[scan].marks[contact.LANES]
         if lanes != 0u32 {
             for k in 0u32 .. 4u32 {
                 if (lanes >> k & 1u32) != 0u32 {
@@ -2087,7 +2100,7 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
     if list.len(w.spherical_joints) > 0 {
         for f in 0u64 .. w.contacts.walk.count {
             for k in 0u32 .. 4u32 {
-                if (w.contacts.walk.fours[f].lanes >> k & 1u32) == 0u32 {
+                if (w.contacts.walk.fours[f].marks[contact.LANES] >> k & 1u32) == 0u32 {
                     continue
                 }
                 let i = w.contacts.walk.fours[f].body_a[k]
@@ -2121,7 +2134,7 @@ fn renew_moved_groups(
         let f = moved[m]
         let mut kept = fours[f].holds
         let mut fits_mask = 15u32
-        let joined = fours[f].joined
+        let joined = fours[f].marks[contact.JOINED]
         if joined != 0u32 {
             fits_mask = ~joined & 15u32
             let mut jm = joined
@@ -2130,7 +2143,7 @@ fn renew_moved_groups(
                 jm &= jm - 1u32
                 kept[k] = 0u32
             }
-            fours[f].joined = 0u32
+            fours[f].marks[contact.JOINED] = 0u32
         }
         let body_a = fours[f].body_a
         let body_b = fours[f].body_b
@@ -2147,14 +2160,22 @@ fn renew_moved_groups(
         }
         let holds: Simd[u32, 4] = inline.lanes(kept, 0u64)
         let held: Simd[u32, 4] = inline.lanes(fours[f].recycled, 0u64)
-        fours[f].switched = simd.bitmask(simd.eq(holds, held)) != 15u64
+        fours[f].marks[contact.SWITCHED] = if simd.bitmask(simd.eq(holds, held)) != 15u64 {
+            1u32
+        } else {
+            0u32
+        }
         fours[f].recycled = kept
         let all_recycled = (kept[0] & kept[1] & kept[2] & kept[3]) != 0u32
-        fours[f].all_recycled = all_recycled
+        fours[f].marks[contact.ALL_RECYCLED] = if all_recycled {
+            1u32
+        } else {
+            0u32
+        }
         if all_recycled {
             continue
         }
-        let mut left = fours[f].lanes & ~int.truncate(simd.bitmask(holds))
+        let mut left = fours[f].marks[contact.LANES] & ~int.truncate(simd.bitmask(holds))
         let mut ran_refill = false
         while left != 0u32 {
             let k = int.trailing_zeros(left)
@@ -2191,7 +2212,7 @@ fn renew_moved_groups(
             }
         }
         if ran_refill {
-            fours[f].outdated = true
+            fours[f].marks[contact.OUTDATED] = 1u32
         }
     }
     if u > 0u32 {
@@ -2224,10 +2245,10 @@ fn sync_moved_groups(
             count_four(mut fours[f], rows)
             changed = true
         }
-        if changed || !fours[f].switched {
+        if changed || fours[f].marks[contact.SWITCHED] == 0u32 {
             continue
         }
-        let mut t = fours[f].touches
+        let mut t = fours[f].marks[contact.TOUCHES]
         while t != 0u32 {
             let k = int.trailing_zeros(t)
             t &= t - 1u32
