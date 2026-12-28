@@ -1943,17 +1943,15 @@ pkg const JOINT_SPAN: u64 = 8
 // Eight bodies. This row and the two after it are a multiple of 32 bytes, so that no eight lanes of
 // them lie in two cache lines.
 pub type JointLot {
-    v: contact.Wide8,
-    w: contact.Wide8,
-    // The turn since the start of the step, and the movement of the centers. While a step is being
-    // prepared, the rotation and the centers.
-    // Eight of each of x, y, z and w of the turn, and of x, y and z of the movement.
-    turn: Inline[f32, 56],
+    // Packed velocities and poses in one array at offset 0:
+    //   0..47:   vx, vy, vz, wx, wy, wz (eight of each; 48..55 pad for unguarded 4-lane reads)
+    //   56..111: qx, qy, qz, qw, px, py, pz (eight of each; 112..119 pad for 4-lane reads and 32B alignment)
+    motion: Inline[f32, 120],
     // xx, xy, xz, yy, yz and zz, eight of each.
     inertia: Inline[f32, 48],
     mass: Inline[f32, 8],
     ids: Inline[u32, 8],
-    // The bodies to write.
+    // The bodies that move in this lot (`capacity + 1` in fixed or empty lanes).
     out: Inline[u32, 8],
 }
 
@@ -1963,14 +1961,21 @@ pub type LotKind {
     full: bool,
     // Some lane does.
     moves: bool,
-    // No lane holds a fixed body, so the speeds can stay here from one color to the next.
+    // No lane holds a fixed or empty body.
     keeps: bool,
-    // Whether the speeds are here, and whether some span has listed the lot.
+    // Some fixed lane holds a kinematic body whose pose updates each substep.
+    kinematic: bool,
+    // Its speeds are in it right now.
     live: bool,
-    placed: bool,
-    // Whether `Relax` still has to write its pose back, or already has its pose for this substep.
+    // Its poses differ from those in `states` during a relaxation pass.
     dirty: bool,
+    // Its poses already match the current substep.
     fresh: bool,
+    placed: bool,
+    // Bit `lane` is 1 iff `out[lane] == ids[lane]`.
+    dyn_mask: u8,
+    // Scratch during scheduling: lanes of this lot consumed by direct copies in the current span.
+    taken: u8,
 }
 
 // Per-substep velocity gain and damping for one held lot.
@@ -2005,13 +2010,26 @@ pub type SphericalBatch {
 
 const NO_SLOT: u32 = 0xffff_ffff
 
-// Rows of `SphericalPlan.moves`: lots to write back before a span, `save .. load`, lots to read for
-// it, `load .. tail`, and lots to write back before its single joints, `tail .. end`.
+// Per-span transfers before a span and before its single joints.
+// `fwd8 .. fwd4 .. copy_end` index `SphericalPlan.copies`; `fwd8_turn` and `fwd4_turn` split copies
+// that also refresh poses in relaxation (`!fresh`) from speed-only copies.
+// `save .. load .. tail .. end` and `kin_at .. kin_end` index `SphericalPlan.moves`;
+// `save_motion`, `load_motion`, and `tail_motion` split motion transfers from speed-only ones.
 pub type LotMoves {
-    save: u64,
-    load: u64,
-    tail: u64,
-    end: u64,
+    fwd8: u32,
+    fwd8_turn: u32,
+    fwd4: u32,
+    fwd4_turn: u32,
+    copy_end: u32,
+    save: u32,
+    save_motion: u32,
+    load: u32,
+    load_motion: u32,
+    tail: u32,
+    tail_motion: u32,
+    end: u32,
+    kin_at: u32,
+    kin_end: u32,
 }
 
 // Batches of one color, `at .. end`, and the joints of that color solved one by one after them.
@@ -2030,15 +2048,9 @@ pub type JointSpan {
     new_a: u64,
     new_b: u64,
     new_end: u64,
-    // The end of the rows in `cold.load .. cold.tail` that are the moving lots among those.
-    fresh: u64,
     // For a pass that starts with every speed in its body, and for one right after another.
     cold: LotMoves,
     warm: LotMoves,
-    // Split points inside `warm` for a relaxation that starts with held lots: motion before speed.
-    save_motion: u64,
-    load_motion: u64,
-    tail_motion: u64,
 }
 
 // A joint being planned.
@@ -2059,12 +2071,22 @@ pub type JointPick {
 pub type JointNode {
     // Its place on a walk along joints of two colors in turn.
     rank: u64,
+    // Length of the alternating walk containing this body.
+    wlen: u32,
     // Two bits for each color, for the end it holds.
     ends: u32,
     pick: u32,
     lot: u32,
+    lane: u32,
     next: u32,
     other: u32,
+}
+
+// Scratch of the span being solved, kept in a one-row list so arrays stay out of `World`.
+pub type SpanScratch {
+    moment_a: Inline[contact.Inertia8, 8],
+    moment_b: Inline[contact.Inertia8, 8],
+    push: Inline[contact.Wide8, 8],
 }
 
 pub type SphericalPlan {
@@ -2079,8 +2101,13 @@ pub type SphericalPlan {
     spans: List[JointSpan],
     span_count: u64,
     moves: List[u32],
-    // Lots to write back after a pass, as rows of `moves`. On a relaxation flush, `last_save ..
-    // last_speed` also write their poses back, and `last_speed .. last_end` write speeds alone.
+    // Packed lane-to-lane hand-overs, partial state loads, and single-joint tail flushes.
+    copies: List[u64],
+    // Lots with fixed or empty lanes, loaded once at step start: `moves[fixed_at .. fixed_end]`.
+    fixed_at: u64,
+    fixed_end: u64,
+    // Lots that remain live at the end of a pass: `moves[last_save .. last_end]`.
+    // `last_save .. last_speed` still hold poses only in the lot; `last_speed .. last_end` do not.
     last_save: u64,
     last_speed: u64,
     last_end: u64,
@@ -2096,16 +2123,11 @@ pub type SphericalPlan {
     softness: math.Softness,
     picks: List[JointPick],
     nodes: List[JointNode],
-    // Scratch of the span being solved. Each list has one row, which keeps the arrays out of `World`.
-    moment_a: List[Inline[contact.Inertia8, 8]],
-    moment_b: List[Inline[contact.Inertia8, 8]],
-    push: List[Inline[contact.Wide8, 8]],
+    scratch: List[SpanScratch],
 }
 
 const EMPTY_LOT: JointLot = JointLot(
-    v: contact.ZERO8,
-    w: contact.ZERO8,
-    turn: [0.0f32; 56],
+    motion: [0.0f32; 120],
     inertia: [0.0f32; 48],
     mass: [0.0f32; 8],
     ids: [0u32; 8],
@@ -2116,10 +2138,13 @@ const NO_KIND: LotKind = LotKind(
     full: false,
     moves: false,
     keeps: false,
+    kinematic: false,
     live: false,
-    placed: false,
     dirty: false,
     fresh: false,
+    placed: false,
+    dyn_mask: 0u8,
+    taken: 0u8,
 )
 
 const EMPTY_GAIN: LotGain = LotGain(
@@ -2147,7 +2172,22 @@ const EMPTY_BATCH: SphericalBatch = SphericalBatch(
     slots: [NO_SLOT; 8],
 )
 
-const NO_MOVES: LotMoves = LotMoves(save: 0u64, load: 0u64, tail: 0u64, end: 0u64)
+const NO_MOVES: LotMoves = LotMoves(
+    fwd8: 0u32,
+    fwd8_turn: 0u32,
+    fwd4: 0u32,
+    fwd4_turn: 0u32,
+    copy_end: 0u32,
+    save: 0u32,
+    save_motion: 0u32,
+    load: 0u32,
+    load_motion: 0u32,
+    tail: 0u32,
+    tail_motion: 0u32,
+    end: 0u32,
+    kin_at: 0u32,
+    kin_end: 0u32,
+)
 
 const EMPTY_SPAN: JointSpan = JointSpan(
     at: 0u64,
@@ -2161,12 +2201,8 @@ const EMPTY_SPAN: JointSpan = JointSpan(
     new_a: 0u64,
     new_b: 0u64,
     new_end: 0u64,
-    fresh: 0u64,
     cold: NO_MOVES,
     warm: NO_MOVES,
-    save_motion: 0u64,
-    load_motion: 0u64,
-    tail_motion: 0u64,
 )
 
 const EMPTY_PICK: JointPick = JointPick(
@@ -2184,11 +2220,19 @@ const EMPTY_PICK: JointPick = JointPick(
 
 const EMPTY_NODE: JointNode = JointNode(
     rank: 0u64,
+    wlen: 0u32,
     ends: 0u32,
     pick: 0u32,
     lot: 0u32,
+    lane: 0u32,
     next: 0u32,
     other: 0u32,
+)
+
+const EMPTY_SCRATCH: SpanScratch = SpanScratch(
+    moment_a: [contact.NO_INERTIA8; 8],
+    moment_b: [contact.NO_INERTIA8; 8],
+    push: [contact.ZERO8; 8],
 )
 
 pkg fn new_plan() -> SphericalPlan {
@@ -2203,6 +2247,9 @@ pkg fn new_plan() -> SphericalPlan {
         spans: list.new(),
         span_count: 0u64,
         moves: list.new(),
+        copies: list.new(),
+        fixed_at: 0u64,
+        fixed_end: 0u64,
         last_save: 0u64,
         last_speed: 0u64,
         last_end: 0u64,
@@ -2214,9 +2261,7 @@ pkg fn new_plan() -> SphericalPlan {
         softness: math.SOFTNESS_ZERO,
         picks: list.new(),
         nodes: list.new(),
-        moment_a: [[contact.NO_INERTIA8; 8]],
-        moment_b: [[contact.NO_INERTIA8; 8]],
-        push: [[contact.ZERO8; 8]],
+        scratch: [EMPTY_SCRATCH],
     )
 }
 
@@ -2253,9 +2298,10 @@ pkg fn reserve_plan(
     grow(mut plan.gains, 2u64 * most, EMPTY_GAIN)
     grow(mut plan.kinds, 2u64 * most, NO_KIND)
     grow(mut plan.still, 2u64 * most, contact.NO_INERTIA8)
-    // A pass reads each end at most once, and writes back no more than it or the one before read.
-    // There are two kinds of pass, and lists of all lots and of those to write back last.
-    grow(mut plan.moves, 14u64 * most, 0u32)
+    // Fixed lots, first-seen lots, cold/warm saves, loads, kinematic refreshes, and pass-end lots.
+    grow(mut plan.moves, 20u64 * most, 0u32)
+    // Lane hand-overs, partial flushes, and single-joint tail flushes across cold and warm passes.
+    grow(mut plan.copies, 24u64 * most + 4u64 * joints, 0u64)
     // Overflow comes first.
     grow(mut plan.spans, most / JOINT_SPAN + int.widen(TOP_COLOR) + 1u64, EMPTY_SPAN)
     grow(mut plan.singles, joints, 0u32)
@@ -2323,8 +2369,9 @@ fn pick_joints(
 }
 
 // Number the bodies along walks that take a joint of each of two colors in turn, every other body
-// first. In a grid or a net such a walk goes straight on, and joints with neighbors a step apart
-// have joints of the next color that are a step apart too. False when there are no two such colors.
+// first. Walks shorter than 16 bodies separate interior nodes (having both walk colors) and group
+// by step parity first so smaller grids reuse full lots across colors. False when there are no
+// two such colors.
 fn rank_bodies(mut plan: SphericalPlan, n: u64) -> bool noalloc {
     let mut x = 0u32
     let mut y = 0u32
@@ -2337,6 +2384,12 @@ fn rank_bodies(mut plan: SphericalPlan, n: u64) -> bool noalloc {
     }
     if x == 0u32 {
         return false
+    }
+    for i in 0u64 .. list.len(plan.nodes) {
+        plan.nodes[i].rank = 0u64
+        plan.nodes[i].wlen = 0u32
+        plan.nodes[i].next = 0u32
+        plan.nodes[i].other = 0u32
     }
     for i in 0u64 .. n {
         let p = plan.picks[i]
@@ -2359,12 +2412,13 @@ fn rank_bodies(mut plan: SphericalPlan, n: u64) -> bool noalloc {
                 continue
             }
             walk += 1u64
+            // First pass counts walk length and marks visited nodes with temporary rank = 1.
             let mut at = i
-            let mut step = 0u64
+            let mut wlen = 0u64
             let mut by_next = node.next != 0u32
             loop {
-                plan.nodes[at].rank = (walk << 32u64) | ((step & 1u64) << 31u64) | step
-                step += 1u64
+                plan.nodes[at].rank = 1u64
+                wlen += 1u64
                 let to = if by_next {
                     plan.nodes[at].next
                 } else {
@@ -2375,6 +2429,36 @@ fn rank_bodies(mut plan: SphericalPlan, n: u64) -> bool noalloc {
                 }
                 at = int.widen(to - 1u32)
                 by_next = !by_next
+            }
+            // Second pass assigns final ranks along the same walk.
+            let short_walk = wlen < 16u64
+            let mut cur = i
+            let mut step = 0u64
+            let mut cur_next = node.next != 0u32
+            while step < wlen {
+                let cn = plan.nodes[cur]
+                plan.nodes[cur].wlen = int.truncate(wlen)
+                plan.nodes[cur].rank = if short_walk {
+                    let boundary = if cn.next != 0u32 && cn.other != 0u32 {
+                        0u64
+                    } else {
+                        1u64
+                    }
+                    (boundary << 60u64) | ((step & 1u64) << 59u64) | (walk << 32u64) | step
+                } else {
+                    (walk << 32u64) | ((step & 1u64) << 31u64) | step
+                }
+                step += 1u64
+                let to = if cur_next {
+                    cn.next
+                } else {
+                    cn.other
+                }
+                if to == 0u32 {
+                    break
+                }
+                cur = int.widen(to - 1u32)
+                cur_next = !cur_next
             }
         }
     }
@@ -2425,6 +2509,8 @@ fn lot_for(
     plan.lots[l].ids = [bodies.capacity; 8]
     plan.lots[l].out = [bodies.capacity + 1u32; 8]
     let mut moving = 0u64
+    let mut dyn_mask: u8 = 0u8
+    let mut has_kinematic = false
     for lane in 0u64 .. used {
         let p = plan.picks[chosen[lane]]
         let i = if at_a {
@@ -2437,11 +2523,23 @@ fn lot_for(
         if body.is_dynamic(bodies, i) {
             plan.lots[l].out[lane] = i
             moving += 1u64
+            let bit: u8 = int.truncate(1u64 << lane)
+            dyn_mask |= bit
+        } else {
+            let kin = match bodies.metas.kind[i] {
+                Kinematic => true,
+                Static | Dynamic => false,
+            }
+            if kin {
+                has_kinematic = true
+            }
         }
     }
     plan.kinds[l].moves = moving != 0u64
-    plan.kinds[l].keeps = moving == used
+    plan.kinds[l].keeps = moving == 8u64
     plan.kinds[l].full = moving == 8u64
+    plan.kinds[l].kinematic = has_kinematic
+    plan.kinds[l].dyn_mask = dyn_mask
     if moving == 8u64 {
         let old = plan.nodes[plan.lots[l].ids[0]].lot
         if old != 0u32 && plan.lots[old - 1u32].ids == plan.lots[l].ids {
@@ -2553,8 +2651,7 @@ fn both_live(plan: SphericalPlan, l: u32, chosen: Inline[u32, 8]) -> bool noallo
 }
 
 // Choose the batches, color by color, and return how many there are. A joint without room in `rows`
-// goes alone. Joints whose bodies already share a lot come first, and the others by the colors of the
-// joints around them, or for the first color by the rank of their bodies if `ranked`.
+// goes alone. When `ranked` is true, joints are ordered by their longer-walk endpoint rank.
 fn draft_spherical(
     mut plan: SphericalPlan,
     mut rows: List[SphericalBatch],
@@ -2563,24 +2660,22 @@ fn draft_spherical(
     n: u64,
     ranked: bool,
 ) -> u64 noalloc {
-    let mut lead = 0u32
     for i in 0u64 .. n {
         let p = plan.picks[i]
-        if lead == 0u32 {
-            lead = p.color
-        }
         plan.picks[i].taken = p.alone
         let of_a = plan.nodes[p.a]
         let of_b = plan.nodes[p.b]
         // Joints solved one by one may share a moving body, so they stay in order.
         plan.picks[i].key = if p.alone {
             0u64
-        } else if !ranked || p.color != lead {
-            (int.widen(of_a.ends) << 32u64) | int.widen(of_b.ends)
-        } else if p.moves_a {
-            of_a.rank
+        } else if ranked {
+            if p.moves_a && (!p.moves_b || of_a.wlen >= of_b.wlen) {
+                of_a.rank
+            } else {
+                of_b.rank
+            }
         } else {
-            of_b.rank
+            (int.widen(of_a.ends) << 32u64) | int.widen(of_b.ends)
         }
     }
     contact.shell_sort(
@@ -2674,98 +2769,33 @@ fn list_lot(mut plan: SphericalPlan, mut at: u64, l: u32) noalloc {
     at += 1u64
 }
 
-// Write lot `l` back.
-fn save_lot(mut plan: SphericalPlan, mut at: u64, l: u32) noalloc {
-    if plan.kinds[l].moves {
-        list_lot(mut plan, mut at, l)
-    }
-    drop_lot(mut plan, l)
+fn pack_copy(dst: u32, src: u32, doff: u64, soff: u64) -> u64 noalloc {
+    int.widen(dst) | (int.widen(src) << 28u64) | (doff << 56u64) | (soff << 60u64)
 }
 
-// Make way for the speeds of the lot at one end, unless they are there already.
-fn clear_way(mut plan: SphericalPlan, mut at: u64, l: u32) noalloc {
-    if plan.kinds[l].live {
-        if !plan.kinds[l].keeps {
-            save_lot(mut plan, mut at, l)
-        }
-        return
-    }
-    for lane in 0u64 .. 8u64 {
-        let i = plan.lots[l].ids[lane]
-        if plan.lots[l].out[lane] == i && plan.nodes[i].lot != 0u32 {
-            let old = plan.nodes[i].lot - 1u32
-            save_lot(mut plan, mut at, old)
-        }
-    }
-}
-
-fn read_lot(mut plan: SphericalPlan, mut at: u64, mut reads: u64, l: u32) noalloc {
-    if !plan.kinds[l].live {
-        list_lot(mut plan, mut at, l)
-        claim_lot(mut plan, l)
-        reads += 1u64
-    }
-}
-
-fn save_live(mut plan: SphericalPlan, mut at: u64) noalloc {
-    for l in 0u64 .. plan.lot_count {
-        if plan.kinds[l].live {
-            save_lot(mut plan, mut at, int.truncate(l))
-        }
-    }
-}
-
-fn save_unkept(mut plan: SphericalPlan, mut at: u64) noalloc {
-    for l in 0u64 .. plan.lot_count {
-        if plan.kinds[l].live && !plan.kinds[l].keeps {
-            save_lot(mut plan, mut at, int.truncate(l))
-        }
-    }
-}
-
-// Put lots whose poses have not yet been written back first in `plan.moves[from .. to]`,
-// clear their `dirty` flag, and return where the speed-only lots begin.
-fn partition_dirty(mut plan: SphericalPlan, from: u64, to: u64) -> u64 noalloc {
-    let mut mid = from
-    for i in from .. to {
-        let l = plan.moves[i]
-        if plan.kinds[l].dirty {
-            plan.kinds[l].dirty = false
-            plan.moves[i] = plan.moves[mid]
-            plan.moves[mid] = l
-            mid += 1u64
-        }
-    }
-    mid
-}
-
-// Put lots whose poses are not yet loaded for this substep first in `plan.moves[from .. to]`,
-// mark them `fresh`, and return where the speed-only loads begin.
-fn partition_fresh(mut plan: SphericalPlan, from: u64, to: u64) -> u64 noalloc {
-    let mut mid = from
-    for i in from .. to {
-        let l = plan.moves[i]
-        if !plan.kinds[l].fresh {
-            plan.kinds[l].fresh = true
-            plan.moves[i] = plan.moves[mid]
-            plan.moves[mid] = l
-            mid += 1u64
-        }
-    }
-    mid
-}
-
-// List when each lot reads its bodies and writes them back, and return how many reads that makes in
-// a warm start, a push right after it and a relaxation.
+// Plan hybrid direct lane hand-overs (8-lane and 4-lane forward runs) and 256-bit state transfers
+// for cold and warm passes, tracking pose dirtiness and freshness so relaxation never writes or
+// loads poses twice and pass-end holding stays restricted to full dynamic lots.
 fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
     let mut at = 0u64
-    let mut reads = 0u64
+    let mut copy_at = 0u64
+    let mut cost = 0u64
     for l in 0u64 .. plan.lot_count {
         plan.kinds[l].placed = false
+        plan.kinds[l].dirty = false
+        plan.kinds[l].fresh = false
+        plan.kinds[l].taken = 0u8
         if plan.kinds[l].live {
             drop_lot(mut plan, int.truncate(l))
         }
     }
+    plan.fixed_at = at
+    for l in 0u64 .. plan.lot_count {
+        if !plan.kinds[l].keeps {
+            list_lot(mut plan, mut at, int.truncate(l))
+        }
+    }
+    plan.fixed_end = at
     for s in 0u64 .. plan.span_count {
         plan.spans[s].new_a = at
         for k in plan.spans[s].at .. plan.spans[s].end {
@@ -2785,9 +2815,26 @@ fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
         }
         plan.spans[s].new_end = at
     }
+    for l in 0u64 .. plan.lot_count {
+        plan.kinds[l].placed = false
+    }
     for warm in [false, true] {
-        let before = reads
-        if warm {
+        let weight = if warm {
+            4u64
+        } else {
+            1u64
+        }
+        if !warm {
+            for i in 0u64 .. list.len(plan.nodes) {
+                plan.nodes[i].lot = 0u32
+                plan.nodes[i].lane = 0u32
+            }
+            for l in 0u64 .. plan.lot_count {
+                plan.kinds[l].live = false
+                plan.kinds[l].dirty = false
+                plan.kinds[l].fresh = false
+            }
+        } else {
             for l in 0u64 .. plan.lot_count {
                 let live = plan.kinds[l].live
                 plan.kinds[l].dirty = live
@@ -2795,75 +2842,420 @@ fn schedule_lots(mut plan: SphericalPlan) -> u64 noalloc {
             }
         }
         for s in 0u64 .. plan.span_count {
-            let span = plan.spans[s]
-            let save = at
-            for k in span.at .. span.end {
-                if span.moves_a {
+            let sp_at = plan.spans[s].at
+            let sp_end = plan.spans[s].end
+            let sp_ma = plan.spans[s].moves_a
+            let sp_mb = plan.spans[s].moves_b
+            let sp_has_singles = plan.spans[s].first != plan.spans[s].last
+            let mut span_lots: Inline[u32, 16] = [0u32; 16]
+            let mut span_n = 0u64
+            for k in sp_at .. sp_end {
+                if sp_ma {
                     let l = plan.a[k].lot
-                    clear_way(mut plan, mut at, l)
-                }
-                if span.moves_b {
-                    let l = plan.b[k].lot
-                    clear_way(mut plan, mut at, l)
-                }
-            }
-            let load = at
-            if !warm {
-                // Lots that a pass has not used yet come first, for `load_motion`.
-                for i in span.new_a .. span.new_end {
-                    if (i < span.new_b && span.moves_a) || (i >= span.new_b && span.moves_b) {
-                        let l = plan.moves[i]
-                        read_lot(mut plan, mut at, mut reads, l)
+                    if plan.kinds[l].moves {
+                        span_lots[span_n] = l
+                        span_n += 1u64
                     }
                 }
-                plan.spans[s].fresh = at
-            }
-            for k in span.at .. span.end {
-                if span.moves_a {
-                    let l = plan.a[k].lot
-                    read_lot(mut plan, mut at, mut reads, l)
-                }
-                if span.moves_b {
+                if sp_mb {
                     let l = plan.b[k].lot
-                    read_lot(mut plan, mut at, mut reads, l)
+                    if plan.kinds[l].moves {
+                        span_lots[span_n] = l
+                        span_n += 1u64
+                    }
                 }
             }
-            let tail = at
-            if span.first != span.last {
-                save_live(mut plan, mut at)
-            } else if s + 1u64 == plan.span_count {
-                save_unkept(mut plan, mut at)
+            let mut direct_buf: Inline[u32, 16] = [0u32; 16]
+            let mut n_direct = 0u64
+            let mut load_buf: Inline[u32, 16] = [0u32; 16]
+            let mut n_load = 0u64
+            let mut kin_buf: Inline[u32, 16] = [0u32; 16]
+            let mut n_kin = 0u64
+            let mut save_buf: Inline[u32, 128] = [0u32; 128]
+            let mut n_save = 0u64
+            let mut src_touched: Inline[u32, 64] = [0u32; 64]
+            let mut n_src = 0u64
+            let mut fwd8_t: Inline[u64, 16] = [0u64; 16]
+            let mut n_fwd8_t = 0u64
+            let mut fwd8_s: Inline[u64, 16] = [0u64; 16]
+            let mut n_fwd8_s = 0u64
+            let mut fwd4_t: Inline[u64, 32] = [0u64; 32]
+            let mut n_fwd4_t = 0u64
+            let mut fwd4_s: Inline[u64, 32] = [0u64; 32]
+            let mut n_fwd4_s = 0u64
+            for idx in 0u64 .. span_n {
+                let l = span_lots[idx]
+                let kind = plan.kinds[l]
+                if kind.live {
+                    if kind.kinematic {
+                        kin_buf[n_kin] = l
+                        n_kin += 1u64
+                    }
+                    continue
+                }
+                let mut src_lot: Inline[u32, 8] = [0u32; 8]
+                let mut src_lane: Inline[u32, 8] = [0u32; 8]
+                let mut in_state = false
+                for lane in 0u64 .. 8u64 {
+                    let i = plan.lots[l].ids[lane]
+                    if plan.lots[l].out[lane] != i {
+                        continue
+                    }
+                    let cur = plan.nodes[i].lot
+                    if cur == 0u32 {
+                        in_state = true
+                        break
+                    }
+                    src_lot[lane] = cur
+                    src_lane[lane] = plan.nodes[i].lane
+                }
+                if in_state {
+                    load_buf[n_load] = l
+                    n_load += 1u64
+                    continue
+                }
+                // Accept only 8-lane and 4-lane forward runs with total copy cost <= 96 insns.
+                let mut rk: Inline[u64, 4] = [0u64; 4]
+                let mut rlen: Inline[u64, 4] = [0u64; 4]
+                let mut rsl: Inline[u32, 4] = [0u32; 4]
+                let mut rsi: Inline[u64, 4] = [0u64; 4]
+                let mut rn = 0u64
+                let mut dcost = 0u64
+                let mut lane = 0u64
+                while lane < 8u64 {
+                    let sl1 = src_lot[lane]
+                    if sl1 == 0u32 {
+                        lane += 1u64
+                        continue
+                    }
+                    let si: u64 = int.widen(src_lane[lane])
+                    let mut rf = 1u64
+                    while lane + rf < 8u64
+                        && src_lot[lane + rf] == sl1
+                        && int.widen(src_lane[lane + rf]) == si + rf {
+                        rf += 1u64
+                    }
+                    if rf == 8u64 {
+                        dcost += 50u64
+                    } else if rf == 6u64 || rf == 7u64 {
+                        dcost += 86u64
+                    } else if rf == 4u64 {
+                        dcost += 43u64
+                    } else {
+                        dcost = 999u64
+                        break
+                    }
+                    if rn < 4u64 {
+                        rk[rn] = lane
+                        rlen[rn] = rf
+                        rsl[rn] = sl1 - 1u32
+                        rsi[rn] = si
+                        rn += 1u64
+                    } else {
+                        dcost = 999u64
+                        break
+                    }
+                    lane += rf
+                }
+                if dcost > 96u64 {
+                    load_buf[n_load] = l
+                    n_load += 1u64
+                    continue
+                }
+                direct_buf[n_direct] = l
+                n_direct += 1u64
+                if kind.kinematic {
+                    kin_buf[n_kin] = l
+                    n_kin += 1u64
+                }
+                let need_turn = !kind.fresh
+                cost += dcost * weight
+                if warm && need_turn {
+                    cost += dcost
+                }
+                for r in 0u64 .. rn {
+                    let sl = rsl[r]
+                    let dk = rk[r]
+                    let dsi = rsi[r]
+                    let rf = rlen[r]
+                    if plan.kinds[sl].taken == 0u8 {
+                        src_touched[n_src] = sl
+                        n_src += 1u64
+                    }
+                    for j in 0u64 .. rf {
+                        let bit: u8 = int.truncate(1u64 << (dsi + j))
+                        plan.kinds[sl].taken |= bit
+                    }
+                    if rf == 8u64 {
+                        let op = pack_copy(l, sl, 0u64, 0u64)
+                        if need_turn {
+                            fwd8_t[n_fwd8_t] = op
+                            n_fwd8_t += 1u64
+                        } else {
+                            fwd8_s[n_fwd8_s] = op
+                            n_fwd8_s += 1u64
+                        }
+                    } else if rf == 6u64 || rf == 7u64 {
+                        let op0 = pack_copy(l, sl, dk, dsi)
+                        let op1 = pack_copy(l, sl, dk + rf - 4u64, dsi + rf - 4u64)
+                        if need_turn {
+                            fwd4_t[n_fwd4_t] = op0
+                            n_fwd4_t += 1u64
+                            fwd4_t[n_fwd4_t] = op1
+                            n_fwd4_t += 1u64
+                        } else {
+                            fwd4_s[n_fwd4_s] = op0
+                            n_fwd4_s += 1u64
+                            fwd4_s[n_fwd4_s] = op1
+                            n_fwd4_s += 1u64
+                        }
+                    } else {
+                        let op = pack_copy(l, sl, dk, dsi)
+                        if need_turn {
+                            fwd4_t[n_fwd4_t] = op
+                            n_fwd4_t += 1u64
+                        } else {
+                            fwd4_s[n_fwd4_s] = op
+                            n_fwd4_s += 1u64
+                        }
+                    }
+                }
             }
-            let moves = LotMoves(save, load, tail, end: at)
+            // Predecessors to flush: any live lot overlapped by a state-loaded lot, plus any
+            // direct-copy source whose lanes were not all consumed by direct copies in this span.
+            for idx in 0u64 .. n_load {
+                let l = load_buf[idx]
+                for lane in 0u64 .. 8u64 {
+                    let i = plan.lots[l].ids[lane]
+                    if plan.lots[l].out[lane] != i {
+                        continue
+                    }
+                    let cur = plan.nodes[i].lot
+                    if cur != 0u32 {
+                        let ol = cur - 1u32
+                        if !plan.kinds[ol].placed {
+                            plan.kinds[ol].placed = true
+                            save_buf[n_save] = ol
+                            n_save += 1u64
+                        }
+                    }
+                }
+            }
+            for idx in 0u64 .. n_src {
+                let sl = src_touched[idx]
+                if plan.kinds[sl].taken != plan.kinds[sl].dyn_mask && !plan.kinds[sl].placed {
+                    plan.kinds[sl].placed = true
+                    save_buf[n_save] = sl
+                    n_save += 1u64
+                }
+            }
+            // A direct-copied lot inherits pose dirtiness iff some source was dirty and not saved.
+            let mut direct_dirty: Inline[bool, 16] = [false; 16]
+            for d in 0u64 .. n_direct {
+                let l = direct_buf[d]
+                let mut inh = false
+                for lane in 0u64 .. 8u64 {
+                    let i = plan.lots[l].ids[lane]
+                    if plan.lots[l].out[lane] != i {
+                        continue
+                    }
+                    let cur = plan.nodes[i].lot
+                    if cur != 0u32 {
+                        let sl = cur - 1u32
+                        if plan.kinds[sl].dirty && !plan.kinds[sl].placed {
+                            inh = true
+                        }
+                    }
+                }
+                direct_dirty[d] = inh
+            }
+            // Emit saves (dirty pose first -> save_motion, then clean -> save_speeds).
+            let save: u32 = int.truncate(at)
+            for idx in 0u64 .. n_save {
+                let ol = save_buf[idx]
+                if plan.kinds[ol].dirty {
+                    list_lot(mut plan, mut at, ol)
+                    cost += 86u64 * weight + 71u64
+                }
+            }
+            let save_motion: u32 = int.truncate(at)
+            for idx in 0u64 .. n_save {
+                let ol = save_buf[idx]
+                if !plan.kinds[ol].dirty {
+                    list_lot(mut plan, mut at, ol)
+                    cost += 86u64 * weight
+                }
+            }
+            // Drop saved predecessors and fully-consumed direct predecessors.
+            for idx in 0u64 .. n_save {
+                let ol = save_buf[idx]
+                plan.kinds[ol].placed = false
+                plan.kinds[ol].dirty = false
+                plan.kinds[ol].taken = 0u8
+                drop_lot(mut plan, ol)
+            }
+            for idx in 0u64 .. n_src {
+                let sl = src_touched[idx]
+                plan.kinds[sl].taken = 0u8
+                if plan.kinds[sl].live {
+                    plan.kinds[sl].dirty = false
+                    drop_lot(mut plan, sl)
+                }
+            }
+            // Emit loads (!fresh first -> load_motion, then fresh -> load_speeds).
+            let load: u32 = int.truncate(at)
+            for idx in 0u64 .. n_load {
+                let l = load_buf[idx]
+                if !plan.kinds[l].fresh {
+                    list_lot(mut plan, mut at, l)
+                    cost += 96u64 * weight + 87u64
+                }
+            }
+            let load_motion: u32 = int.truncate(at)
+            for idx in 0u64 .. n_load {
+                let l = load_buf[idx]
+                if plan.kinds[l].fresh {
+                    list_lot(mut plan, mut at, l)
+                    cost += 96u64 * weight
+                }
+            }
+            for idx in 0u64 .. n_load {
+                let l = load_buf[idx]
+                plan.kinds[l].live = true
+                plan.kinds[l].fresh = true
+                plan.kinds[l].dirty = false
+                for lane in 0u64 .. 8u64 {
+                    let i = plan.lots[l].ids[lane]
+                    if plan.lots[l].out[lane] == i {
+                        plan.nodes[i].lot = l + 1u32
+                        plan.nodes[i].lane = int.truncate(lane)
+                    }
+                }
+            }
+            for d in 0u64 .. n_direct {
+                let l = direct_buf[d]
+                plan.kinds[l].live = true
+                plan.kinds[l].fresh = true
+                plan.kinds[l].dirty = direct_dirty[d]
+                for lane in 0u64 .. 8u64 {
+                    let i = plan.lots[l].ids[lane]
+                    if plan.lots[l].out[lane] == i {
+                        plan.nodes[i].lot = l + 1u32
+                        plan.nodes[i].lane = int.truncate(lane)
+                    }
+                }
+            }
+            // Emit tail saves before singles, or flush unkept (partial) lots at end of pass.
+            let tail: u32 = int.truncate(at)
+            let mut tail_m = at
+            if sp_has_singles {
+                for l in 0u64 .. plan.lot_count {
+                    if plan.kinds[l].live && plan.kinds[l].dirty {
+                        list_lot(mut plan, mut at, int.truncate(l))
+                        cost += 86u64 * weight + 71u64
+                    }
+                }
+                tail_m = at
+                for l in 0u64 .. plan.lot_count {
+                    if plan.kinds[l].live {
+                        if !plan.kinds[l].dirty {
+                            list_lot(mut plan, mut at, int.truncate(l))
+                            cost += 86u64 * weight
+                        }
+                        plan.kinds[l].dirty = false
+                        drop_lot(mut plan, int.truncate(l))
+                    }
+                }
+            } else if s + 1u64 == plan.span_count {
+                for l in 0u64 .. plan.lot_count {
+                    if plan.kinds[l].live && !plan.kinds[l].keeps && plan.kinds[l].dirty {
+                        list_lot(mut plan, mut at, int.truncate(l))
+                        cost += 86u64 * weight + 71u64
+                    }
+                }
+                tail_m = at
+                for l in 0u64 .. plan.lot_count {
+                    if plan.kinds[l].live && !plan.kinds[l].keeps {
+                        if !plan.kinds[l].dirty {
+                            list_lot(mut plan, mut at, int.truncate(l))
+                            cost += 86u64 * weight
+                        }
+                        plan.kinds[l].dirty = false
+                        drop_lot(mut plan, int.truncate(l))
+                    }
+                }
+            }
+            let tail_motion: u32 = int.truncate(tail_m)
+            let end: u32 = int.truncate(at)
+            let kin_at: u32 = int.truncate(at)
+            for i in 0u64 .. n_kin {
+                list_lot(mut plan, mut at, kin_buf[i])
+            }
+            let kin_end: u32 = int.truncate(at)
+            let fwd8: u32 = int.truncate(copy_at)
+            for i in 0u64 .. n_fwd8_t {
+                plan.copies[copy_at] = fwd8_t[i]
+                copy_at += 1u64
+            }
+            let fwd8_turn: u32 = int.truncate(copy_at)
+            for i in 0u64 .. n_fwd8_s {
+                plan.copies[copy_at] = fwd8_s[i]
+                copy_at += 1u64
+            }
+            let fwd4: u32 = int.truncate(copy_at)
+            for i in 0u64 .. n_fwd4_t {
+                plan.copies[copy_at] = fwd4_t[i]
+                copy_at += 1u64
+            }
+            let fwd4_turn: u32 = int.truncate(copy_at)
+            for i in 0u64 .. n_fwd4_s {
+                plan.copies[copy_at] = fwd4_s[i]
+                copy_at += 1u64
+            }
+            let copy_end: u32 = int.truncate(copy_at)
+            let moves = LotMoves(
+                fwd8,
+                fwd8_turn,
+                fwd4,
+                fwd4_turn,
+                copy_end,
+                save,
+                save_motion,
+                load,
+                load_motion,
+                tail,
+                tail_motion,
+                end,
+                kin_at,
+                kin_end,
+            )
             if warm {
-                let save_motion = partition_dirty(mut plan, save, load)
-                let load_motion = partition_fresh(mut plan, load, tail)
-                let tail_motion = partition_dirty(mut plan, tail, at)
                 plan.spans[s].warm = moves
-                plan.spans[s].save_motion = save_motion
-                plan.spans[s].load_motion = load_motion
-                plan.spans[s].tail_motion = tail_motion
             } else {
                 plan.spans[s].cold = moves
             }
         }
-        if !warm {
-            reads += reads - before
-        }
     }
-    // Each lot has its last use in a pass, so any pass leaves the same kept lots live. Keep
-    // `plan.nodes[i].lot` nonzero for their bodies so `prepare_integration` can tell them apart.
+    // Every pass leaves the same kept full lots live. Partition them into pose-dirty first
+    // (`last_save .. last_speed`) and pose-clean (`last_speed .. last_end`), and keep
+    // `plan.nodes[i].lot` nonzero for their bodies so `prepare_integration` skips them.
     plan.last_save = at
     for l in 0u64 .. plan.lot_count {
-        if plan.kinds[l].live {
+        if plan.kinds[l].live && plan.kinds[l].dirty {
             list_lot(mut plan, mut at, int.truncate(l))
+        }
+    }
+    plan.last_speed = at
+    for l in 0u64 .. plan.lot_count {
+        if plan.kinds[l].live {
+            if !plan.kinds[l].dirty {
+                list_lot(mut plan, mut at, int.truncate(l))
+            }
             plan.kinds[l].live = false
         }
     }
     plan.last_end = at
-    let last_speed = partition_dirty(mut plan, plan.last_save, plan.last_end)
-    plan.last_speed = last_speed
-    reads
+    cost
 }
 
 // Plan the batches, and return how many there are.
@@ -2876,11 +3268,14 @@ fn plan_spherical(
 ) -> u64 noalloc {
     let n = pick_joints(mut plan, slots, order, bodies)
     let mut k = draft_spherical(mut plan, mut rows, slots, bodies, n, false)
-    let reads = schedule_lots(mut plan)
-    // Copies of one thing go well by the colors around each joint, and a net by rank.
+    let best_cost = schedule_lots(mut plan)
+    // Compare natural order against walk ranking.
     if rank_bodies(mut plan, n) {
-        k = draft_spherical(mut plan, mut rows, slots, bodies, n, true)
-        if schedule_lots(mut plan) >= reads {
+        let k2 = draft_spherical(mut plan, mut rows, slots, bodies, n, true)
+        let c2 = schedule_lots(mut plan)
+        if c2 < best_cost {
+            k = k2
+        } else {
             k = draft_spherical(mut plan, mut rows, slots, bodies, n, false)
             let _ = schedule_lots(mut plan)
         }
@@ -2921,13 +3316,13 @@ fn load_lot_turns(mut lots: List[JointLot], turned: List[Inline[f32, 8]], lot_co
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let rot = contact.down8(contact.Wide8(x: p0, y: p1, z: p2), p3)
         let ctr = contact.across8(q0, q1, q2, q3)
-        inline.set_lanes(mut lots[l].turn, 0u64, rot.a)
-        inline.set_lanes(mut lots[l].turn, 8u64, rot.b)
-        inline.set_lanes(mut lots[l].turn, 16u64, rot.c)
-        inline.set_lanes(mut lots[l].turn, 24u64, rot.d)
-        inline.set_lanes(mut lots[l].turn, 32u64, ctr.x)
-        inline.set_lanes(mut lots[l].turn, 40u64, ctr.y)
-        inline.set_lanes(mut lots[l].turn, 48u64, ctr.z)
+        inline.set_lanes(mut lots[l].motion, 56u64, rot.a)
+        inline.set_lanes(mut lots[l].motion, 64u64, rot.b)
+        inline.set_lanes(mut lots[l].motion, 72u64, rot.c)
+        inline.set_lanes(mut lots[l].motion, 80u64, rot.d)
+        inline.set_lanes(mut lots[l].motion, 88u64, ctr.x)
+        inline.set_lanes(mut lots[l].motion, 96u64, ctr.y)
+        inline.set_lanes(mut lots[l].motion, 104u64, ctr.z)
     }
 }
 
@@ -2982,12 +3377,12 @@ fn part_centers(
     for k in at .. end {
         let a = view lots[ends_a[k].lot]
         let b = view lots[ends_b[k].lot]
-        let ax: contact.Lane8 = inline.lanes(a.turn, 32u64)
-        let ay: contact.Lane8 = inline.lanes(a.turn, 40u64)
-        let az: contact.Lane8 = inline.lanes(a.turn, 48u64)
-        let bx: contact.Lane8 = inline.lanes(b.turn, 32u64)
-        let by: contact.Lane8 = inline.lanes(b.turn, 40u64)
-        let bz: contact.Lane8 = inline.lanes(b.turn, 48u64)
+        let ax: contact.Lane8 = inline.lanes(a.motion, 88u64)
+        let ay: contact.Lane8 = inline.lanes(a.motion, 96u64)
+        let az: contact.Lane8 = inline.lanes(a.motion, 104u64)
+        let bx: contact.Lane8 = inline.lanes(b.motion, 88u64)
+        let by: contact.Lane8 = inline.lanes(b.motion, 96u64)
+        let bz: contact.Lane8 = inline.lanes(b.motion, 104u64)
         let apart = contact.Wide8(x: simd.sub(bx, ax), y: simd.sub(by, ay), z: simd.sub(bz, az))
         rows[k].delta = apart
     }
@@ -2998,11 +3393,11 @@ fn frame_ends(mut ends: List[JointEnd], lots: List[JointLot], at: u64, end: u64)
     for k in at .. end {
         let lot = view lots[ends[k].lot]
         let q = contact.Wide8(
-            x: inline.lanes(lot.turn, 0u64),
-            y: inline.lanes(lot.turn, 8u64),
-            z: inline.lanes(lot.turn, 16u64),
+            x: inline.lanes(lot.motion, 56u64),
+            y: inline.lanes(lot.motion, 64u64),
+            z: inline.lanes(lot.motion, 72u64),
         )
-        let qw: contact.Lane8 = inline.lanes(lot.turn, 24u64)
+        let qw: contact.Lane8 = inline.lanes(lot.motion, 80u64)
         // `math.q_rotate` in its order of operations.
         let r = ends[k].local
         let t = contact.add8(contact.cross8(q, r), contact.scale8(qw, r))
@@ -3050,33 +3445,38 @@ pkg fn prepare_spherical(
         frame_ends(mut plan.a, plan.lots, span.at, span.end)
         frame_ends(mut plan.b, plan.lots, span.at, span.end)
     }
+    if plan.fixed_at != plan.fixed_end {
+        load_speeds(mut plan.lots, plan.moves, bodies.states, plan.fixed_at, plan.fixed_end)
+    }
     for s in 0u64 .. plan.span_count {
         plan.spans[s].still_a = false
         plan.spans[s].still_b = false
-        let span = plan.spans[s]
-        load_turns(mut plan.lots, plan.moves, bodies.states, span.new_a, span.new_end)
+        let new_a = plan.spans[s].new_a
+        let new_b = plan.spans[s].new_b
+        let new_end = plan.spans[s].new_end
+        let sp_at = plan.spans[s].at
+        let sp_end = plan.spans[s].end
+        load_turns(mut plan.lots, plan.moves, bodies.states, new_a, new_end)
         // The anchors that will not turn again are turned here once.
-        refresh_span(mut plan, mut rows, span)
+        refresh_span(mut plan, mut rows, s)
         // The speeds of fixed bodies stay as they are for the whole step.
-        if !span.moves_a {
-            load_speeds(mut plan.lots, plan.moves, bodies.states, span.new_a, span.new_b)
-            if are_still(plan, bodies.states, span.new_a, span.new_b) {
+        if !plan.spans[s].moves_a {
+            if are_still(plan, bodies.states, new_a, new_b) {
                 plan.spans[s].still_a = true
-                for k in span.at .. span.end {
-                    plan.still[2u64 * k] = plan.moment_a[0][k - span.at]
+                for k in sp_at .. sp_end {
+                    plan.still[2u64 * k] = plan.scratch[0].moment_a[k - sp_at]
                 }
             }
         }
-        if !span.moves_b {
-            load_speeds(mut plan.lots, plan.moves, bodies.states, span.new_b, span.new_end)
-            if are_still(plan, bodies.states, span.new_b, span.new_end) {
+        if !plan.spans[s].moves_b {
+            if are_still(plan, bodies.states, new_b, new_end) {
                 plan.spans[s].still_b = true
-                for k in span.at .. span.end {
-                    plan.still[2u64 * k + 1u64] = plan.moment_b[0][k - span.at]
+                for k in sp_at .. sp_end {
+                    plan.still[2u64 * k + 1u64] = plan.scratch[0].moment_b[k - sp_at]
                 }
             }
         }
-        for i in span.first .. span.last {
+        for i in plan.spans[s].first .. plan.spans[s].last {
             if let Some(mut j) = slots[plan.singles[i]].joint {
                 prepare_spherical_joint(mut j, bodies, softness, enable_warm_start)
                 refresh_point_mass(mut j, bodies)
@@ -3123,13 +3523,13 @@ fn load_turns(
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let turn = contact.down8(contact.Wide8(x: q0, y: q1, z: q2), q3)
         let shift = contact.across8(p0, p1, p2, p3)
-        inline.set_lanes(mut lots[l].turn, 0u64, turn.a)
-        inline.set_lanes(mut lots[l].turn, 8u64, turn.b)
-        inline.set_lanes(mut lots[l].turn, 16u64, turn.c)
-        inline.set_lanes(mut lots[l].turn, 24u64, turn.d)
-        inline.set_lanes(mut lots[l].turn, 32u64, shift.x)
-        inline.set_lanes(mut lots[l].turn, 40u64, shift.y)
-        inline.set_lanes(mut lots[l].turn, 48u64, shift.z)
+        inline.set_lanes(mut lots[l].motion, 56u64, turn.a)
+        inline.set_lanes(mut lots[l].motion, 64u64, turn.b)
+        inline.set_lanes(mut lots[l].motion, 72u64, turn.c)
+        inline.set_lanes(mut lots[l].motion, 80u64, turn.d)
+        inline.set_lanes(mut lots[l].motion, 88u64, shift.x)
+        inline.set_lanes(mut lots[l].motion, 96u64, shift.y)
+        inline.set_lanes(mut lots[l].motion, 104u64, shift.z)
     }
 }
 
@@ -3146,11 +3546,11 @@ fn turn_ends(
     for k in at .. end {
         let row = view lots[ends[k].lot]
         let q = contact.Wide8(
-            x: inline.lanes(row.turn, 0u64),
-            y: inline.lanes(row.turn, 8u64),
-            z: inline.lanes(row.turn, 16u64),
+            x: inline.lanes(row.motion, 56u64),
+            y: inline.lanes(row.motion, 64u64),
+            z: inline.lanes(row.motion, 72u64),
         )
-        let qw: contact.Lane8 = inline.lanes(row.turn, 24u64)
+        let qw: contact.Lane8 = inline.lanes(row.motion, 80u64)
         let f = ends[k].frame
         let t = contact.add8(contact.cross8(q, f), contact.scale8(qw, f))
         let r = contact.add8(f, contact.scale8(two, contact.cross8(q, t)))
@@ -3205,34 +3605,36 @@ fn are_still(
 
 // Relaxation is the first solve after positions change. Its anchors and point masses also serve the
 // next warm start and push, which only change velocities.
-fn refresh_span(mut plan: SphericalPlan, mut rows: List[SphericalBatch], span: JointSpan) noalloc {
-    if span.at == span.end {
+fn refresh_span(mut plan: SphericalPlan, mut rows: List[SphericalBatch], s: u64) noalloc {
+    let at = plan.spans[s].at
+    let end = plan.spans[s].end
+    if at == end {
         return
     }
-    if span.still_a {
-        for k in span.at .. span.end {
-            plan.moment_a[0][k - span.at] = plan.still[2u64 * k]
+    if plan.spans[s].still_a {
+        for k in at .. end {
+            plan.scratch[0].moment_a[k - at] = plan.still[2u64 * k]
         }
     } else {
-        turn_ends(mut plan.a, plan.lots, mut plan.moment_a[0], span.at, span.end)
+        turn_ends(mut plan.a, plan.lots, mut plan.scratch[0].moment_a, at, end)
     }
-    if span.still_b {
-        for k in span.at .. span.end {
-            plan.moment_b[0][k - span.at] = plan.still[2u64 * k + 1u64]
+    if plan.spans[s].still_b {
+        for k in at .. end {
+            plan.scratch[0].moment_b[k - at] = plan.still[2u64 * k + 1u64]
         }
     } else {
-        turn_ends(mut plan.b, plan.lots, mut plan.moment_b[0], span.at, span.end)
+        turn_ends(mut plan.b, plan.lots, mut plan.scratch[0].moment_b, at, end)
     }
     weigh_span(
         mut rows,
         plan.a,
         plan.b,
         plan.lots,
-        plan.moment_a[0],
-        plan.moment_b[0],
+        plan.scratch[0].moment_a,
+        plan.scratch[0].moment_b,
         plan.softness.bias_rate,
-        span.at,
-        span.end,
+        at,
+        end,
     )
 }
 
@@ -3253,12 +3655,12 @@ fn weigh_span(
     for k in at .. end {
         let a = view lots[ends_a[k].lot]
         let b = view lots[ends_b[k].lot]
-        let ax: contact.Lane8 = inline.lanes(a.turn, 32u64)
-        let ay: contact.Lane8 = inline.lanes(a.turn, 40u64)
-        let az: contact.Lane8 = inline.lanes(a.turn, 48u64)
-        let bx: contact.Lane8 = inline.lanes(b.turn, 32u64)
-        let by: contact.Lane8 = inline.lanes(b.turn, 40u64)
-        let bz: contact.Lane8 = inline.lanes(b.turn, 48u64)
+        let ax: contact.Lane8 = inline.lanes(a.motion, 88u64)
+        let ay: contact.Lane8 = inline.lanes(a.motion, 96u64)
+        let az: contact.Lane8 = inline.lanes(a.motion, 104u64)
+        let bx: contact.Lane8 = inline.lanes(b.motion, 88u64)
+        let by: contact.Lane8 = inline.lanes(b.motion, 96u64)
+        let bz: contact.Lane8 = inline.lanes(b.motion, 104u64)
         let apart = contact.Wide8(x: simd.sub(bx, ax), y: simd.sub(by, ay), z: simd.sub(bz, az))
         let anchors = contact.sub8(ends_b[k].anchor, ends_a[k].anchor)
         rows[k]
@@ -3329,8 +3731,14 @@ fn load_speeds(
         let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        lots[l].v = contact.across8(p0, p1, p2, p3)
-        lots[l].w = contact.across8(q0, q1, q2, q3)
+        let v = contact.across8(p0, p1, p2, p3)
+        let w = contact.across8(q0, q1, q2, q3)
+        inline.set_lanes(mut lots[l].motion, 0u64, v.x)
+        inline.set_lanes(mut lots[l].motion, 8u64, v.y)
+        inline.set_lanes(mut lots[l].motion, 16u64, v.z)
+        inline.set_lanes(mut lots[l].motion, 24u64, w.x)
+        inline.set_lanes(mut lots[l].motion, 32u64, w.y)
+        inline.set_lanes(mut lots[l].motion, 40u64, w.z)
     }
 }
 
@@ -3371,13 +3779,13 @@ fn load_motion(
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let turn = contact.down8(contact.Wide8(x: q0, y: q1, z: q2), q3)
         let shift = contact.across8(p0, p1, p2, p3)
-        inline.set_lanes(mut lots[l].turn, 0u64, turn.a)
-        inline.set_lanes(mut lots[l].turn, 8u64, turn.b)
-        inline.set_lanes(mut lots[l].turn, 16u64, turn.c)
-        inline.set_lanes(mut lots[l].turn, 24u64, turn.d)
-        inline.set_lanes(mut lots[l].turn, 32u64, shift.x)
-        inline.set_lanes(mut lots[l].turn, 40u64, shift.y)
-        inline.set_lanes(mut lots[l].turn, 48u64, shift.z)
+        inline.set_lanes(mut lots[l].motion, 56u64, turn.a)
+        inline.set_lanes(mut lots[l].motion, 64u64, turn.b)
+        inline.set_lanes(mut lots[l].motion, 72u64, turn.c)
+        inline.set_lanes(mut lots[l].motion, 80u64, turn.d)
+        inline.set_lanes(mut lots[l].motion, 88u64, shift.x)
+        inline.set_lanes(mut lots[l].motion, 96u64, shift.y)
+        inline.set_lanes(mut lots[l].motion, 104u64, shift.z)
         let same = view lots[l]
         let b0 = view states.motion[same.ids[0]]
         let b4 = view states.motion[same.ids[4]]
@@ -3403,12 +3811,141 @@ fn load_motion(
         let n3: contact.Lane8 = inline.lanes(b7.row, 0u64)
         let v3 = simd.shuffle(m3, n3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let w3 = simd.shuffle(m3, n3, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        lots[l].v = contact.across8(v0, v1, v2, v3)
-        lots[l].w = contact.across8(w0, w1, w2, w3)
+        let v = contact.across8(v0, v1, v2, v3)
+        let w = contact.across8(w0, w1, w2, w3)
+        inline.set_lanes(mut lots[l].motion, 0u64, v.x)
+        inline.set_lanes(mut lots[l].motion, 8u64, v.y)
+        inline.set_lanes(mut lots[l].motion, 16u64, v.z)
+        inline.set_lanes(mut lots[l].motion, 24u64, w.x)
+        inline.set_lanes(mut lots[l].motion, 32u64, w.y)
+        inline.set_lanes(mut lots[l].motion, 40u64, w.z)
     }
 }
 
-// Write the speeds of the lots `which[at .. end]` back.
+// Copy eight lanes of speed between lots in 256-bit registers.
+fn copy_fwd8_speeds(mut lots: List[JointLot], copies: List[u64], at: u64, end: u64) noalloc {
+    for i in at .. end {
+        let op = copies[i]
+        let dst = op & 0x0fff_ffffu64
+        let src = (op >> 28u64) & 0x0fff_ffffu64
+        let row = view lots[src]
+        let vx: contact.Lane8 = inline.lanes(row.motion, 0u64)
+        let vy: contact.Lane8 = inline.lanes(row.motion, 8u64)
+        let vz: contact.Lane8 = inline.lanes(row.motion, 16u64)
+        let wx: contact.Lane8 = inline.lanes(row.motion, 24u64)
+        let wy: contact.Lane8 = inline.lanes(row.motion, 32u64)
+        let wz: contact.Lane8 = inline.lanes(row.motion, 40u64)
+        inline.set_lanes(mut lots[dst].motion, 0u64, vx)
+        inline.set_lanes(mut lots[dst].motion, 8u64, vy)
+        inline.set_lanes(mut lots[dst].motion, 16u64, vz)
+        inline.set_lanes(mut lots[dst].motion, 24u64, wx)
+        inline.set_lanes(mut lots[dst].motion, 32u64, wy)
+        inline.set_lanes(mut lots[dst].motion, 40u64, wz)
+    }
+}
+
+// Copy four contiguous forward lanes of speed between lots.
+fn copy_fwd4_speeds(mut lots: List[JointLot], copies: List[u64], at: u64, end: u64) noalloc {
+    for i in at .. end {
+        let op = copies[i]
+        let dst = op & 0x0fff_ffffu64
+        let src = (op >> 28u64) & 0x0fff_ffffu64
+        let doff = (op >> 56u64) & 7u64
+        let soff = (op >> 60u64) & 7u64
+        let row = view lots[src]
+        let vx: contact.Lane = inline.lanes(row.motion, soff)
+        let vy: contact.Lane = inline.lanes(row.motion, soff + 8u64)
+        let vz: contact.Lane = inline.lanes(row.motion, soff + 16u64)
+        let wx: contact.Lane = inline.lanes(row.motion, soff + 24u64)
+        let wy: contact.Lane = inline.lanes(row.motion, soff + 32u64)
+        let wz: contact.Lane = inline.lanes(row.motion, soff + 40u64)
+        inline.set_lanes(mut lots[dst].motion, doff, vx)
+        inline.set_lanes(mut lots[dst].motion, doff + 8u64, vy)
+        inline.set_lanes(mut lots[dst].motion, doff + 16u64, vz)
+        inline.set_lanes(mut lots[dst].motion, doff + 24u64, wx)
+        inline.set_lanes(mut lots[dst].motion, doff + 32u64, wy)
+        inline.set_lanes(mut lots[dst].motion, doff + 40u64, wz)
+    }
+}
+
+// Copy eight lanes of pose between lots in 256-bit registers.
+fn copy_fwd8_turns(mut lots: List[JointLot], copies: List[u64], at: u64, end: u64) noalloc {
+    for i in at .. end {
+        let op = copies[i]
+        let dst = op & 0x0fff_ffffu64
+        let src = (op >> 28u64) & 0x0fff_ffffu64
+        let row = view lots[src]
+        let qx: contact.Lane8 = inline.lanes(row.motion, 56u64)
+        let qy: contact.Lane8 = inline.lanes(row.motion, 64u64)
+        let qz: contact.Lane8 = inline.lanes(row.motion, 72u64)
+        let qw: contact.Lane8 = inline.lanes(row.motion, 80u64)
+        let px: contact.Lane8 = inline.lanes(row.motion, 88u64)
+        let py: contact.Lane8 = inline.lanes(row.motion, 96u64)
+        let pz: contact.Lane8 = inline.lanes(row.motion, 104u64)
+        inline.set_lanes(mut lots[dst].motion, 56u64, qx)
+        inline.set_lanes(mut lots[dst].motion, 64u64, qy)
+        inline.set_lanes(mut lots[dst].motion, 72u64, qz)
+        inline.set_lanes(mut lots[dst].motion, 80u64, qw)
+        inline.set_lanes(mut lots[dst].motion, 88u64, px)
+        inline.set_lanes(mut lots[dst].motion, 96u64, py)
+        inline.set_lanes(mut lots[dst].motion, 104u64, pz)
+    }
+}
+
+// Copy four contiguous forward lanes of pose between lots.
+fn copy_fwd4_turns(mut lots: List[JointLot], copies: List[u64], at: u64, end: u64) noalloc {
+    for i in at .. end {
+        let op = copies[i]
+        let dst = op & 0x0fff_ffffu64
+        let src = (op >> 28u64) & 0x0fff_ffffu64
+        let doff = (op >> 56u64) & 7u64
+        let soff = (op >> 60u64) & 7u64
+        let row = view lots[src]
+        let qx: contact.Lane = inline.lanes(row.motion, soff + 56u64)
+        let qy: contact.Lane = inline.lanes(row.motion, soff + 64u64)
+        let qz: contact.Lane = inline.lanes(row.motion, soff + 72u64)
+        let qw: contact.Lane = inline.lanes(row.motion, soff + 80u64)
+        let px: contact.Lane = inline.lanes(row.motion, soff + 88u64)
+        let py: contact.Lane = inline.lanes(row.motion, soff + 96u64)
+        let pz: contact.Lane = inline.lanes(row.motion, soff + 104u64)
+        inline.set_lanes(mut lots[dst].motion, doff + 56u64, qx)
+        inline.set_lanes(mut lots[dst].motion, doff + 64u64, qy)
+        inline.set_lanes(mut lots[dst].motion, doff + 72u64, qz)
+        inline.set_lanes(mut lots[dst].motion, doff + 80u64, qw)
+        inline.set_lanes(mut lots[dst].motion, doff + 88u64, px)
+        inline.set_lanes(mut lots[dst].motion, doff + 96u64, py)
+        inline.set_lanes(mut lots[dst].motion, doff + 104u64, pz)
+    }
+}
+
+// Refresh poses of fixed/kinematic lanes only, leaving dynamic lanes untouched.
+fn load_fixed_turns(
+    mut lots: List[JointLot],
+    which: List[u32],
+    states: Columns[body.BodyState],
+    at: u64,
+    end: u64,
+    cap: u32,
+) noalloc {
+    for i in at .. end {
+        let l = which[i]
+        for lane in 0u64 .. 8u64 {
+            let id = lots[l].ids[lane]
+            if lots[l].out[lane] != id && id < cap {
+                let p = view states.pose[id]
+                lots[l].motion[lane + 56u64] = p.row[4]
+                lots[l].motion[lane + 64u64] = p.row[5]
+                lots[l].motion[lane + 72u64] = p.row[6]
+                lots[l].motion[lane + 80u64] = p.row[7]
+                lots[l].motion[lane + 88u64] = p.row[0]
+                lots[l].motion[lane + 96u64] = p.row[1]
+                lots[l].motion[lane + 104u64] = p.row[2]
+            }
+        }
+    }
+}
+
+// Write the speeds of full-owned lots `which[at .. end]` back (using `out`).
 fn save_speeds(
     lots: List[JointLot],
     which: List[u32],
@@ -3419,8 +3956,16 @@ fn save_speeds(
     let zero: contact.Lane8 = simd.splat(0.0)
     for i in at .. end {
         let row = view lots[which[i]]
-        let v = row.v
-        let w = row.w
+        let v = contact.Wide8(
+            x: inline.lanes(row.motion, 0u64),
+            y: inline.lanes(row.motion, 8u64),
+            z: inline.lanes(row.motion, 16u64),
+        )
+        let w = contact.Wide8(
+            x: inline.lanes(row.motion, 24u64),
+            y: inline.lanes(row.motion, 32u64),
+            z: inline.lanes(row.motion, 40u64),
+        )
         let low = contact.down8(contact.starts(v, w), zero)
         let high = contact.down8(contact.ends(v, w), zero)
         inline.set_lanes(mut states.motion[row.out[0]].row, 0u64, low.a)
@@ -3434,7 +3979,7 @@ fn save_speeds(
     }
 }
 
-// Write both the speeds and the poses of the lots `which[at .. end]` back.
+// Write both speeds and poses of full-owned lots `which[at .. end]` back (using `out`).
 fn save_motion(
     lots: List[JointLot],
     which: List[u32],
@@ -3445,8 +3990,16 @@ fn save_motion(
     let zero: contact.Lane8 = simd.splat(0.0)
     for i in at .. end {
         let row = view lots[which[i]]
-        let v = row.v
-        let w = row.w
+        let v = contact.Wide8(
+            x: inline.lanes(row.motion, 0u64),
+            y: inline.lanes(row.motion, 8u64),
+            z: inline.lanes(row.motion, 16u64),
+        )
+        let w = contact.Wide8(
+            x: inline.lanes(row.motion, 24u64),
+            y: inline.lanes(row.motion, 32u64),
+            z: inline.lanes(row.motion, 40u64),
+        )
         let low = contact.down8(contact.starts(v, w), zero)
         let high = contact.down8(contact.ends(v, w), zero)
         inline.set_lanes(mut states.motion[row.out[0]].row, 0u64, low.a)
@@ -3458,15 +4011,15 @@ fn save_motion(
         inline.set_lanes(mut states.motion[row.out[6]].row, 0u64, high.c)
         inline.set_lanes(mut states.motion[row.out[7]].row, 0u64, high.d)
         let q = contact.Wide8(
-            x: inline.lanes(row.turn, 0u64),
-            y: inline.lanes(row.turn, 8u64),
-            z: inline.lanes(row.turn, 16u64),
+            x: inline.lanes(row.motion, 56u64),
+            y: inline.lanes(row.motion, 64u64),
+            z: inline.lanes(row.motion, 72u64),
         )
-        let qw: contact.Lane8 = inline.lanes(row.turn, 24u64)
+        let qw: contact.Lane8 = inline.lanes(row.motion, 80u64)
         let p = contact.Wide8(
-            x: inline.lanes(row.turn, 32u64),
-            y: inline.lanes(row.turn, 40u64),
-            z: inline.lanes(row.turn, 48u64),
+            x: inline.lanes(row.motion, 88u64),
+            y: inline.lanes(row.motion, 96u64),
+            z: inline.lanes(row.motion, 104u64),
         )
         let qs = contact.down8(q, qw)
         let ps = contact.down8(p, zero)
@@ -3527,9 +4080,6 @@ pkg fn can_hold_lots(
         let lot = view plan.lots[plan.moves[m]]
         for lane in 0u64 .. 8u64 {
             let i = lot.ids[lane]
-            if lot.out[lane] != i {
-                break
-            }
             if (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32 {
                 return false
             }
@@ -3736,8 +4286,21 @@ pkg fn gain_lots(mut plan: SphericalPlan) noalloc {
     for m in at .. plan.last_end {
         let l = plan.moves[m]
         let g = view plan.gains[m - at]
-        plan.lots[l].v = contact.add8(g.dv, contact.scale8(g.lin_damp, plan.lots[l].v))
-        plan.lots[l].w = contact.add8(g.dw, contact.scale8(g.ang_damp, plan.lots[l].w))
+        let row = view plan.lots[l]
+        let vx: contact.Lane8 = inline.lanes(row.motion, 0u64)
+        let vy: contact.Lane8 = inline.lanes(row.motion, 8u64)
+        let vz: contact.Lane8 = inline.lanes(row.motion, 16u64)
+        let wx: contact.Lane8 = inline.lanes(row.motion, 24u64)
+        let wy: contact.Lane8 = inline.lanes(row.motion, 32u64)
+        let wz: contact.Lane8 = inline.lanes(row.motion, 40u64)
+        let nv = contact.add8(g.dv, contact.scale8(g.lin_damp, contact.Wide8(x: vx, y: vy, z: vz)))
+        let nw = contact.add8(g.dw, contact.scale8(g.ang_damp, contact.Wide8(x: wx, y: wy, z: wz)))
+        inline.set_lanes(mut plan.lots[l].motion, 0u64, nv.x)
+        inline.set_lanes(mut plan.lots[l].motion, 8u64, nv.y)
+        inline.set_lanes(mut plan.lots[l].motion, 16u64, nv.z)
+        inline.set_lanes(mut plan.lots[l].motion, 24u64, nw.x)
+        inline.set_lanes(mut plan.lots[l].motion, 32u64, nw.y)
+        inline.set_lanes(mut plan.lots[l].motion, 40u64, nw.z)
     }
 }
 
@@ -3751,59 +4314,35 @@ fn cap_held_lots(
     let max_ang_sq = max_ang_speed * max_ang_speed
     for m in plan.last_save .. plan.last_end {
         let l = plan.moves[m]
-        let mut vx: Inline[f32, 8] = [0.0f32; 8]
-        let mut vy: Inline[f32, 8] = [0.0f32; 8]
-        let mut vz: Inline[f32, 8] = [0.0f32; 8]
-        let mut wx: Inline[f32, 8] = [0.0f32; 8]
-        let mut wy: Inline[f32, 8] = [0.0f32; 8]
-        let mut wz: Inline[f32, 8] = [0.0f32; 8]
-        inline.set_lanes(mut vx, 0u64, plan.lots[l].v.x)
-        inline.set_lanes(mut vy, 0u64, plan.lots[l].v.y)
-        inline.set_lanes(mut vz, 0u64, plan.lots[l].v.z)
-        inline.set_lanes(mut wx, 0u64, plan.lots[l].w.x)
-        inline.set_lanes(mut wy, 0u64, plan.lots[l].w.y)
-        inline.set_lanes(mut wz, 0u64, plan.lots[l].w.z)
-        let mut changed = false
         for lane in 0u64 .. 8u64 {
             let i = plan.lots[l].ids[lane]
-            if plan.lots[l].out[lane] != i {
-                break
-            }
-            let v = math3d.Vec3(x: vx[lane], y: vy[lane], z: vz[lane])
+            let v = math3d.Vec3(
+                x: plan.lots[l].motion[lane],
+                y: plan.lots[l].motion[lane + 8u64],
+                z: plan.lots[l].motion[lane + 16u64],
+            )
             if float.gt(math.v3_dot(v, v), max_lin_sq) {
                 let ratio = max_linear_speed / math.v3_len(v)
                 let nv = math.v3_scale(ratio, v)
-                vx[lane] = nv.x
-                vy[lane] = nv.y
-                vz[lane] = nv.z
+                plan.lots[l].motion[lane] = nv.x
+                plan.lots[l].motion[lane + 8u64] = nv.y
+                plan.lots[l].motion[lane + 16u64] = nv.z
                 bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
-                changed = true
             }
-            let w = math3d.Vec3(x: wx[lane], y: wy[lane], z: wz[lane])
+            let w = math3d.Vec3(
+                x: plan.lots[l].motion[lane + 24u64],
+                y: plan.lots[l].motion[lane + 32u64],
+                z: plan.lots[l].motion[lane + 40u64],
+            )
             if float.gt(math.v3_dot(w, w), max_ang_sq)
                 && (bodies.sims.flags[i] & body.BODY_FLAG_ALLOW_FAST_ROT) == 0u32 {
                 let ratio = max_ang_speed / math.v3_len(w)
                 let nw = math.v3_scale(ratio, w)
-                wx[lane] = nw.x
-                wy[lane] = nw.y
-                wz[lane] = nw.z
+                plan.lots[l].motion[lane + 24u64] = nw.x
+                plan.lots[l].motion[lane + 32u64] = nw.y
+                plan.lots[l].motion[lane + 40u64] = nw.z
                 bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
-                changed = true
             }
-        }
-        if changed {
-            plan.lots[l]
-                .v = contact.Wide8(
-                x: inline.lanes(vx, 0u64),
-                y: inline.lanes(vy, 0u64),
-                z: inline.lanes(vz, 0u64),
-            )
-            plan.lots[l]
-                .w = contact.Wide8(
-                x: inline.lanes(wx, 0u64),
-                y: inline.lanes(wy, 0u64),
-                z: inline.lanes(wz, 0u64),
-            )
         }
     }
 }
@@ -3830,8 +4369,16 @@ pkg fn integrate_lots(
     let mut any_over: Simd[u32, 8] = simd.splat(0u32)
     for m in at .. end {
         let lot = view plan.lots[plan.moves[m]]
-        let v = lot.v
-        let w = lot.w
+        let v = contact.Wide8(
+            x: inline.lanes(lot.motion, 0u64),
+            y: inline.lanes(lot.motion, 8u64),
+            z: inline.lanes(lot.motion, 16u64),
+        )
+        let w = contact.Wide8(
+            x: inline.lanes(lot.motion, 24u64),
+            y: inline.lanes(lot.motion, 32u64),
+            z: inline.lanes(lot.motion, 40u64),
+        )
         any_over = any_over
             | simd.gt(contact.dot8(v, v), max_lin_sq)
             | simd.gt(contact.dot8(w, w), max_ang_sq)
@@ -3842,17 +4389,27 @@ pkg fn integrate_lots(
     for m in at .. end {
         let l = plan.moves[m]
         let lot = view plan.lots[l]
-        let px: contact.Lane8 = inline.lanes(lot.turn, 32u64)
-        let py: contact.Lane8 = inline.lanes(lot.turn, 40u64)
-        let pz: contact.Lane8 = inline.lanes(lot.turn, 48u64)
-        let np = contact.add8(contact.Wide8(x: px, y: py, z: pz), contact.scale8(step, lot.v))
-        let q = contact.Wide8(
-            x: inline.lanes(lot.turn, 0u64),
-            y: inline.lanes(lot.turn, 8u64),
-            z: inline.lanes(lot.turn, 16u64),
+        let v = contact.Wide8(
+            x: inline.lanes(lot.motion, 0u64),
+            y: inline.lanes(lot.motion, 8u64),
+            z: inline.lanes(lot.motion, 16u64),
         )
-        let qw: contact.Lane8 = inline.lanes(lot.turn, 24u64)
-        let d = contact.scale8(half, contact.scale8(step, lot.w))
+        let w = contact.Wide8(
+            x: inline.lanes(lot.motion, 24u64),
+            y: inline.lanes(lot.motion, 32u64),
+            z: inline.lanes(lot.motion, 40u64),
+        )
+        let px: contact.Lane8 = inline.lanes(lot.motion, 88u64)
+        let py: contact.Lane8 = inline.lanes(lot.motion, 96u64)
+        let pz: contact.Lane8 = inline.lanes(lot.motion, 104u64)
+        let np = contact.add8(contact.Wide8(x: px, y: py, z: pz), contact.scale8(step, v))
+        let q = contact.Wide8(
+            x: inline.lanes(lot.motion, 56u64),
+            y: inline.lanes(lot.motion, 64u64),
+            z: inline.lanes(lot.motion, 72u64),
+        )
+        let qw: contact.Lane8 = inline.lanes(lot.motion, 80u64)
+        let d = contact.scale8(half, contact.scale8(step, w))
         let cross_x = simd.sub(simd.mul(d.y, q.z), simd.mul(d.z, q.y))
         let cross_y = simd.sub(simd.mul(d.z, q.x), simd.mul(d.x, q.z))
         let cross_z = simd.sub(simd.mul(d.x, q.y), simd.mul(d.y, q.x))
@@ -3867,17 +4424,33 @@ pkg fn integrate_lots(
         )
         let sound = simd.gt(length, tiny)
         let scale = simd.div(one, simd.sqrt(length))
-        inline.set_lanes(mut plan.lots[l].turn, 0u64, simd.select(sound, simd.mul(scale, x), zero))
-        inline.set_lanes(mut plan.lots[l].turn, 8u64, simd.select(sound, simd.mul(scale, y), zero))
-        inline.set_lanes(mut plan.lots[l].turn, 16u64, simd.select(sound, simd.mul(scale, z), zero))
-        inline.set_lanes(mut plan.lots[l].turn, 24u64, simd.select(sound, simd.mul(scale, s), one))
-        inline.set_lanes(mut plan.lots[l].turn, 32u64, np.x)
-        inline.set_lanes(mut plan.lots[l].turn, 40u64, np.y)
-        inline.set_lanes(mut plan.lots[l].turn, 48u64, np.z)
+        inline.set_lanes(
+            mut plan.lots[l].motion,
+            56u64,
+            simd.select(sound, simd.mul(scale, x), zero),
+        )
+        inline.set_lanes(
+            mut plan.lots[l].motion,
+            64u64,
+            simd.select(sound, simd.mul(scale, y), zero),
+        )
+        inline.set_lanes(
+            mut plan.lots[l].motion,
+            72u64,
+            simd.select(sound, simd.mul(scale, z), zero),
+        )
+        inline.set_lanes(
+            mut plan.lots[l].motion,
+            80u64,
+            simd.select(sound, simd.mul(scale, s), one),
+        )
+        inline.set_lanes(mut plan.lots[l].motion, 88u64, np.x)
+        inline.set_lanes(mut plan.lots[l].motion, 96u64, np.y)
+        inline.set_lanes(mut plan.lots[l].motion, 104u64, np.z)
     }
 }
 
-// Apply warm-start impulses directly from `rows[k].point` without copying through `plan.push`.
+// Apply warm-start impulses directly from `rows[k].point` without copying through `scratch.push`.
 fn warm_ends(
     ends: List[JointEnd],
     mut lots: List[JointLot],
@@ -3894,7 +4467,15 @@ fn warm_ends(
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
             let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
-            lots[l].v = contact.sub8(lots[l].v, contact.scale8(mass, p))
+            let v = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.sub8(v, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
             let row = view lots[l]
             let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
             let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
@@ -3910,7 +4491,15 @@ fn warm_ends(
                 y: contact.dot8(iy, torque),
                 z: contact.dot8(iz, torque),
             )
-            lots[l].w = contact.sub8(lots[l].w, turn)
+            let w = contact.Wide8(
+                x: inline.lanes(row.motion, 24u64),
+                y: inline.lanes(row.motion, 32u64),
+                z: inline.lanes(row.motion, 40u64),
+            )
+            let nw = contact.sub8(w, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
         }
     } else {
         for k in at .. end {
@@ -3918,7 +4507,15 @@ fn warm_ends(
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
             let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
-            lots[l].v = contact.add8(lots[l].v, contact.scale8(mass, p))
+            let v = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.add8(v, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
             let row = view lots[l]
             let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
             let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
@@ -3934,7 +4531,15 @@ fn warm_ends(
                 y: contact.dot8(iy, torque),
                 z: contact.dot8(iz, torque),
             )
-            lots[l].w = contact.add8(lots[l].w, turn)
+            let w = contact.Wide8(
+                x: inline.lanes(row.motion, 24u64),
+                y: inline.lanes(row.motion, 32u64),
+                z: inline.lanes(row.motion, 40u64),
+            )
+            let nw = contact.add8(w, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
         }
     }
 }
@@ -3956,7 +4561,15 @@ fn push_ends(
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
             let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
-            lots[l].v = contact.sub8(lots[l].v, contact.scale8(mass, p))
+            let v = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.sub8(v, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
             let row = view lots[l]
             let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
             let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
@@ -3972,7 +4585,15 @@ fn push_ends(
                 y: contact.dot8(iy, torque),
                 z: contact.dot8(iz, torque),
             )
-            lots[l].w = contact.sub8(lots[l].w, turn)
+            let w = contact.Wide8(
+                x: inline.lanes(row.motion, 24u64),
+                y: inline.lanes(row.motion, 32u64),
+                z: inline.lanes(row.motion, 40u64),
+            )
+            let nw = contact.sub8(w, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
         }
     } else {
         for k in at .. end {
@@ -3980,7 +4601,15 @@ fn push_ends(
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
             let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
-            lots[l].v = contact.add8(lots[l].v, contact.scale8(mass, p))
+            let v = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.add8(v, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
             let row = view lots[l]
             let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
             let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
@@ -3996,81 +4625,282 @@ fn push_ends(
                 y: contact.dot8(iy, torque),
                 z: contact.dot8(iz, torque),
             )
-            lots[l].w = contact.add8(lots[l].w, turn)
+            let w = contact.Wide8(
+                x: inline.lanes(row.motion, 24u64),
+                y: inline.lanes(row.motion, 32u64),
+                z: inline.lanes(row.motion, 40u64),
+            )
+            let nw = contact.add8(w, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
         }
     }
 }
 
-fn swap_lots(
-    mut plan: SphericalPlan,
-    mut states: Columns[body.BodyState],
-    moves: LotMoves,
+// Apply warm-start impulses to both moving ends in one pass, loading `rows[k].point` once.
+fn warm_span_both(
+    ends_a: List[JointEnd],
+    ends_b: List[JointEnd],
+    mut lots: List[JointLot],
+    rows: List[SphericalBatch],
+    at: u64,
+    end: u64,
 ) noalloc {
+    let start: contact.Lane8 = simd.splat(0.0f32)
+    let start3 = contact.Wide8(x: start, y: start, z: start)
+    for k in at .. end {
+        let p = rows[k].point
+        let la = ends_a[k].lot
+        let ra = ends_a[k].anchor
+        let ma: contact.Lane8 = inline.lanes(lots[la].mass, 0u64)
+        let ta = contact.add8(contact.cross8(ra, p), start3)
+        let va = contact.Wide8(
+            x: inline.lanes(lots[la].motion, 0u64),
+            y: inline.lanes(lots[la].motion, 8u64),
+            z: inline.lanes(lots[la].motion, 16u64),
+        )
+        let nva = contact.sub8(va, contact.scale8(ma, p))
+        inline.set_lanes(mut lots[la].motion, 0u64, nva.x)
+        inline.set_lanes(mut lots[la].motion, 8u64, nva.y)
+        inline.set_lanes(mut lots[la].motion, 16u64, nva.z)
+        let row_a = view lots[la]
+        let aixx: contact.Lane8 = inline.lanes(row_a.inertia, 0u64)
+        let aixy: contact.Lane8 = inline.lanes(row_a.inertia, 8u64)
+        let aixz: contact.Lane8 = inline.lanes(row_a.inertia, 16u64)
+        let aiyy: contact.Lane8 = inline.lanes(row_a.inertia, 24u64)
+        let aiyz: contact.Lane8 = inline.lanes(row_a.inertia, 32u64)
+        let aizz: contact.Lane8 = inline.lanes(row_a.inertia, 40u64)
+        let turn_a = contact.Wide8(
+            x: contact.dot8(contact.Wide8(x: aixx, y: aixy, z: aixz), ta),
+            y: contact.dot8(contact.Wide8(x: aixy, y: aiyy, z: aiyz), ta),
+            z: contact.dot8(contact.Wide8(x: aixz, y: aiyz, z: aizz), ta),
+        )
+        let wa = contact.Wide8(
+            x: inline.lanes(row_a.motion, 24u64),
+            y: inline.lanes(row_a.motion, 32u64),
+            z: inline.lanes(row_a.motion, 40u64),
+        )
+        let nwa = contact.sub8(wa, turn_a)
+        inline.set_lanes(mut lots[la].motion, 24u64, nwa.x)
+        inline.set_lanes(mut lots[la].motion, 32u64, nwa.y)
+        inline.set_lanes(mut lots[la].motion, 40u64, nwa.z)
+        let lb = ends_b[k].lot
+        let rb = ends_b[k].anchor
+        let mb: contact.Lane8 = inline.lanes(lots[lb].mass, 0u64)
+        let tb = contact.add8(contact.cross8(rb, p), start3)
+        let vb = contact.Wide8(
+            x: inline.lanes(lots[lb].motion, 0u64),
+            y: inline.lanes(lots[lb].motion, 8u64),
+            z: inline.lanes(lots[lb].motion, 16u64),
+        )
+        let nvb = contact.add8(vb, contact.scale8(mb, p))
+        inline.set_lanes(mut lots[lb].motion, 0u64, nvb.x)
+        inline.set_lanes(mut lots[lb].motion, 8u64, nvb.y)
+        inline.set_lanes(mut lots[lb].motion, 16u64, nvb.z)
+        let row_b = view lots[lb]
+        let bixx: contact.Lane8 = inline.lanes(row_b.inertia, 0u64)
+        let bixy: contact.Lane8 = inline.lanes(row_b.inertia, 8u64)
+        let bixz: contact.Lane8 = inline.lanes(row_b.inertia, 16u64)
+        let biyy: contact.Lane8 = inline.lanes(row_b.inertia, 24u64)
+        let biyz: contact.Lane8 = inline.lanes(row_b.inertia, 32u64)
+        let bizz: contact.Lane8 = inline.lanes(row_b.inertia, 40u64)
+        let turn_b = contact.Wide8(
+            x: contact.dot8(contact.Wide8(x: bixx, y: bixy, z: bixz), tb),
+            y: contact.dot8(contact.Wide8(x: bixy, y: biyy, z: biyz), tb),
+            z: contact.dot8(contact.Wide8(x: bixz, y: biyz, z: bizz), tb),
+        )
+        let wb = contact.Wide8(
+            x: inline.lanes(row_b.motion, 24u64),
+            y: inline.lanes(row_b.motion, 32u64),
+            z: inline.lanes(row_b.motion, 40u64),
+        )
+        let nwb = contact.add8(wb, turn_b)
+        inline.set_lanes(mut lots[lb].motion, 24u64, nwb.x)
+        inline.set_lanes(mut lots[lb].motion, 32u64, nwb.y)
+        inline.set_lanes(mut lots[lb].motion, 40u64, nwb.z)
+    }
+}
+
+// Apply impulses `push` to both moving ends in one pass, loading `push[k - at]` once.
+fn push_span_both(
+    ends_a: List[JointEnd],
+    ends_b: List[JointEnd],
+    mut lots: List[JointLot],
+    push: Inline[contact.Wide8, 8],
+    at: u64,
+    end: u64,
+) noalloc {
+    let start: contact.Lane8 = simd.splat(-0.0f32)
+    let start3 = contact.Wide8(x: start, y: start, z: start)
+    for k in at .. end {
+        let p = push[k - at]
+        let la = ends_a[k].lot
+        let ra = ends_a[k].anchor
+        let ma: contact.Lane8 = inline.lanes(lots[la].mass, 0u64)
+        let ta = contact.add8(contact.cross8(ra, p), start3)
+        let va = contact.Wide8(
+            x: inline.lanes(lots[la].motion, 0u64),
+            y: inline.lanes(lots[la].motion, 8u64),
+            z: inline.lanes(lots[la].motion, 16u64),
+        )
+        let nva = contact.sub8(va, contact.scale8(ma, p))
+        inline.set_lanes(mut lots[la].motion, 0u64, nva.x)
+        inline.set_lanes(mut lots[la].motion, 8u64, nva.y)
+        inline.set_lanes(mut lots[la].motion, 16u64, nva.z)
+        let row_a = view lots[la]
+        let aixx: contact.Lane8 = inline.lanes(row_a.inertia, 0u64)
+        let aixy: contact.Lane8 = inline.lanes(row_a.inertia, 8u64)
+        let aixz: contact.Lane8 = inline.lanes(row_a.inertia, 16u64)
+        let aiyy: contact.Lane8 = inline.lanes(row_a.inertia, 24u64)
+        let aiyz: contact.Lane8 = inline.lanes(row_a.inertia, 32u64)
+        let aizz: contact.Lane8 = inline.lanes(row_a.inertia, 40u64)
+        let turn_a = contact.Wide8(
+            x: contact.dot8(contact.Wide8(x: aixx, y: aixy, z: aixz), ta),
+            y: contact.dot8(contact.Wide8(x: aixy, y: aiyy, z: aiyz), ta),
+            z: contact.dot8(contact.Wide8(x: aixz, y: aiyz, z: aizz), ta),
+        )
+        let wa = contact.Wide8(
+            x: inline.lanes(row_a.motion, 24u64),
+            y: inline.lanes(row_a.motion, 32u64),
+            z: inline.lanes(row_a.motion, 40u64),
+        )
+        let nwa = contact.sub8(wa, turn_a)
+        inline.set_lanes(mut lots[la].motion, 24u64, nwa.x)
+        inline.set_lanes(mut lots[la].motion, 32u64, nwa.y)
+        inline.set_lanes(mut lots[la].motion, 40u64, nwa.z)
+        let lb = ends_b[k].lot
+        let rb = ends_b[k].anchor
+        let mb: contact.Lane8 = inline.lanes(lots[lb].mass, 0u64)
+        let tb = contact.add8(contact.cross8(rb, p), start3)
+        let vb = contact.Wide8(
+            x: inline.lanes(lots[lb].motion, 0u64),
+            y: inline.lanes(lots[lb].motion, 8u64),
+            z: inline.lanes(lots[lb].motion, 16u64),
+        )
+        let nvb = contact.add8(vb, contact.scale8(mb, p))
+        inline.set_lanes(mut lots[lb].motion, 0u64, nvb.x)
+        inline.set_lanes(mut lots[lb].motion, 8u64, nvb.y)
+        inline.set_lanes(mut lots[lb].motion, 16u64, nvb.z)
+        let row_b = view lots[lb]
+        let bixx: contact.Lane8 = inline.lanes(row_b.inertia, 0u64)
+        let bixy: contact.Lane8 = inline.lanes(row_b.inertia, 8u64)
+        let bixz: contact.Lane8 = inline.lanes(row_b.inertia, 16u64)
+        let biyy: contact.Lane8 = inline.lanes(row_b.inertia, 24u64)
+        let biyz: contact.Lane8 = inline.lanes(row_b.inertia, 32u64)
+        let bizz: contact.Lane8 = inline.lanes(row_b.inertia, 40u64)
+        let turn_b = contact.Wide8(
+            x: contact.dot8(contact.Wide8(x: bixx, y: bixy, z: bixz), tb),
+            y: contact.dot8(contact.Wide8(x: bixy, y: biyy, z: biyz), tb),
+            z: contact.dot8(contact.Wide8(x: bixz, y: biyz, z: bizz), tb),
+        )
+        let wb = contact.Wide8(
+            x: inline.lanes(row_b.motion, 24u64),
+            y: inline.lanes(row_b.motion, 32u64),
+            z: inline.lanes(row_b.motion, 40u64),
+        )
+        let nwb = contact.add8(wb, turn_b)
+        inline.set_lanes(mut lots[lb].motion, 24u64, nwb.x)
+        inline.set_lanes(mut lots[lb].motion, 32u64, nwb.y)
+        inline.set_lanes(mut lots[lb].motion, 40u64, nwb.z)
+    }
+}
+
+fn swap_lots(
+    mut lots: List[JointLot],
+    which: List[u32],
+    copies: List[u64],
+    mut states: Columns[body.BodyState],
+    spans: List[JointSpan],
+    s: u64,
+    held: bool,
+) noalloc {
+    let moves = if held {
+        view spans[s].warm
+    } else {
+        view spans[s].cold
+    }
+    if moves.fwd8 != moves.fwd4 {
+        copy_fwd8_speeds(mut lots, copies, int.widen(moves.fwd8), int.widen(moves.fwd4))
+    }
+    if moves.fwd4 != moves.copy_end {
+        copy_fwd4_speeds(mut lots, copies, int.widen(moves.fwd4), int.widen(moves.copy_end))
+    }
     if moves.save != moves.load {
-        save_speeds(plan.lots, plan.moves, mut states, moves.save, moves.load)
+        save_speeds(lots, which, mut states, int.widen(moves.save), int.widen(moves.load))
     }
     if moves.load != moves.tail {
-        load_speeds(mut plan.lots, plan.moves, states, moves.load, moves.tail)
+        load_speeds(mut lots, which, states, int.widen(moves.load), int.widen(moves.tail))
     }
 }
 
-// `swap_lots` for a pass that follows a change of positions.
+// `swap_lots` for a relaxation pass that follows a change of positions.
 fn relax_lots(
-    mut plan: SphericalPlan,
+    mut lots: List[JointLot],
+    which: List[u32],
+    copies: List[u64],
     mut states: Columns[body.BodyState],
-    span: JointSpan,
+    spans: List[JointSpan],
+    s: u64,
+    held: bool,
+    cap: u32,
 ) noalloc {
-    let moves = span.cold
-    if moves.save != moves.load {
-        save_speeds(plan.lots, plan.moves, mut states, moves.save, moves.load)
+    let moves = if held {
+        view spans[s].warm
+    } else {
+        view spans[s].cold
     }
-    if moves.load != span.fresh {
-        load_motion(mut plan.lots, plan.moves, states, moves.load, span.fresh)
+    if moves.fwd8 != moves.fwd4 {
+        copy_fwd8_speeds(mut lots, copies, int.widen(moves.fwd8), int.widen(moves.fwd4))
+        if moves.fwd8 != moves.fwd8_turn {
+            copy_fwd8_turns(mut lots, copies, int.widen(moves.fwd8), int.widen(moves.fwd8_turn))
+        }
     }
-    if span.fresh != moves.tail {
-        load_speeds(mut plan.lots, plan.moves, states, span.fresh, moves.tail)
+    if moves.fwd4 != moves.copy_end {
+        copy_fwd4_speeds(mut lots, copies, int.widen(moves.fwd4), int.widen(moves.copy_end))
+        if moves.fwd4 != moves.fwd4_turn {
+            copy_fwd4_turns(mut lots, copies, int.widen(moves.fwd4), int.widen(moves.fwd4_turn))
+        }
     }
-    if !span.moves_a && !span.still_a {
-        load_turns(mut plan.lots, plan.moves, states, span.new_a, span.new_b)
+    if moves.save != moves.save_motion {
+        save_motion(lots, which, mut states, int.widen(moves.save), int.widen(moves.save_motion))
     }
-    if !span.moves_b && !span.still_b {
-        load_turns(mut plan.lots, plan.moves, states, span.new_b, span.new_end)
+    if moves.save_motion != moves.load {
+        save_speeds(lots, which, mut states, int.widen(moves.save_motion), int.widen(moves.load))
+    }
+    if moves.load != moves.load_motion {
+        load_motion(mut lots, which, states, int.widen(moves.load), int.widen(moves.load_motion))
+    }
+    if moves.load_motion != moves.tail {
+        load_speeds(mut lots, which, states, int.widen(moves.load_motion), int.widen(moves.tail))
+    }
+    if moves.kin_at != moves.kin_end {
+        load_fixed_turns(
+            mut lots,
+            which,
+            states,
+            int.widen(moves.kin_at),
+            int.widen(moves.kin_end),
+            cap,
+        )
+    }
+    if !spans[s].moves_a && !spans[s].still_a {
+        load_turns(mut lots, which, states, spans[s].new_a, spans[s].new_b)
+    }
+    if !spans[s].moves_b && !spans[s].still_b {
+        load_turns(mut lots, which, states, spans[s].new_b, spans[s].new_end)
     }
 }
 
-// `relax_lots` when the held lots kept their speeds and updated their poses in place.
-fn relax_warm(
-    mut plan: SphericalPlan,
-    mut states: Columns[body.BodyState],
-    span: JointSpan,
-) noalloc {
-    let moves = span.warm
-    if moves.save != span.save_motion {
-        save_motion(plan.lots, plan.moves, mut states, moves.save, span.save_motion)
-    }
-    if span.save_motion != moves.load {
-        save_speeds(plan.lots, plan.moves, mut states, span.save_motion, moves.load)
-    }
-    if moves.load != span.load_motion {
-        load_motion(mut plan.lots, plan.moves, states, moves.load, span.load_motion)
-    }
-    if span.load_motion != moves.tail {
-        load_speeds(mut plan.lots, plan.moves, states, span.load_motion, moves.tail)
-    }
-    if !span.moves_a && !span.still_a {
-        load_turns(mut plan.lots, plan.moves, states, span.new_a, span.new_b)
-    }
-    if !span.moves_b && !span.still_b {
-        load_turns(mut plan.lots, plan.moves, states, span.new_b, span.new_end)
-    }
-}
-
-fn push_span(mut plan: SphericalPlan, span: JointSpan) noalloc {
-    if span.moves_a {
-        push_ends(plan.a, mut plan.lots, plan.push[0], span.at, span.end, true)
-    }
-    if span.moves_b {
-        push_ends(plan.b, mut plan.lots, plan.push[0], span.at, span.end, false)
+fn push_span(mut plan: SphericalPlan, s: u64) noalloc {
+    let at = plan.spans[s].at
+    let end = plan.spans[s].end
+    if plan.spans[s].moves_a && plan.spans[s].moves_b {
+        push_span_both(plan.a, plan.b, mut plan.lots, plan.scratch[0].push, at, end)
+    } else if plan.spans[s].moves_a {
+        push_ends(plan.a, mut plan.lots, plan.scratch[0].push, at, end, true)
+    } else if plan.spans[s].moves_b {
+        push_ends(plan.b, mut plan.lots, plan.scratch[0].push, at, end, false)
     }
 }
 
@@ -4085,23 +4915,36 @@ pkg fn warm_start_spherical(
 ) noalloc {
     let held = plan.held
     for s in 0u64 .. plan.span_count {
-        let span = plan.spans[s]
-        let moves = if held {
-            span.warm
+        swap_lots(mut plan.lots, plan.moves, plan.copies, mut bodies.states, plan.spans, s, held)
+        let at = plan.spans[s].at
+        let end = plan.spans[s].end
+        if plan.spans[s].moves_a && plan.spans[s].moves_b {
+            warm_span_both(plan.a, plan.b, mut plan.lots, rows, at, end)
+        } else if plan.spans[s].moves_a {
+            warm_ends(plan.a, mut plan.lots, rows, at, end, true)
+        } else if plan.spans[s].moves_b {
+            warm_ends(plan.b, mut plan.lots, rows, at, end, false)
+        }
+        let tail = if held {
+            plan.spans[s].warm.tail
         } else {
-            span.cold
+            plan.spans[s].cold.tail
         }
-        swap_lots(mut plan, mut bodies.states, moves)
-        if span.moves_a {
-            warm_ends(plan.a, mut plan.lots, rows, span.at, span.end, true)
+        let tail_end = if held {
+            plan.spans[s].warm.end
+        } else {
+            plan.spans[s].cold.end
         }
-        if span.moves_b {
-            warm_ends(plan.b, mut plan.lots, rows, span.at, span.end, false)
+        if tail != tail_end {
+            save_speeds(
+                plan.lots,
+                plan.moves,
+                mut bodies.states,
+                int.widen(tail),
+                int.widen(tail_end),
+            )
         }
-        if moves.tail != moves.end {
-            save_speeds(plan.lots, plan.moves, mut bodies.states, moves.tail, moves.end)
-        }
-        for i in span.first .. span.last {
+        for i in plan.spans[s].first .. plan.spans[s].last {
             if let Some(mut j) = slots[plan.singles[i]].joint {
                 warm_start_spherical_joint(mut j, mut bodies)
             }
@@ -4123,14 +4966,31 @@ fn part_speeds(
     end: u64,
 ) noalloc {
     for k in at .. end {
-        let a = view lots[ends_a[k].lot]
         let b = view lots[ends_b[k].lot]
-        part[
-            k - at
-        ] = contact.sub8(
-            contact.add8(b.v, contact.cross8(b.w, ends_b[k].anchor)),
-            contact.add8(a.v, contact.cross8(a.w, ends_a[k].anchor)),
+        let bv = contact.Wide8(
+            x: inline.lanes(b.motion, 0u64),
+            y: inline.lanes(b.motion, 8u64),
+            z: inline.lanes(b.motion, 16u64),
         )
+        let bw = contact.Wide8(
+            x: inline.lanes(b.motion, 24u64),
+            y: inline.lanes(b.motion, 32u64),
+            z: inline.lanes(b.motion, 40u64),
+        )
+        let vb = contact.add8(bv, contact.cross8(bw, ends_b[k].anchor))
+        let a = view lots[ends_a[k].lot]
+        let av = contact.Wide8(
+            x: inline.lanes(a.motion, 0u64),
+            y: inline.lanes(a.motion, 8u64),
+            z: inline.lanes(a.motion, 16u64),
+        )
+        let aw = contact.Wide8(
+            x: inline.lanes(a.motion, 24u64),
+            y: inline.lanes(a.motion, 32u64),
+            z: inline.lanes(a.motion, 40u64),
+        )
+        let va = contact.add8(av, contact.cross8(aw, ends_a[k].anchor))
+        part[k - at] = contact.sub8(vb, va)
     }
 }
 
@@ -4146,13 +5006,33 @@ fn end_speeds(
     if against {
         for k in at .. end {
             let lot = view lots[ends[k].lot]
-            let speed = contact.add8(lot.v, contact.cross8(lot.w, ends[k].anchor))
+            let v = contact.Wide8(
+                x: inline.lanes(lot.motion, 0u64),
+                y: inline.lanes(lot.motion, 8u64),
+                z: inline.lanes(lot.motion, 16u64),
+            )
+            let w = contact.Wide8(
+                x: inline.lanes(lot.motion, 24u64),
+                y: inline.lanes(lot.motion, 32u64),
+                z: inline.lanes(lot.motion, 40u64),
+            )
+            let speed = contact.add8(v, contact.cross8(w, ends[k].anchor))
             part[k - at] = contact.sub8(contact.ZERO8, speed)
         }
     } else {
         for k in at .. end {
             let lot = view lots[ends[k].lot]
-            part[k - at] = contact.add8(lot.v, contact.cross8(lot.w, ends[k].anchor))
+            let v = contact.Wide8(
+                x: inline.lanes(lot.motion, 0u64),
+                y: inline.lanes(lot.motion, 8u64),
+                z: inline.lanes(lot.motion, 16u64),
+            )
+            let w = contact.Wide8(
+                x: inline.lanes(lot.motion, 24u64),
+                y: inline.lanes(lot.motion, 32u64),
+                z: inline.lanes(lot.motion, 40u64),
+            )
+            part[k - at] = contact.add8(v, contact.cross8(w, ends[k].anchor))
         }
     }
 }
@@ -4216,6 +5096,253 @@ fn hold_points(
     }
 }
 
+// Fused part_speeds + hold_points for a span where both ends move.
+fn solve_points_both(
+    ends_a: List[JointEnd],
+    ends_b: List[JointEnd],
+    lots: List[JointLot],
+    mut rows: List[SphericalBatch],
+    mut push: Inline[contact.Wide8, 8],
+    softness: math.Softness,
+    at: u64,
+    end: u64,
+    use_bias: bool,
+) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let zero3 = contact.Wide8(x: zero, y: zero, z: zero)
+    let biased: Simd[u32, 8] = simd.splat(
+        if use_bias {
+            0xffff_ffffu32
+        } else {
+            0u32
+        },
+    )
+    let mass_scale: contact.Lane8 = simd.splat(
+        if use_bias {
+            -softness.mass_scale
+        } else {
+            -1.0f32
+        },
+    )
+    let impulse_scale: contact.Lane8 = simd.splat(
+        if use_bias {
+            softness.impulse_scale
+        } else {
+            0.0f32
+        },
+    )
+    for k in at .. end {
+        let b = view lots[ends_b[k].lot]
+        let bv = contact.Wide8(
+            x: inline.lanes(b.motion, 0u64),
+            y: inline.lanes(b.motion, 8u64),
+            z: inline.lanes(b.motion, 16u64),
+        )
+        let bw = contact.Wide8(
+            x: inline.lanes(b.motion, 24u64),
+            y: inline.lanes(b.motion, 32u64),
+            z: inline.lanes(b.motion, 40u64),
+        )
+        let vb = contact.add8(bv, contact.cross8(bw, ends_b[k].anchor))
+        let a = view lots[ends_a[k].lot]
+        let av = contact.Wide8(
+            x: inline.lanes(a.motion, 0u64),
+            y: inline.lanes(a.motion, 8u64),
+            z: inline.lanes(a.motion, 16u64),
+        )
+        let aw = contact.Wide8(
+            x: inline.lanes(a.motion, 24u64),
+            y: inline.lanes(a.motion, 32u64),
+            z: inline.lanes(a.motion, 40u64),
+        )
+        let va = contact.add8(av, contact.cross8(aw, ends_a[k].anchor))
+        let part = contact.sub8(vb, va)
+        let row = view rows[k]
+        let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+        let c = view row.cofactor
+        let dots = contact.Wide8(
+            x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
+            y: contact.dot8(contact.Wide8(x: c.xy, y: c.yy, z: c.yz), rhs),
+            z: contact.dot8(contact.Wide8(x: c.xz, y: c.yz, z: c.zz), rhs),
+        )
+        let turned = contact.scale8(row.inv_det, dots)
+        let point = row.point
+        let p = contact.sub8(
+            contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
+            contact.scale8(impulse_scale, point),
+        )
+        push[k - at] = p
+        rows[k].point = contact.add8(point, p)
+    }
+}
+
+// Fused end_speeds + hold_points + push_ends for a span where only one end moves.
+fn solve_span_one(
+    ends: List[JointEnd],
+    mut lots: List[JointLot],
+    mut rows: List[SphericalBatch],
+    softness: math.Softness,
+    at: u64,
+    end: u64,
+    use_bias: bool,
+    against: bool,
+) noalloc {
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let zero3 = contact.Wide8(x: zero, y: zero, z: zero)
+    let neg_zero: contact.Lane8 = simd.splat(-0.0f32)
+    let neg_zero3 = contact.Wide8(x: neg_zero, y: neg_zero, z: neg_zero)
+    let biased: Simd[u32, 8] = simd.splat(
+        if use_bias {
+            0xffff_ffffu32
+        } else {
+            0u32
+        },
+    )
+    let mass_scale: contact.Lane8 = simd.splat(
+        if use_bias {
+            -softness.mass_scale
+        } else {
+            -1.0f32
+        },
+    )
+    let impulse_scale: contact.Lane8 = simd.splat(
+        if use_bias {
+            softness.impulse_scale
+        } else {
+            0.0f32
+        },
+    )
+    if against {
+        for k in at .. end {
+            let l = ends[k].lot
+            let r = ends[k].anchor
+            let lot = view lots[l]
+            let v = contact.Wide8(
+                x: inline.lanes(lot.motion, 0u64),
+                y: inline.lanes(lot.motion, 8u64),
+                z: inline.lanes(lot.motion, 16u64),
+            )
+            let w = contact.Wide8(
+                x: inline.lanes(lot.motion, 24u64),
+                y: inline.lanes(lot.motion, 32u64),
+                z: inline.lanes(lot.motion, 40u64),
+            )
+            let part = contact.sub8(contact.ZERO8, contact.add8(v, contact.cross8(w, r)))
+            let row = view rows[k]
+            let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+            let c = view row.cofactor
+            let dots = contact.Wide8(
+                x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
+                y: contact.dot8(contact.Wide8(x: c.xy, y: c.yy, z: c.yz), rhs),
+                z: contact.dot8(contact.Wide8(x: c.xz, y: c.yz, z: c.zz), rhs),
+            )
+            let turned = contact.scale8(row.inv_det, dots)
+            let point = row.point
+            let p = contact.sub8(
+                contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
+                contact.scale8(impulse_scale, point),
+            )
+            rows[k].point = contact.add8(point, p)
+            let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
+            let torque = contact.add8(contact.cross8(r, p), neg_zero3)
+            let v2 = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.sub8(v2, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
+            let row_l = view lots[l]
+            let ixx: contact.Lane8 = inline.lanes(row_l.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row_l.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row_l.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row_l.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row_l.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row_l.inertia, 40u64)
+            let turn = contact.Wide8(
+                x: contact.dot8(contact.Wide8(x: ixx, y: ixy, z: ixz), torque),
+                y: contact.dot8(contact.Wide8(x: ixy, y: iyy, z: iyz), torque),
+                z: contact.dot8(contact.Wide8(x: ixz, y: iyz, z: izz), torque),
+            )
+            let w2 = contact.Wide8(
+                x: inline.lanes(row_l.motion, 24u64),
+                y: inline.lanes(row_l.motion, 32u64),
+                z: inline.lanes(row_l.motion, 40u64),
+            )
+            let nw = contact.sub8(w2, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
+        }
+    } else {
+        for k in at .. end {
+            let l = ends[k].lot
+            let r = ends[k].anchor
+            let lot = view lots[l]
+            let v = contact.Wide8(
+                x: inline.lanes(lot.motion, 0u64),
+                y: inline.lanes(lot.motion, 8u64),
+                z: inline.lanes(lot.motion, 16u64),
+            )
+            let w = contact.Wide8(
+                x: inline.lanes(lot.motion, 24u64),
+                y: inline.lanes(lot.motion, 32u64),
+                z: inline.lanes(lot.motion, 40u64),
+            )
+            let part = contact.add8(v, contact.cross8(w, r))
+            let row = view rows[k]
+            let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+            let c = view row.cofactor
+            let dots = contact.Wide8(
+                x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
+                y: contact.dot8(contact.Wide8(x: c.xy, y: c.yy, z: c.yz), rhs),
+                z: contact.dot8(contact.Wide8(x: c.xz, y: c.yz, z: c.zz), rhs),
+            )
+            let turned = contact.scale8(row.inv_det, dots)
+            let point = row.point
+            let p = contact.sub8(
+                contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
+                contact.scale8(impulse_scale, point),
+            )
+            rows[k].point = contact.add8(point, p)
+            let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
+            let torque = contact.add8(contact.cross8(r, p), neg_zero3)
+            let v2 = contact.Wide8(
+                x: inline.lanes(lots[l].motion, 0u64),
+                y: inline.lanes(lots[l].motion, 8u64),
+                z: inline.lanes(lots[l].motion, 16u64),
+            )
+            let nv = contact.add8(v2, contact.scale8(mass, p))
+            inline.set_lanes(mut lots[l].motion, 0u64, nv.x)
+            inline.set_lanes(mut lots[l].motion, 8u64, nv.y)
+            inline.set_lanes(mut lots[l].motion, 16u64, nv.z)
+            let row_l = view lots[l]
+            let ixx: contact.Lane8 = inline.lanes(row_l.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row_l.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row_l.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row_l.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row_l.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row_l.inertia, 40u64)
+            let turn = contact.Wide8(
+                x: contact.dot8(contact.Wide8(x: ixx, y: ixy, z: ixz), torque),
+                y: contact.dot8(contact.Wide8(x: ixy, y: iyy, z: iyz), torque),
+                z: contact.dot8(contact.Wide8(x: ixz, y: iyz, z: izz), torque),
+            )
+            let w2 = contact.Wide8(
+                x: inline.lanes(row_l.motion, 24u64),
+                y: inline.lanes(row_l.motion, 32u64),
+                z: inline.lanes(row_l.motion, 40u64),
+            )
+            let nw = contact.add8(w2, turn)
+            inline.set_lanes(mut lots[l].motion, 24u64, nw.x)
+            inline.set_lanes(mut lots[l].motion, 32u64, nw.y)
+            inline.set_lanes(mut lots[l].motion, 40u64, nw.z)
+        }
+    }
+}
+
 pkg fn solve_spherical(
     mut plan: SphericalPlan,
     mut rows: List[SphericalBatch],
@@ -4228,50 +5355,133 @@ pkg fn solve_spherical(
     let held = plan.held
     plan.held = hold
     for s in 0u64 .. plan.span_count {
-        let span = plan.spans[s]
-        let moves = if held {
-            span.warm
-        } else {
-            span.cold
-        }
-        if span.at != span.end {
+        let at = plan.spans[s].at
+        let end = plan.spans[s].end
+        if at != end {
             if use_bias {
-                swap_lots(mut plan, mut bodies.states, moves)
+                swap_lots(
+                    mut plan.lots,
+                    plan.moves,
+                    plan.copies,
+                    mut bodies.states,
+                    plan.spans,
+                    s,
+                    held,
+                )
             } else {
-                if held {
-                    relax_warm(mut plan, mut bodies.states, span)
+                relax_lots(
+                    mut plan.lots,
+                    plan.moves,
+                    plan.copies,
+                    mut bodies.states,
+                    plan.spans,
+                    s,
+                    held,
+                    bodies.capacity,
+                )
+                refresh_span(mut plan, mut rows, s)
+            }
+            let still_a = plan.spans[s].still_a
+            let still_b = plan.spans[s].still_b
+            let moves_a = plan.spans[s].moves_a
+            let moves_b = plan.spans[s].moves_b
+            if !still_a && !still_b && moves_a && moves_b {
+                solve_points_both(
+                    plan.a,
+                    plan.b,
+                    plan.lots,
+                    mut rows,
+                    mut plan.scratch[0].push,
+                    plan.softness,
+                    at,
+                    end,
+                    use_bias,
+                )
+                push_span_both(plan.a, plan.b, mut plan.lots, plan.scratch[0].push, at, end)
+            } else if still_a && moves_b {
+                solve_span_one(
+                    plan.b,
+                    mut plan.lots,
+                    mut rows,
+                    plan.softness,
+                    at,
+                    end,
+                    use_bias,
+                    false,
+                )
+            } else if still_b && moves_a {
+                solve_span_one(
+                    plan.a,
+                    mut plan.lots,
+                    mut rows,
+                    plan.softness,
+                    at,
+                    end,
+                    use_bias,
+                    true,
+                )
+            } else {
+                if still_a {
+                    end_speeds(plan.b, plan.lots, mut plan.scratch[0].push, at, end, false)
+                } else if still_b {
+                    end_speeds(plan.a, plan.lots, mut plan.scratch[0].push, at, end, true)
                 } else {
-                    relax_lots(mut plan, mut bodies.states, span)
+                    part_speeds(plan.a, plan.b, plan.lots, mut plan.scratch[0].push, at, end)
                 }
-                refresh_span(mut plan, mut rows, span)
+                hold_points(mut rows, mut plan.scratch[0].push, plan.softness, at, end, use_bias)
+                push_span(mut plan, s)
             }
-            if span.still_a {
-                end_speeds(plan.b, plan.lots, mut plan.push[0], span.at, span.end, false)
-            } else if span.still_b {
-                end_speeds(plan.a, plan.lots, mut plan.push[0], span.at, span.end, true)
+        }
+        let tail = if held {
+            plan.spans[s].warm.tail
+        } else {
+            plan.spans[s].cold.tail
+        }
+        let tail_end = if held {
+            plan.spans[s].warm.end
+        } else {
+            plan.spans[s].cold.end
+        }
+        if tail != tail_end {
+            let tail_motion = if held {
+                plan.spans[s].warm.tail_motion
             } else {
-                part_speeds(plan.a, plan.b, plan.lots, mut plan.push[0], span.at, span.end)
+                plan.spans[s].cold.tail_motion
             }
-            hold_points(mut rows, mut plan.push[0], plan.softness, span.at, span.end, use_bias)
-            push_span(mut plan, span)
+            if !use_bias && tail != tail_motion {
+                save_motion(
+                    plan.lots,
+                    plan.moves,
+                    mut bodies.states,
+                    int.widen(tail),
+                    int.widen(tail_motion),
+                )
+                if tail_motion != tail_end {
+                    save_speeds(
+                        plan.lots,
+                        plan.moves,
+                        mut bodies.states,
+                        int.widen(tail_motion),
+                        int.widen(tail_end),
+                    )
+                }
+            } else {
+                save_speeds(
+                    plan.lots,
+                    plan.moves,
+                    mut bodies.states,
+                    int.widen(tail),
+                    int.widen(tail_end),
+                )
+            }
         }
-        if !use_bias && held {
-            if moves.tail != span.tail_motion {
-                save_motion(plan.lots, plan.moves, mut bodies.states, moves.tail, span.tail_motion)
-            }
-            if span.tail_motion != moves.end {
-                save_speeds(plan.lots, plan.moves, mut bodies.states, span.tail_motion, moves.end)
-            }
-        } else if moves.tail != moves.end {
-            save_speeds(plan.lots, plan.moves, mut bodies.states, moves.tail, moves.end)
-        }
-        for i in span.first .. span.last {
+        for i in plan.spans[s].first .. plan.spans[s].last {
             if let Some(mut j) = slots[plan.singles[i]].joint {
                 solve_spherical_joint(mut j, mut bodies, inv_h, use_bias)
             }
         }
     }
-    if !hold {
+    if !hold && plan.last_save != plan.last_end {
         if !use_bias && held {
             if plan.last_save != plan.last_speed {
                 save_motion(
@@ -4291,7 +5501,7 @@ pkg fn solve_spherical(
                     plan.last_end,
                 )
             }
-        } else if plan.last_save != plan.last_end {
+        } else {
             save_speeds(plan.lots, plan.moves, mut bodies.states, plan.last_save, plan.last_end)
         }
     }
