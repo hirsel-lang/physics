@@ -5090,6 +5090,27 @@ fn hold_points(
     }
 }
 
+// What a pass scales the impulses by, eight times each. In memory, so that the loop has its registers for
+// the speeds.
+pub type PointTerms {
+    mass_scale: Inline[f32, 8],
+    impulse_scale: Inline[f32, 8],
+    // All bits set to push the ends together, none to only stop them.
+    biased: Inline[u32, 8],
+}
+
+fn point_terms(softness: math.Softness, use_bias: bool) -> PointTerms noalloc {
+    if use_bias {
+        PointTerms(
+            mass_scale: [-softness.mass_scale; 8],
+            impulse_scale: [softness.impulse_scale; 8],
+            biased: [0xffff_ffffu32; 8],
+        )
+    } else {
+        PointTerms(mass_scale: [-1.0f32; 8], impulse_scale: [0.0f32; 8], biased: [0u32; 8])
+    }
+}
+
 // Fused part_speeds + hold_points for a span where both ends move.
 fn solve_points_both(
     ends_a: List[JointEnd],
@@ -5097,34 +5118,12 @@ fn solve_points_both(
     lots: List[JointLot],
     mut rows: List[SphericalBatch],
     mut push: Inline[contact.Wide8, 8],
-    softness: math.Softness,
+    terms: PointTerms,
     at: u64,
     end: u64,
-    use_bias: bool,
 ) noalloc {
     let zero: contact.Lane8 = simd.splat(0.0f32)
     let zero3 = contact.Wide8(x: zero, y: zero, z: zero)
-    let biased: Simd[u32, 8] = simd.splat(
-        if use_bias {
-            0xffff_ffffu32
-        } else {
-            0u32
-        },
-    )
-    let mass_scale: contact.Lane8 = simd.splat(
-        if use_bias {
-            -softness.mass_scale
-        } else {
-            -1.0f32
-        },
-    )
-    let impulse_scale: contact.Lane8 = simd.splat(
-        if use_bias {
-            softness.impulse_scale
-        } else {
-            0.0f32
-        },
-    )
     for k in at .. end {
         let b = view lots[ends_b[k].lot]
         let bv = contact.Wide8(
@@ -5152,7 +5151,10 @@ fn solve_points_both(
         let va = contact.add8(av, contact.cross8(aw, ends_a[k].anchor))
         let part = contact.sub8(vb, va)
         let row = view rows[k]
-        let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+        let rhs = contact.add8(
+            part,
+            contact.select8(inline.lanes(terms.biased, 0u64), row.bias, zero3),
+        )
         let c = view row.cofactor
         let dots = contact.Wide8(
             x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
@@ -5162,8 +5164,11 @@ fn solve_points_both(
         let turned = contact.scale8(row.inv_det, dots)
         let point = row.point
         let p = contact.sub8(
-            contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
-            contact.scale8(impulse_scale, point),
+            contact.scale8(
+                inline.lanes(terms.mass_scale, 0u64),
+                contact.select8(row.solid, turned, zero3),
+            ),
+            contact.scale8(inline.lanes(terms.impulse_scale, 0u64), point),
         )
         push[k - at] = p
         rows[k].point = contact.add8(point, p)
@@ -5175,35 +5180,13 @@ fn solve_span_one(
     ends: List[JointEnd],
     mut lots: List[JointLot],
     mut rows: List[SphericalBatch],
-    softness: math.Softness,
+    terms: PointTerms,
     at: u64,
     end: u64,
-    use_bias: bool,
     against: bool,
 ) noalloc {
     let zero: contact.Lane8 = simd.splat(0.0f32)
     let zero3 = contact.Wide8(x: zero, y: zero, z: zero)
-    let biased: Simd[u32, 8] = simd.splat(
-        if use_bias {
-            0xffff_ffffu32
-        } else {
-            0u32
-        },
-    )
-    let mass_scale: contact.Lane8 = simd.splat(
-        if use_bias {
-            -softness.mass_scale
-        } else {
-            -1.0f32
-        },
-    )
-    let impulse_scale: contact.Lane8 = simd.splat(
-        if use_bias {
-            softness.impulse_scale
-        } else {
-            0.0f32
-        },
-    )
     if against {
         for k in at .. end {
             let l = ends[k].lot
@@ -5221,7 +5204,10 @@ fn solve_span_one(
             )
             let part = contact.sub8(contact.ZERO8, contact.add8(v, contact.cross8(w, r)))
             let row = view rows[k]
-            let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+            let rhs = contact.add8(
+                part,
+                contact.select8(inline.lanes(terms.biased, 0u64), row.bias, zero3),
+            )
             let c = view row.cofactor
             let dots = contact.Wide8(
                 x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
@@ -5231,8 +5217,11 @@ fn solve_span_one(
             let turned = contact.scale8(row.inv_det, dots)
             let point = row.point
             let p = contact.sub8(
-                contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
-                contact.scale8(impulse_scale, point),
+                contact.scale8(
+                    inline.lanes(terms.mass_scale, 0u64),
+                    contact.select8(row.solid, turned, zero3),
+                ),
+                contact.scale8(inline.lanes(terms.impulse_scale, 0u64), point),
             )
             rows[k].point = contact.add8(point, p)
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
@@ -5285,7 +5274,10 @@ fn solve_span_one(
             )
             let part = contact.add8(v, contact.cross8(w, r))
             let row = view rows[k]
-            let rhs = contact.add8(part, contact.select8(biased, row.bias, zero3))
+            let rhs = contact.add8(
+                part,
+                contact.select8(inline.lanes(terms.biased, 0u64), row.bias, zero3),
+            )
             let c = view row.cofactor
             let dots = contact.Wide8(
                 x: contact.dot8(contact.Wide8(x: c.xx, y: c.xy, z: c.xz), rhs),
@@ -5295,8 +5287,11 @@ fn solve_span_one(
             let turned = contact.scale8(row.inv_det, dots)
             let point = row.point
             let p = contact.sub8(
-                contact.scale8(mass_scale, contact.select8(row.solid, turned, zero3)),
-                contact.scale8(impulse_scale, point),
+                contact.scale8(
+                    inline.lanes(terms.mass_scale, 0u64),
+                    contact.select8(row.solid, turned, zero3),
+                ),
+                contact.scale8(inline.lanes(terms.impulse_scale, 0u64), point),
             )
             rows[k].point = contact.add8(point, p)
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
@@ -5344,6 +5339,7 @@ pkg fn solve_spherical(
     use_bias: bool,
     hold: bool,
 ) noalloc {
+    let terms = point_terms(plan.softness, use_bias)
     let held = plan.held
     plan.held = hold
     for s in 0u64 .. plan.span_count {
@@ -5384,34 +5380,15 @@ pkg fn solve_spherical(
                     plan.lots,
                     mut rows,
                     mut plan.scratch[0].push,
-                    plan.softness,
+                    terms,
                     at,
                     end,
-                    use_bias,
                 )
                 push_span_both(plan.a, plan.b, mut plan.lots, plan.scratch[0].push, at, end)
             } else if still_a && moves_b {
-                solve_span_one(
-                    plan.b,
-                    mut plan.lots,
-                    mut rows,
-                    plan.softness,
-                    at,
-                    end,
-                    use_bias,
-                    false,
-                )
+                solve_span_one(plan.b, mut plan.lots, mut rows, terms, at, end, false)
             } else if still_b && moves_a {
-                solve_span_one(
-                    plan.a,
-                    mut plan.lots,
-                    mut rows,
-                    plan.softness,
-                    at,
-                    end,
-                    use_bias,
-                    true,
-                )
+                solve_span_one(plan.a, mut plan.lots, mut rows, terms, at, end, true)
             } else {
                 if still_a {
                     end_speeds(plan.b, plan.lots, mut plan.scratch[0].push, at, end, false)
