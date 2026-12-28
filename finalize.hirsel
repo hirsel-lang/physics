@@ -291,24 +291,32 @@ fn load_rows_pose(
 ) noalloc {
     for g in at .. end {
         let ids = view mover_ids[g]
-        let l0: contact.Lane8 = inline.lanes(states.pose[ids[0]].row, 0u64)
-        let h0: contact.Lane8 = inline.lanes(states.pose[ids[4]].row, 0u64)
+        let a0 = view states.pose[ids[0]]
+        let a4 = view states.pose[ids[4]]
+        let l0: contact.Lane8 = inline.lanes(a0.row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(a4.row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(states.pose[ids[1]].row, 0u64)
-        let h1: contact.Lane8 = inline.lanes(states.pose[ids[5]].row, 0u64)
+        let a1 = view states.pose[ids[1]]
+        let a5 = view states.pose[ids[5]]
+        let l1: contact.Lane8 = inline.lanes(a1.row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(a5.row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(states.pose[ids[2]].row, 0u64)
-        let h2: contact.Lane8 = inline.lanes(states.pose[ids[6]].row, 0u64)
+        let a2 = view states.pose[ids[2]]
+        let a6 = view states.pose[ids[6]]
+        let l2: contact.Lane8 = inline.lanes(a2.row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(a6.row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(states.pose[ids[3]].row, 0u64)
-        let h3: contact.Lane8 = inline.lanes(states.pose[ids[7]].row, 0u64)
+        let a3 = view states.pose[ids[3]]
+        let a7 = view states.pose[ids[7]]
+        let l3: contact.Lane8 = inline.lanes(a3.row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let shift = contact.across8(p0, p1, p2, p3)
         let turn = contact.down8(contact.Wide8(x: q0, y: q1, z: q2), q3)
+        let shift = contact.across8(p0, p1, p2, p3)
         moves[g - at].shift = shift
         moves[g - at].turn = contact.Wide8(x: turn.a, y: turn.b, z: turn.c)
         moves[g - at].turn_w = turn.d
@@ -865,11 +873,11 @@ pkg fn store_rows_plain(
         let row0 = view move.rows[k]
         let t0: contact.Lane8 = inline.lanes(row0, TURNED)
         let u0: contact.Lane8 = inline.lanes(row0, UPPER)
-        let p0: contact.Lane = inline.lanes(move.positions[k], 0u64)
+        let mp = view move.positions[k]
         inline.set_lanes(mut turned[i0_64], 0u64, t0)
-        inline.set_lanes(mut positions[i0_64], 0u64, p0)
         inline.set_lanes(mut turns[i0_64], 0u64, u0)
         inline.set_lanes(mut states.pose[i0].row, 0u64, rest)
+        positions[i0_64] = [mp[0], mp[1], mp[2], 0.0f32]
         metas.sleep_velocity[i0] = row0[SLEEP]
         metas.aabb[i0].min = math3d.Vec3(x: row0[LOW], y: row0[LOW + 1], z: row0[LOW + 2])
         metas.aabb[i0].max = math3d.Vec3(x: row0[HIGH], y: row0[HIGH + 1], z: row0[HIGH + 2])
@@ -880,11 +888,10 @@ pkg fn store_rows_plain(
         let row4 = view move.rows[k4]
         let t4: contact.Lane8 = inline.lanes(row4, TURNED)
         let u4: contact.Lane8 = inline.lanes(row4, UPPER)
-        let p4: contact.Lane = inline.lanes(move.positions[k], 4u64)
         inline.set_lanes(mut turned[i4_64], 0u64, t4)
-        inline.set_lanes(mut positions[i4_64], 0u64, p4)
         inline.set_lanes(mut turns[i4_64], 0u64, u4)
         inline.set_lanes(mut states.pose[i4].row, 0u64, rest)
+        positions[i4_64] = [mp[4], mp[5], mp[6], 0.0f32]
         metas.sleep_velocity[i4] = row4[SLEEP]
         metas.aabb[i4].min = math3d.Vec3(x: row4[LOW], y: row4[LOW + 1], z: row4[LOW + 2])
         metas.aabb[i4].max = math3d.Vec3(x: row4[HIGH], y: row4[HIGH + 1], z: row4[HIGH + 2])

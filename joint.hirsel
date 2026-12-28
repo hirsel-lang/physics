@@ -2895,20 +2895,28 @@ fn plan_spherical(
 fn load_lot_turns(mut lots: List[JointLot], turned: List[Inline[f32, 8]], lot_count: u64) noalloc {
     for l in 0u64 .. lot_count {
         let ids = view lots[l].ids
-        let l0: contact.Lane8 = inline.lanes(turned[int.widen(ids[0])], 0u64)
-        let h0: contact.Lane8 = inline.lanes(turned[int.widen(ids[4])], 0u64)
+        let a0 = view turned[int.widen(ids[0])]
+        let a4 = view turned[int.widen(ids[4])]
+        let l0: contact.Lane8 = inline.lanes(a0, 0u64)
+        let h0: contact.Lane8 = inline.lanes(a4, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(turned[int.widen(ids[1])], 0u64)
-        let h1: contact.Lane8 = inline.lanes(turned[int.widen(ids[5])], 0u64)
+        let a1 = view turned[int.widen(ids[1])]
+        let a5 = view turned[int.widen(ids[5])]
+        let l1: contact.Lane8 = inline.lanes(a1, 0u64)
+        let h1: contact.Lane8 = inline.lanes(a5, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(turned[int.widen(ids[2])], 0u64)
-        let h2: contact.Lane8 = inline.lanes(turned[int.widen(ids[6])], 0u64)
+        let a2 = view turned[int.widen(ids[2])]
+        let a6 = view turned[int.widen(ids[6])]
+        let l2: contact.Lane8 = inline.lanes(a2, 0u64)
+        let h2: contact.Lane8 = inline.lanes(a6, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(turned[int.widen(ids[3])], 0u64)
-        let h3: contact.Lane8 = inline.lanes(turned[int.widen(ids[7])], 0u64)
+        let a3 = view turned[int.widen(ids[3])]
+        let a7 = view turned[int.widen(ids[7])]
+        let l3: contact.Lane8 = inline.lanes(a3, 0u64)
+        let h3: contact.Lane8 = inline.lanes(a7, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let rot = contact.down8(contact.Wide8(x: p0, y: p1, z: p2), p3)
@@ -3552,17 +3560,25 @@ fn prepare_lot_gains_plain(
     for m in at .. end {
         let l = moves[m]
         let ids = view lots[l].ids
-        let d0: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[0])], 0u64)
-        let d4: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[4])], 0u64)
+        let a0 = view damping_mass[int.widen(ids[0])]
+        let a4 = view damping_mass[int.widen(ids[4])]
+        let d0: contact.Lane8 = inline.lanes(a0, 0u64)
+        let d4: contact.Lane8 = inline.lanes(a4, 0u64)
         let dp0 = simd.shuffle(d0, d4, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d1: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[1])], 0u64)
-        let d5: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[5])], 0u64)
+        let a1 = view damping_mass[int.widen(ids[1])]
+        let a5 = view damping_mass[int.widen(ids[5])]
+        let d1: contact.Lane8 = inline.lanes(a1, 0u64)
+        let d5: contact.Lane8 = inline.lanes(a5, 0u64)
         let dp1 = simd.shuffle(d1, d5, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d2: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[2])], 0u64)
-        let d6: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[6])], 0u64)
+        let a2 = view damping_mass[int.widen(ids[2])]
+        let a6 = view damping_mass[int.widen(ids[6])]
+        let d2: contact.Lane8 = inline.lanes(a2, 0u64)
+        let d6: contact.Lane8 = inline.lanes(a6, 0u64)
         let dp2 = simd.shuffle(d2, d6, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d3: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[3])], 0u64)
-        let d7: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[7])], 0u64)
+        let a3 = view damping_mass[int.widen(ids[3])]
+        let a7 = view damping_mass[int.widen(ids[7])]
+        let d3: contact.Lane8 = inline.lanes(a3, 0u64)
+        let d7: contact.Lane8 = inline.lanes(a7, 0u64)
         let dp3 = simd.shuffle(d3, d7, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let dm = contact.down8(contact.Wide8(x: dp0, y: dp1, z: dp2), dp3)
         let gs = simd.select(simd.gt(dm.c, zero), dm.d, zero)
@@ -3598,34 +3614,50 @@ fn prepare_lot_gains_wrench(
         let l = moves[m]
         let lot = view lots[l]
         let ids = view lot.ids
-        let d0: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[0])], 0u64)
-        let d4: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[4])], 0u64)
+        let a0 = view damping_mass[int.widen(ids[0])]
+        let a4 = view damping_mass[int.widen(ids[4])]
+        let d0: contact.Lane8 = inline.lanes(a0, 0u64)
+        let d4: contact.Lane8 = inline.lanes(a4, 0u64)
         let dp0 = simd.shuffle(d0, d4, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d1: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[1])], 0u64)
-        let d5: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[5])], 0u64)
+        let a1 = view damping_mass[int.widen(ids[1])]
+        let a5 = view damping_mass[int.widen(ids[5])]
+        let d1: contact.Lane8 = inline.lanes(a1, 0u64)
+        let d5: contact.Lane8 = inline.lanes(a5, 0u64)
         let dp1 = simd.shuffle(d1, d5, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d2: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[2])], 0u64)
-        let d6: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[6])], 0u64)
+        let a2 = view damping_mass[int.widen(ids[2])]
+        let a6 = view damping_mass[int.widen(ids[6])]
+        let d2: contact.Lane8 = inline.lanes(a2, 0u64)
+        let d6: contact.Lane8 = inline.lanes(a6, 0u64)
         let dp2 = simd.shuffle(d2, d6, [0u8, 1, 2, 3, 8, 9, 10, 11])
-        let d3: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[3])], 0u64)
-        let d7: contact.Lane8 = inline.lanes(damping_mass[int.widen(ids[7])], 0u64)
+        let a3 = view damping_mass[int.widen(ids[3])]
+        let a7 = view damping_mass[int.widen(ids[7])]
+        let d3: contact.Lane8 = inline.lanes(a3, 0u64)
+        let d7: contact.Lane8 = inline.lanes(a7, 0u64)
         let dp3 = simd.shuffle(d3, d7, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let dm = contact.down8(contact.Wide8(x: dp0, y: dp1, z: dp2), dp3)
         let gs = simd.select(simd.gt(dm.c, zero), dm.d, zero)
-        let w0: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[0])], 0u64)
-        let w4: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[4])], 0u64)
+        let b0 = view wrenches[int.widen(ids[0])]
+        let b4 = view wrenches[int.widen(ids[4])]
+        let w0: contact.Lane8 = inline.lanes(b0, 0u64)
+        let w4: contact.Lane8 = inline.lanes(b4, 0u64)
         let fp0 = simd.shuffle(w0, w4, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let tp0 = simd.shuffle(w0, w4, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let w1: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[1])], 0u64)
-        let w5: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[5])], 0u64)
+        let b1 = view wrenches[int.widen(ids[1])]
+        let b5 = view wrenches[int.widen(ids[5])]
+        let w1: contact.Lane8 = inline.lanes(b1, 0u64)
+        let w5: contact.Lane8 = inline.lanes(b5, 0u64)
         let fp1 = simd.shuffle(w1, w5, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let tp1 = simd.shuffle(w1, w5, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let w2: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[2])], 0u64)
-        let w6: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[6])], 0u64)
+        let b2 = view wrenches[int.widen(ids[2])]
+        let b6 = view wrenches[int.widen(ids[6])]
+        let w2: contact.Lane8 = inline.lanes(b2, 0u64)
+        let w6: contact.Lane8 = inline.lanes(b6, 0u64)
         let fp2 = simd.shuffle(w2, w6, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let tp2 = simd.shuffle(w2, w6, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let w3: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[3])], 0u64)
-        let w7: contact.Lane8 = inline.lanes(wrenches[int.widen(ids[7])], 0u64)
+        let b3 = view wrenches[int.widen(ids[3])]
+        let b7 = view wrenches[int.widen(ids[7])]
+        let w3: contact.Lane8 = inline.lanes(b3, 0u64)
+        let w7: contact.Lane8 = inline.lanes(b7, 0u64)
         let fp3 = simd.shuffle(w3, w7, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let tp3 = simd.shuffle(w3, w7, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let force = contact.across8(fp0, fp1, fp2, fp3)
@@ -3845,6 +3877,68 @@ pkg fn integrate_lots(
     }
 }
 
+// Apply warm-start impulses directly from `rows[k].point` without copying through `plan.push`.
+fn warm_ends(
+    ends: List[JointEnd],
+    mut lots: List[JointLot],
+    rows: List[SphericalBatch],
+    at: u64,
+    end: u64,
+    against: bool,
+) noalloc {
+    let start: contact.Lane8 = simd.splat(0.0f32)
+    let start3 = contact.Wide8(x: start, y: start, z: start)
+    if against {
+        for k in at .. end {
+            let p = rows[k].point
+            let l = ends[k].lot
+            let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
+            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            lots[l].v = contact.sub8(lots[l].v, contact.scale8(mass, p))
+            let row = view lots[l]
+            let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row.inertia, 40u64)
+            let ix = contact.Wide8(x: ixx, y: ixy, z: ixz)
+            let iy = contact.Wide8(x: ixy, y: iyy, z: iyz)
+            let iz = contact.Wide8(x: ixz, y: iyz, z: izz)
+            let turn = contact.Wide8(
+                x: contact.dot8(ix, torque),
+                y: contact.dot8(iy, torque),
+                z: contact.dot8(iz, torque),
+            )
+            lots[l].w = contact.sub8(lots[l].w, turn)
+        }
+    } else {
+        for k in at .. end {
+            let p = rows[k].point
+            let l = ends[k].lot
+            let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
+            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            lots[l].v = contact.add8(lots[l].v, contact.scale8(mass, p))
+            let row = view lots[l]
+            let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
+            let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
+            let ixz: contact.Lane8 = inline.lanes(row.inertia, 16u64)
+            let iyy: contact.Lane8 = inline.lanes(row.inertia, 24u64)
+            let iyz: contact.Lane8 = inline.lanes(row.inertia, 32u64)
+            let izz: contact.Lane8 = inline.lanes(row.inertia, 40u64)
+            let ix = contact.Wide8(x: ixx, y: ixy, z: ixz)
+            let iy = contact.Wide8(x: ixy, y: iyy, z: iyz)
+            let iz = contact.Wide8(x: ixz, y: iyz, z: izz)
+            let turn = contact.Wide8(
+                x: contact.dot8(ix, torque),
+                y: contact.dot8(iy, torque),
+                z: contact.dot8(iz, torque),
+            )
+            lots[l].w = contact.add8(lots[l].w, turn)
+        }
+    }
+}
+
 // Apply the impulses `push` to one end, against it when `against`.
 fn push_ends(
     ends: List[JointEnd],
@@ -3853,17 +3947,8 @@ fn push_ends(
     at: u64,
     end: u64,
     against: bool,
-    warm: bool,
 ) noalloc {
-    // The scalar warm start adds the angular impulse even when that is positive zero, which gives a zero
-    // cross product its positive sign.
-    let start: contact.Lane8 = simd.splat(
-        if warm {
-            0.0
-        } else {
-            -0.0
-        },
-    )
+    let start: contact.Lane8 = simd.splat(-0.0f32)
     let start3 = contact.Wide8(x: start, y: start, z: start)
     if against {
         for k in at .. end {
@@ -3980,12 +4065,12 @@ fn relax_warm(
     }
 }
 
-fn push_span(mut plan: SphericalPlan, span: JointSpan, warm: bool) noalloc {
+fn push_span(mut plan: SphericalPlan, span: JointSpan) noalloc {
     if span.moves_a {
-        push_ends(plan.a, mut plan.lots, plan.push[0], span.at, span.end, true, warm)
+        push_ends(plan.a, mut plan.lots, plan.push[0], span.at, span.end, true)
     }
     if span.moves_b {
-        push_ends(plan.b, mut plan.lots, plan.push[0], span.at, span.end, false, warm)
+        push_ends(plan.b, mut plan.lots, plan.push[0], span.at, span.end, false)
     }
 }
 
@@ -4007,10 +4092,12 @@ pkg fn warm_start_spherical(
             span.cold
         }
         swap_lots(mut plan, mut bodies.states, moves)
-        for k in span.at .. span.end {
-            plan.push[0][k - span.at] = rows[k].point
+        if span.moves_a {
+            warm_ends(plan.a, mut plan.lots, rows, span.at, span.end, true)
         }
-        push_span(mut plan, span, true)
+        if span.moves_b {
+            warm_ends(plan.b, mut plan.lots, rows, span.at, span.end, false)
+        }
         if moves.tail != moves.end {
             save_speeds(plan.lots, plan.moves, mut bodies.states, moves.tail, moves.end)
         }
@@ -4166,7 +4253,7 @@ pkg fn solve_spherical(
                 part_speeds(plan.a, plan.b, plan.lots, mut plan.push[0], span.at, span.end)
             }
             hold_points(mut rows, mut plan.push[0], plan.softness, span.at, span.end, use_bias)
-            push_span(mut plan, span, false)
+            push_span(mut plan, span)
         }
         if !use_bias && held {
             if moves.tail != span.tail_motion {
