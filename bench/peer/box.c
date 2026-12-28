@@ -53,7 +53,15 @@ static void setup(Settings c) {
         s.baseMaterial.friction = c.friction;
         s.baseMaterial.restitution = c.restitution;
         float x = b.size[0], y = b.size[1];
-        if (b.shape == BOX) {
+        if (b.shape == MACHINE) {
+            for (int k = 0; k < 121; k++) {
+                int dx = k%11-5, dz = k/11-5;
+                int foot = abs(dx) == 5 && abs(dz) == 5;
+                b3Vec3 center = {dx, foot ? 0 : 1, dz};
+                b3BoxHull child = b3MakeOffsetBoxHull(x, y, b.size[2], center);
+                b3CreateHullShape(ids[i], &s, &child.base);
+            }
+        } else if (b.shape == BOX) {
             b3BoxHull box = b3MakeBoxHull(x, y, b.size[2]);
             b3CreateHullShape(ids[i], &s, &box.base);
         } else if (b.shape == SPHERE) {

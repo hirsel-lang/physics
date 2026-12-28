@@ -19,6 +19,7 @@ The C build uses the pinned tree's sources directly with validation and assertio
 - `pyramid` scales Box3D's CreateLargePyramid to a base of 12. `convex` uses CreateConvexPile's grid with two layers and 12-vertex hexagonal prisms within the 16-vertex hull limit.
 - `drop` drops five layers of spheres into a box enclosure. `sparse` moves 512 separated spheres. `flyby` sweeps fast spheres past staggered static obstacles, and `sweep` drops small spheres onto a wide floor at 60 m/s.
 - `pendulums` suspends independent spheres on spherical joints with warm starting off. `mixed` combines pendulums, resting boxes and bouncing spheres with warm starting on, and `capsules` adds an upright capsule to each group. `joint_grid` is a reduced CreateJointGrid that omits static-to-static joints and leaves unconnected collisions enabled.
+- `machines` slides twelve rigid machines on one floor. Each has 121 unit cubes on an 11 × 11 grid. The four corners stand one metre below the deck. A three-centimetre gap between neighbours overlaps their speculative bounds, so child searches see both nearby machines and ground contact. Both adapters expand the same `MACHINE` record in row-major order. The ordinary position, contact and point checks apply.
 - `sleep` lets 225 spheres settle while four roll. Touching and point counts compare active constraints. Box3D also retains dormant manifolds, reported separately. Hirsel discards them.
 
 ### Large scenes

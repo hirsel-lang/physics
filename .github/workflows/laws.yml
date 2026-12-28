@@ -28,6 +28,7 @@ jobs:
         . --grant Clock
         bench
       required: |
+        hirsel.ai/physics@1/physics/p7_compound_tree_skips_distant_children
         hirsel.ai/physics@1/physics/p0_compounds_drop_stack_slide_and_spin
         hirsel.ai/physics@1/physics/p1_compound_child_motion_keeps_origin_and_sibling_impulses
         hirsel.ai/physics@1/physics/p2_compound_gap_and_thin_wall_sweep

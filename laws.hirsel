@@ -8823,7 +8823,12 @@ fn p7_many_solids_one_body_without_allocations() -> Result[(), ()] {
             }
             // Detect self-pairs before handing a body its own solver constraint.
             compound.pack(mut w.bodies)
-            let n = compound.candidates(w.bodies, w.broadphase, None, mut w.contacts.walk.misses)
+            let n = compound.candidates(
+                mut w.bodies,
+                w.broadphase,
+                None,
+                mut w.contacts.walk.misses,
+            )
             assert(n == 0)
             for _ in 0u32 .. 5u32 {
                 step_world(mut w, 1.0 / 60.0)
@@ -9261,4 +9266,66 @@ fn p6_compound_replace_wake_filter_and_recycle() -> Result[(), ()] {
         list.push(mut hashes, hash_world_sha256(w))
     }
     holds(hashes[0] == hashes[1])
+}
+
+// Compare the tree with every leaf pair. A flat pair of grids has 121
+// children on either side of the separating plane, including edge touches.
+@test
+fn p7_compound_tree_skips_distant_children() -> Result[(), ()] {
+    let cube = shape.make_box(v3(0.5, 0.5, 0.5), shape.default_material())
+    let mut parts: List[shape.ChildShape] = list.with_capacity(121)
+    for k in 0u32 .. 121u32 {
+        let v = (k * 47) % 121
+        let y: f32 = float.from_int(v % 11)
+        let z: f32 = float.from_int(v / 11)
+        list.push(mut parts, attached(cube, v3(0.0, y, z)))
+    }
+    let mut cfg = solids_config(242)
+    cfg.contact_capacity = 1100
+    let mut w = new_world(cfg)
+    let mut def = body.default_body_def(Dynamic, cube)
+    def.gravity_scale = 0.0
+    let a = create_compound_body(mut w, def, parts)
+    def.position.x = 1.0
+    let b = create_compound_body(mut w, def, parts)
+    let mut seen = list.filled(121u64, false)
+    result.unwrap(
+        bound bytes 0 {
+            compound.pack(mut w.bodies)
+            let mut hits = 0u32
+            let mut visits = 0u32
+            for k in 0u32 .. 121u32 {
+                let p = parts[k].pose
+                let query = math.aabb_inflate(
+                    shape.shape_aabb(cube.kind, p),
+                    math.SPECULATIVE_DISTANCE,
+                )
+                let mut search = compound.START
+                loop {
+                    let Some(
+                        slot,
+                    ) = compound.next_overlap(mut w.bodies, b.index, query, mut search) else {
+                        break
+                    }
+                    let index = slot - compound.slot(w.bodies, b.index, 0)
+                    assert(index < 121 && !seen[index])
+                    seen[index] = true
+                    hits += 1
+                }
+                visits += search.visits
+                for j in 0u32 .. 121u32 {
+                    let d = math.v3_abs(math.v3_sub(p.p, parts[j].pose.p))
+                    assert(seen[j] == (float.le(d.y, 1.0) && float.le(d.z, 1.0)))
+                    seen[j] = false
+                }
+            }
+            // Per axis 2 end cells with 2 neighbours and 9 with 3. Count
+            // internal nodes as well as leaves against the Cartesian bound.
+            assert(hits == 31 * 31 && visits < 121 * 121 / 2)
+            assert(compound.count(w.bodies, a.index) == 121)
+            step_world(mut w, 1.0 / 60.0)
+            assert(w.contacts.pairs.count == 31 * 31)
+        },
+    )
+    Ok(())
 }

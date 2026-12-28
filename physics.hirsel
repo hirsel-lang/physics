@@ -2335,7 +2335,7 @@ fn collide_same_pairs(mut w: World) -> bool {
 // Its input is rebuilt from the body broad phase, so the miss buffer is available.
 fn walk_solids(mut w: World, found: Option[u64]) {
     compound.pack(mut w.bodies)
-    let count = compound.candidates(w.bodies, w.broadphase, found, mut w.contacts.walk.misses)
+    let count = compound.candidates(mut w.bodies, w.broadphase, found, mut w.contacts.walk.misses)
     let mut open = OpenFour(
         lanes: 0,
         body_a: [0; 4],
@@ -3287,6 +3287,9 @@ pub type ChildMove {
 fn move_solid(mut w: World, i: u32, edit: ChildMove) noalloc {
     assert(edit.child < compound.count(w.bodies, i))
     let s = compound.slot(w.bodies, i, edit.child)
+    if s == i {
+        assert(w.bodies.solids.used < w.config.child_shape_capacity)
+    }
     contact.forget_collider(mut w.contacts, mut w.bodies, i, s)
     compound.move_local(mut w.bodies, i, edit.child, edit.pose)
 }

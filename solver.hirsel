@@ -1965,7 +1965,7 @@ fn translation_clears(
 }
 
 fn sweep_solids(
-    bodies: body.BodyStore,
+    mut bodies: body.BodyStore,
     i: u32,
     sj: u32,
     sj_xf: math.Transform,
@@ -1973,11 +1973,33 @@ fn sweep_solids(
     initial: f32,
 ) -> f32 noalloc {
     let mut best_frac = initial
+    let shift = math.v3_sub(sweep.c1, sweep.c0)
+    // Normalised lerp follows the shorter arc. Twice the chord between
+    // endpoint quaternions bounds any point's displacement per unit radius.
+    let dq = math.v3_sub(math.q_vec(sweep.q1), math.q_vec(sweep.q0))
+    let dw = sweep.q1.w - sweep.q0.w
+    let turn = 2.0 * float.sqrt(math.v3_len_sq(dq) + dw * dw)
+    let extra = turn * math.v3_len(bodies.sims.max_extent[i]) + math.SPECULATIVE_DISTANCE
     for k in 0u32 .. compound.count(bodies, i) {
         let moving_slot = compound.slot(bodies, i, k)
         let motion = compound.sweep(bodies, moving_slot, sweep)
-        for d in 0u32 .. compound.count(bodies, sj) {
-            let fixed_slot = compound.slot(bodies, sj, d)
+        let start = math.Transform(
+            p: math.v3_sub(motion.c0, math.q_rotate(motion.q0, motion.local_center)),
+            q: motion.q0,
+        )
+        let a = shape.shape_aabb(bodies.shapes[moving_slot].kind, start)
+        let path = math.aabb_inflate(
+            math3d.Aabb(
+                min: math.v3_add(a.min, math.v3_min(shift, math.VEC3_ZERO)),
+                max: math.v3_add(a.max, math.v3_max(shift, math.VEC3_ZERO)),
+            ),
+            extra,
+        )
+        let mut search = compound.START
+        loop {
+            let Some(fixed_slot) = compound.next_overlap(mut bodies, sj, path, mut search) else {
+                break
+            }
             let toi = narrowphase.time_of_impact(
                 bodies.shapes[fixed_slot].kind,
                 compound.pose(bodies, fixed_slot, sj_xf),
@@ -2051,7 +2073,7 @@ fn stop_at_impact(
                     best_frac = toi.fraction
                 }
             } else {
-                best_frac = sweep_solids(bodies, i, sj, sj_xf, sweep, best_frac)
+                best_frac = sweep_solids(mut bodies, i, sj, sj_xf, sweep, best_frac)
             }
         }
     }

@@ -136,6 +136,7 @@ fn write_rows[T: plain](mut dst: Columns[T], src: List[T]) noalloc {
 
 fn world_storage(w: physics.World) -> bool noalloc {
     let n: u64 = int.widen(w.bodies.capacity)
+    let slots = n + 1 + int.widen(w.config.child_shape_capacity)
     let rows = list.len(w.contacts.pairs.rows)
     let table = columns.len(w.contacts.warm_start.entries)
     w.config.body_capacity == w.bodies.capacity
@@ -148,13 +149,13 @@ fn world_storage(w: physics.World) -> bool noalloc {
         && columns.len(w.bodies.metas) >= n
         && list.len(w.bodies.turned) >= n
         && list.len(w.bodies.positions) >= n
-        && list.len(w.bodies.boxes) >= n
+        && list.len(w.bodies.boxes) >= slots
+        && list.len(w.bodies.poses) >= slots
         && list.len(w.bodies.damping_mass) >= n
         && list.len(w.bodies.turns) >= n
         && list.len(w.bodies.wrenches) >= n
-        && list.len(w.bodies.shapes) >= n + 1 + int.widen(w.config.child_shape_capacity)
-        && list.len(w.bodies.solids.ids) == int.widen(w.config.child_shape_capacity)
-        && int.widen(w.bodies.solids.used) <= list.len(w.bodies.solids.ids)
+        && list.len(w.bodies.shapes) >= slots
+        && compound.fits(w.bodies.solids, w.config.body_capacity, w.config.child_shape_capacity)
         && list.len(w.spherical_colors) >= n
         && columns.len(w.characters) >= int.widen(w.char_capacity)
         && columns.len(w.vehicles) >= int.widen(w.veh_capacity)
@@ -183,6 +184,7 @@ fn check_capture(slot: PhysicsSnapshot, w: physics.World) -> Result[(), Snapshot
     let cache = view pool.pairs
     let rows = list.len(cache.rows)
     if !world_storage(w)
+        || !compound.fits(slot.solids, slot.config.body_capacity, slot.config.child_shape_capacity)
         || w.bodies.count > w.bodies.capacity
         || w.char_count > w.char_capacity
         || w.veh_count > w.veh_capacity
@@ -195,6 +197,7 @@ fn check_capture(slot: PhysicsSnapshot, w: physics.World) -> Result[(), Snapshot
         return Error(InvalidSnapshot)
     }
     if !compatible(w, slot.config)
+        || int.widen(w.bodies.solids.used) > list.capacity(slot.children)
         || int.widen(w.bodies.count) > list.capacity(slot.bodies)
         || int.widen(w.char_count) > list.capacity(slot.characters)
         || int.widen(w.veh_count) > list.capacity(slot.vehicles)
@@ -351,7 +354,10 @@ pub fn restore_snapshot(
     mut w: physics.World,
     slot: PhysicsSnapshot,
 ) -> Result[(), SnapshotError] noalloc {
-    if !slot.captured || !world_storage(w) {
+    if !slot.captured
+        || !world_storage(w)
+        || !compound.fits(slot.solids, slot.config.body_capacity, slot.config.child_shape_capacity)
+        || list.len(slot.children) != int.widen(slot.solids.used) {
         return Error(InvalidSnapshot)
     }
     if !compatible(w, slot.config)

@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-enum { SPHERE, BOX, HULL, CAPSULE };
+enum { SPHERE, BOX, HULL, CAPSULE, MACHINE };
 enum { MAX_BODIES = 5000, MAX_JOINTS = 10000, MAX_POINTS = 16 };
 static inline unsigned contact_cap(unsigned bodies) { return bodies > 512 ? 8192 : 2048; }
 typedef struct {

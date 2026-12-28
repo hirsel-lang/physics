@@ -618,6 +618,7 @@ pkg fn add_solids(
         shape.shape_extent(def.shape.kind, props.center)
     } else {
         compound.install(mut store, idx, children)
+        compound.index_children(mut store, idx)
         compound.extent(store, idx, props.center)
     }
     let inv_mass: f32 = if is_dyn && float.gt(props.mass, 0.0) {

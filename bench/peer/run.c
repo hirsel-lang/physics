@@ -322,7 +322,7 @@ int main(int argc, char **argv) {
             "\"convex_pile\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
             "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":16,\"max_abs_xz\":7}},\"scenes\":[");
     const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep","joint_grid","capsules",
-                          "large_pyramid","many_pyramids","convex_pile","large_grid","large_world"};
+                          "large_pyramid","many_pyramids","convex_pile","large_grid","large_world","machines"};
     int ok=1;
     for (unsigned i=0;i<(argc==5?1:LEN(scenes));i++) {
         const char *name=argc==5 ? argv[4] : scenes[i];

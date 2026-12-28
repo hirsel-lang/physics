@@ -99,6 +99,10 @@ void describe(Scene *s, const char *name) {
             add(s, (Body){SPHERE,1,{2*(i%15-7),.5f,2*(i/15-7)},{0},{.5f}});
         for (int i = 0; i < 4; i++)
             add(s, (Body){SPHERE,1,{18,.5f,2*i},{1,0,0},{.5f}});
+    } else if (!strcmp(name, "machines")) {
+        floor_box(s, 64);
+        for (int i = 0; i < 12; i++)
+            add(s, (Body){MACHINE,1,{11.03f*(i%4-1.5f),.5f,15*(i/4-1)},{0,0,2},{.5f,.5f,.5f}});
     } else if (!strcmp(name, "large_world")) {
         s->cfg.sleep = 1;
         s->cfg.warmup = 90;

@@ -8,6 +8,12 @@ pub type Span {
 
 const EMPTY: Span = Span(start: 0, count: 0)
 
+pub type Frame {
+    pose: math.Transform,
+    radius: f32,
+    epoch: u64,
+}
+
 pub type Solids {
     spans: List[Span],
     ids: List[u32],
@@ -15,6 +21,13 @@ pub type Solids {
     owners: List[u32],
     local: List[math.Transform],
     used: u32,
+    // Derived arrays. Public ordinals and collider slots never follow the spatial order.
+    order: List[u64],
+    branches: List[math.Aabb],
+    world: List[math.Aabb],
+    stamp: List[u64],
+    bounds: List[math.Aabb],
+    frames: List[Frame],
 }
 
 pkg fn new(cap: u32, limit: u32) -> Solids {
@@ -23,21 +36,47 @@ pkg fn new(cap: u32, limit: u32) -> Solids {
     for k in 0u32 .. limit {
         free[k] = cap + 1u32 + k
     }
+    let empty = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
+    let bodies = if limit > 0 {
+        int.widen(cap)
+    } else {
+        0u64
+    }
     Solids(
-        spans: list.filled(
-            if limit > 0 {
-                int.widen(cap)
-            } else {
-                0u64
-            },
-            EMPTY,
-        ),
+        order: list.filled(n, 0u64),
+        branches: list.filled(n, empty),
+        world: list.filled(n, empty),
+        stamp: list.filled(n, 0u64),
+        bounds: list.filled(bodies, empty),
+        frames: list.filled(bodies, Frame(pose: math.TRANSFORM_IDENTITY, radius: 0.0, epoch: 0)),
+        spans: list.filled(bodies, EMPTY),
         ids: list.filled(n, 0u32),
         free,
         owners: list.filled(n, 0u32),
         local: list.filled(n, math.TRANSFORM_IDENTITY),
         used: 0,
     )
+}
+
+pkg fn fits(solids: Solids, cap: u32, limit: u32) -> bool noalloc {
+    let n: u64 = int.widen(limit)
+    let bodies = if limit > 0 {
+        int.widen(cap)
+    } else {
+        0u64
+    }
+    solids.used <= limit
+        && list.len(solids.spans) == bodies
+        && list.len(solids.ids) == n
+        && list.len(solids.free) == n
+        && list.len(solids.owners) == n
+        && list.len(solids.local) == n
+        && list.len(solids.order) == n
+        && list.len(solids.branches) == n
+        && list.len(solids.world) == n
+        && list.len(solids.stamp) == n
+        && list.len(solids.bounds) == bodies
+        && list.len(solids.frames) == bodies
 }
 
 pkg fn is_single(children: List[shape.ChildShape]) -> bool noalloc {
@@ -122,6 +161,18 @@ pkg fn release(mut solids: Solids, i: u32) noalloc {
         int.widen(old.start),
         int.widen(solids.used - old.start),
     )
+    list.copy_within(
+        mut solids.order,
+        int.widen(end),
+        int.widen(old.start),
+        int.widen(solids.used - old.start),
+    )
+    list.copy_within(
+        mut solids.branches,
+        int.widen(end),
+        int.widen(old.start),
+        int.widen(solids.used - old.start),
+    )
     solids.spans[i] = EMPTY
     if solids.used == 0 {
         let cap: u32 = int.narrow(list.len(solids.spans))
@@ -132,6 +183,7 @@ pkg fn release(mut solids: Solids, i: u32) noalloc {
     for j in 0u64 .. list.len(solids.spans) {
         if solids.spans[j].start > old.start {
             solids.spans[j].start -= old.count
+            solids.frames[j].epoch = 0
         }
     }
 }
@@ -152,14 +204,18 @@ pkg fn install(mut b: body.BodyStore, i: u32, children: List[shape.ChildShape]) 
 }
 
 pkg fn local_bounds(b: body.BodyStore, i: u32) -> math.Aabb noalloc {
+    b.solids.bounds[i]
+}
+
+fn union_local(mut b: body.BodyStore, i: u32) -> math.Aabb noalloc {
     let first = slot(b, i, 0)
     let mut box = shape.shape_aabb(b.shapes[first].kind, b.solids.local[first - b.capacity - 1u32])
+    body.set_body_aabb(mut b, first, box)
     for k in 1u32 .. count(b, i) {
         let s = slot(b, i, k)
-        box = math.aabb_union(
-            box,
-            shape.shape_aabb(b.shapes[s].kind, b.solids.local[s - b.capacity - 1u32]),
-        )
+        let local = shape.shape_aabb(b.shapes[s].kind, b.solids.local[s - b.capacity - 1u32])
+        body.set_body_aabb(mut b, s, local)
+        box = math.aabb_union(box, local)
     }
     box
 }
@@ -188,12 +244,33 @@ pkg fn bounds(b: body.BodyStore, i: u32, xf: math.Transform) -> math.Aabb noallo
     math.aabb_inflate(box, math.SPECULATIVE_DISTANCE)
 }
 
+// A branch can retain its padded box until the farthest point has moved
+// by the padding. Only traversal costs depend on this cache. Leaf tests
+// always use the current pose and the ordinary speculative margin.
+const PADDING: f32 = 0.04
+
+fn reuse_frame(mut b: body.BodyStore, i: u32) noalloc {
+    let xf = body.body_transform(b, i)
+    let frame = b.solids.frames[i]
+    let dp = math.v3_len(math.v3_sub(xf.p, frame.pose.p))
+    let dv = math.v3_sub(math.q_vec(xf.q), math.q_vec(frame.pose.q))
+    let dw = xf.q.w - frame.pose.q.w
+    let angle = 2.0 * float.sqrt(math.v3_len_sq(dv) + dw * dw)
+    if frame.epoch == 0 || float.gt(dp + angle * frame.radius, PADDING) {
+        b.solids.frames[i].pose = xf
+        b.solids.frames[i].epoch = b.pose_step + 1
+    }
+}
+
 // Cache poses in the parent frame. A retained manifold measures drift of the
 // bodies and has arms measured from their centres of mass, even for an offset box.
 pkg fn pack(mut b: body.BodyStore) noalloc {
     for i in 0u32 .. b.count {
         if !body.is_enabled(b, i) {
             continue
+        }
+        if has_children(b, i) {
+            reuse_frame(mut b, i)
         }
         body.pack_pose(mut b, i)
         b.poses[i].ball = simd.splat(-1.0f32)
@@ -202,47 +279,202 @@ pkg fn pack(mut b: body.BodyStore) noalloc {
         } else {
             body.contact_revision(b, i)
         }
-        let xf = body.body_transform(b, i)
-        if has_children(b, i) {
-            for k in 0u32 .. count(b, i) {
-                let s = slot(b, i, k)
-                b.poses[s] = b.poses[i]
-                let box = math.aabb_inflate(
-                    shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf)),
-                    math.SPECULATIVE_DISTANCE,
-                )
-                body.set_body_aabb(mut b, s, box)
-            }
-        }
     }
 }
 
-fn expand(b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) {
+// Interleave ten bits of each local coordinate for a deterministic Morton
+// order. Quantisation only groups leaves. Collision still uses the full boxes.
+fn spread(x: f32) -> u32 noalloc {
+    let v: u32 = int.truncate(math.floor_to_i32(x))
+    let a = (v | (v << 16u32)) & 0x0300_00ffu32
+    let d = (a | (a << 8u32)) & 0x0300_f00fu32
+    let e = (d | (d << 4u32)) & 0x030c_30c3u32
+    (e | (e << 2u32)) & 0x0924_9249u32
+}
+
+pkg fn index_children(mut b: body.BodyStore, i: u32) noalloc {
+    // Use the leaf box scratch for local bounds until the tree is built.
+    let box = union_local(mut b, i)
+    b.solids.frames[i].epoch = 0
+    b.solids.frames[i].radius = math.v3_len(math.v3_max(math.v3_abs(box.min), math.v3_abs(box.max)))
+    b.solids.bounds[i] = box
+    let span = b.solids.spans[i]
+    let width = math.v3_max_elem(math.v3_sub(box.max, box.min))
+    let scale = if float.gt(width, 0.0) {
+        1023.0 / width
+    } else {
+        0.0f32
+    }
+    for k in 0u32 .. span.count {
+        let s = b.solids.ids[span.start + k]
+        let center = math.aabb_center(body.body_aabb(b, s))
+        let c = math.v3_scale(scale, math.v3_sub(center, box.min))
+        let key = spread(c.x) | (spread(c.y) << 1u32) | (spread(c.z) << 2u32)
+        b.solids.order[span.start + k] = (int.widen(key) << 32u64) | int.widen(s)
+    }
+    // Sort only this body's range. The low word breaks ties by collider slot.
+    for gap in ([701u32, 301, 132, 57, 23, 10, 4, 1] : Inline[u32, 8]) {
+        for k in gap .. span.count {
+            let item = b.solids.order[span.start + k]
+            let mut j = k
+            while j >= gap && item < b.solids.order[span.start + j - gap] {
+                b.solids.order[span.start + j] = b.solids.order[span.start + j - gap]
+                j -= gap
+            }
+            b.solids.order[span.start + j] = item
+        }
+    }
+    refit(mut b, span)
+}
+
+// A binary heap with internal nodes 1..n-1 and leaves n..2n-1. Exactly
+// n-1 boxes, even when the number of children is not a power of two.
+fn leaf(b: body.BodyStore, span: Span, node: u32) -> u32 noalloc {
+    int.truncate(b.solids.order[span.start + (node - span.count)])
+}
+
+fn local_node(b: body.BodyStore, span: Span, node: u32) -> math.Aabb noalloc {
+    if node < span.count {
+        b.solids.branches[span.start + node - 1]
+    } else {
+        body.body_aabb(b, leaf(b, span, node))
+    }
+}
+
+fn refit(mut b: body.BodyStore, span: Span) noalloc {
+    let mut node = span.count
+    while node > 1 {
+        node -= 1
+        let a = local_node(b, span, node * 2)
+        let d = local_node(b, span, node * 2 + 1)
+        b.solids.branches[span.start + node - 1] = math.aabb_union(a, d)
+    }
+}
+
+// A node only needs a world box if a query reaches it. Branches enclose
+// rotated local bounds. Leaves use exact shape bounds for the paired walk.
+fn world_box(mut b: body.BodyStore, i: u32, span: Span, node: u32) -> math.Aabb noalloc {
+    let stamp = b.pose_step + 1
+    if node >= span.count {
+        let s = leaf(b, span, node)
+        if b.poses[s].stamp != stamp {
+            let xf = pose(b, s, body.body_transform(b, i))
+            let box = math.aabb_inflate(
+                shape.shape_aabb(b.shapes[s].kind, xf),
+                math.SPECULATIVE_DISTANCE,
+            )
+            b.poses[s] = b.poses[i]
+            b.poses[s].stamp = stamp
+            body.set_body_aabb(mut b, s, box)
+            return box
+        }
+        return body.body_aabb(b, s)
+    }
+    let at = span.start + node - 1
+    let frame = b.solids.frames[i]
+    if b.solids.stamp[at] != frame.epoch {
+        let local = b.solids.branches[at]
+        let xf = frame.pose
+        let center = math.tf_point(xf, math.aabb_center(local))
+        let half = math.m3_mul_v(math.m3_abs(math.m3_from_quat(xf.q)), math.aabb_extents(local))
+        let box = math3d.Aabb(min: math.v3_sub(center, half), max: math.v3_add(center, half))
+        let scale = math.v3_max_elem(math.v3_max(math.v3_abs(center), math.v3_abs(xf.p)))
+        b.solids.world[
+            at
+        ] = math.aabb_inflate(
+            box,
+            math.SPECULATIVE_DISTANCE + PADDING + 32.0 * math.FLT_EPSILON * (scale + frame.radius),
+        )
+        b.solids.stamp[at] = frame.epoch
+    }
+    b.solids.world[at]
+}
+
+pkg type Search {
+    node: u32,
+    visits: u32,
+}
+
+pkg const START: Search = Search(node: 1, visits: 0)
+
+// Depth first without a stack. On leaving a subtree, ascend through right
+// children and take the first unvisited right sibling.
+pkg fn next_overlap(
+    mut b: body.BodyStore,
+    i: u32,
+    box: math.Aabb,
+    mut search: Search,
+) -> Option[u32] noalloc {
+    if search.node == 0 {
+        return None
+    }
+    if !has_children(b, i) {
+        search.node = 0
+        search.visits += 1
+        if math.aabb_overlaps(box, body.body_aabb(b, i)) {
+            return Some(i)
+        }
+        return None
+    }
+    let span = b.solids.spans[i]
+    while search.node > 0 {
+        let node = search.node
+        search.visits += 1
+        let hit = math.aabb_overlaps(box, world_box(mut b, i, span, node))
+        if hit && node < span.count {
+            search.node = node * 2
+            continue
+        }
+        let mut up = node
+        while up & 1u32 != 0 {
+            up = up >> 1u32
+        }
+        search.node = if up == 0 {
+            0u32
+        } else {
+            up + 1
+        }
+        if hit {
+            return Some(leaf(b, span, node))
+        }
+    }
+    None
+}
+
+fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) {
     if i == j || body.is_apart(b.boxes[i], b.boxes[j]) {
         return
     }
-    for a in 0u32 .. count(b, i) {
-        let s = slot(b, i, a)
-        if body.is_apart(b.boxes[s], b.boxes[j]) {
-            continue
+    let (a, d) = if count(b, i) <= count(b, j) {
+        (i, j)
+    } else {
+        (j, i)
+    }
+    let target = body.body_aabb(b, d)
+    let mut outer = START
+    loop {
+        let Some(s) = next_overlap(mut b, a, target, mut outer) else {
+            break
         }
-        for d in 0u32 .. count(b, j) {
-            let t = slot(b, j, d)
-            if !body.is_apart(b.boxes[s], b.boxes[t]) {
-                let key = broadphase.pair_key(s, t)
-                if n == list.len(pairs) {
-                    list.push(mut pairs, key)
-                } else {
-                    pairs[n] = key
-                }
-                n += 1
+        let source = body.body_aabb(b, s)
+        let mut inner = START
+        loop {
+            let Some(t) = next_overlap(mut b, d, source, mut inner) else {
+                break
             }
+            let key = broadphase.pair_key(s, t)
+            if n == list.len(pairs) {
+                list.push(mut pairs, key)
+            } else {
+                pairs[n] = key
+            }
+            n += 1
         }
     }
 }
 
 pkg fn candidates(
-    b: body.BodyStore,
+    mut b: body.BodyStore,
     broad: broadphase.Broadphase,
     found: Option[u64],
     mut pairs: List[u64],
@@ -252,7 +484,7 @@ pkg fn candidates(
         Some(total) => {
             for k in 0u64 .. total {
                 let key = broadphase.pair_at(broad, k)
-                expand(b, int.truncate(key >> 32u64), int.truncate(key), mut pairs, mut n)
+                expand(mut b, int.truncate(key >> 32u64), int.truncate(key), mut pairs, mut n)
             }
         },
         None => {
@@ -261,7 +493,7 @@ pkg fn candidates(
                     for j in i + 1u32 .. b.count {
                         if body.is_enabled(b, j)
                             && (body.is_dynamic(b, i) || body.is_dynamic(b, j)) {
-                            expand(b, i, j, mut pairs, mut n)
+                            expand(mut b, i, j, mut pairs, mut n)
                         }
                     }
                 }
@@ -299,6 +531,14 @@ pkg fn copy_solids(mut dst: Solids, src: Solids) noalloc {
     list.copy_from_slice(mut dst.free, 0, src.free)
     list.copy_from_slice(mut dst.owners, 0, src.owners)
     list.copy_from_slice(mut dst.local, 0, src.local)
+    list.copy_from_slice(mut dst.order, 0, src.order)
+    list.copy_from_slice(mut dst.bounds, 0, src.bounds)
+    list.copy_from_slice(mut dst.branches, 0, src.branches)
+    // World boxes are scratch. A new frame on the next step refreshes them.
+    for i in 0u64 .. list.len(src.frames) {
+        dst.frames[i].radius = src.frames[i].radius
+        dst.frames[i].epoch = 0
+    }
 }
 
 // An identity singleton initially uses the body slot. Its first local edit
@@ -331,6 +571,9 @@ fn properties(b: body.BodyStore, i: u32) -> shape.MassProperties noalloc {
 }
 
 pkg fn refresh(mut b: body.BodyStore, i: u32) noalloc {
+    if has_children(b, i) {
+        index_children(mut b, i)
+    }
     body.leave_island(mut b, i)
     body.wake_index(mut b, i)
     if b.sims.flags[i] & body.BODY_FLAG_CUSTOM_MASS == 0 {
@@ -348,14 +591,22 @@ pkg fn refresh(mut b: body.BodyStore, i: u32) noalloc {
         body.touch(mut b)
     }
     let xf = body.body_transform(b, i)
-    let box = bounds(b, i, xf)
-    body.set_body_aabb(mut b, i, box)
     if has_children(b, i) {
+        let mut box = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
         for k in 0u32 .. count(b, i) {
             let s = slot(b, i, k)
             let aabb = shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf))
             body.set_body_aabb(mut b, s, math.aabb_inflate(aabb, math.SPECULATIVE_DISTANCE))
+            box = if k == 0 {
+                aabb
+            } else {
+                math.aabb_union(box, aabb)
+            }
         }
+        body.set_body_aabb(mut b, i, math.aabb_inflate(box, math.SPECULATIVE_DISTANCE))
+    } else {
+        let box = bounds(b, i, xf)
+        body.set_body_aabb(mut b, i, box)
     }
     // A changed static platform can reach a sleeping body with no old support edge.
     if body.is_enabled(b, i) && !body.is_dynamic(b, i) {

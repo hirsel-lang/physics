@@ -19,6 +19,12 @@ fn setup(b: Bytes) -> physics.World {
     let n = word(b, 0)
     let mut cfg = physics.default_world_config(1.0)
     cfg.body_capacity = n
+    let records = 20u64 + 3 * int.widen(word(b, 2))
+    for k in 0u64 .. int.widen(n) {
+        if word(b, records + 11 * k) == 4 {
+            cfg.child_shape_capacity += 121
+        }
+    }
     cfg.contact_capacity = if n > 512u32 {
         8192u32
     } else {
@@ -56,7 +62,7 @@ fn setup(b: Bytes) -> physics.World {
         let size = vector(b, at + 8)
         let shape = match word(b, at) {
             0u32 => physics.shape.make_sphere(size.x, mat),
-            1u32 => physics.shape.make_box(size, mat),
+            1u32 | 4u32 => physics.shape.make_box(size, mat),
             2u32 => physics.shape.Shape(
                 kind: Hull(result.unwrap(physics.shape.make_convex_hull(points))),
                 material: mat,
@@ -79,7 +85,27 @@ fn setup(b: Bytes) -> physics.World {
         d.position = vector(b, at + 2)
         d.linear_velocity = vector(b, at + 5)
         d.enable_sleep = cfg.solver.enable_sleep
-        list.push(mut ids, physics.create_body(mut w, d))
+        if word(b, at) == 4 {
+            let mut parts: List[physics.shape.ChildShape] = list.with_capacity(121)
+            for k in 0u32 .. 121u32 {
+                let x = k % 11
+                let z = k / 11
+                let foot = (x == 0 || x == 10) && (z == 0 || z == 10)
+                let offset = math3d.Vec3(
+                    x: float.from_int(x) - 5.0,
+                    y: if foot {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    z: float.from_int(z) - 5.0,
+                )
+                list.push(mut parts, physics.shape.ChildShape(shape, pose: frame(offset)))
+            }
+            list.push(mut ids, physics.create_compound_body(mut w, d, parts))
+        } else {
+            list.push(mut ids, physics.create_body(mut w, d))
+        }
         at += 11
     }
     for _ in 0u32 .. word(b, 1) {
