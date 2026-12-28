@@ -418,24 +418,26 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     let mut shapes: List[shape.Shape] = list.with_capacity(cap64)
     list.fill(mut shapes, cap64, empty_shape())
     let life = new_life(cap64)
-    let mut integration: List[Integration] = list.with_capacity(cap64 + 1u64)
+    // These lists start on a cache line and never grow, so no load of eight lanes from a row of 32 bytes
+    // crosses into the next line.
+    let mut integration: List[Integration] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
-    let mut turned: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    let mut turned: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut turned, cap64 + 1u64, REST_TURNED)
-    let mut positions: List[Inline[f32, 4]] = list.with_capacity(cap64 + 1u64)
+    let mut positions: List[Inline[f32, 4]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut positions, cap64 + 1u64, [0.0f32; 4])
-    let mut boxes: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    let mut boxes: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut boxes, cap64 + 1u64, [0.0f32; 8])
-    let mut damping_mass: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    let mut damping_mass: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut damping_mass, cap64 + 1u64, [0.0f32; 8])
-    let mut turns: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    let mut turns: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut turns, cap64 + 1u64, [0.0f32; 8])
-    let mut wrenches: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
+    let mut wrenches: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut wrenches, cap64 + 1u64, [0.0f32; 8])
-    let mut awake_rows: List[Inline[u32, 8]] = list.with_capacity(cap64 / 8 + 1)
+    let mut awake_rows: List[Inline[u32, 8]] = list.with_capacity_aligned(cap64 / 8 + 1, 64)
     list.fill(mut awake_rows, cap64 / 8 + 1, [cap; 8])
     // The last row stands for the world, like the last rows of `sims` and `states`.
-    let mut poses: List[PoseRow] = list.with_capacity(cap64 + 1u64)
+    let mut poses: List[PoseRow] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut poses, cap64 + 1u64, NO_POSE_ROW)
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
@@ -443,13 +445,13 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut contact_colors, cap64, 0u32)
     let mut active: List[u32] = list.with_capacity(cap64)
     list.fill(mut active, cap64, 0u32)
-    let mut movers: List[Mover] = list.with_capacity(cap64 / 8 + 1)
+    let mut movers: List[Mover] = list.with_capacity_aligned(cap64 / 8 + 1, 64)
     list.fill(mut movers, cap64 / 8 + 1, NO_MOVER)
-    let mut mover_ids: List[Inline[u32, 8]] = list.with_capacity(cap64 / 8 + 1)
+    let mut mover_ids: List[Inline[u32, 8]] = list.with_capacity_aligned(cap64 / 8 + 1, 64)
     list.fill(mut mover_ids, cap64 / 8 + 1, [0u32; 8])
-    let mut mover_gains: List[MoverGain] = list.with_capacity(cap64 / 8 + 1)
+    let mut mover_gains: List[MoverGain] = list.with_capacity_aligned(cap64 / 8 + 1, 64)
     list.fill(mut mover_gains, cap64 / 8 + 1, NO_MOVER_GAIN)
-    let mut moves: List[Move] = list.with_capacity(8)
+    let mut moves: List[Move] = list.with_capacity_aligned(8, 64)
     list.fill(mut moves, 8, NO_MOVE)
     let mut sweeps: List[Sweep] = list.with_capacity(cap64)
     list.fill(
@@ -462,9 +464,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
             rotation: math.QUAT_IDENTITY,
         ),
     )
-    // One row is enough, but a list of more than 256 KiB starts on a page of its own. There the lanes
-    // of the row lie at multiples of 32 bytes, so no load of eight of them crosses a cache line.
-    let mut hold: List[contact.Hold] = list.with_capacity(65u64)
+    let mut hold: List[contact.Hold] = list.with_capacity_aligned(1u64, 64)
     list.push(mut hold, contact.NO_HOLD)
     BodyStore(
         sims,
