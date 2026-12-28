@@ -178,6 +178,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
             hulls,
             boxes,
             spheres,
+            rest: [0u32; 6],
         )
     }
 }

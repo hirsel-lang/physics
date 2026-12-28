@@ -165,6 +165,8 @@ pub type Mover {
     hulls: u32,
     boxes: u32,
     spheres: u32,
+    // Fills the row up to 992 bytes, a multiple of 32.
+    rest: Inline[u32, 6],
 }
 
 // What the passes over one row of bodies hand on.
@@ -389,6 +391,7 @@ const NO_MOVER: Mover = Mover(
     hulls: 0u32,
     boxes: 0u32,
     spheres: 0u32,
+    rest: [0u32; 6],
 )
 
 const NO_MOVE: Move = Move(

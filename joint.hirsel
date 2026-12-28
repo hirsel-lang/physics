@@ -1993,7 +1993,8 @@ pub type JointEnd {
     frame: contact.Wide8,
     local: contact.Wide8,
     lot: u32,
-    rest: Inline[u32, 7],
+    // Fills the row up to 320 bytes: an `Inline` starts at a multiple of 8.
+    rest: Inline[u32, 6],
 }
 
 pub type SphericalBatch {
@@ -2159,7 +2160,7 @@ const EMPTY_END: JointEnd = JointEnd(
     frame: contact.ZERO8,
     local: contact.ZERO8,
     lot: 0u32,
-    rest: [0u32; 7],
+    rest: [0u32; 6],
 )
 
 const EMPTY_BATCH: SphericalBatch = SphericalBatch(
@@ -3391,7 +3392,6 @@ fn part_centers(
 }
 
 fn frame_ends(mut ends: List[JointEnd], lots: List[JointLot], at: u64, end: u64) noalloc {
-    let two: contact.Lane8 = simd.splat(2.0)
     for k in at .. end {
         let lot = view lots[ends[k].lot]
         let q = contact.Wide8(
@@ -3403,7 +3403,8 @@ fn frame_ends(mut ends: List[JointEnd], lots: List[JointLot], at: u64, end: u64)
         // `math.q_rotate` in its order of operations.
         let r = ends[k].local
         let t = contact.add8(contact.cross8(q, r), contact.scale8(qw, r))
-        ends[k].frame = contact.add8(r, contact.scale8(two, contact.cross8(q, t)))
+        let half = contact.cross8(q, t)
+        ends[k].frame = contact.add8(r, contact.add8(half, half))
     }
 }
 
@@ -3544,7 +3545,6 @@ fn turn_ends(
     at: u64,
     end: u64,
 ) noalloc {
-    let two: contact.Lane8 = simd.splat(2.0)
     for k in at .. end {
         let row = view lots[ends[k].lot]
         let q = contact.Wide8(
@@ -3555,7 +3555,8 @@ fn turn_ends(
         let qw: contact.Lane8 = inline.lanes(row.motion, 80u64)
         let f = ends[k].frame
         let t = contact.add8(contact.cross8(q, f), contact.scale8(qw, f))
-        let r = contact.add8(f, contact.scale8(two, contact.cross8(q, t)))
+        let half = contact.cross8(q, t)
+        let r = contact.add8(f, contact.add8(half, half))
         ends[k].anchor = r
         let ixx: contact.Lane8 = inline.lanes(row.inertia, 0u64)
         let ixy: contact.Lane8 = inline.lanes(row.inertia, 8u64)
@@ -4550,14 +4551,12 @@ fn push_ends(
     end: u64,
     against: bool,
 ) noalloc {
-    let start: contact.Lane8 = simd.splat(-0.0f32)
-    let start3 = contact.Wide8(x: start, y: start, z: start)
     if against {
         for k in at .. end {
             let p = push[k - at]
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
-            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            let torque = contact.cross8(ends[k].anchor, p)
             let v = contact.Wide8(
                 x: inline.lanes(lots[l].motion, 0u64),
                 y: inline.lanes(lots[l].motion, 8u64),
@@ -4597,7 +4596,7 @@ fn push_ends(
             let p = push[k - at]
             let l = ends[k].lot
             let mass: contact.Lane8 = inline.lanes(lots[l].mass, 0u64)
-            let torque = contact.add8(contact.cross8(ends[k].anchor, p), start3)
+            let torque = contact.cross8(ends[k].anchor, p)
             let v = contact.Wide8(
                 x: inline.lanes(lots[l].motion, 0u64),
                 y: inline.lanes(lots[l].motion, 8u64),
@@ -4728,14 +4727,12 @@ fn push_span_both(
     at: u64,
     end: u64,
 ) noalloc {
-    let start: contact.Lane8 = simd.splat(-0.0f32)
-    let start3 = contact.Wide8(x: start, y: start, z: start)
     for k in at .. end {
         let p = push[k - at]
         let la = ends_a[k].lot
         let ra = ends_a[k].anchor
         let ma: contact.Lane8 = inline.lanes(lots[la].mass, 0u64)
-        let ta = contact.add8(contact.cross8(ra, p), start3)
+        let ta = contact.cross8(ra, p)
         let va = contact.Wide8(
             x: inline.lanes(lots[la].motion, 0u64),
             y: inline.lanes(lots[la].motion, 8u64),
@@ -4769,7 +4766,7 @@ fn push_span_both(
         let lb = ends_b[k].lot
         let rb = ends_b[k].anchor
         let mb: contact.Lane8 = inline.lanes(lots[lb].mass, 0u64)
-        let tb = contact.add8(contact.cross8(rb, p), start3)
+        let tb = contact.cross8(rb, p)
         let vb = contact.Wide8(
             x: inline.lanes(lots[lb].motion, 0u64),
             y: inline.lanes(lots[lb].motion, 8u64),
