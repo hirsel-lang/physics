@@ -703,11 +703,12 @@ fn run_bench(s: Scene, characters: u32, ticks: u32, clock: Clock, out: Stdout) w
     mix_world(mut h, sim.world)
     let mut captures: List[u64] = list.new()
     let mut restores: List[u64] = list.new()
+    let mut snap = physics.snapshot.new_snapshot_slot(sim.world)
     for _ in 0u32 .. SNAPSHOTS {
         let t0 = host.mono_ns(clock)
-        let snap = physics.capture_world_snapshot(sim.world)
+        result.unwrap(physics.snapshot.capture_into(mut snap, sim.world))
         let t1 = host.mono_ns(clock)
-        physics.restore_world_snapshot(mut sim.world, snap)
+        result.unwrap(physics.snapshot.restore_snapshot(mut sim.world, snap))
         list.push(mut restores, host.mono_ns(clock) - t1)
         list.push(mut captures, t1 - t0)
     }

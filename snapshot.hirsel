@@ -1,8 +1,6 @@
-//! Rollback-exact flat PhysicsSnapshot serialization and deterministic SHA-256 state hashing.
+//! Reusable rollback slots and deterministic SHA-256 state hashing.
 
-// Everything a later step or a caller can read from a World. A field added to World, or state a step
-// carries to the next one, belongs here too.
-pub type BodySnapshot {
+type BodySnapshot {
     sim: body.BodySim,
     turned: Inline[f32, 8],
     position: Inline[f32, 4],
@@ -15,15 +13,21 @@ pub type BodySnapshot {
     shape: shape.Shape,
 }
 
-pub type PhysicsSnapshot {
+pub type SnapshotError: key = SnapshotCapacity | InvalidSnapshot
+
+pub opaque type PhysicsSnapshot {
+    captured: bool,
+    slept: bool,
+    has_wrench: bool,
     tick: u32,
     config: physics.WorldConfig,
     bodies: List[BodySnapshot],
     body_life: body.BodyLife,
-    // Each contact's pair indexes `pairs` followed by `loose`.
+    // Contacts index the compact prefix of retained pairs followed by the loose rows.
     contacts: List[contact.ActiveContact],
     pairs: List[contact.CachedPair],
-    loose: List[contact.CachedPair],
+    retained: u64,
+    place: List[u32],
     resting: List[contact.Resting],
     // The entries of the last stored generation. Nothing reads an older one.
     warm_entries: List[contact.WarmStartEntry],
@@ -41,189 +45,365 @@ pub type PhysicsSnapshot {
     spherical_order: List[u32],
 }
 
-fn copy_first[T: plain](xs: List[T], n: u64) -> List[T] {
-    let mut out: List[T] = list.with_capacity(n)
-    list.append(mut out, list.slice(xs, 0u64, n))
-    out
-}
-
-fn copy_rows[T: plain](rows: Columns[T], n: u32) -> List[T] {
-    let mut out: List[T] = list.with_capacity(int.widen(n))
-    for i in 0u32 .. n {
-        let Some(row) = columns.get(rows, int.widen(i)) else {
-            fail("snapshot row out of range")
-        }
-        list.push(mut out, row)
-    }
-    out
-}
-
-pub fn capture_snapshot(w: physics.World) -> PhysicsSnapshot {
-    let mut bodies: List[BodySnapshot] = list.with_capacity(int.widen(w.bodies.count))
-    for i in 0u32 .. w.bodies.count {
-        let at: u64 = int.widen(i)
-        let Some(sim) = columns.get(w.bodies.sims, at) else {
-            break
-        }
-        let Some(state) = columns.get(w.bodies.states, at) else {
-            break
-        }
-        let Some(meta) = columns.get(w.bodies.metas, at) else {
-            break
-        }
-        list.push(
-            mut bodies,
-            BodySnapshot(
-                sim,
-                turned: w.bodies.turned[at],
-                position: w.bodies.positions[at],
-                box: w.bodies.boxes[at],
-                damping_mass: w.bodies.damping_mass[at],
-                turn: w.bodies.turns[at],
-                wrench: w.bodies.wrenches[at],
-                state,
-                meta,
-                shape: w.bodies.shapes[at],
-            ),
-        )
-    }
-    let capacity = contact.warm_capacity(w.contacts.warm_start)
-    let mut warm_entries: List[
-        contact.WarmStartEntry,
-    ] = list.with_capacity(int.widen(w.contacts.count))
-    for i in 0u32 .. capacity {
-        if w.contacts.warm_start.entries.stamp[i] == w.contacts.warm_start.stamp {
-            list.push(
-                mut warm_entries,
-                contact.get_warm_start_entry(w.contacts.warm_start.entries, i),
-            )
-        }
-    }
-    let mut pairs: List[contact.CachedPair] = list.with_capacity(w.contacts.pairs.count)
+/// Allocate once after sizing the world's contact and joint storage. An empty slot cannot restore.
+pub fn new_snapshot_slot(w: physics.World) -> PhysicsSnapshot {
+    let bodies: u64 = int.widen(w.bodies.capacity)
     let rows = list.len(w.contacts.pairs.rows)
-    let mut place: List[u32] = list.with_capacity(rows)
-    list.fill(mut place, rows, 0u32)
-    for i in 0u64 .. w.contacts.pairs.count {
-        let slot = w.contacts.pairs.order[i]
-        place[slot] = int.truncate(i)
-        list.push(mut pairs, w.contacts.pairs.rows[slot])
-    }
-    let mut loose: List[contact.CachedPair] = list.with_capacity(w.contacts.pairs.loose_count)
-    for i in 0u64 .. w.contacts.pairs.loose_count {
-        let slot = w.contacts.pairs.loose[i]
-        place[slot] = int.truncate(w.contacts.pairs.count + i)
-        list.push(mut loose, w.contacts.pairs.rows[slot])
-    }
-    let mut contacts = copy_rows(w.contacts.contacts, w.contacts.count)
-    for i in 0u64 .. list.len(contacts) {
-        contacts[i].pair = place[int.widen(contacts[i].pair)]
-    }
+    let contacts: u64 = int.widen(w.contacts.capacity)
+    let shots: u64 = int.widen(w.projectiles.capacity)
     PhysicsSnapshot(
-        pairs,
-        tick: w.tick,
+        captured: false,
+        tick: 0,
         config: w.config,
-        bodies,
-        body_life: body.capture_life(w.bodies),
-        contacts,
-        loose,
-        resting: copy_first(w.contacts.pairs.resting, list.len(w.contacts.pairs.resting)),
-        warm_entries,
-        characters: copy_rows(w.characters, w.char_count),
-        vehicles: copy_rows(w.vehicles, w.veh_count),
-        proj_active_count: w.projectiles.active_count,
-        projectiles: copy_rows(w.projectiles.items, w.projectiles.capacity),
+        slept: false,
+        has_wrench: false,
+        bodies: list.with_capacity(bodies),
+        body_life: body.new_life(bodies),
+        contacts: list.with_capacity(contacts),
+        pairs: list.with_capacity(rows),
+        retained: 0,
+        place: list.filled(rows, 0u32),
+        resting: list.with_capacity(list.capacity(w.contacts.pairs.resting)),
+        warm_entries: list.with_capacity(contacts),
+        characters: list.with_capacity(int.widen(w.char_capacity)),
+        vehicles: list.with_capacity(int.widen(w.veh_capacity)),
+        proj_active_count: 0,
+        projectiles: list.with_capacity(shots),
         materials: w.projectiles.materials,
-        projectile_hits: copy_first(w.projectile_hits, int.widen(w.projectile_hit_count)),
-        distance_joints: copy_first(w.distance_joints, list.len(w.distance_joints)),
-        weld_joints: copy_first(w.weld_joints, list.len(w.weld_joints)),
-        revolute_joints: copy_first(w.revolute_joints, list.len(w.revolute_joints)),
-        tire_joints: copy_first(w.tire_joints, list.len(w.tire_joints)),
-        spherical_joints: copy_first(w.spherical_joints, list.len(w.spherical_joints)),
-        spherical_order: copy_first(w.spherical_order, list.len(w.spherical_order)),
+        projectile_hits: list.with_capacity(shots),
+        distance_joints: list.with_capacity(list.capacity(w.distance_joints)),
+        weld_joints: list.with_capacity(list.capacity(w.weld_joints)),
+        revolute_joints: list.with_capacity(list.capacity(w.revolute_joints)),
+        tire_joints: list.with_capacity(list.capacity(w.tire_joints)),
+        spherical_joints: list.with_capacity(list.capacity(w.spherical_joints)),
+        spherical_order: list.with_capacity(list.capacity(w.spherical_order)),
     )
 }
 
-// Make `dst` equal `src`, allocating only when `src` is longer than `dst` can hold.
-fn copy_over[T: plain](mut dst: List[T], src: List[T]) {
-    let n = list.len(src)
-    if list.len(dst) > n {
-        list.truncate(mut dst, n)
-    }
-    let kept = list.len(dst)
-    list.copy_from_slice(mut dst, 0u64, list.slice(src, 0u64, kept))
-    if kept < n {
-        list.append(mut dst, list.slice(src, kept, n))
+fn reserve_like[T](mut dst: List[T], src: List[T]) {
+    if list.capacity(dst) < list.capacity(src) {
+        list.reserve(mut dst, list.capacity(src) - list.len(dst))
     }
 }
 
-/// Make `w` the captured world. `w` must have the capacities the snapshot was taken with, except for
-/// contacts. Restoring into the world the snapshot came from allocates nothing; another world may
-/// grow its contact storage and joint lists.
-pub fn restore_snapshot(mut w: physics.World, snap: PhysicsSnapshot) {
-    let cfg = snap.config
-    if cfg.body_capacity != w.bodies.capacity
-        || cfg.character_capacity != w.char_capacity
-        || cfg.vehicle_capacity != w.veh_capacity
-        || cfg.projectile_capacity != w.projectiles.capacity {
-        fail("snapshot is of a world with other capacities")
-    }
-    w.tick = snap.tick
-    w.config = cfg
-    w.bodies.count = int.narrow(list.len(snap.bodies))
-    for i in 0u32 .. w.bodies.count {
-        let at: u64 = int.widen(i)
-        body.set_body_sim(mut w.bodies.sims, i, snap.bodies[at].sim)
-        w.bodies.turned[at] = snap.bodies[at].turned
-        w.bodies.positions[at] = snap.bodies[at].position
-        w.bodies.boxes[at] = snap.bodies[at].box
-        w.bodies.damping_mass[at] = snap.bodies[at].damping_mass
-        w.bodies.turns[at] = snap.bodies[at].turn
-        w.bodies.wrenches[at] = snap.bodies[at].wrench
-        body.set_body_state(mut w.bodies.states, i, snap.bodies[at].state)
-        body.set_body_meta(mut w.bodies.metas, i, snap.bodies[at].meta)
-        w.bodies.shapes[at] = snap.bodies[at].shape
-        w.bodies.sims.contact_revision[i] = snap.bodies[at].sim.contact_revision
-        w.bodies.metas.contact_revision[i] = snap.bodies[at].meta.contact_revision
-    }
-    w.bodies.has_wrench = true
-    body.restore_life(mut w.bodies, snap.body_life)
-    contact.restore_pairs(mut w.contacts.pairs, snap.pairs, snap.loose)
-    copy_over(mut w.contacts.pairs.resting, snap.resting)
-    contact.reserve_contacts(mut w.contacts, int.narrow(list.len(snap.contacts)))
-    w.contacts.count = int.narrow(list.len(snap.contacts))
-    contact.edited(mut w.contacts)
-    for i in 0u32 .. w.contacts.count {
-        contact.set_contact(mut w.contacts.contacts, i, snap.contacts[int.widen(i)])
-    }
-    contact.restore_warm_start(mut w.contacts.warm_start, snap.warm_entries)
-    w.char_count = int.narrow(list.len(snap.characters))
-    for i in 0u32 .. w.char_count {
-        character.set_character(mut w.characters, i, snap.characters[int.widen(i)])
-    }
-    w.veh_count = int.narrow(list.len(snap.vehicles))
-    for i in 0u32 .. w.veh_count {
-        vehicle.set_vehicle(mut w.vehicles, i, snap.vehicles[int.widen(i)])
-    }
-    w.projectiles.active_count = snap.proj_active_count
-    w.projectiles.materials = snap.materials
-    for i in 0u32 .. w.projectiles.capacity {
-        ballistics.set_projectile(mut w.projectiles.items, i, snap.projectiles[int.widen(i)])
-    }
-    w.projectile_hit_count = int.narrow(list.len(snap.projectile_hits))
-    list.copy_from_slice(mut w.projectile_hits, 0u64, snap.projectile_hits)
-    copy_over(mut w.distance_joints, snap.distance_joints)
-    copy_over(mut w.weld_joints, snap.weld_joints)
-    copy_over(mut w.revolute_joints, snap.revolute_joints)
-    copy_over(mut w.tire_joints, snap.tire_joints)
-    copy_over(mut w.spherical_joints, snap.spherical_joints)
-    copy_over(mut w.spherical_order, snap.spherical_order)
-    joint.restore_colors(mut w.spherical_colors, w.spherical_joints, w.bodies)
+/// Optional setup for replay in a second world with the same fixed capacities.
+pub fn reserve_restore(mut w: physics.World, slot: PhysicsSnapshot) {
+    contact.reserve_replay(
+        mut w.contacts,
+        int.narrow(list.capacity(slot.contacts)),
+        list.capacity(slot.pairs),
+    )
+    reserve_like(mut w.contacts.pairs.resting, slot.resting)
+    reserve_like(mut w.distance_joints, slot.distance_joints)
+    reserve_like(mut w.weld_joints, slot.weld_joints)
+    reserve_like(mut w.revolute_joints, slot.revolute_joints)
+    reserve_like(mut w.tire_joints, slot.tire_joints)
+    reserve_like(mut w.spherical_joints, slot.spherical_joints)
+    reserve_like(mut w.spherical_order, slot.spherical_order)
     joint.reserve_plan(
         mut w.spherical_plan,
         mut w.spherical_batches,
-        list.len(w.spherical_order),
+        list.capacity(slot.spherical_order),
         w.bodies,
     )
+}
+
+fn fits[T](dst: List[T], src: List[T]) -> bool noalloc {
+    list.len(src) <= list.capacity(dst)
+}
+
+fn replace[T: plain](mut dst: List[T], src: List[T]) noalloc {
+    list.clear(mut dst)
+    assert(list.append_within(mut dst, src))
+}
+
+fn read_rows[T: plain](mut dst: List[T], src: Columns[T], n: u32) noalloc {
+    list.clear(mut dst)
+    for i in 0u64 .. int.widen(n) {
+        assert(list.push_within(mut dst, option.unwrap(columns.get(src, i))))
+    }
+}
+
+fn write_rows[T: plain](mut dst: Columns[T], src: List[T]) noalloc {
+    for i in 0u64 .. list.len(src) {
+        let _ = columns.set(mut dst, i, src[i])
+    }
+}
+
+fn world_storage(w: physics.World) -> bool noalloc {
+    let n: u64 = int.widen(w.bodies.capacity)
+    let rows = list.len(w.contacts.pairs.rows)
+    let table = columns.len(w.contacts.warm_start.entries)
+    w.config.body_capacity == w.bodies.capacity
+        && w.config.character_capacity == w.char_capacity
+        && w.config.vehicle_capacity == w.veh_capacity
+        && w.config.projectile_capacity == w.projectiles.capacity
+        && body.life_fits(w.bodies.life, n)
+        && columns.len(w.bodies.sims) >= n
+        && columns.len(w.bodies.states) >= n
+        && columns.len(w.bodies.metas) >= n
+        && list.len(w.bodies.turned) >= n
+        && list.len(w.bodies.positions) >= n
+        && list.len(w.bodies.boxes) >= n
+        && list.len(w.bodies.damping_mass) >= n
+        && list.len(w.bodies.turns) >= n
+        && list.len(w.bodies.wrenches) >= n
+        && list.len(w.bodies.shapes) >= n
+        && list.len(w.spherical_colors) >= n
+        && columns.len(w.characters) >= int.widen(w.char_capacity)
+        && columns.len(w.vehicles) >= int.widen(w.veh_capacity)
+        && columns.len(w.projectiles.items) >= int.widen(w.projectiles.capacity)
+        && list.len(w.projectile_hits) >= int.widen(w.projectiles.capacity)
+        && columns.len(w.contacts.contacts) >= int.widen(w.contacts.capacity)
+        && list.len(w.contacts.pairs.order) == rows
+        && list.len(w.contacts.pairs.loose) == rows
+        && list.len(w.contacts.pairs.free) == rows
+        && list.len(w.contacts.pairs.previous) == rows
+        && table == 1u64 + int.widen(w.contacts.warm_start.mask)
+        && (table & (table - 1)) == 0
+        && w.contacts.warm_start.stamp != 0
+}
+
+fn compatible(w: physics.World, cfg: physics.WorldConfig) -> bool noalloc {
+    w.bodies.capacity == cfg.body_capacity
+        && w.char_capacity == cfg.character_capacity
+        && w.veh_capacity == cfg.vehicle_capacity
+        && w.projectiles.capacity == cfg.projectile_capacity
+}
+
+fn check_capture(slot: PhysicsSnapshot, w: physics.World) -> Result[(), SnapshotError] noalloc {
+    let pool = view w.contacts
+    let cache = view pool.pairs
+    let rows = list.len(cache.rows)
+    if !world_storage(w)
+        || w.bodies.count > w.bodies.capacity
+        || w.char_count > w.char_capacity
+        || w.veh_count > w.veh_capacity
+        || w.projectiles.active_count > w.projectiles.capacity
+        || w.projectile_hit_count > w.projectiles.capacity
+        || pool.count > pool.capacity
+        || cache.count > rows
+        || cache.loose_count > rows - cache.count
+        || cache.count + cache.loose_count > 0xffff_ffffu64 {
+        return Error(InvalidSnapshot)
+    }
+    if !compatible(w, slot.config)
+        || int.widen(w.bodies.count) > list.capacity(slot.bodies)
+        || int.widen(w.char_count) > list.capacity(slot.characters)
+        || int.widen(w.veh_count) > list.capacity(slot.vehicles)
+        || int.widen(w.projectiles.capacity) > list.capacity(slot.projectiles)
+        || int.widen(w.projectile_hit_count) > list.capacity(slot.projectile_hits)
+        || int.widen(pool.count) > list.capacity(slot.contacts)
+        || cache.count + cache.loose_count > list.capacity(slot.pairs)
+        || !fits(slot.resting, cache.resting)
+        || !fits(slot.distance_joints, w.distance_joints)
+        || !fits(slot.weld_joints, w.weld_joints)
+        || !fits(slot.revolute_joints, w.revolute_joints)
+        || !fits(slot.tire_joints, w.tire_joints)
+        || !fits(slot.spherical_joints, w.spherical_joints)
+        || !fits(slot.spherical_order, w.spherical_order) {
+        return Error(SnapshotCapacity)
+    }
+    for id in w.spherical_order {
+        if int.widen(id) >= list.len(w.spherical_joints)
+            || option.is_none(w.spherical_joints[id].joint) {
+            return Error(InvalidSnapshot)
+        }
+    }
+    for s in w.spherical_joints {
+        if let Some(j) = s.joint {
+            if j.body_a >= w.bodies.count || j.body_b >= w.bodies.count || j.color >= 32 {
+                return Error(InvalidSnapshot)
+            }
+        }
+    }
+    let mut warm = 0u64
+    for i in 0u32 .. contact.warm_capacity(pool.warm_start) {
+        if pool.warm_start.entries.stamp[i] == pool.warm_start.stamp {
+            warm += 1
+        }
+    }
+    if warm > list.capacity(slot.warm_entries) {
+        return Error(SnapshotCapacity)
+    }
+    Ok(())
+}
+
+fn pair_row(cache: contact.PairCache, i: u64) -> u64 noalloc {
+    if i < cache.count {
+        cache.order[i]
+    } else {
+        cache.loose[i - cache.count]
+    }
+}
+
+// Scratch only. A refusal leaves every row of the previous capture readable.
+fn map_pairs(mut place: List[u32], pool: contact.ContactPool) -> Result[(), SnapshotError] noalloc {
+    let cache = view pool.pairs
+    let used = cache.count + cache.loose_count
+    list.fill_slice(mut place, 0, list.len(place), 0xffff_ffffu32)
+    for i in 0u64 .. used {
+        let row = pair_row(cache, i)
+        if row >= list.len(cache.rows) || cache.rows[row].point_count > 4 {
+            return Error(InvalidSnapshot)
+        }
+        if row >= list.len(place) {
+            return Error(SnapshotCapacity)
+        }
+        if place[row] != 0xffff_ffffu32 {
+            return Error(InvalidSnapshot)
+        }
+        place[row] = int.narrow(i)
+    }
+    for i in 0u32 .. pool.count {
+        let row: u64 = int.widen(pool.contacts.pair[i])
+        if row >= list.len(place) || place[row] == 0xffff_ffffu32 {
+            return Error(InvalidSnapshot)
+        }
+    }
+    Ok(())
+}
+
+/// Replace one slot at a tick boundary. Failure preserves the previous capture.
+pub fn capture_into(
+    mut slot: PhysicsSnapshot,
+    w: physics.World,
+) -> Result[(), SnapshotError] noalloc {
+    check_capture(slot, w)?
+    map_pairs(mut slot.place, w.contacts)?
+    slot.tick = w.tick
+    slot.config = w.config
+    slot.slept = w.bodies.slept
+    slot.has_wrench = w.bodies.has_wrench
+    body.copy_life(mut slot.body_life, w.bodies.life)
+    list.clear(mut slot.bodies)
+    for i in 0u64 .. int.widen(w.bodies.count) {
+        let row = BodySnapshot(
+            sim: option.unwrap(columns.get(w.bodies.sims, i)),
+            turned: w.bodies.turned[i],
+            position: w.bodies.positions[i],
+            box: w.bodies.boxes[i],
+            damping_mass: w.bodies.damping_mass[i],
+            turn: w.bodies.turns[i],
+            wrench: w.bodies.wrenches[i],
+            state: option.unwrap(columns.get(w.bodies.states, i)),
+            meta: option.unwrap(columns.get(w.bodies.metas, i)),
+            shape: w.bodies.shapes[i],
+        )
+        assert(list.push_within(mut slot.bodies, row))
+    }
+    let cache = view w.contacts.pairs
+    slot.retained = cache.count
+    list.clear(mut slot.pairs)
+    for i in 0u64 .. cache.count + cache.loose_count {
+        assert(list.push_within(mut slot.pairs, cache.rows[pair_row(cache, i)]))
+    }
+    list.clear(mut slot.contacts)
+    for i in 0u32 .. w.contacts.count {
+        let mut row = contact.get_contact(w.contacts.contacts, i)
+        row.pair = slot.place[row.pair]
+        assert(list.push_within(mut slot.contacts, row))
+    }
+    replace(mut slot.resting, cache.resting)
+    list.clear(mut slot.warm_entries)
+    let table = view w.contacts.warm_start
+    for i in 0u32 .. contact.warm_capacity(table) {
+        if table.entries.stamp[i] == table.stamp {
+            assert(list.push_within(
+                mut slot.warm_entries,
+                contact.get_warm_start_entry(table.entries, i),
+            ))
+        }
+    }
+    read_rows(mut slot.characters, w.characters, w.char_count)
+    read_rows(mut slot.vehicles, w.vehicles, w.veh_count)
+    slot.proj_active_count = w.projectiles.active_count
+    slot.materials = w.projectiles.materials
+    read_rows(mut slot.projectiles, w.projectiles.items, w.projectiles.capacity)
+    replace(
+        mut slot.projectile_hits,
+        list.slice(w.projectile_hits, 0, int.widen(w.projectile_hit_count)),
+    )
+    replace(mut slot.distance_joints, w.distance_joints)
+    replace(mut slot.weld_joints, w.weld_joints)
+    replace(mut slot.revolute_joints, w.revolute_joints)
+    replace(mut slot.tire_joints, w.tire_joints)
+    replace(mut slot.spherical_joints, w.spherical_joints)
+    replace(mut slot.spherical_order, w.spherical_order)
+    slot.captured = true
+    Ok(())
+}
+
+/// Restore without consuming the slot. Failure leaves the destination unchanged.
+pub fn restore_snapshot(
+    mut w: physics.World,
+    slot: PhysicsSnapshot,
+) -> Result[(), SnapshotError] noalloc {
+    if !slot.captured || !world_storage(w) {
+        return Error(InvalidSnapshot)
+    }
+    if !compatible(w, slot.config)
+        || list.len(slot.contacts) > int.widen(w.contacts.capacity)
+        || list.len(slot.pairs) > list.len(w.contacts.pairs.rows)
+        || 2 * list.len(slot.warm_entries) > columns.len(w.contacts.warm_start.entries)
+        || !fits(w.contacts.pairs.resting, slot.resting)
+        || !fits(w.distance_joints, slot.distance_joints)
+        || !fits(w.weld_joints, slot.weld_joints)
+        || !fits(w.revolute_joints, slot.revolute_joints)
+        || !fits(w.tire_joints, slot.tire_joints)
+        || !fits(w.spherical_joints, slot.spherical_joints)
+        || !fits(w.spherical_order, slot.spherical_order)
+        || list.len(slot.spherical_order) > list.len(w.spherical_plan.singles) {
+        return Error(SnapshotCapacity)
+    }
+    w.tick = slot.tick
+    w.config = slot.config
+    w.bodies.count = int.narrow(list.len(slot.bodies))
+    for i in 0u64 .. list.len(slot.bodies) {
+        let row = view slot.bodies[i]
+        let _ = columns.set(mut w.bodies.sims, i, row.sim)
+        w.bodies.turned[i] = row.turned
+        w.bodies.positions[i] = row.position
+        w.bodies.boxes[i] = row.box
+        w.bodies.damping_mass[i] = row.damping_mass
+        w.bodies.turns[i] = row.turn
+        w.bodies.wrenches[i] = row.wrench
+        let _ = columns.set(mut w.bodies.states, i, row.state)
+        let _ = columns.set(mut w.bodies.metas, i, row.meta)
+        w.bodies.shapes[i] = row.shape
+    }
+    body.copy_life(mut w.bodies.life, slot.body_life)
+    body.touch(mut w.bodies)
+    w.bodies.has_wrench = slot.has_wrench
+    w.bodies.settled = false
+    w.bodies.slept = slot.slept
+    contact.restore_pairs(mut w.contacts.pairs, slot.pairs, slot.retained)
+    replace(mut w.contacts.pairs.resting, slot.resting)
+    w.contacts.count = int.narrow(list.len(slot.contacts))
+    write_rows(mut w.contacts.contacts, slot.contacts)
+    contact.edited(mut w.contacts)
+    w.contacts.walk.valid = false
+    w.contacts.unpacked = true
+    contact.restore_warm_start(mut w.contacts.warm_start, slot.warm_entries)
+    w.char_count = int.narrow(list.len(slot.characters))
+    write_rows(mut w.characters, slot.characters)
+    w.veh_count = int.narrow(list.len(slot.vehicles))
+    write_rows(mut w.vehicles, slot.vehicles)
+    w.projectiles.active_count = slot.proj_active_count
+    w.projectiles.materials = slot.materials
+    write_rows(mut w.projectiles.items, slot.projectiles)
+    w.projectile_hit_count = int.narrow(list.len(slot.projectile_hits))
+    list.copy_from_slice(mut w.projectile_hits, 0, slot.projectile_hits)
+    replace(mut w.distance_joints, slot.distance_joints)
+    replace(mut w.weld_joints, slot.weld_joints)
+    replace(mut w.revolute_joints, slot.revolute_joints)
+    replace(mut w.tire_joints, slot.tire_joints)
+    replace(mut w.spherical_joints, slot.spherical_joints)
+    replace(mut w.spherical_order, slot.spherical_order)
+    joint.restore_colors(mut w.spherical_colors, w.spherical_joints, w.bodies)
+    w.spherical_plan.current = false
+    w.spherical_batch_count = 0
+    Ok(())
 }
 
 fn sha_add_u32(mut h: std.sha256.Sha256, v: u32) noalloc {

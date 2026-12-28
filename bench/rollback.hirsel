@@ -368,7 +368,8 @@ pub fn replay(at: u32, changed: bool, fresh: bool, shards: u32) -> (u32, u32) {
                 play(mut two, tick)
             }
             let known = list.len(two.ids)
-            let snap = physics.capture_world_snapshot(two.world)
+            let mut snap = physics.snapshot.new_snapshot_slot(two.world)
+            result.unwrap(physics.snapshot.capture_into(mut snap, two.world))
             let before = digest(two.world)
             assert(two.world.contacts.count > 0u32)
             for i in 0u32 .. two.world.bodies.count {
@@ -382,15 +383,13 @@ pub fn replay(at: u32, changed: bool, fresh: bool, shards: u32) -> (u32, u32) {
             }
             if fresh {
                 two.world = physics.new_world(config())
-                physics.restore_world_snapshot(mut two.world, snap)
-            } else {
-                // Rolling a world back to its own snapshot allocates nothing.
-                result.unwrap(
-                    bound bytes 0 {
-                        physics.restore_world_snapshot(mut two.world, snap)
-                    },
-                )
+                physics.snapshot.reserve_restore(mut two.world, snap)
             }
+            result.unwrap(
+                bound bytes 0 {
+                    result.unwrap(physics.snapshot.restore_snapshot(mut two.world, snap))
+                },
+            )
             list.truncate(mut two.ids, known)
             if digest(two.world) != before {
                 return (tick + 1u32, asleep)

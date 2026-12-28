@@ -589,8 +589,7 @@ pub fn warm_start_lookup(tbl: WarmStartTable, raw_key: u64) -> Option[WarmStartE
 }
 
 // Replace the table's contents with the entries a snapshot kept.
-pkg fn restore_warm_start(mut tbl: WarmStartTable, entries: List[WarmStartEntry]) {
-    reserve_warm_start(mut tbl, int.narrow(list.len(entries)))
+pkg fn restore_warm_start(mut tbl: WarmStartTable, entries: List[WarmStartEntry]) noalloc {
     warm_start_advance_stamp(mut tbl)
     for e in entries {
         let slot = warm_start_destination(tbl, e.key)
@@ -2463,21 +2462,37 @@ fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
     cache.count = kept
 }
 
-pkg fn restore_pairs(mut cache: PairCache, pairs: List[CachedPair], loose: List[CachedPair]) {
-    let used = list.len(pairs) + list.len(loose)
-    if used > list.len(cache.rows) {
-        cache.available = 0u64
-        grow_pairs(mut cache, used)
+pkg fn reserve_replay(mut pool: ContactPool, contacts: u32, rows: u64) {
+    reserve_contacts(mut pool, contacts)
+    if rows > list.len(pool.pairs.rows) {
+        grow_pairs(mut pool.pairs, rows)
     }
-    cache.count = list.len(pairs)
-    list.copy_from_slice(mut cache.rows, 0u64, pairs)
-    for i in 0u64 .. cache.count {
+    if 2u64 * int.widen(contacts) > columns.len(pool.warm_start.entries) {
+        let mut larger_table = warm_table_for(contacts)
+        for i in 0u32 .. warm_capacity(pool.warm_start) {
+            if pool.warm_start.entries.stamp[i] == pool.warm_start.stamp {
+                let mut e = get_warm_start_entry(pool.warm_start.entries, i)
+                e.stamp = larger_table.stamp
+                let at = warm_start_destination(larger_table, e.key)
+                set_warm_start_entry(mut larger_table.entries, at, e)
+            }
+        }
+        pool.warm_start = take larger_table
+    }
+}
+
+pkg fn restore_pairs(mut cache: PairCache, rows: List[CachedPair], count: u64) noalloc {
+    let used = list.len(rows)
+    cache.count = count
+    cache.cursor = 0
+    cache.end = 0
+    list.copy_from_slice(mut cache.rows, 0, rows)
+    for i in 0u64 .. count {
         cache.order[i] = i
     }
-    list.copy_from_slice(mut cache.rows, cache.count, loose)
-    cache.loose_count = list.len(loose)
+    cache.loose_count = used - count
     for i in 0u64 .. cache.loose_count {
-        cache.loose[i] = cache.count + i
+        cache.loose[i] = count + i
     }
     let cap = list.len(cache.free)
     cache.available = cap - used

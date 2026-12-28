@@ -28,7 +28,7 @@ Additional algorithmic mechanisms studied from:
 - `vehicle` — Wheeled (`TireJoint` + anti-roll + pitch/roll guard), Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model with ground effect). Wheel and ground-effect rays see the voxel world and every other body, the vehicle's own excepted; a wheel standing on a dynamic body pushes it down with the equal and opposite impulse. A wheel stands on what its ray first hits within its travel, at the hit face's true normal, unless that face is steeper than 80 degrees from world up (a stair riser, a wall), which is no ground, as Jolt's `VehicleCollisionTesterRay` rejects it; over nothing or a wall it hangs at its suspension limit. Collective runs from 0 (`min_lift_ratio` × m·g, a descent) to 1 (`max_lift_ratio` × m·g); the defaults 0.45 and 1.55 put the hover at 0.5, and `hover_collective` returns it for any `HeliConfig`. `wheel_support` gives a client the support (body, point, normal, distance) a wheel stands on, exactly as the server's vehicle step computes it; it reads any caller-owned `BodyStore` and skips one `ignore` body (the step passes the vehicle's own), so a client needs no `World` and changes no body to ask. A vehicle whose chassis sleeps is not stepped: no force, no rays. Each grounded tire is an island edge between the chassis and the body under it, so they sleep together and a support that moves wakes the vehicle; `notify_voxel_edit` also wakes a sleeping vehicle whose wheel rays meet the edit.
 - `ballistics` — Fixed-step gravity + quadratic drag, multi-segment DDA material penetration & ricochet, one `ProjectileHit` per shot per tick (shot, point, normal, voxel or body struck), and 64-tick `PoseRing` hitbox rewind queries over frames whose hitbox capacity the caller sets (`new_pose_frame`, `new_pose_ring`). A hitbox is a capsule, an OBB or a convex hull. Hulls live once each in a `HullTable` (`new_hull_table`), built before any frame names them and never changed; a hull hitbox (`make_hull_hitbox`) holds only its transform and hull id, so every ring slot is the size of an OBB hitbox (78 bytes) and rings that share hulls share one table. Every ring query takes the table, and `ray_vs_hitbox` tests a segment against any recorded hitbox.
 - Body pairs keep the last full collision and refresh separations from the original anchors while the relative motion stays within Box3D’s recycling limits. Voxel manifolds are regenerated each step. Use `body.set_transform`, `body.set_shape`, `body.set_mass_and_inertia`, `body.set_body_meta` and `body.set_body_sim` for edits so that a changed body invalidates its cached pairs.
-- `snapshot` — `PhysicsSnapshot` holds everything a later step reads: bodies, contacts, joints, characters, vehicles, projectiles and settings. A restored world replays bit for bit, in place or in a new world with the same capacities. Also `SHA-256` state hashing over exact bits.
+- `snapshot` — caller-owned `PhysicsSnapshot` slots for bit-exact replay and SHA-256 state hashing.
 - `physics` — Pre-allocated `World` and fixed-tick orchestrator. A tick allocates nothing (`bound bytes 0`) while its contacts fit the storage the world already has. `contact_capacity` reserves that storage; a tick that needs more extends it and drops no contact, and the size never changes a result.
 
 ## Stepping
@@ -40,6 +40,23 @@ Additional algorithmic mechanisms studied from:
 Run the character-step bench in release mode with `hirsel run bench --frozen --release --grant Clock --grant Stdout`: 254 characters on a 256-chunk terraced map at 120 Hz, reporting the serial tick, the per-character cost and the 8-shard tick. It fails if a character ends inside the ground, a grounded one touches nothing, the characters barely moved, or the sharded world differs from the serial one.
 
 `bench/crowd_bench.hirsel` times the whole tick with many characters, jointed bodies, hulls and vehicles on a voxel arena: build it with `hirsel build bench --release --entry local/physics_bench@0/crowd/main --grant Clock --grant Stdout -o crowd` and run `crowd CHARACTERS TICKS`. `crowd CHARACTERS TICKS SCENE`, with a scene from 0 to 7, prints digests of the full state instead, to compare two versions bit for bit. Scene 6 has many joints and scene 7 many hulls; add `time` after the scene to time it. Timed runs also time snapshot capture and restore.
+
+## Rollback slots
+
+Allocate each slot once, after sizing the world's contacts and joints. The caller chooses how many ticks to retain. With the library bound as `physics`, save and restore at tick boundaries.
+
+```hirsel
+let mut slot = physics.snapshot.new_snapshot_slot(world)
+physics.snapshot.capture_into(mut slot, world)?
+// Step the world or change its bodies.
+physics.snapshot.restore_snapshot(mut world, slot)?
+```
+
+Both operations are `noalloc` and return `Result[(), physics.snapshot.SnapshotError]`. Capture replaces the previous tick in that slot. Restore leaves it available for another replay. An empty restore or malformed storage returns `InvalidSnapshot`. A fixed capacity mismatch or insufficient room returns `SnapshotCapacity`. On failure the previous capture or destination world stays intact.
+
+The slot reserves the world's body, character, vehicle and projectile capacities, current contact and pair storage, resting supports and joint list capacities. If these grow beyond the slot, allocate a larger slot during setup. To replay in a second world, match its body, character, vehicle and projectile capacities and call `physics.snapshot.reserve_restore(mut other, slot)` once to provision its contact and joint storage. Ordinary stepping can still grow contact storage.
+
+Capture keeps body generations and free-slot order, sleep and island state, contact manifolds and impulses, the current terrain warm starts, joint state and order, characters, vehicles, projectiles, hits and settings. Terrain stays with the caller. Record its revision beside the tick. Use `voxel.with_terrain_at` for historical collision queries. For a full replay step, supply the grid at that revision to `step_world_with_voxels`, then repeat edits, `notify_voxel_edit` calls and inputs in their original order.
 
 ## Fractional pose history
 

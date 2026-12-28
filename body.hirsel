@@ -416,25 +416,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     columns.fill(mut metas, cap64, empty_meta())
     let mut shapes: List[shape.Shape] = list.with_capacity(cap64)
     list.fill(mut shapes, cap64, empty_shape())
-    let mut state: List[LifeState] = list.with_capacity(cap64)
-    list.fill(mut state, cap64, Free)
-    let mut generation: List[u32] = list.with_capacity(cap64)
-    list.fill(mut generation, cap64, 0u32)
-    let mut sleep_times: List[f32] = list.with_capacity(cap64)
-    list.fill(mut sleep_times, cap64, 0.0f32)
-    let mut island_id: List[u32] = list.with_capacity(cap64)
-    list.fill(mut island_id, cap64, 0u32)
-    let mut free_slots: List[u32] = list.with_capacity(cap64)
-    list.fill(mut free_slots, cap64, 0u32)
-    let life = BodyLife(
-        state,
-        generation,
-        sleep_time: sleep_times,
-        island_id,
-        free_slots,
-        free_count: 0u32,
-        any_sleep_time: false,
-    )
+    let life = new_life(cap64)
     let mut integration: List[Integration] = list.with_capacity(cap64 + 1u64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
     let mut turned: List[Inline[f32, 8]] = list.with_capacity(cap64 + 1u64)
@@ -1132,52 +1114,44 @@ pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
     store.life.free_count += 1u32
 }
 
-// A copy of the lifecycle, for snapshots.
-pkg fn capture_life(store: BodyStore) -> BodyLife {
-    let cap: u64 = int.widen(store.capacity)
-    let mut state: List[LifeState] = list.with_capacity(cap)
-    let mut generation: List[u32] = list.with_capacity(cap)
-    let mut sleep_times: List[f32] = list.with_capacity(cap)
-    let mut island_id: List[u32] = list.with_capacity(cap)
-    let mut free_slots: List[u32] = list.with_capacity(cap)
-    let mut i: u64 = 0u64
-    while i < cap {
-        list.push(mut state, store.life.state[i])
-        list.push(mut generation, store.life.generation[i])
-        list.push(mut sleep_times, store.life.sleep_time[i])
-        list.push(mut island_id, store.life.island_id[i])
-        list.push(mut free_slots, store.life.free_slots[i])
-        i += 1u64
-    }
+pkg fn new_life(cap64: u64) -> BodyLife {
+    let mut state: List[LifeState] = list.with_capacity(cap64)
+    list.fill(mut state, cap64, Free)
+    let mut generation: List[u32] = list.with_capacity(cap64)
+    list.fill(mut generation, cap64, 0u32)
+    let mut sleep_times: List[f32] = list.with_capacity(cap64)
+    list.fill(mut sleep_times, cap64, 0.0f32)
+    let mut island_id: List[u32] = list.with_capacity(cap64)
+    list.fill(mut island_id, cap64, 0u32)
+    let mut free_slots: List[u32] = list.with_capacity(cap64)
+    list.fill(mut free_slots, cap64, 0u32)
     BodyLife(
         state,
         generation,
         sleep_time: sleep_times,
         island_id,
         free_slots,
-        free_count: store.life.free_count,
-        any_sleep_time: store.life.any_sleep_time,
+        free_count: 0u32,
+        any_sleep_time: false,
     )
 }
 
-// Restore a lifecycle `capture_life` took from a store of the same capacity.
-pkg fn restore_life(mut store: BodyStore, life: BodyLife) noalloc {
-    let cap: u64 = int.widen(store.capacity)
-    assert(list.len(life.state) == cap)
-    let mut i: u64 = 0u64
-    while i < cap {
-        store.life.state[i] = life.state[i]
-        store.life.generation[i] = life.generation[i]
-        store.life.sleep_time[i] = life.sleep_time[i]
-        store.life.island_id[i] = life.island_id[i]
-        store.life.free_slots[i] = life.free_slots[i]
-        i += 1u64
-    }
-    store.life.free_count = life.free_count
-    store.life.any_sleep_time = true
-    touch(mut store)
-    store.settled = false
-    store.slept = true
+pkg fn life_fits(life: BodyLife, capacity: u64) -> bool noalloc {
+    list.len(life.state) == capacity
+}
+
+pkg fn copy_life(mut into: BodyLife, from: BodyLife) noalloc {
+    list.copy_from_slice(mut into.state, 0, from.state)
+    list.copy_from_slice(mut into.generation, 0, from.generation)
+    list.copy_from_slice(mut into.sleep_time, 0, from.sleep_time)
+    list.copy_from_slice(mut into.island_id, 0, from.island_id)
+    list.copy_from_slice(
+        mut into.free_slots,
+        0,
+        list.slice(from.free_slots, 0, int.widen(from.free_count)),
+    )
+    into.free_count = from.free_count
+    into.any_sleep_time = from.any_sleep_time
 }
 
 pub fn apply_force(mut store: BodyStore, id: BodyId, force: math.Vec3) noalloc {

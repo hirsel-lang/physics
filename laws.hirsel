@@ -162,9 +162,10 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
             solver.store_impulses(mut w.contacts)
         },
     )
-    let snap = capture_world_snapshot(w)
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
     contact.clear_warm_start_table(mut w.contacts.warm_start)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     for i in 0u32 .. n {
         let key = w.contacts.contacts.sort_key[i]
         let entry = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, key))
@@ -205,6 +206,150 @@ fn law_every_contact_can_warm_start() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn law_snapshot_slot_replays_edited_ground() -> Result[(), ()] {
+    let dt: f32 = 1.0 / 60.0
+    let chars: List[character.CharacterInput] = list.new()
+    let vehicles: List[vehicle.VehicleInput] = list.new()
+    let mut grid = build_flat_voxel_floor(1, 1, 1, 1, 2)
+    voxel_collide.set_voxel(mut grid, 7, -1, 7, 2)
+    let mut history = voxel.new_terrain_history()
+    let mut cfg = default_world_config(0.25)
+    cfg.body_capacity = 5
+    cfg.contact_capacity = 8
+    let mut w = new_world(cfg)
+    let mut slot = snapshot.new_snapshot_slot(w)
+    cfg.contact_capacity = 1
+    let mut small = new_world(cfg)
+    let mut short = snapshot.new_snapshot_slot(small)
+    let mut def = body.default_body_def(Dynamic, shape.make_sphere(0.1, shape.default_material()))
+    def.position = v3(0.375, 0.1, 0.375)
+    let lower = create_body(mut w, def)
+    def.position.y = 0.3
+    let upper = create_body(mut w, def)
+    def.position.x = 2.0
+    let spare = create_body(mut w, def)
+    recycle_body(mut w, spare)
+    let marker = create_body(mut small, def)
+    let original = hash_world_sha256(small)
+    let invalid: Result[(), snapshot.SnapshotError] = Error(snapshot.InvalidSnapshot)
+    let full: Result[(), snapshot.SnapshotError] = Error(snapshot.SnapshotCapacity)
+    result.unwrap(
+        bound bytes 0 {
+            assert(snapshot.restore_snapshot(mut small, short) == invalid)
+            assert(hash_world_sha256(small) == original)
+            result.unwrap(snapshot.capture_into(mut short, small))
+            result.unwrap(snapshot.capture_into(mut slot, w))
+        },
+    )
+    for _ in 0u32 .. 6u32 {
+        step_world_with_voxels(mut w, grid, chars, vehicles, dt)
+    }
+    assert(
+        w.contacts.count == 2 && w.contacts.pairs.count == 1 && w.contacts.pairs.loose_count == 1,
+    )
+    let pair = w.contacts.contacts.pair[0]
+    let push = contact.kept_impulses(w.contacts.pairs.rows[pair]).normal[0]
+    let ground = w.contacts.contacts.sort_key[1]
+    let support = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, ground))
+    assert(push > 0.0 && support.impulses.normal[0] > 0.0)
+    let tick = w.tick
+    let before = hash_world_sha256(w)
+    voxel.terrain_history_note_snapshot(mut history, tick, 0)
+    result.unwrap(
+        bound bytes 0 {
+            result.unwrap(snapshot.capture_into(mut slot, w))
+            assert(snapshot.capture_into(mut short, w) == full)
+            assert(snapshot.restore_snapshot(mut small, slot) == full)
+            assert(small.tick == 0 && hash_world_sha256(small) == original)
+            recycle_body(mut small, marker)
+            result.unwrap(snapshot.restore_snapshot(mut small, short))
+            assert(body.is_current(small.bodies, marker) && hash_world_sha256(small) == original)
+        },
+    )
+    step_world_with_voxels(mut w, grid, chars, vehicles, dt)
+    let supported = hash_world_sha256(w)
+    let edit = voxel.make_voxel_set_cmd(1, -1, 1, voxel.MAT_AIR, 1)
+    voxel.terrain_history_stage(mut history, grid, edit)
+    assert(voxel.apply_carve_cmd(mut grid, edit) == 1)
+    voxel.terrain_history_commit(mut history, grid)
+    notify_voxel_edit(mut w, 1, -1, 1, 2, 0, 2)
+    step_world_with_voxels(mut w, grid, chars, vehicles, dt)
+    let fallen = hash_world_sha256(w)
+    assert(body.get_linear_velocity(w.bodies, lower).y < -0.1)
+    let next = create_body(mut w, def)
+    assert(next.index == spare.index && next.generation != spare.generation)
+    recycle_body(mut w, upper)
+    let later = create_body(mut w, def)
+    let late = create_body(mut w, def)
+    assert(later.index == upper.index && late.generation == 1)
+    let bad = w.contacts.contacts.pair[0]
+    w.contacts.contacts.pair[0] = 0xffff_ffffu32
+    let count = w.contacts.count
+    w.contacts.count = 1
+    assert(snapshot.capture_into(mut slot, w) == invalid)
+    w.contacts.count = count
+    w.contacts.contacts.pair[0] = bad
+    snapshot.reserve_restore(mut small, slot)
+    result.unwrap(
+        bound bytes 0 {
+            result.unwrap(snapshot.restore_snapshot(mut small, slot))
+            assert(hash_world_sha256(small) == before)
+            result.unwrap(snapshot.restore_snapshot(mut w, slot))
+            assert(w.tick == tick && hash_world_sha256(w) == before)
+            assert(body.is_current(w.bodies, upper) && !body.is_current(w.bodies, later))
+            assert(!body.is_current(w.bodies, next) && !body.is_current(w.bodies, late))
+            let restored = option.unwrap(contact.warm_start_lookup(w.contacts.warm_start, ground))
+            assert(bits_eq(
+                restored.impulses.normal[0],
+                float.to_bits32(support.impulses.normal[0]),
+            ))
+            let row = w.contacts.contacts.pair[0]
+            assert(bits_eq(
+                contact.kept_impulses(w.contacts.pairs.rows[row]).normal[0],
+                float.to_bits32(push),
+            ))
+        },
+    )
+    step_world_with_voxels(mut small, grid, chars, vehicles, dt)
+    assert(hash_world_sha256(small) != supported)
+    let ray = math3d.Ray(origin: v3(0.375, 1.0, 0.375), dir: v3(0.0, -1.0, 0.0))
+    let revision = option.unwrap(voxel.terrain_revision_at(history, w.tick))
+    let material = option
+        .unwrap(voxel.with_terrain_at(
+        mut grid,
+        history,
+        revision,
+        fn(past: voxel.World) -> u8 noalloc {
+            assert(voxel_collide.raycast_voxels(past, 0.25, ray, 2.0).hit)
+            voxel.world_material(past, 1, -1, 1)
+        },
+    ))
+    assert(!voxel_collide.raycast_voxels(grid, 0.25, ray, 2.0).hit)
+    voxel_collide.set_voxel(mut grid, 1, -1, 1, material)
+    step_world_with_voxels(mut w, grid, chars, vehicles, dt)
+    assert(hash_world_sha256(w) == supported)
+    assert(voxel.apply_carve_cmd(mut grid, edit) == 1)
+    notify_voxel_edit(mut w, 1, -1, 1, 2, 0, 2)
+    step_world_with_voxels(mut w, grid, chars, vehicles, dt)
+    assert(hash_world_sha256(w) == fallen)
+    result.unwrap(
+        bound bytes 0 {
+            result.unwrap(snapshot.capture_into(mut slot, w))
+            for _ in 0u32 .. 3u32 {
+                let again = create_body(mut w, def)
+                assert(again.index == next.index && again.generation == next.generation)
+                let new_slot = create_body(mut w, def)
+                assert(new_slot.index == late.index && new_slot.generation == late.generation)
+                result.unwrap(snapshot.restore_snapshot(mut w, slot))
+                assert(hash_world_sha256(w) == fallen && w.tick == tick + 2)
+                result.unwrap(snapshot.capture_into(mut slot, w))
+            }
+        },
+    )
+    Ok(())
+}
+
 // The configured contact capacity is a reservation: a world that reserved room for one contact must
 // step, snapshot and replay exactly as one that never ran out, on body pairs and on terrain, and
 // must stop allocating once it has grown.
@@ -235,9 +380,11 @@ fn law_contact_capacity_never_changes_a_result() -> Result[(), ()] {
         assert(hash_world_sha256(roomy) == hash_world_sha256(tight))
     }
     assert(tight.contacts.count > 100u32)
-    let snap = capture_world_snapshot(tight)
+    let mut snap = snapshot.new_snapshot_slot(tight)
+    result.unwrap(snapshot.capture_into(mut snap, tight))
     let mut fresh = new_world(cfg)
-    restore_world_snapshot(mut fresh, snap)
+    snapshot.reserve_restore(mut fresh, snap)
+    result.unwrap(snapshot.restore_snapshot(mut fresh, snap))
     result.unwrap(
         bound bytes 0 {
             for _ in 0u32 .. 20u32 {
@@ -308,7 +455,10 @@ fn law_removing_a_teleported_support_wakes_what_slept_on_it() -> Result[(), ()] 
         }
         cfg.contact_capacity = 1u32
         let mut tight = new_world(cfg)
-        restore_world_snapshot(mut tight, capture_world_snapshot(w))
+        let mut snap = snapshot.new_snapshot_slot(w)
+        result.unwrap(snapshot.capture_into(mut snap, w))
+        snapshot.reserve_restore(mut tight, snap)
+        result.unwrap(snapshot.restore_snapshot(mut tight, snap))
         let remove_and_step = fn(mut w: World) {
             for id in [support, near, late] {
                 if case < 3u32 {
@@ -728,13 +878,16 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
         let def = body.default_body_def(kind, shape.make_sphere(0.5, shape.default_material()))
         list.push(mut ids, create_body(mut w, def))
     }
-    let start = capture_world_snapshot(new_world(cfg))
-    let mut snap = capture_world_snapshot(w)
+    let empty = new_world(cfg)
+    let mut start = snapshot.new_snapshot_slot(empty)
+    result.unwrap(snapshot.capture_into(mut start, empty))
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
     for seed in 0u32 .. 64u32 {
         if seed == 40u32 {
-            restore_world_snapshot(mut w, start)
+            result.unwrap(snapshot.restore_snapshot(mut w, start))
         } else if seed == 41u32 {
-            restore_world_snapshot(mut w, snap)
+            result.unwrap(snapshot.restore_snapshot(mut w, snap))
         }
         for i in 0u32 .. w.bodies.count {
             // All move at first, then a few each round.
@@ -781,7 +934,7 @@ fn law_kept_candidates_match_ordered_all_pairs() -> Result[(), ()] {
             )
         }
         if seed == 20u32 {
-            snap = capture_world_snapshot(w)
+            result.unwrap(snapshot.capture_into(mut snap, w))
         }
         body.touch(mut w.bodies)
         let Some(count) = broadphase.update_pairs(mut w.broadphase, w.bodies) else {
@@ -917,13 +1070,15 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
             collide_connected: false,
         ),
     )
-    let snap = capture_world_snapshot(w)
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
     assert(remove_spherical_joint(mut w, id))
     disable_body(mut w, ids[3])
     step_world(mut w, 1.0 / 60.0)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     let mut oracle = new_world(cfg)
-    restore_world_snapshot(mut oracle, snap)
+    snapshot.reserve_restore(mut oracle, snap)
+    result.unwrap(snapshot.restore_snapshot(mut oracle, snap))
     // Put one static body out of reach of both. A bound that is not finite sends the oracle to the
     // all-pairs loop.
     let out = math3d.Vec3(x: 1000.0, y: 0.0, z: 0.0)
@@ -1605,7 +1760,9 @@ fn p0_box3d_fast_impact_scene() -> Result[(), ()] {
         assert(float.lt(y, 0.5) && float.gt(y, 0.495) == held)
         let drift = body.get_linear_velocity(w.bodies, id).y / 60.0
         let mut free = new_world(default_world_config(0.25))
-        restore_world_snapshot(mut free, capture_world_snapshot(w))
+        let mut snap = snapshot.new_snapshot_slot(w)
+        result.unwrap(snapshot.capture_into(mut snap, w))
+        result.unwrap(snapshot.restore_snapshot(mut free, snap))
         free.bodies.sims.flags[
             id.index
         ] = free.bodies.sims.flags[id.index] & ~body.BODY_FLAG_HAD_TOI
@@ -2184,9 +2341,10 @@ fn law_spherical_colors_follow_restore_and_slot_reuse() -> Result[(), ()] {
     let link = spherical_def(math.VEC3_ZERO, math.VEC3_ZERO, false)
     let first = add_spherical_joint(mut w, a, b, link)
     let second = add_spherical_joint(mut w, a, c, link)
-    let saved = capture_world_snapshot(w)
+    let mut saved = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut saved, w))
     assert(remove_spherical_joint(mut w, first))
-    restore_world_snapshot(mut w, saved)
+    result.unwrap(snapshot.restore_snapshot(mut w, saved))
     let third = add_spherical_joint(mut w, a, d, link)
     assert(option.unwrap(w.spherical_joints[third.index].joint).color == 3u32)
     assert(remove_spherical_joint(mut w, first))
@@ -2195,7 +2353,7 @@ fn law_spherical_colors_follow_restore_and_slot_reuse() -> Result[(), ()] {
     assert(option.unwrap(w.spherical_joints[next.index].joint).color == 1u32)
     assert(w.spherical_order[0] == next.index && w.spherical_order[1] == second.index)
     assert(w.spherical_order[2] == third.index)
-    restore_world_snapshot(mut w, saved)
+    result.unwrap(snapshot.restore_snapshot(mut w, saved))
     let other = add_spherical_joint(mut w, d, e, link)
     assert(option.unwrap(w.spherical_joints[other.index].joint).color == 1u32)
     assert(w.spherical_order[0] == first.index && w.spherical_order[1] == other.index)
@@ -2441,9 +2599,10 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     let pose = body.get_transform(w.bodies, id)
     assert(near_f32(pose.p.x, 1.03, 1.0e-6))
-    let snap = capture_world_snapshot(w)
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
     let mut restored = new_world(cfg)
-    restore_world_snapshot(mut restored, snap)
+    result.unwrap(snapshot.restore_snapshot(mut restored, snap))
     step_world(mut w, dt)
     step_world(mut restored, dt)
     assert(restored.contacts.count == 1u32)
@@ -2451,28 +2610,28 @@ fn restored_pair_and_teleport() {
     assert(hash_world_sha256(restored) == hash_world_sha256(w))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     body.set_transform(mut w.bodies, id, pose.p, pose.q)
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     body.set_mass_and_inertia(mut w.bodies, id, 1.0, math.MAT3_IDENTITY)
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     body.set_shape(mut w.bodies, id.index, shape.make_sphere(0.49, shape.default_material()))
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
     // The same pair touches along another axis before the restore. Its packed manifold must not
     // stand in for the restored one, which is reused without a new collision.
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     body.set_transform(mut w.bodies, id, math.VEC3_AXIS_Y, math.QUAT_IDENTITY)
     step_world(mut w, dt)
     step_world(mut w, dt)
     assert(w.contacts.count == 1u32)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     restored = new_world(cfg)
-    restore_world_snapshot(mut restored, snap)
+    result.unwrap(snapshot.restore_snapshot(mut restored, snap))
     let back = math3d.Vec3(x: -3.0, y: 0.0, z: 0.0)
     body.set_velocity(mut w.bodies, id, back, math.VEC3_ZERO)
     body.set_velocity(mut restored.bodies, id, back, math.VEC3_ZERO)
@@ -4411,14 +4570,15 @@ fn p4_character_stairs_slopes_and_moving_vehicle() -> Result[(), ()] {
         rk += 1u32
     }
     let mid = character.get_character(w_rb.characters, c_rb)
-    let snap = capture_world_snapshot(w_rb)
+    let mut snap = snapshot.new_snapshot_slot(w_rb)
+    result.unwrap(snapshot.capture_into(mut snap, w_rb))
     step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
     step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
     step_world_with_voxels(mut w_rb, grid_rb, jump_rb, empty_vrb, dt_rb)
     step_world_with_voxels(mut w_rb, grid_rb, walk_rb, empty_vrb, dt_rb)
     let cont = character.get_character(w_rb.characters, c_rb)
     assert(cont.jumped_since_grounded && float.gt(cont.velocity.y, 1.0))
-    restore_world_snapshot(mut w_rb, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w_rb, snap))
     let mid_again = character.get_character(w_rb.characters, c_rb)
     assert(characters_same(mid, mid_again))
     assert(float.to_bits32(mid.yaw) == float.to_bits32(mid_again.yaw))
@@ -5235,16 +5395,17 @@ fn p6_cross_arch_sha256_and_rollback_determinism() -> Result[(), ()] {
         tick += 1u32
     }
     let hash_cont = hash_world_sha256(w_cont)
+    let mut snap = snapshot.new_snapshot_slot(w_rb)
     tick = 0u32
     while tick < 120u32 {
         if tick % 24u32 == 0u32 && tick != 48u32 {
-            let snap = capture_world_snapshot(w_rb)
+            result.unwrap(snapshot.capture_into(mut snap, w_rb))
             let mut k: u32 = 0u32
             while k < 12u32 {
                 step_world_with_voxels(mut w_rb, grid_rb, c_in2, v_in2, dt)
                 k += 1u32
             }
-            restore_world_snapshot(mut w_rb, snap)
+            result.unwrap(snapshot.restore_snapshot(mut w_rb, snap))
         }
         if tick == 48u32 {
             voxel_collide.carve_voxel_noalloc(mut grid_rb, 4i32, -1i32, 4i32)
@@ -6252,13 +6413,15 @@ fn law_spherical_batches_restore_the_same_impulses_as_single_joints() -> Result[
     let dt: f32 = 1.0 / 60.0
     step_world(mut w, dt)
     assert(w.spherical_batch_count == 1u64)
-    let snap = capture_world_snapshot(w)
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
     let mut single = new_world(cfg)
-    restore_world_snapshot(mut single, snap)
+    snapshot.reserve_restore(mut single, snap)
+    result.unwrap(snapshot.restore_snapshot(mut single, snap))
     list.truncate(mut single.spherical_batches, 0u64)
     disable_body(mut w, last)
     step_world(mut w, dt)
-    restore_world_snapshot(mut w, snap)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
     for _ in 0u32 .. 8u32 {
         step_world(mut single, dt)
         step_world(mut w, dt)

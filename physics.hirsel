@@ -3090,14 +3090,6 @@ pub fn step_world(mut w: World, dt: f32) {
     step_world_with_inputs(mut w, empty_chars, empty_vehs, dt)
 }
 
-pub fn capture_world_snapshot(w: World) -> snapshot.PhysicsSnapshot {
-    snapshot.capture_snapshot(w)
-}
-
-pub fn restore_world_snapshot(mut w: World, snap: snapshot.PhysicsSnapshot) {
-    snapshot.restore_snapshot(mut w, snap)
-}
-
 pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
     snapshot.hash_state_sha256(
         w.bodies,
