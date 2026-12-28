@@ -3092,6 +3092,417 @@ fn overlap(s: Simplex, iterations: u32) -> DistanceOutput noalloc {
     DistanceOutput(distance: 0.0, point_a, point_b, normal: math.VEC3_ZERO, iterations)
 }
 
+// Compact in-place simplex for GJK, avoiding 392-byte Simplex copies per iteration.
+type GjkSimplex {
+    wx: Inline[f32, 4],
+    wy: Inline[f32, 4],
+    wz: Inline[f32, 4],
+    wt: Inline[f32, 4],
+    ia: Inline[u32, 4],
+    ib: Inline[u32, 4],
+    count: u32,
+}
+
+fn gjk_is_id_quat(q: math.Quat) -> bool noalloc {
+    float.eq(q.x, 0.0) && float.eq(q.y, 0.0) && float.eq(q.z, 0.0) && float.eq(q.w, 1.0)
+}
+
+fn gjk_support(points: shape.HullPoints, count: u32, axis: math.Vec3) -> u32 noalloc {
+    if count <= 1u32 {
+        return 0u32
+    }
+    let ox = points.x[0]
+    let oy = points.y[0]
+    let oz = points.z[0]
+    if count == 2u32 {
+        let d1 = axis.x * (points.x[1] - ox)
+            + axis.y * (points.y[1] - oy)
+            + axis.z * (points.z[1] - oz)
+        return if float.gt(d1, 0.0) {
+            1u32
+        } else {
+            0u32
+        }
+    }
+    let ax: Simd[f32, 8] = simd.splat(axis.x)
+    let ay: Simd[f32, 8] = simd.splat(axis.y)
+    let az: Simd[f32, 8] = simd.splat(axis.z)
+    let sox: Simd[f32, 8] = simd.splat(ox)
+    let soy: Simd[f32, 8] = simd.splat(oy)
+    let soz: Simd[f32, 8] = simd.splat(oz)
+    let zero: Simd[f32, 8] = simd.splat(0.0)
+    let px0: Simd[f32, 8] = inline.lanes(points.x, 0u64)
+    let py0: Simd[f32, 8] = inline.lanes(points.y, 0u64)
+    let pz0: Simd[f32, 8] = inline.lanes(points.z, 0u64)
+    let d0 = simd.add(
+        simd.add(simd.mul(ax, simd.sub(px0, sox)), simd.mul(ay, simd.sub(py0, soy))),
+        simd.mul(az, simd.sub(pz0, soz)),
+    )
+    let mut p0 = simd.select(simd.gt(d0, zero), d0, zero)
+    if count < 8u32 {
+        let idx0: Simd[u32, 8] = simd.from([0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
+        p0 = simd.select(simd.lt(idx0, simd.splat(count)), p0, zero)
+    }
+    if count <= 8u32 {
+        let s1 = simd.shuffle(p0, p0, [1, 0, 3, 2, 5, 4, 7, 6])
+        let m1 = simd.select(simd.gt(s1, p0), s1, p0)
+        let s2 = simd.shuffle(m1, m1, [2, 3, 0, 1, 6, 7, 4, 5])
+        let m2 = simd.select(simd.gt(s2, m1), s2, m1)
+        let s3 = simd.shuffle(m2, m2, [4, 5, 6, 7, 0, 1, 2, 3])
+        let m3 = simd.select(simd.gt(s3, m2), s3, m2)
+        let mask: u32 = int.truncate(simd.bitmask(simd.eq(p0, m3)))
+        return int.trailing_zeros(mask)
+    }
+    let px1: Simd[f32, 8] = inline.lanes(points.x, 8u64)
+    let py1: Simd[f32, 8] = inline.lanes(points.y, 8u64)
+    let pz1: Simd[f32, 8] = inline.lanes(points.z, 8u64)
+    let d1 = simd.add(
+        simd.add(simd.mul(ax, simd.sub(px1, sox)), simd.mul(ay, simd.sub(py1, soy))),
+        simd.mul(az, simd.sub(pz1, soz)),
+    )
+    let idx1: Simd[u32, 8] = simd.from([8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32])
+    let p1 = simd.select(simd.lt(idx1, simd.splat(count)) & simd.gt(d1, zero), d1, zero)
+    let hi = simd.select(simd.gt(p1, p0), p1, p0)
+    let s1 = simd.shuffle(hi, hi, [1, 0, 3, 2, 5, 4, 7, 6])
+    let m1 = simd.select(simd.gt(s1, hi), s1, hi)
+    let s2 = simd.shuffle(m1, m1, [2, 3, 0, 1, 6, 7, 4, 5])
+    let m2 = simd.select(simd.gt(s2, m1), s2, m1)
+    let s3 = simd.shuffle(m2, m2, [4, 5, 6, 7, 0, 1, 2, 3])
+    let m3 = simd.select(simd.gt(s3, m2), s3, m2)
+    let mask0 = simd.bitmask(simd.eq(p0, m3))
+    if mask0 != 0u64 {
+        let m0: u32 = int.truncate(mask0)
+        return int.trailing_zeros(m0)
+    }
+    let m1: u32 = int.truncate(simd.bitmask(simd.eq(p1, m3)))
+    8u32 + int.trailing_zeros(m1)
+}
+
+fn gjk_pb(b: PointProxy, b_in_a: math.Transform, id_q: bool, index_b: u32) -> math.Vec3 noalloc {
+    let p = shape.corner(b.points, int.widen(index_b))
+    if id_q {
+        math3d.Vec3(
+            x: (p.x + 0.0) + b_in_a.p.x,
+            y: (p.y + 0.0) + b_in_a.p.y,
+            z: (p.z + 0.0) + b_in_a.p.z,
+        )
+    } else {
+        math.tf_point(b_in_a, p)
+    }
+}
+
+fn gjk_set_vertex(
+    mut s: GjkSimplex,
+    slot: u64,
+    a: PointProxy,
+    b: PointProxy,
+    b_in_a: math.Transform,
+    id_q: bool,
+    index_a: u32,
+    index_b: u32,
+) noalloc {
+    let ia64: u64 = int.widen(index_a)
+    let pb = gjk_pb(b, b_in_a, id_q, index_b)
+    s.wx[slot] = pb.x - a.points.x[ia64]
+    s.wy[slot] = pb.y - a.points.y[ia64]
+    s.wz[slot] = pb.z - a.points.z[ia64]
+    s.wt[slot] = 0.0
+    s.ia[slot] = index_a
+    s.ib[slot] = index_b
+}
+
+fn gjk_w(s: GjkSimplex, slot: u64) -> math.Vec3 noalloc {
+    math3d.Vec3(x: s.wx[slot], y: s.wy[slot], z: s.wz[slot])
+}
+
+fn gjk_metric(s: GjkSimplex) -> f32 noalloc {
+    let a = gjk_w(s, 0u64)
+    match s.count {
+        2u32 => math.v3_dist(a, gjk_w(s, 1u64)),
+        3u32 => 0.5
+            * math
+                .v3_len(math.v3_cross(
+                math.v3_sub(gjk_w(s, 1u64), a),
+                math.v3_sub(gjk_w(s, 2u64), a),
+            )),
+        _ => 0.0,
+    }
+}
+
+fn gjk_keep1(mut s: GjkSimplex, k: u64) -> bool noalloc {
+    if k != 0u64 {
+        s.wx[0] = s.wx[k]
+        s.wy[0] = s.wy[k]
+        s.wz[0] = s.wz[k]
+        s.ia[0] = s.ia[k]
+        s.ib[0] = s.ib[k]
+    }
+    s.wt[0] = 1.0
+    s.count = 1u32
+    true
+}
+
+fn gjk_keep2(mut s: GjkSimplex, k0: u64, k1: u64, weights: (f32, f32, f32)) -> bool noalloc {
+    let (wa, wb, divisor) = weights
+    if float.le(divisor, 0.0) {
+        return false
+    }
+    let wx0 = s.wx[k0]
+    let wy0 = s.wy[k0]
+    let wz0 = s.wz[k0]
+    let ia0 = s.ia[k0]
+    let ib0 = s.ib[k0]
+    let wx1 = s.wx[k1]
+    let wy1 = s.wy[k1]
+    let wz1 = s.wz[k1]
+    let ia1 = s.ia[k1]
+    let ib1 = s.ib[k1]
+    s.wx[0] = wx0
+    s.wy[0] = wy0
+    s.wz[0] = wz0
+    s.ia[0] = ia0
+    s.ib[0] = ib0
+    s.wx[1] = wx1
+    s.wy[1] = wy1
+    s.wz[1] = wz1
+    s.ia[1] = ia1
+    s.ib[1] = ib1
+    s.wt[0] = wa / divisor
+    s.wt[1] = wb / divisor
+    s.count = 2u32
+    true
+}
+
+fn gjk_keep3(
+    mut s: GjkSimplex,
+    k0: u64,
+    k1: u64,
+    k2: u64,
+    weights: (f32, f32, f32, f32),
+) -> bool noalloc {
+    let (wa, wb, wc, divisor) = weights
+    if float.le(divisor, 0.0) {
+        return false
+    }
+    let wx0 = s.wx[k0]
+    let wy0 = s.wy[k0]
+    let wz0 = s.wz[k0]
+    let ia0 = s.ia[k0]
+    let ib0 = s.ib[k0]
+    let wx1 = s.wx[k1]
+    let wy1 = s.wy[k1]
+    let wz1 = s.wz[k1]
+    let ia1 = s.ia[k1]
+    let ib1 = s.ib[k1]
+    let wx2 = s.wx[k2]
+    let wy2 = s.wy[k2]
+    let wz2 = s.wz[k2]
+    let ia2 = s.ia[k2]
+    let ib2 = s.ib[k2]
+    s.wx[0] = wx0
+    s.wy[0] = wy0
+    s.wz[0] = wz0
+    s.ia[0] = ia0
+    s.ib[0] = ib0
+    s.wx[1] = wx1
+    s.wy[1] = wy1
+    s.wz[1] = wz1
+    s.ia[1] = ia1
+    s.ib[1] = ib1
+    s.wx[2] = wx2
+    s.wy[2] = wy2
+    s.wz[2] = wz2
+    s.ia[2] = ia2
+    s.ib[2] = ib2
+    s.wt[0] = wa / divisor
+    s.wt[1] = wb / divisor
+    s.wt[2] = wc / divisor
+    s.count = 3u32
+    true
+}
+
+fn gjk_solve_simplex(mut s: GjkSimplex) -> bool noalloc {
+    if s.count == 1u32 {
+        s.wt[0] = 1.0
+        return true
+    }
+    if s.count == 2u32 {
+        let a = gjk_w(s, 0u64)
+        let b = gjk_w(s, 1u64)
+        let ab = edge_weights(a, b)
+        let (u, v, _) = ab
+        if float.le(v, 0.0) {
+            return gjk_keep1(mut s, 0u64)
+        }
+        if float.le(u, 0.0) {
+            return gjk_keep1(mut s, 1u64)
+        }
+        return gjk_keep2(mut s, 0u64, 1u64, ab)
+    }
+    if s.count == 3u32 {
+        let a = gjk_w(s, 0u64)
+        let b = gjk_w(s, 1u64)
+        let c = gjk_w(s, 2u64)
+        let ab = edge_weights(a, b)
+        let bc = edge_weights(b, c)
+        let ca = edge_weights(c, a)
+        let (ab_a, ab_b, _) = ab
+        let (bc_b, bc_c, _) = bc
+        let (ca_c, ca_a, _) = ca
+        if float.le(ab_b, 0.0) && float.le(ca_c, 0.0) {
+            return gjk_keep1(mut s, 0u64)
+        }
+        if float.le(bc_c, 0.0) && float.le(ab_a, 0.0) {
+            return gjk_keep1(mut s, 1u64)
+        }
+        if float.le(ca_a, 0.0) && float.le(bc_b, 0.0) {
+            return gjk_keep1(mut s, 2u64)
+        }
+        let abc = triangle_weights(a, b, c)
+        let (abc_a, abc_b, abc_c, _) = abc
+        if float.le(abc_c, 0.0) && float.gt(ab_a, 0.0) && float.gt(ab_b, 0.0) {
+            return gjk_keep2(mut s, 0u64, 1u64, ab)
+        }
+        if float.le(abc_a, 0.0) && float.gt(bc_b, 0.0) && float.gt(bc_c, 0.0) {
+            return gjk_keep2(mut s, 1u64, 2u64, bc)
+        }
+        if float.le(abc_b, 0.0) && float.gt(ca_c, 0.0) && float.gt(ca_a, 0.0) {
+            return gjk_keep2(mut s, 2u64, 0u64, ca)
+        }
+        return gjk_keep3(mut s, 0u64, 1u64, 2u64, abc)
+    }
+    let a = gjk_w(s, 0u64)
+    let b = gjk_w(s, 1u64)
+    let c = gjk_w(s, 2u64)
+    let d = gjk_w(s, 3u64)
+    let ab = edge_weights(a, b)
+    let ac = edge_weights(a, c)
+    let ad = edge_weights(a, d)
+    let bc = edge_weights(b, c)
+    let cd = edge_weights(c, d)
+    let db = edge_weights(d, b)
+    let (ab_a, ab_b, _) = ab
+    let (ac_a, ac_c, _) = ac
+    let (ad_a, ad_d, _) = ad
+    let (bc_b, bc_c, _) = bc
+    let (cd_c, cd_d, _) = cd
+    let (db_d, db_b, _) = db
+    if float.le(ab_b, 0.0) && float.le(ac_c, 0.0) && float.le(ad_d, 0.0) {
+        return gjk_keep1(mut s, 0u64)
+    }
+    if float.le(ab_a, 0.0) && float.le(db_d, 0.0) && float.le(bc_c, 0.0) {
+        return gjk_keep1(mut s, 1u64)
+    }
+    if float.le(ac_a, 0.0) && float.le(bc_b, 0.0) && float.le(cd_d, 0.0) {
+        return gjk_keep1(mut s, 2u64)
+    }
+    if float.le(ad_a, 0.0) && float.le(cd_c, 0.0) && float.le(db_b, 0.0) {
+        return gjk_keep1(mut s, 3u64)
+    }
+    let acb = triangle_weights(a, c, b)
+    let abd = triangle_weights(a, b, d)
+    let adc = triangle_weights(a, d, c)
+    let bcd = triangle_weights(b, c, d)
+    let (acb_a, acb_c, acb_b, _) = acb
+    let (abd_a, abd_b, abd_d, _) = abd
+    let (adc_a, adc_d, adc_c, _) = adc
+    let (bcd_b, bcd_c, bcd_d, _) = bcd
+    if float.le(abd_d, 0.0) && float.le(acb_c, 0.0) && float.gt(ab_a, 0.0) && float.gt(ab_b, 0.0) {
+        return gjk_keep2(mut s, 0u64, 1u64, ab)
+    }
+    if float.le(acb_b, 0.0) && float.le(adc_d, 0.0) && float.gt(ac_a, 0.0) && float.gt(ac_c, 0.0) {
+        return gjk_keep2(mut s, 0u64, 2u64, ac)
+    }
+    if float.le(adc_c, 0.0) && float.le(abd_b, 0.0) && float.gt(ad_a, 0.0) && float.gt(ad_d, 0.0) {
+        return gjk_keep2(mut s, 0u64, 3u64, ad)
+    }
+    if float.le(acb_a, 0.0) && float.le(bcd_d, 0.0) && float.gt(bc_b, 0.0) && float.gt(bc_c, 0.0) {
+        return gjk_keep2(mut s, 1u64, 2u64, bc)
+    }
+    if float.le(adc_a, 0.0) && float.le(bcd_b, 0.0) && float.gt(cd_c, 0.0) && float.gt(cd_d, 0.0) {
+        return gjk_keep2(mut s, 2u64, 3u64, cd)
+    }
+    if float.le(abd_a, 0.0) && float.le(bcd_c, 0.0) && float.gt(db_d, 0.0) && float.gt(db_b, 0.0) {
+        return gjk_keep2(mut s, 3u64, 1u64, db)
+    }
+    let volume = triple(math.v3_sub(b, a), math.v3_sub(c, a), math.v3_sub(d, a))
+    let sign: f32 = if float.lt(volume, 0.0) {
+        -1.0
+    } else {
+        1.0
+    }
+    let wa = sign * triple(b, c, d)
+    let wb = sign * triple(a, d, c)
+    let wc = sign * triple(a, b, d)
+    let wd = sign * triple(a, c, b)
+    if float.lt(wd, 0.0) && float.gt(acb_a, 0.0) && float.gt(acb_c, 0.0) && float.gt(acb_b, 0.0) {
+        return gjk_keep3(mut s, 0u64, 2u64, 1u64, acb)
+    }
+    if float.lt(wc, 0.0) && float.gt(abd_a, 0.0) && float.gt(abd_b, 0.0) && float.gt(abd_d, 0.0) {
+        return gjk_keep3(mut s, 0u64, 1u64, 3u64, abd)
+    }
+    if float.lt(wb, 0.0) && float.gt(adc_a, 0.0) && float.gt(adc_d, 0.0) && float.gt(adc_c, 0.0) {
+        return gjk_keep3(mut s, 0u64, 3u64, 2u64, adc)
+    }
+    if float.lt(wa, 0.0) && float.gt(bcd_b, 0.0) && float.gt(bcd_c, 0.0) && float.gt(bcd_d, 0.0) {
+        return gjk_keep3(mut s, 1u64, 2u64, 3u64, bcd)
+    }
+    let divisor = sign * volume
+    if float.le(divisor, 0.0) {
+        return false
+    }
+    s.wt[0] = wa / divisor
+    s.wt[1] = wb / divisor
+    s.wt[2] = wc / divisor
+    s.wt[3] = wd / divisor
+    true
+}
+
+fn gjk_witnesses(
+    s: GjkSimplex,
+    a: PointProxy,
+    b: PointProxy,
+    b_in_a: math.Transform,
+    id_q: bool,
+    single_b: bool,
+    pb0: math.Vec3,
+) -> (math.Vec3, math.Vec3) noalloc {
+    let mut pa = math.v3_scale(s.wt[0], shape.corner(a.points, int.widen(s.ia[0])))
+    let first_pb = if single_b {
+        pb0
+    } else {
+        gjk_pb(b, b_in_a, id_q, s.ib[0])
+    }
+    let mut pb = math.v3_scale(s.wt[0], first_pb)
+    for i in 1u64 .. int.widen(s.count) {
+        pa = math.v3_mul_add(pa, s.wt[i], shape.corner(a.points, int.widen(s.ia[i])))
+        let cur_pb = if single_b {
+            pb0
+        } else {
+            gjk_pb(b, b_in_a, id_q, s.ib[i])
+        }
+        pb = math.v3_mul_add(pb, s.wt[i], cur_pb)
+    }
+    if s.count == 4u32 {
+        return (pa, pa)
+    }
+    (pa, pb)
+}
+
+fn gjk_overlap(
+    s: GjkSimplex,
+    a: PointProxy,
+    b: PointProxy,
+    b_in_a: math.Transform,
+    id_q: bool,
+    single_b: bool,
+    pb0: math.Vec3,
+    iterations: u32,
+) -> DistanceOutput noalloc {
+    let (point_a, point_b) = gjk_witnesses(s, a, b, b_in_a, id_q, single_b, pb0)
+    DistanceOutput(distance: 0.0, point_a, point_b, normal: math.VEC3_ZERO, iterations)
+}
+
 // GJK between two point sets without their radii, in the frame of A. b3ShapeDistance.
 fn proxy_distance(
     a: PointProxy,
@@ -3099,15 +3510,38 @@ fn proxy_distance(
     b_in_a: math.Transform,
     mut cache: SimplexCache,
 ) -> DistanceOutput noalloc {
-    let mut s = Simplex(
-        v: [SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO, SIMPLEX_VERTEX_ZERO],
+    let id_q = gjk_is_id_quat(b_in_a.q)
+    let single_b = b.count <= 1u32
+    let pb0 = if single_b {
+        gjk_pb(b, b_in_a, id_q, 0u32)
+    } else {
+        math.VEC3_ZERO
+    }
+    let mut s = GjkSimplex(
+        wx: [0.0f32; 4],
+        wy: [0.0f32; 4],
+        wz: [0.0f32; 4],
+        wt: [0.0f32; 4],
+        ia: [0u32; 4],
+        ib: [0u32; 4],
         count: cache.count,
     )
-    for i in 0u32 .. cache.count {
-        s.v[i] = simplex_vertex(a, b, b_in_a, cache.index_a[i], cache.index_b[i])
+    for i in 0u64 .. int.widen(cache.count) {
+        if single_b {
+            let ia = cache.index_a[i]
+            let ia64: u64 = int.widen(ia)
+            s.wx[i] = pb0.x - a.points.x[ia64]
+            s.wy[i] = pb0.y - a.points.y[ia64]
+            s.wz[i] = pb0.z - a.points.z[ia64]
+            s.wt[i] = 0.0
+            s.ia[i] = ia
+            s.ib[i] = cache.index_b[i]
+        } else {
+            gjk_set_vertex(mut s, i, a, b, b_in_a, id_q, cache.index_a[i], cache.index_b[i])
+        }
     }
     if s.count > 0u32 {
-        let metric = simplex_metric(s)
+        let metric = gjk_metric(s)
         if float.lt(2.0 * cache.metric, metric)
             || float.lt(metric, 0.5 * cache.metric)
             || float.lt(metric, math.FLT_EPSILON) {
@@ -3115,7 +3549,16 @@ fn proxy_distance(
         }
     }
     if s.count == 0u32 {
-        s.v[0] = simplex_vertex(a, b, b_in_a, 0u32, 0u32)
+        if single_b {
+            s.wx[0] = pb0.x - a.points.x[0]
+            s.wy[0] = pb0.y - a.points.y[0]
+            s.wz[0] = pb0.z - a.points.z[0]
+            s.wt[0] = 0.0
+            s.ia[0] = 0u32
+            s.ib[0] = 0u32
+        } else {
+            gjk_set_vertex(mut s, 0u64, a, b, b_in_a, id_q, 0u32, 0u32)
+        }
         s.count = 1u32
     }
     let mut backup = s
@@ -3123,33 +3566,39 @@ fn proxy_distance(
     let mut normal = math.VEC3_ZERO
     let mut iterations: u32 = 0u32
     while iterations < 32u32 {
-        let Some(solved) = solve_simplex(s) else {
+        if !gjk_solve_simplex(mut s) {
             s = backup
             break
         }
-        s = solved
         if s.count == 4u32 {
-            return overlap(s, iterations)
+            return gjk_overlap(s, a, b, b_in_a, id_q, single_b, pb0, iterations)
         }
-        let mut closest = math.v3_scale(s.v[0].weight, s.v[0].w)
-        for i in 1u32 .. s.count {
-            closest = math.v3_mul_add(closest, s.v[i].weight, s.v[i].w)
+        let mut cx = s.wt[0] * s.wx[0]
+        let mut cy = s.wt[0] * s.wy[0]
+        let mut cz = s.wt[0] * s.wz[0]
+        for i in 1u64 .. int.widen(s.count) {
+            cx = cx + s.wt[i] * s.wx[i]
+            cy = cy + s.wt[i] * s.wy[i]
+            cz = cz + s.wt[i] * s.wz[i]
         }
         let previous_sq = distance_sq
-        distance_sq = math.v3_len_sq(closest)
+        distance_sq = cx * cx + cy * cy + cz * cz
         if float.ge(distance_sq, previous_sq) {
             s = backup
             break
         }
-        let p = s.v[0].w
+        let p = gjk_w(s, 0u64)
         let search = match s.count {
             1u32 => math.v3_neg(p),
             2u32 => {
-                let ab = math.v3_sub(s.v[1].w, p)
+                let ab = math.v3_sub(gjk_w(s, 1u64), p)
                 math.v3_cross(math.v3_cross(ab, math.v3_neg(p)), ab)
             },
             _ => {
-                let n = math.v3_cross(math.v3_sub(s.v[1].w, p), math.v3_sub(s.v[2].w, p))
+                let n = math.v3_cross(
+                    math.v3_sub(gjk_w(s, 1u64), p),
+                    math.v3_sub(gjk_w(s, 2u64), p),
+                )
                 if float.lt(math.v3_dot(n, p), 0.0) {
                     n
                 } else {
@@ -3159,22 +3608,43 @@ fn proxy_distance(
         }
         if float.lt(math.v3_len_sq(search), 1000.0 * math.FLT_MIN) {
             // The origin lies on the segment or triangle.
-            return overlap(s, iterations)
+            return gjk_overlap(s, a, b, b_in_a, id_q, single_b, pb0, iterations)
         }
         normal = math.v3_neg(search)
-        let index_a = proxy_support(a, normal)
-        let index_b = proxy_support(b, math.q_inv_rotate(b_in_a.q, search))
+        let index_a = gjk_support(a.points, a.count, normal)
+        let index_b = if single_b {
+            0u32
+        } else if id_q {
+            gjk_support(
+                b.points,
+                b.count,
+                math3d.Vec3(x: search.x + 0.0, y: search.y + 0.0, z: search.z + 0.0),
+            )
+        } else {
+            gjk_support(b.points, b.count, math.q_inv_rotate(b_in_a.q, search))
+        }
         backup = s
         let mut repeated = false
-        for i in 0u32 .. s.count {
-            if s.v[i].index_a == index_a && s.v[i].index_b == index_b {
+        for i in 0u64 .. int.widen(s.count) {
+            if s.ia[i] == index_a && s.ib[i] == index_b {
                 repeated = true
             }
         }
         if repeated {
             break
         }
-        s.v[s.count] = simplex_vertex(a, b, b_in_a, index_a, index_b)
+        let slot: u64 = int.widen(s.count)
+        if single_b {
+            let ia64: u64 = int.widen(index_a)
+            s.wx[slot] = pb0.x - a.points.x[ia64]
+            s.wy[slot] = pb0.y - a.points.y[ia64]
+            s.wz[slot] = pb0.z - a.points.z[ia64]
+            s.wt[slot] = 0.0
+            s.ia[slot] = index_a
+            s.ib[slot] = 0u32
+        } else {
+            gjk_set_vertex(mut s, slot, a, b, b_in_a, id_q, index_a, index_b)
+        }
         s.count += 1u32
         iterations += 1u32
     }
@@ -3184,15 +3654,15 @@ fn proxy_distance(
     }
     normal = math.v3_normalize(normal)
     if float.eq(math.v3_len_sq(normal), 0.0) {
-        return overlap(s, iterations)
+        return gjk_overlap(s, a, b, b_in_a, id_q, single_b, pb0, iterations)
     }
-    cache.metric = simplex_metric(s)
+    cache.metric = gjk_metric(s)
     cache.count = s.count
-    for i in 0u32 .. s.count {
-        cache.index_a[i] = s.v[i].index_a
-        cache.index_b[i] = s.v[i].index_b
+    for i in 0u64 .. int.widen(s.count) {
+        cache.index_a[i] = s.ia[i]
+        cache.index_b[i] = s.ib[i]
     }
-    let (point_a, point_b) = simplex_witnesses(s)
+    let (point_a, point_b) = gjk_witnesses(s, a, b, b_in_a, id_q, single_b, pb0)
     DistanceOutput(distance: math.v3_dist(point_a, point_b), point_a, point_b, normal, iterations)
 }
 
@@ -3231,6 +3701,43 @@ fn sweep_at(s: Sweep, t: f32) -> math.Transform noalloc {
     math.Transform(p: math.v3_sub(math.v3_lerp(s.c0, s.c1, t), math.q_rotate(q, s.local_center)), q)
 }
 
+// Evaluate a relative sweep (c0 == 0) using precomputed rotation alignment and flags.
+fn motion_at(
+    s: Sweep,
+    aligned_q0: math.Quat,
+    id_turn: bool,
+    zero_lc: bool,
+    t: f32,
+) -> math.Transform noalloc {
+    let c = math3d.Vec3(x: 0.0 + t * s.c1.x, y: 0.0 + t * s.c1.y, z: 0.0 + t * s.c1.z)
+    if id_turn {
+        let p = if zero_lc {
+            c
+        } else {
+            math3d.Vec3(
+                x: c.x - (s.local_center.x + 0.0),
+                y: c.y - (s.local_center.y + 0.0),
+                z: c.z - (s.local_center.z + 0.0),
+            )
+        }
+        return math.Transform(p, q: math.QUAT_IDENTITY)
+    }
+    let u = 1.0 - t
+    let q = math
+        .q_normalize(math3d.Quat(
+        x: u * aligned_q0.x + t * s.q1.x,
+        y: u * aligned_q0.y + t * s.q1.y,
+        z: u * aligned_q0.z + t * s.q1.z,
+        w: u * aligned_q0.w + t * s.q1.w,
+    ))
+    let p = if zero_lc {
+        c
+    } else {
+        math.v3_sub(c, math.q_rotate(q, s.local_center))
+    }
+    math.Transform(p, q)
+}
+
 // A direction from A to B that separates them at some time, held in the frame it stays accurate in.
 type SeparationAxis =
     Fixed(axis: math.Vec3)
@@ -3266,7 +3773,15 @@ fn separation_along(
 }
 
 fn point_toward(proxy: PointProxy, q: math.Quat, n: math.Vec3) -> math.Vec3 noalloc {
-    shape.corner(proxy.points, int.widen(proxy_support(proxy, math.q_inv_rotate(q, n))))
+    if proxy.count <= 1u32 {
+        return shape.corner(proxy.points, 0u64)
+    }
+    let dir = if gjk_is_id_quat(q) {
+        math3d.Vec3(x: n.x + 0.0, y: n.y + 0.0, z: n.z + 0.0)
+    } else {
+        math.q_inv_rotate(q, n)
+    }
+    shape.corner(proxy.points, int.widen(gjk_support(proxy.points, proxy.count, dir)))
 }
 
 fn edges_axis(
@@ -3426,30 +3941,107 @@ const TOI_TOLERANCE: f32 = 0.25 * math.LINEAR_SLOP
 // Whether a plane keeps the ball about the centre of `b` that holds all its turns farther than
 // `target` from `a` for the whole sweep. Any plane proves it, so a poor one only costs the sweep.
 fn passes_clear(
+    static_kind: shape.ShapeKind,
     a: PointProxy,
     xf_a: math.Transform,
+    a_id_q: bool,
     b: PointProxy,
     sweep: Sweep,
     target: f32,
 ) -> bool noalloc {
     let mut reach: f32 = 0.0
-    for i in 0u32 .. b.count {
-        reach = math.max_f32(
-            reach,
-            math.v3_len_sq(math.v3_sub(shape.corner(b.points, int.widen(i)), sweep.local_center)),
-        )
+    if b.count <= 1u32 {
+        if b.count == 1u32 {
+            reach = math.v3_len_sq(math.v3_sub(shape.corner(b.points, 0u64), sweep.local_center))
+        }
+    } else {
+        for i in 0u32 .. b.count {
+            reach = math.max_f32(
+                reach,
+                math
+                    .v3_len_sq(math.v3_sub(
+                    shape.corner(b.points, int.widen(i)),
+                    sweep.local_center,
+                )),
+            )
+        }
+    }
+    let p0 = if a_id_q {
+        math.v3_sub(sweep.c0, xf_a.p)
+    } else {
+        math.tf_inv_point(xf_a, sweep.c0)
+    }
+    let p1 = if a_id_q {
+        math.v3_sub(sweep.c1, xf_a.p)
+    } else {
+        math.tf_inv_point(xf_a, sweep.c1)
+    }
+    let bound = float.sqrt(reach) + target
+    if let shape.Box(half_extents: h) = static_kind {
+        let bound_sq = bound * bound
+        let dx1 = math.max_f32(0.0, math.abs_f32(p1.x) - h.x)
+        let dy1 = math.max_f32(0.0, math.abs_f32(p1.y) - h.y)
+        let dz1 = math.max_f32(0.0, math.abs_f32(p1.z) - h.z)
+        if float.le(dx1 * dx1 + dy1 * dy1 + dz1 * dz1, bound_sq) {
+            return false
+        }
+        let dx0 = math.max_f32(0.0, math.abs_f32(p0.x) - h.x)
+        let dy0 = math.max_f32(0.0, math.abs_f32(p0.y) - h.y)
+        let dz0 = math.max_f32(0.0, math.abs_f32(p0.z) - h.z)
+        if float.le(dx0 * dx0 + dy0 * dy0 + dz0 * dz0, bound_sq) {
+            return false
+        }
+        if float.gt(math.min_f32(p0.x, p1.x) - h.x, bound)
+            || float.gt(-math.max_f32(p0.x, p1.x) - h.x, bound)
+            || float.gt(math.min_f32(p0.y, p1.y) - h.y, bound)
+            || float.gt(-math.max_f32(p0.y, p1.y) - h.y, bound)
+            || float.gt(math.min_f32(p0.z, p1.z) - h.z, bound)
+            || float.gt(-math.max_f32(p0.z, p1.z) - h.z, bound) {
+            return true
+        }
     }
     let mut path = PointProxy(points: shape.NO_POINTS, count: 2u32, radius: 0.0)
-    shape.set_corner(mut path.points, 0, math.tf_inv_point(xf_a, sweep.c0))
-    shape.set_corner(mut path.points, 1, math.tf_inv_point(xf_a, sweep.c1))
+    shape.set_corner(mut path.points, 0, p0)
+    shape.set_corner(mut path.points, 1, p1)
     let mut cache = SIMPLEX_CACHE_EMPTY
     let n = proxy_distance(a, path, math.TRANSFORM_IDENTITY, mut cache).normal
-    let nearest = math.min_f32(
-        math.v3_dot(shape.corner(path.points, 0), n),
-        math.v3_dot(shape.corner(path.points, 1), n),
-    )
-    let gap = nearest - math.v3_dot(shape.corner(a.points, int.widen(proxy_support(a, n))), n)
-    float.gt(gap, float.sqrt(reach) + target)
+    let nearest = math.min_f32(math.v3_dot(p0, n), math.v3_dot(p1, n))
+    let sup = shape.corner(a.points, int.widen(gjk_support(a.points, a.count, n)))
+    let gap = nearest - math.v3_dot(sup, n)
+    float.gt(gap, bound)
+}
+
+fn toi_hit_point(
+    xf_a: math.Transform,
+    a_id_q: bool,
+    ra: f32,
+    rb: f32,
+    pa: math.Vec3,
+    pb: math.Vec3,
+    normal: math.Vec3,
+    origin: math.Vec3,
+) -> math.Vec3 noalloc {
+    let wa = if a_id_q {
+        math3d.Vec3(
+            x: (pa.x + 0.0) + xf_a.p.x,
+            y: (pa.y + 0.0) + xf_a.p.y,
+            z: (pa.z + 0.0) + xf_a.p.z,
+        )
+    } else {
+        math.tf_point(xf_a, pa)
+    }
+    let wb = if a_id_q {
+        math3d.Vec3(
+            x: (pb.x + 0.0) + xf_a.p.x,
+            y: (pb.y + 0.0) + xf_a.p.y,
+            z: (pb.z + 0.0) + xf_a.p.z,
+        )
+    } else {
+        math.tf_point(xf_a, pb)
+    }
+    let surface_a = math.v3_mul_add(wa, ra, normal)
+    let surface_b = math.v3_mul_sub(wb, rb, normal)
+    math.v3_add(math.v3_lerp(surface_a, surface_b, 0.5), origin)
 }
 
 /// When a shape moving along `sweep` first touches a static one, in fractions of the sweep up to
@@ -3474,7 +4066,8 @@ pub fn time_of_impact(
     let a = point_proxy(static_kind)
     let b = point_proxy(moving_kind)
     let target = math.max_f32(math.LINEAR_SLOP, a.radius + b.radius)
-    if passes_clear(a, xf_a, b, motion, target + math.LINEAR_SLOP) {
+    let a_id_q = gjk_is_id_quat(xf_a.q)
+    if passes_clear(static_kind, a, xf_a, a_id_q, b, motion, target + math.LINEAR_SLOP) {
         return ToiOutput(
             hit: false,
             fraction: max_fraction,
@@ -3482,33 +4075,78 @@ pub fn time_of_impact(
             point: math.VEC3_ZERO,
         )
     }
+    let id_turn = gjk_is_id_quat(motion.q0) && gjk_is_id_quat(motion.q1)
+    let zero_lc = float.eq(motion.local_center.x, 0.0)
+        && float.eq(motion.local_center.y, 0.0)
+        && float.eq(motion.local_center.z, 0.0)
+    let aligned_q0 = if id_turn {
+        motion.q0
+    } else if float.lt(math.q_dot(motion.q0, motion.q1), 0.0) {
+        math.q_neg(motion.q0)
+    } else {
+        motion.q0
+    }
     let mut cache = SIMPLEX_CACHE_EMPTY
     let mut t1: f32 = 0.0
-    let mut result = ToiOutput(
-        hit: true,
-        fraction: 0.0,
-        normal: math.VEC3_ZERO,
-        point: math.VEC3_ZERO,
-    )
+    let mut last_normal = math.VEC3_ZERO
+    let mut last_pa = math.VEC3_ZERO
+    let mut last_pb = math.VEC3_ZERO
     let mut queries: u32 = 0u32
     loop {
-        let xf_b = sweep_at(motion, t1)
-        let d = proxy_distance(a, b, math.tf_inv_mul(xf_a, xf_b), mut cache)
-        let normal = math.q_rotate(xf_a.q, d.normal)
-        let surface_a = math.v3_mul_add(math.tf_point(xf_a, d.point_a), a.radius, normal)
-        let surface_b = math.v3_mul_sub(math.tf_point(xf_a, d.point_b), b.radius, normal)
-        result.fraction = t1
-        result.normal = normal
-        result.point = math.v3_add(math.v3_lerp(surface_a, surface_b, 0.5), origin)
+        let xf_b = motion_at(motion, aligned_q0, id_turn, zero_lc, t1)
+        let b_in_a = if a_id_q && id_turn {
+            let dp = math.v3_sub(xf_b.p, xf_a.p)
+            math.Transform(
+                p: math3d.Vec3(x: dp.x + 0.0, y: dp.y + 0.0, z: dp.z + 0.0),
+                q: math.QUAT_IDENTITY,
+            )
+        } else {
+            math.tf_inv_mul(xf_a, xf_b)
+        }
+        let d = proxy_distance(a, b, b_in_a, mut cache)
+        let normal = if a_id_q {
+            math3d.Vec3(x: d.normal.x + 0.0, y: d.normal.y + 0.0, z: d.normal.z + 0.0)
+        } else {
+            math.q_rotate(xf_a.q, d.normal)
+        }
+        last_normal = normal
+        last_pa = d.point_a
+        last_pb = d.point_b
         queries += 1u32
         if float.le(d.distance, 0.0) {
-            result.hit = false
-            result.fraction = 0.0
-            return result
+            return ToiOutput(
+                hit: false,
+                fraction: 0.0,
+                normal: last_normal,
+                point: toi_hit_point(
+                    xf_a,
+                    a_id_q,
+                    a.radius,
+                    b.radius,
+                    last_pa,
+                    last_pb,
+                    last_normal,
+                    origin,
+                ),
+            )
         }
         // A sweep still short of the target after this many axes keeps the time it is known safe to.
         if float.le(d.distance, target + TOI_TOLERANCE) || queries == 25u32 {
-            return result
+            return ToiOutput(
+                hit: true,
+                fraction: t1,
+                normal: last_normal,
+                point: toi_hit_point(
+                    xf_a,
+                    a_id_q,
+                    a.radius,
+                    b.radius,
+                    last_pa,
+                    last_pb,
+                    last_normal,
+                    origin,
+                ),
+            )
         }
         let mut axis = separation_axis(cache, a, xf_a, b, motion, normal, t1)
         // Pull the end of the interval back to where the deepest point along the axis just touches,
@@ -3516,7 +4154,7 @@ pub fn time_of_impact(
         let mut t2 = max_fraction
         let mut pulls: u32 = 0u32
         while pulls < a.count + b.count {
-            let end_b = sweep_at(motion, t2)
+            let end_b = motion_at(motion, aligned_q0, id_turn, zero_lc, t2)
             let n = axis_at(axis, xf_a, end_b)
             let point_a = match axis {
                 FaceA(point, ..) => point,
@@ -3526,50 +4164,143 @@ pub fn time_of_impact(
                 FaceB(point, ..) => point,
                 Fixed(..) | Edges(..) | FaceA(..) => point_toward(b, end_b.q, math.v3_neg(n)),
             }
-            let mut s2 = separation_along(n, xf_a, point_a, end_b, point_b)
+            let pa_rot = if a_id_q {
+                math3d.Vec3(x: point_a.x + 0.0, y: point_a.y + 0.0, z: point_a.z + 0.0)
+            } else {
+                math.q_rotate(xf_a.q, point_a)
+            }
+            let end_pb_rot = if id_turn {
+                math3d.Vec3(x: point_b.x + 0.0, y: point_b.y + 0.0, z: point_b.z + 0.0)
+            } else {
+                math.q_rotate(end_b.q, point_b)
+            }
+            let mut s2 = math.v3_dot(
+                math.v3_add(math.v3_sub(end_pb_rot, pa_rot), math.v3_sub(end_b.p, xf_a.p)),
+                n,
+            )
             if float.gt(s2 - target, TOI_TOLERANCE) {
-                result.hit = false
-                result.fraction = max_fraction
-                return result
+                return ToiOutput(
+                    hit: false,
+                    fraction: max_fraction,
+                    normal: last_normal,
+                    point: toi_hit_point(
+                        xf_a,
+                        a_id_q,
+                        a.radius,
+                        b.radius,
+                        last_pa,
+                        last_pb,
+                        last_normal,
+                        origin,
+                    ),
+                )
             }
             if float.ge(s2, target - TOI_TOLERANCE) {
                 t1 = t2
                 break
             }
-            let start_b = sweep_at(motion, t1)
-            let mut s1 = separation_along(
-                axis_at(axis, xf_a, start_b),
-                xf_a,
-                point_a,
-                start_b,
-                point_b,
+            let start_b = motion_at(motion, aligned_q0, id_turn, zero_lc, t1)
+            let n_fixed = match axis {
+                Fixed(axis: fn_n) => Some(fn_n),
+                FaceA(normal: fn_a, ..) => Some(
+                    if a_id_q {
+                        math3d.Vec3(x: fn_a.x + 0.0, y: fn_a.y + 0.0, z: fn_a.z + 0.0)
+                    } else {
+                        math.q_rotate(xf_a.q, fn_a)
+                    },
+                ),
+                Edges(..) | FaceB(..) => None,
+            }
+            let n1 = if let Some(fn_n) = n_fixed {
+                fn_n
+            } else {
+                axis_at(axis, xf_a, start_b)
+            }
+            let start_pb_rot = if id_turn {
+                end_pb_rot
+            } else {
+                math.q_rotate(start_b.q, point_b)
+            }
+            let mut s1 = math.v3_dot(
+                math.v3_add(math.v3_sub(start_pb_rot, pa_rot), math.v3_sub(start_b.p, xf_a.p)),
+                n1,
             )
             if float.le(s1, target + TOI_TOLERANCE) {
-                result.fraction = t1
-                return result
+                return ToiOutput(
+                    hit: true,
+                    fraction: t1,
+                    normal: last_normal,
+                    point: toi_hit_point(
+                        xf_a,
+                        a_id_q,
+                        a.radius,
+                        b.radius,
+                        last_pa,
+                        last_pb,
+                        last_normal,
+                        origin,
+                    ),
+                )
             }
             let mut lo = t1
             let mut hi = t2
             let mut roots: u32 = 0u32
             let mut found = false
-            while !found && roots < 50u32 {
-                let t = if roots % 2u32 == 1u32 {
-                    lo + (target - s1) * (hi - lo) / (s2 - s1)
-                } else {
-                    0.5 * (lo + hi)
+            if id_turn {
+                let const_n = n1
+                let const_arms = math.v3_sub(end_pb_rot, pa_rot)
+                while !found && roots < 50u32 {
+                    let t = if roots % 2u32 == 1u32 {
+                        lo + (target - s1) * (hi - lo) / (s2 - s1)
+                    } else {
+                        0.5 * (lo + hi)
+                    }
+                    roots += 1u32
+                    let at_b = motion_at(motion, aligned_q0, true, zero_lc, t)
+                    let s = math.v3_dot(
+                        math.v3_add(const_arms, math.v3_sub(at_b.p, xf_a.p)),
+                        const_n,
+                    )
+                    if float.le(math.abs_f32(s - target), TOI_TOLERANCE) {
+                        t2 = t
+                        found = true
+                    } else if float.gt(s, target) {
+                        lo = t
+                        s1 = s
+                    } else {
+                        hi = t
+                        s2 = s
+                    }
                 }
-                roots += 1u32
-                let at_b = sweep_at(motion, t)
-                let s = separation_along(axis_at(axis, xf_a, at_b), xf_a, point_a, at_b, point_b)
-                if float.le(math.abs_f32(s - target), TOI_TOLERANCE) {
-                    t2 = t
-                    found = true
-                } else if float.gt(s, target) {
-                    lo = t
-                    s1 = s
-                } else {
-                    hi = t
-                    s2 = s
+            } else {
+                while !found && roots < 50u32 {
+                    let t = if roots % 2u32 == 1u32 {
+                        lo + (target - s1) * (hi - lo) / (s2 - s1)
+                    } else {
+                        0.5 * (lo + hi)
+                    }
+                    roots += 1u32
+                    let at_b = motion_at(motion, aligned_q0, false, zero_lc, t)
+                    let nt = if let Some(fn_n) = n_fixed {
+                        fn_n
+                    } else {
+                        axis_at(axis, xf_a, at_b)
+                    }
+                    let pb_rot = math.q_rotate(at_b.q, point_b)
+                    let s = math.v3_dot(
+                        math.v3_add(math.v3_sub(pb_rot, pa_rot), math.v3_sub(at_b.p, xf_a.p)),
+                        nt,
+                    )
+                    if float.le(math.abs_f32(s - target), TOI_TOLERANCE) {
+                        t2 = t
+                        found = true
+                    } else if float.gt(s, target) {
+                        lo = t
+                        s1 = s
+                    } else {
+                        hi = t
+                        s2 = s
+                    }
                 }
             }
             if !found {
