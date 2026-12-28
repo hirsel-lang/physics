@@ -1250,7 +1250,10 @@ pub type PairWalk {
     moved_count: u64,
     // The candidates that did not overlap, or that a joint keeps apart.
     misses: List[u64],
+    misses_buf: List[u64],
     miss_count: u64,
+    sorted_misses: u64,
+    delta_ok: bool,
     // The bodies of the pairs, once each, and the sum of their contact revisions.
     bodies: List[u32],
     body_count: u64,
@@ -1293,7 +1296,10 @@ fn new_pair_walk(cap: u64) -> PairWalk {
         moved,
         moved_count: 0u64,
         misses: list.new(),
+        misses_buf: list.new(),
         miss_count: 0u64,
+        sorted_misses: 0u64,
+        delta_ok: false,
         bodies: list.new(),
         body_count: 0u64,
         revisions: 0u64,
@@ -1348,9 +1354,21 @@ pkg fn start_walk(mut walk: PairWalk, candidates: u64, bodies: u64) {
 // Forget the misses, and make room for every candidate and every pair that may leave the walk.
 pkg fn clear_misses(mut walk: PairWalk, candidates: u64) {
     walk.miss_count = 0u64
+    walk.sorted_misses = 0u64
+    walk.delta_ok = false
+    ensure_miss_room(mut walk, candidates)
+}
+
+// Make room in `misses` and `misses_buf` for `candidates` plus parted pairs without clearing them.
+pkg fn ensure_miss_room(mut walk: PairWalk, candidates: u64) {
+    let need = 2u64 * candidates
     let n = list.len(walk.misses)
-    if 2u64 * candidates > n {
-        list.fill(mut walk.misses, 2u64 * candidates - n, 0u64)
+    if need > n {
+        list.fill(mut walk.misses, need - n, 0u64)
+    }
+    let nb = list.len(walk.misses_buf)
+    if need > nb {
+        list.fill(mut walk.misses_buf, need - nb, 0u64)
     }
 }
 
@@ -1389,10 +1407,34 @@ pkg fn skip_misses(walk: PairWalk, bodies: body.BodyStore, from: u64) -> u64 noa
     m
 }
 
-// Take miss `m` off the list. The others keep their order: pairs that join in it fill fewer groups.
-pkg fn drop_miss(mut walk: PairWalk, m: u64) noalloc {
-    walk.miss_count -= 1u64
-    list.copy_within(mut walk.misses, m + 1u64, m, walk.miss_count - m)
+// Remove the sorted indices `dropped[0..count]` from `walk.misses` in one pass, keeping order.
+pkg fn compact_misses(mut walk: PairWalk, dropped: Inline[u64, 32], count: u32) noalloc {
+    let n: u64 = int.widen(count)
+    if n == 0u64 {
+        return
+    }
+    let total = walk.miss_count
+    let mut sorted = walk.sorted_misses
+    let mut dst = dropped[0]
+    for d in 0u64 .. n {
+        let idx = dropped[d]
+        if idx < walk.sorted_misses {
+            sorted -= 1u64
+        }
+        let src = idx + 1u64
+        let end = if d + 1u64 < n {
+            dropped[d + 1u64]
+        } else {
+            total
+        }
+        let span = end - src
+        if span > 0u64 {
+            list.copy_within(mut walk.misses, src, dst, span)
+            dst += span
+        }
+    }
+    walk.miss_count = dst
+    walk.sorted_misses = sorted
 }
 
 // Note a body the walk meets. A walk that wakes a body meets the others again, and is not kept.
@@ -1493,19 +1535,33 @@ fn keep_lanes(mut four: PairFour, lanes: u32) noalloc {
 // Put a pair into the walk at its place in the order of the keys, with an empty cache row. Returns its
 // group. The search starts at group `from`, which must not come after that place.
 pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) -> u64 {
-    // The last group with a pair that comes before it, or the first group.
-    let mut f = from
-    let mut k = 0u32
-    for g in from .. pool.walk.count {
-        let lanes = pool.walk.fours[g].lanes
-        if lanes == 0u32 {
-            continue
+    // Binary search for the last non-empty group with a pair before `key`, or `from`.
+    let mut lo = from
+    let mut hi = pool.walk.count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let mut g = mid
+        while g < hi && pool.walk.fours[g].lanes == 0u32 {
+            g += 1u64
         }
-        if !is_before(pool.walk.fours[g], int.trailing_zeros(lanes), key) {
+        if g == hi {
+            hi = mid
+        } else if is_before(pool.walk.fours[g], int.trailing_zeros(pool.walk.fours[g].lanes), key) {
+            lo = g + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let mut f = from
+    let mut scan = lo
+    while scan > from {
+        scan -= 1u64
+        if pool.walk.fours[scan].lanes != 0u32 {
+            f = scan
             break
         }
-        f = g
     }
+    let mut k = 0u32
     // The lane after the pairs that come before it.
     for lane in 0u32 .. 4u32 {
         if is_before(pool.walk.fours[f], lane, key) {

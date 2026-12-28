@@ -97,6 +97,12 @@ pub opaque type Broadphase {
     pair_count: u64,
     // Changes with `pairs`.
     version: u64,
+    // Sorted candidates added and removed when `version` moved from `delta_from` (0 when none).
+    delta_from: u64,
+    added: List[u64],
+    added_count: u64,
+    removed: List[u64],
+    removed_count: u64,
     fresh: List[u64],
     changed: List[u32],
     dirty: List[bool],
@@ -157,6 +163,10 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(mut pairs, cap, 0u64)
     let mut fresh: List[u64] = list.with_capacity(cap)
     list.fill(mut fresh, cap, 0u64)
+    let mut added: List[u64] = list.with_capacity(cap)
+    list.fill(mut added, cap, 0u64)
+    let mut removed: List[u64] = list.with_capacity(cap)
+    list.fill(mut removed, cap, 0u64)
     let mut changed: List[u32] = list.with_capacity(n)
     list.fill(mut changed, n, 0u32)
     let mut dirty: List[bool] = list.with_capacity(n)
@@ -182,6 +192,11 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         pairs,
         pair_count: 0,
         version: 0,
+        delta_from: 0,
+        added,
+        added_count: 0,
+        removed,
+        removed_count: 0,
         fresh,
         changed,
         dirty,
@@ -215,6 +230,11 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         pairs: list.new(),
         pair_count: 0,
         version: 0,
+        delta_from: 0,
+        added: list.new(),
+        added_count: 0,
+        removed: list.new(),
+        removed_count: 0,
         fresh: list.new(),
         changed: list.new(),
         dirty: list.new(),
@@ -896,16 +916,25 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         return Some(b.pair_count)
     }
     b.live_valid = false
+    let old_version = b.version
     b.version += 1
     let mut kept = 0u64
-    for at in 0u64 .. b.pair_count {
-        let key = b.pairs[at]
-        let first: u32 = int.truncate(key >> 32u64)
-        let second: u32 = int.truncate(key)
-        if !b.dirty[first] && !b.dirty[second] {
-            b.pairs[kept] = key
-            kept += 1
+    if was_valid {
+        if b.pair_count > list.len(b.removed) {
+            list.fill(mut b.removed, b.pair_count - list.len(b.removed), 0u64)
         }
+        if fresh > list.len(b.added) {
+            list.fill(mut b.added, fresh - list.len(b.added), 0u64)
+        }
+        kept = partition_pairs(mut b.pairs, b.pair_count, b.dirty, mut b.removed)
+        let counts = diff_sorted(mut b.removed, b.pair_count - kept, b.fresh, fresh, mut b.added)
+        b.added_count = counts.added
+        b.removed_count = counts.removed
+        b.delta_from = old_version
+    } else {
+        b.added_count = 0
+        b.removed_count = 0
+        b.delta_from = 0
     }
     for c in 0u64 .. count {
         b.dirty[b.changed[c]] = false
@@ -936,6 +965,74 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     Some(total)
 }
 
+type DeltaCounts {
+    added: u64,
+    removed: u64,
+}
+
+fn partition_pairs(
+    mut pairs: List[u64],
+    pair_count: u64,
+    dirty: List[bool],
+    mut dropped: List[u64],
+) -> u64 noalloc {
+    let mut kept = 0u64
+    let mut drop = 0u64
+    for at in 0u64 .. pair_count {
+        let key = pairs[at]
+        let first: u32 = int.truncate(key >> 32u64)
+        let second: u32 = int.truncate(key)
+        if !dirty[first] && !dirty[second] {
+            pairs[kept] = key
+            kept += 1
+        } else {
+            dropped[drop] = key
+            drop += 1
+        }
+    }
+    kept
+}
+
+fn diff_sorted(
+    mut removed: List[u64],
+    dropped_count: u64,
+    fresh_list: List[u64],
+    fresh_count: u64,
+    mut added: List[u64],
+) -> DeltaCounts noalloc {
+    let mut di = 0u64
+    let mut fi = 0u64
+    let mut add_n = 0u64
+    let mut rem_n = 0u64
+    while di < dropped_count && fi < fresh_count {
+        let d = removed[di]
+        let f = fresh_list[fi]
+        if d == f {
+            di += 1
+            fi += 1
+        } else if d < f {
+            removed[rem_n] = d
+            rem_n += 1
+            di += 1
+        } else {
+            added[add_n] = f
+            add_n += 1
+            fi += 1
+        }
+    }
+    while di < dropped_count {
+        removed[rem_n] = removed[di]
+        rem_n += 1
+        di += 1
+    }
+    while fi < fresh_count {
+        added[add_n] = fresh_list[fi]
+        add_n += 1
+        fi += 1
+    }
+    DeltaCounts(added: add_n, removed: rem_n)
+}
+
 pkg fn pair_key(i: u32, j: u32) -> u64 noalloc {
     let a: u64 = int.widen(i)
     let b: u64 = int.widen(j)
@@ -954,6 +1051,27 @@ pkg fn pair_at(b: Broadphase, at: u64) -> u64 noalloc {
 /// The same number as in an earlier step means the same candidates in the same places.
 pkg fn pairs_version(b: Broadphase) -> u64 noalloc {
     b.version
+}
+
+/// The version that `added` and `removed` advance from, or 0 when the last update rebuilt from scratch.
+pkg fn delta_from(b: Broadphase) -> u64 noalloc {
+    b.delta_from
+}
+
+pkg fn added_count(b: Broadphase) -> u64 noalloc {
+    b.added_count
+}
+
+pkg fn added_at(b: Broadphase, at: u64) -> u64 noalloc {
+    b.added[at]
+}
+
+pkg fn removed_count(b: Broadphase) -> u64 noalloc {
+    b.removed_count
+}
+
+pkg fn removed_at(b: Broadphase, at: u64) -> u64 noalloc {
+    b.removed[at]
 }
 
 /// How many candidates there is room for.
