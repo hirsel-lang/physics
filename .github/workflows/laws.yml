@@ -58,6 +58,7 @@ jobs:
         hirsel.ai/physics@1/physics/law_each_body_sleeps_after_its_own_time
         hirsel.ai/physics@1/physics/law_edits_between_steps_reach_kept_pairs
         hirsel.ai/physics@1/physics/law_every_contact_can_warm_start
+        hirsel.ai/physics@1/physics/law_snapshot_slot_replays_edited_ground
         hirsel.ai/physics@1/physics/law_fractional_history_refuses_unavailable_brackets
         hirsel.ai/physics@1/physics/law_fractional_history_samples_capsules_and_hulls
         hirsel.ai/physics@1/physics/law_fractional_rewind_shortens_only_the_first_step
