@@ -219,7 +219,13 @@ pub scoped type StaticWorld {
     is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
     material_at: scoped fn(i32, i32, i32) -> u8 noalloc,
     raycast: scoped fn(math.Ray, f32) -> StaticRayHit noalloc,
-    collide_shape: scoped fn(ShapeKind, math.Transform, math.Vec3, mut StaticContactBatch) noalloc,
+    // Takes the capsule alone: a closure call copies its arguments, and a `ShapeKind` is 4 KB.
+    collide_capsule: scoped fn(
+        math.Capsule,
+        math.Transform,
+        math.Vec3,
+        mut StaticContactBatch,
+    ) noalloc,
     // Whether anything solid overlaps the world-space box; may report true for an empty box, never
     // false for an occupied one.
     box_has_solid: scoped fn(math.Aabb) -> bool noalloc,

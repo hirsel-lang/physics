@@ -3724,13 +3724,13 @@ fn character_query_matches_brute_force() {
             raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
                 voxel_collide.raycast_voxels(grid, size, r, max_dist)
             },
-            collide_shape: fn(
-                k: shape.ShapeKind,
+            collide_capsule: fn(
+                cap: math.Capsule,
                 xf: math.Transform,
                 c: math.Vec3,
                 mut out: shape.StaticContactBatch,
             ) noalloc {
-                eq_oracle_contacts(grid, cells, vox, size, 0.1, k, xf, c, mut out)
+                eq_oracle_contacts(grid, cells, vox, size, 0.1, Capsule(cap), xf, c, mut out)
             },
             box_has_solid: fn(box: math.Aabb) -> bool noalloc {
                 true

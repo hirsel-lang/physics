@@ -1433,15 +1433,14 @@ fn clamp_local(v: i32, base: i32) -> u32 noalloc {
 }
 
 // Walks the occupancy pyramid over the query range and calls `visit` with each exposed solid voxel,
-// its solid-neighbour bits and its material. A capsule skips voxels out of reach of its axis. The
-// shape goes to `visit` as an argument because a closure would copy it on every call.
+// its solid-neighbour bits and its material. A capsule skips voxels out of reach of its axis.
 fn scan_voxels(
     grid: VoxelGrid,
     voxel_size_m: f32,
     r: VoxelQueryRange,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    visit: scoped fn(shape.ShapeKind, i32, i32, i32, u32, u8) noalloc,
+    visit: scoped fn(i32, i32, i32, u32, u8) noalloc,
 ) noalloc {
     let size = voxel_size_m
     let min_vx = r.min_vx
@@ -1634,7 +1633,7 @@ fn scan_voxels(
                                             int.widen(ly),
                                             int.widen(lz),
                                         )
-                                        visit(kind, vx, vy, vz, neighbors, mat)
+                                        visit(vx, vy, vz, neighbors, mat)
                                     }
                                     lx += 1u32
                                 }
@@ -1766,7 +1765,7 @@ fn collide_round_voxels(
         voxel_query_range(kind, xf, voxel_size_m),
         kind,
         xf,
-        fn(k: shape.ShapeKind, vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+        fn(vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
             add_ends_voxel_contacts(
                 mut groups,
                 half,
@@ -1776,7 +1775,7 @@ fn collide_round_voxels(
                 voxel_center(voxel_size_m, vx, vy, vz),
                 neighbors,
                 mat,
-                k,
+                kind,
                 ends,
                 xf,
                 mut wm,
@@ -1808,7 +1807,7 @@ fn collide_hull_faces(
             r,
             kind,
             xf,
-            fn(_: shape.ShapeKind, vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+            fn(vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
                 let k = voxel_key(r, vx, vy, vz, neighbors)
                 if !have_after || voxel_key_cmp(k, after) > 0i32 {
                     key_table_insert(mut table, k, vx, vy, vz, mat)
@@ -2656,7 +2655,7 @@ pub fn with_static_world[R](
             grid,
             voxel_size_m,
             fn(
-                _: shape.ShapeKind,
+                _: math.Capsule,
                 _: math.Transform,
                 _: math.Vec3,
                 mut _: shape.StaticContactBatch,
@@ -2669,12 +2668,12 @@ pub fn with_static_world[R](
         grid,
         voxel_size_m,
         fn(
-            k: shape.ShapeKind,
+            cap: math.Capsule,
             xf: math.Transform,
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            collide_into_batch(grid, voxel_size_m, k, xf, c, mut scratch, mut out)
+            collide_into_batch(grid, voxel_size_m, Capsule(cap), xf, c, mut scratch, mut out)
         },
         f,
     )
@@ -2684,7 +2683,7 @@ fn with_collider[R](
     grid: VoxelGrid,
     voxel_size_m: f32,
     collide: scoped fn(
-        shape.ShapeKind,
+        math.Capsule,
         math.Transform,
         math.Vec3,
         mut shape.StaticContactBatch,
@@ -2703,13 +2702,13 @@ fn with_collider[R](
         raycast: fn(r: math.Ray, max_dist: f32) -> shape.StaticRayHit noalloc {
             raycast_voxels(grid, voxel_size_m, r, max_dist)
         },
-        collide_shape: fn(
-            k: shape.ShapeKind,
+        collide_capsule: fn(
+            cap: math.Capsule,
             xf: math.Transform,
             c: math.Vec3,
             mut out: shape.StaticContactBatch,
         ) noalloc {
-            collide(k, xf, c, mut out)
+            collide(cap, xf, c, mut out)
         },
         box_has_solid: fn(box: math.Aabb) -> bool noalloc {
             box_has_solid(grid, voxel_size_m, box)

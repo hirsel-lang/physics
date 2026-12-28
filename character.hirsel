@@ -311,8 +311,8 @@ pub fn character_capsule(pos: math.Vec3, radius: f32, st: Stance) -> math.Capsul
     )
 }
 
-fn local_capsule_shape(radius: f32, st: Stance) -> shape.ShapeKind noalloc {
-    Capsule(character_capsule(math.VEC3_ZERO, radius, st))
+fn local_capsule(radius: f32, st: Stance) -> math.Capsule noalloc {
+    character_capsule(math.VEC3_ZERO, radius, st)
 }
 
 // The contacts of one capsule query, in a buffer the whole character step reuses: entries past
@@ -416,11 +416,11 @@ fn push_plane(mut out: CapsuleContacts, normal: math.Vec3, separation: f32, body
     }
 }
 
-// Gather overlapping contacts for the character capsule `kind` at `pos` against StaticWorld +
+// Gather overlapping contacts for the character capsule `cap` at `pos` against StaticWorld +
 // dynamic/static bodies.
 fn gather_capsule_contacts(
     pos: math.Vec3,
-    kind: shape.ShapeKind,
+    cap: math.Capsule,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
     near: NearBodies,
@@ -430,7 +430,7 @@ fn gather_capsule_contacts(
     out.min_sep = 1.0
     let xf = math.Transform(p: pos, q: math.QUAT_IDENTITY)
     out.batch.count = 0u32
-    static_world.collide_shape(kind, xf, pos, mut out.batch)
+    static_world.collide_capsule(cap, xf, pos, mut out.batch)
     let mut i: u32 = 0u32
     while i < out.batch.count {
         let sc = out.batch.contacts[i]
@@ -438,7 +438,7 @@ fn gather_capsule_contacts(
         i += 1u32
     }
     let cap_aabb = math.aabb_inflate(
-        shape.shape_aabb(kind, xf),
+        shape.shape_aabb(Capsule(cap), xf),
         CHAR_PADDING + math.SPECULATIVE_DISTANCE,
     )
     let listed = near_bodies_cover(near, cap_aabb)
@@ -461,7 +461,7 @@ fn gather_capsule_contacts(
                     bodies.shapes[s].kind,
                     compound.pose(bodies, s, body.body_transform(bodies, bi)),
                     body.body_center(bodies, bi),
-                    kind,
+                    Capsule(cap),
                     xf,
                     pos,
                 )
@@ -485,13 +485,6 @@ type SweepHit {
     fraction: f32,
     normal: math.Vec3,
     body_id: u32,
-}
-
-fn capsule_radius(kind: shape.ShapeKind) -> f32 noalloc {
-    match kind {
-        Capsule(cap) => cap.radius,
-        shape.Sphere(..) | shape.Box(..) | shape.Hull(..) => 0.0,
-    }
 }
 
 fn any_body_in(box: math.Aabb, bodies: body.BodyStore, near: NearBodies) -> bool noalloc {
@@ -520,7 +513,7 @@ fn any_body_in(box: math.Aabb, bodies: body.BodyStore, near: NearBodies) -> bool
 fn sweep_capsule(
     pos: math.Vec3,
     disp: math.Vec3,
-    kind: shape.ShapeKind,
+    cap: math.Capsule,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
     near: NearBodies,
@@ -539,9 +532,9 @@ fn sweep_capsule(
     // can find a contact.
     let swept = math.aabb_inflate(
         math.aabb_union(
-            shape.shape_aabb(kind, math.Transform(p: pos, q: math.QUAT_IDENTITY)),
+            shape.shape_aabb(Capsule(cap), math.Transform(p: pos, q: math.QUAT_IDENTITY)),
             shape.shape_aabb(
-                kind,
+                Capsule(cap),
                 math.Transform(p: math.v3_add(pos, disp), q: math.QUAT_IDENTITY),
             ),
         ),
@@ -558,7 +551,7 @@ fn sweep_capsule(
         }
     }
     // Sub-step along displacement in increments <= 0.5 * radius, then bisect to 1e-4 precision.
-    let step_len = math.max_f32(0.05, 0.45 * capsule_radius(kind))
+    let step_len = math.max_f32(0.05, 0.45 * cap.radius)
     let raw_steps = math.floor_to_i32(dist / step_len) + 1i32
     let steps: u32 = if raw_steps > 32i32 {
         32u32
@@ -575,7 +568,7 @@ fn sweep_capsule(
         let si_f: f32 = float.from_int(si)
         let cur_t: f32 = si_f * inv_steps
         let test_pos = math.v3_mul_add(pos, cur_t, disp)
-        gather_capsule_contacts(test_pos, kind, static_world, bodies, near, mut hits)
+        gather_capsule_contacts(test_pos, cap, static_world, bodies, near, mut hits)
         if hits.count > 0u32 && float.lt(hits.min_sep, 0.0) {
             // Find deepest blocking plane opposing displacement
             let mut lo = prev_t
@@ -605,7 +598,7 @@ fn sweep_capsule(
             while bi < 6u32 {
                 let mid = 0.5 * (lo + hi)
                 let mid_pos = math.v3_mul_add(pos, mid, disp)
-                gather_capsule_contacts(mid_pos, kind, static_world, bodies, near, mut hits)
+                gather_capsule_contacts(mid_pos, cap, static_world, bodies, near, mut hits)
                 let mut blocking = false
                 let mut k: u32 = 0u32
                 while k < hits.count {
@@ -642,7 +635,7 @@ fn slide_move(
     start_pos: math.Vec3,
     start_vel: math.Vec3,
     dt: f32,
-    kind: shape.ShapeKind,
+    cap: math.Capsule,
     max_slope_cos: f32,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
@@ -665,7 +658,7 @@ fn slide_move(
             break
         }
         let disp = math.v3_scale(time_left, vel)
-        let hit = sweep_capsule(pos, disp, kind, static_world, bodies, near, mut hits)
+        let hit = sweep_capsule(pos, disp, cap, static_world, bodies, near, mut hits)
         if !hit.hit {
             pos = math.v3_add(pos, disp)
             break
@@ -747,14 +740,14 @@ fn slide_move(
 // the character and the support normal (the mean of the distinct contact normals that oppose -up).
 fn steep_valley_support(
     pos: math.Vec3,
-    kind: shape.ShapeKind,
+    cap: math.Capsule,
     static_world: shape.StaticWorld,
     bodies: body.BodyStore,
     near: NearBodies,
     mut hits: CapsuleContacts,
     dt: f32,
 ) -> (bool, math.Vec3) noalloc {
-    gather_capsule_contacts(pos, kind, static_world, bodies, near, mut hits)
+    gather_capsule_contacts(pos, cap, static_world, bodies, near, mut hits)
     // Distinct contact normals. A manifold gives one plane per point with the same normal, and a
     // voxel seam gives near-equal ones; a duplicate must not read as a crease.
     let mut normals: Inline[math.Vec3, 16] = [math.VEC3_ZERO; 16]
@@ -887,7 +880,7 @@ pub fn step_character(
             next_p.y = next_p.y + 0.25 * (4.0 * t * (1.0 - t))
             gather_capsule_contacts(
                 next_p,
-                local_capsule_shape(ch.radius, ch.stance),
+                local_capsule(ch.radius, ch.stance),
                 static_world,
                 bodies,
                 near,
@@ -929,7 +922,7 @@ pub fn step_character(
     if float.gt(want_h, cur_h) {
         gather_capsule_contacts(
             ch.position,
-            local_capsule_shape(ch.radius, input.desired_stance),
+            local_capsule(ch.radius, input.desired_stance),
             static_world,
             bodies,
             near,
@@ -998,7 +991,7 @@ pub fn step_character(
                     )
                     gather_capsule_contacts(
                         land_pos,
-                        local_capsule_shape(ch.radius, Crouch),
+                        local_capsule(ch.radius, Crouch),
                         static_world,
                         bodies,
                         near,
@@ -1083,7 +1076,7 @@ pub fn step_character(
     if !jumped && float.gt(ch.buffered_jump_time, 0.0) {
         ch.buffered_jump_time = math.max_f32(0.0, ch.buffered_jump_time - dt)
     }
-    let kind = local_capsule_shape(ch.radius, ch.stance)
+    let cap = local_capsule(ch.radius, ch.stance)
     let old_pos = ch.position
     let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0, z: vel.z * dt)
     let desired_horiz_len = math.v3_len(desired_horiz_disp)
@@ -1096,7 +1089,7 @@ pub fn step_character(
         old_pos,
         vel,
         dt,
-        kind,
+        cap,
         config.max_slope_cos,
         static_world,
         bodies,
@@ -1113,7 +1106,7 @@ pub fn step_character(
         if float.lt(achieved_horiz + 1.0e-4, desired_horiz_len) {
             let walk_dir = math.v3_scale(1.0 / desired_horiz_len, desired_horiz_disp)
             let up_disp = math3d.Vec3(x: 0.0, y: config.step_up, z: 0.0)
-            let up_hit = sweep_capsule(pos, up_disp, kind, static_world, bodies, near, mut hits)
+            let up_hit = sweep_capsule(pos, up_disp, cap, static_world, bodies, near, mut hits)
             let up_traveled = if up_hit.hit {
                 config.step_up * up_hit.fraction
             } else {
@@ -1136,7 +1129,7 @@ pub fn step_character(
                     elev_pos,
                     fwd_vel,
                     dt,
-                    kind,
+                    cap,
                     config.max_slope_cos,
                     static_world,
                     bodies,
@@ -1156,7 +1149,7 @@ pub fn step_character(
                     let down_hit = sweep_capsule(
                         fwd_pos,
                         down_disp,
-                        kind,
+                        cap,
                         static_world,
                         bodies,
                         near,
@@ -1174,7 +1167,7 @@ pub fn step_character(
                             let probe_hit = sweep_capsule(
                                 probe_pos,
                                 math3d.Vec3(x: 0.0, y: -(up_traveled + 0.05), z: 0.0),
-                                kind,
+                                cap,
                                 static_world,
                                 bodies,
                                 near,
@@ -1200,7 +1193,7 @@ pub fn step_character(
         }
     }
     // Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
-    gather_capsule_contacts(pos, kind, static_world, bodies, near, mut hits)
+    gather_capsule_contacts(pos, cap, static_world, bodies, near, mut hits)
     let ov_cnt = hits.count
     if ov_cnt > 0u32 {
         let (sol, solved_planes) = b3_solve_planes(math.VEC3_ZERO, mut hits.planes, ov_cnt)
@@ -1227,7 +1220,7 @@ pub fn step_character(
     let ground_hit = sweep_capsule(
         pos,
         math3d.Vec3(x: 0.0, y: -probe_dist, z: 0.0),
-        kind,
+        cap,
         static_world,
         bodies,
         near,
@@ -1241,7 +1234,7 @@ pub fn step_character(
         } else {
             steep_valley_support(
                 math3d.Vec3(x: pos.x, y: pos.y - drop_dist, z: pos.z),
-                kind,
+                cap,
                 static_world,
                 bodies,
                 near,
