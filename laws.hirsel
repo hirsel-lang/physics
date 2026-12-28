@@ -9320,6 +9320,14 @@ fn p7_compound_tree_skips_distant_children() -> Result[(), ()] {
             assert(compound.count(w.bodies, a.index) == 121)
             step_world(mut w, 1.0 / 60.0)
             assert(w.contacts.pairs.count == 31 * 31)
+            // A child that moves far from its neighbours is found where it went.
+            set_child_pose(mut w, b, 7, attached(cube, v3(0.0, 40.0, 40.0)).pose)
+            let there = math3d.Aabb(min: v3(0.8, 39.8, 39.8), max: v3(1.2, 40.2, 40.2))
+            assert(math.aabb_overlaps(body.body_aabb(w.bodies, b.index), there))
+            let found = compound.find(mut w.bodies, b.index, there, 0)
+            assert(
+                found.count == 1 && w.bodies.solids.hits[0] == compound.slot(w.bodies, b.index, 7),
+            )
         },
     )
     Ok(())

@@ -1997,51 +1997,74 @@ pub fn hull_support_index(hull: SmallHull, dir: math.Vec3) -> u32 noalloc {
     int.truncate(best_idx)
 }
 
-fn shifted_inertia(i: math.SymMat3, mass: f32, d: math.Vec3) -> math.SymMat3 noalloc {
-    let x = d.x * d.x
-    let y = d.y * d.y
-    let z = d.z * d.z
-    math.SymMat3(
-        xx: i.xx + mass * (y + z),
-        xy: i.xy - mass * d.x * d.y,
-        xz: i.xz - mass * d.x * d.z,
-        yy: i.yy + mass * (x + z),
-        yz: i.yz - mass * d.y * d.z,
-        zz: i.zz + mass * (x + y),
-    )
-}
+type Lane4 = Simd[f32, 4]
 
 pub fn compound_mass_properties(children: List[ChildShape]) -> MassProperties noalloc {
-    sum_properties(
+    sum_shares(
         int.narrow(list.len(children)),
-        fn(k: u32) -> (MassProperties, math.Transform) noalloc {
-            (shape_mass_properties(children[k].shape), children[k].pose)
+        fn(k: u32) -> Inline[f32, 12] noalloc {
+            mass_share(children[k])
         },
     )
 }
 
-pkg fn sum_properties(
-    n: u32,
-    at: scoped fn(u32) -> (MassProperties, math.Transform) noalloc,
-) -> MassProperties noalloc {
-    let mut mass = 0.0f32
-    let mut center = math.VEC3_ZERO
+// What one child adds to the mass of its body, in the frame of the body: its centre and one, the
+// diagonal of its inertia about that centre and its mass, then the inertia's xy, xz and yz.
+pkg fn mass_share(child: ChildShape) -> Inline[f32, 12] noalloc {
+    let p = shape_mass_properties(child.shape)
+    let c = math.tf_point(child.pose, p.center)
+    let i = math.sym3_rotate(child.pose.q, math.sym3_from_mat3(p.inertia))
+    [c.x, c.y, c.z, 1.0, i.xx, i.yy, i.zz, p.mass, i.xy, i.xz, i.yz, 0.0]
+}
+
+// Add shares in order, so that the result depends on the children alone and not on how they came
+// to be where they are.
+pkg fn sum_shares(n: u32, at: scoped fn(u32) -> Inline[f32, 12] noalloc) -> MassProperties noalloc {
     assert(n > 0)
+    let mut total: Lane4 = simd.splat(0.0f32)
     for k in 0u32 .. n {
-        let (p, pose) = at(k)
-        let c = math.tf_point(pose, p.center)
-        mass += p.mass
-        center = math.v3_mul_add(center, p.mass, c)
+        let share = at(k)
+        let c: Lane4 = inline.lanes(share, 0u64)
+        let i: Lane4 = inline.lanes(share, 4u64)
+        total = simd.add(total, simd.mul(simd.shuffle(i, i, [3u8, 3, 3, 3]), c))
     }
+    let mass = simd.extract(total, 3)
+    let mut center = math3d.Vec3(
+        x: simd.extract(total, 0),
+        y: simd.extract(total, 1),
+        z: simd.extract(total, 2),
+    )
     if float.gt(mass, 0.0) {
         center = math.v3_scale(1.0 / mass, center)
     }
-    let mut inertia = math.SYM_MAT3_ZERO
+    // Each child's offset from the centre of the body, in the orders the terms below need.
+    let middle_a: Lane4 = simd.from([center.y, center.x, center.x, 0.0f32])
+    let middle_b: Lane4 = simd.from([center.z, center.z, center.y, 0.0f32])
+    let middle_c: Lane4 = simd.from([center.x, center.x, center.y, 0.0f32])
+    let middle_d: Lane4 = simd.from([center.y, center.z, center.z, 0.0f32])
+    let mut across: Lane4 = simd.splat(0.0f32)
+    let mut rest: Lane4 = simd.splat(0.0f32)
     for k in 0u32 .. n {
-        let (p, pose) = at(k)
-        let c = math.tf_point(pose, p.center)
-        let rotated = math.sym3_rotate(pose.q, math.sym3_from_mat3(p.inertia))
-        inertia = math.sym3_add(inertia, shifted_inertia(rotated, p.mass, math.v3_sub(c, center)))
+        let share = at(k)
+        let p: Lane4 = inline.lanes(share, 0u64)
+        let i: Lane4 = inline.lanes(share, 4u64)
+        let j: Lane4 = inline.lanes(share, 8u64)
+        let m = simd.shuffle(i, i, [3u8, 3, 3, 3])
+        let a = simd.sub(simd.shuffle(p, p, [1u8, 0, 0, 3]), middle_a)
+        let b = simd.sub(simd.shuffle(p, p, [2u8, 2, 1, 3]), middle_b)
+        let c = simd.sub(simd.shuffle(p, p, [0u8, 0, 1, 3]), middle_c)
+        let d = simd.sub(simd.shuffle(p, p, [1u8, 2, 2, 3]), middle_d)
+        let both = simd.add(simd.mul(a, a), simd.mul(b, b))
+        across = simd.add(across, simd.add(i, simd.mul(m, both)))
+        rest = simd.add(rest, simd.sub(j, simd.mul(simd.mul(m, c), d)))
     }
+    let inertia = math.SymMat3(
+        xx: simd.extract(across, 0),
+        xy: simd.extract(rest, 0),
+        xz: simd.extract(rest, 1),
+        yy: simd.extract(across, 1),
+        yz: simd.extract(rest, 2),
+        zz: simd.extract(across, 2),
+    )
     MassProperties(mass, center, inertia: math.sym3_to_mat3(inertia))
 }

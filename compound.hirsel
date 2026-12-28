@@ -20,9 +20,13 @@ const NO_EIGHT: Eight = Eight(row: [0.0f32; 48])
 pub type Tree {
     start: u32,
     count: u32,
+    // How many children have moved since they were last put in spatial order.
+    moved: u32,
+    // The least extent of any child about its own origin.
+    least: f32,
 }
 
-const NO_TREE: Tree = Tree(start: 0, count: 0)
+const NO_TREE: Tree = Tree(start: 0, count: 0, moved: 0, least: 0.0)
 
 const TOP: u32 = 4
 
@@ -35,6 +39,10 @@ pub type Solids {
     used: u32,
     // Derived arrays. Public ordinals and collider slots never follow the spatial order.
     order: List[u64],
+    // For each collider slot its place in that order.
+    place: List[u32],
+    // What each child adds to the mass of its body, beside `ids`.
+    shares: List[Inline[f32, 12]],
     bounds: List[math.Aabb],
     trees: List[Tree],
     eights: List[Eight],
@@ -59,6 +67,8 @@ pkg fn new(cap: u32, limit: u32) -> Solids {
     }
     Solids(
         order: list.filled(n, 0u64),
+        place: list.filled(n, 0u32),
+        shares: list.filled(n, [0.0f32; 12]),
         bounds: list.filled(bodies, empty),
         trees: list.filled(bodies, NO_TREE),
         eights: list.filled(n, NO_EIGHT),
@@ -98,6 +108,8 @@ pkg fn fits(solids: Solids, cap: u32, limit: u32) -> bool noalloc {
         && list.len(solids.owners) == n
         && list.len(solids.local) == n
         && list.len(solids.order) == n
+        && list.len(solids.place) == n
+        && list.len(solids.shares) == n
         && solids.grown <= limit
         && list.len(solids.bounds) == bodies
         && list.len(solids.trees) == bodies
@@ -195,6 +207,12 @@ pkg fn release(mut solids: Solids, i: u32) noalloc {
         int.widen(old.start),
         int.widen(solids.used - old.start),
     )
+    list.copy_within(
+        mut solids.shares,
+        int.widen(end),
+        int.widen(old.start),
+        int.widen(solids.used - old.start),
+    )
     let tree = solids.trees[i]
     solids.grown -= tree.count
     list.copy_within(
@@ -232,6 +250,7 @@ pkg fn install(mut b: body.BodyStore, i: u32, children: List[shape.ChildShape]) 
         b.solids.owners[s - b.capacity - 1u32] = i
         b.solids.local[s - b.capacity - 1u32] = children[k].pose
         b.shapes[s] = children[k].shape
+        b.solids.shares[first + k] = shape.mass_share(children[k])
     }
     b.solids.used += n
 }
@@ -240,13 +259,17 @@ pkg fn local_bounds(b: body.BodyStore, i: u32) -> math.Aabb noalloc {
     b.solids.bounds[i]
 }
 
+fn local_box(b: body.BodyStore, s: u32) -> math.Aabb noalloc {
+    shape.shape_aabb(b.shapes[s].kind, b.solids.local[s - b.capacity - 1u32])
+}
+
+// Keeps the local bounds of each child where its world bounds go, so those are no longer current.
 fn union_local(mut b: body.BodyStore, i: u32) -> math.Aabb noalloc {
-    let first = slot(b, i, 0)
-    let mut box = shape.shape_aabb(b.shapes[first].kind, b.solids.local[first - b.capacity - 1u32])
-    body.set_body_aabb(mut b, first, box)
-    for k in 1u32 .. count(b, i) {
+    let mut box = local_box(b, slot(b, i, 0))
+    for k in 0u32 .. count(b, i) {
         let s = slot(b, i, k)
-        let local = shape.shape_aabb(b.shapes[s].kind, b.solids.local[s - b.capacity - 1u32])
+        let local = local_box(b, s)
+        b.poses[s].stamp = 0
         body.set_body_aabb(mut b, s, local)
         box = math.aabb_union(box, local)
     }
@@ -254,14 +277,11 @@ fn union_local(mut b: body.BodyStore, i: u32) -> math.Aabb noalloc {
 }
 
 pkg fn extent(b: body.BodyStore, i: u32, center: math.Vec3) -> (f32, math.Vec3) noalloc {
-    let mut least = math.FLT_MAX
-    for k in 0u32 .. count(b, i) {
-        let s = slot(b, i, k)
-        let (radius, _) = shape.shape_extent(b.shapes[s].kind, math.VEC3_ZERO)
-        least = math.min_f32(least, radius)
-    }
     let box = local_bounds(b, i)
-    (least, math.v3_max(math.v3_sub(center, box.min), math.v3_sub(box.max, center)))
+    (
+        b.solids.trees[i].least,
+        math.v3_max(math.v3_sub(center, box.min), math.v3_sub(box.max, center)),
+    )
 }
 
 pkg fn bounds(b: body.BodyStore, i: u32, xf: math.Transform) -> math.Aabb noalloc {
@@ -334,7 +354,19 @@ pkg fn index_children(mut b: body.BodyStore, i: u32) noalloc {
             b.solids.order[span.start + j] = item
         }
     }
+    for k in 0u32 .. span.count {
+        let s: u32 = int.truncate(b.solids.order[span.start + k])
+        b.solids.place[s - b.capacity - 1u32] = k
+    }
     build(mut b, i)
+    let mut least = math.FLT_MAX
+    for k in 0u32 .. count(b, i) {
+        let s = slot(b, i, k)
+        let (radius, _) = shape.shape_extent(b.shapes[s].kind, math.VEC3_ZERO)
+        least = math.min_f32(least, radius)
+    }
+    b.solids.trees[i].least = least
+    b.solids.trees[i].moved = 0
 }
 
 fn above(n: u32) -> u32 noalloc {
@@ -369,7 +401,7 @@ fn build(mut b: body.BodyStore, i: u32) noalloc {
             total += level
             level = above(level)
         }
-        b.solids.trees[i] = Tree(start: b.solids.grown, count: total + level)
+        b.solids.trees[i] = Tree(start: b.solids.grown, count: total + level, moved: 0, least: 0.0)
         b.solids.grown += total + level
     }
     let start = b.solids.trees[i].start
@@ -383,15 +415,42 @@ fn build(mut b: body.BodyStore, i: u32) noalloc {
     while above(count) > TOP {
         let next = first + above(count)
         for g in 0u32 .. above(count) {
-            let mut box = box_at(b.solids.eights[first + g], 0)
-            for lane in 1u32 .. lanes_of(count, g) {
-                box = math.aabb_union(box, box_at(b.solids.eights[first + g], lane))
-            }
+            let box = box_of(b.solids.eights[first + g], lanes_of(count, g))
             put_box(mut b.solids.eights[next + g / 8], g % 8, box)
         }
         first = next
         count = above(count)
     }
+}
+
+// The bounds of the first `lanes` boxes.
+fn box_of(from: Eight, lanes: u32) -> math.Aabb noalloc {
+    let mut box = box_at(from, 0)
+    for lane in 1u32 .. lanes {
+        box = math.aabb_union(box, box_at(from, lane))
+    }
+    box
+}
+
+// Give the child in slot `s` its new local bounds: its own box, the ones above it, and the body's.
+fn refit(mut b: body.BodyStore, i: u32, s: u32) noalloc {
+    let mut box = local_box(b, s)
+    let mut at = b.solids.place[s - b.capacity - 1u32]
+    let mut first = b.solids.trees[i].start
+    let mut count = b.solids.spans[i].count
+    put_box(mut b.solids.eights[first + at / 8], at % 8, box)
+    while above(count) > TOP {
+        box = box_of(b.solids.eights[first + at / 8], lanes_of(count, at / 8))
+        at /= 8
+        first += above(count)
+        count = above(count)
+        put_box(mut b.solids.eights[first + at / 8], at % 8, box)
+    }
+    box = box_of(b.solids.eights[first], lanes_of(count, 0))
+    for g in 1u32 .. above(count) {
+        box = math.aabb_union(box, box_of(b.solids.eights[first + g], lanes_of(count, g)))
+    }
+    b.solids.bounds[i] = box
 }
 
 // How many lanes of eight `g` hold one of `count` boxes.
@@ -644,10 +703,7 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
     let grouped = last > TOP
     if grouped {
         for g in 0u32 .. last {
-            let mut box = box_at(b.solids.near[first + g], 0)
-            for lane in 1u32 .. lanes_of(inner.count, g) {
-                box = math.aabb_union(box, box_at(b.solids.near[first + g], lane))
-            }
+            let box = box_of(b.solids.near[first + g], lanes_of(inner.count, g))
             put_box(mut b.solids.tops[g / 8], g % 8, box)
         }
     }
@@ -737,6 +793,8 @@ pkg fn copy_solids(mut dst: Solids, src: Solids) noalloc {
     list.copy_from_slice(mut dst.local, 0, src.local)
     dst.grown = src.grown
     list.copy_from_slice(mut dst.order, 0, src.order)
+    list.copy_from_slice(mut dst.place, 0, src.place)
+    list.copy_from_slice(mut dst.shares, 0, src.shares)
     list.copy_from_slice(mut dst.bounds, 0, src.bounds)
     list.copy_from_slice(mut dst.trees, 0, src.trees)
     list.copy_from_slice(mut dst.eights, 0, list.slice(src.eights, 0, int.widen(src.grown)))
@@ -756,23 +814,45 @@ pkg fn move_local(mut b: body.BodyStore, i: u32, k: u32, to: math.Transform) noa
     }
     let s = slot(b, i, k)
     b.solids.local[s - b.capacity - 1u32] = to
+    b.solids.shares[
+        b.solids.spans[i].start + k
+    ] = shape.mass_share(shape.ChildShape(shape: b.shapes[s], pose: to))
+    b.poses[s].stamp = 0
+    if b.solids.trees[i].count != 0 {
+        b.solids.trees[i].moved += 1
+        refit(mut b, i, s)
+    }
 }
 
 fn properties(b: body.BodyStore, i: u32) -> shape.MassProperties noalloc {
     if !has_children(b, i) {
         return shape.shape_mass_properties(b.shapes[i])
     }
-    shape.sum_properties(
-        count(b, i),
-        fn(k: u32) -> (shape.MassProperties, math.Transform) noalloc {
-            let s = slot(b, i, k)
-            (shape.shape_mass_properties(b.shapes[s]), b.solids.local[s - b.capacity - 1u32])
+    let first: u64 = int.widen(b.solids.spans[i].start)
+    let n: u64 = int.widen(b.solids.spans[i].count)
+    let shares = list.slice(b.solids.shares, first, first + n)
+    shape.sum_shares(
+        b.solids.spans[i].count,
+        fn(k: u32) -> Inline[f32, 12] noalloc {
+            shares[k]
         },
     )
 }
 
+// Bounds from the local ones of the whole body, as a step gives a body that moves.
+fn loose_bounds(b: body.BodyStore, i: u32, xf: math.Transform) -> math.Aabb noalloc {
+    let local = b.solids.bounds[i]
+    let turned = math.Transform(p: math.tf_point(xf, math.aabb_center(local)), q: xf.q)
+    math.aabb_inflate(
+        shape.shape_aabb(Box(half_extents: math.aabb_extents(local)), turned),
+        math.SPECULATIVE_DISTANCE,
+    )
+}
+
 pkg fn refresh(mut b: body.BodyStore, i: u32) noalloc {
-    if has_children(b, i) {
+    // Moves keep the tree right, but its boxes grow as children leave their neighbours.
+    if has_children(b, i)
+        && (b.solids.trees[i].count == 0 || b.solids.trees[i].moved >= count(b, i)) {
         index_children(mut b, i)
     }
     body.leave_island(mut b, i)
@@ -792,29 +872,28 @@ pkg fn refresh(mut b: body.BodyStore, i: u32) noalloc {
         body.touch(mut b)
     }
     let xf = body.body_transform(b, i)
-    if has_children(b, i) {
-        let mut box = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
-        for k in 0u32 .. count(b, i) {
-            let s = slot(b, i, k)
-            let aabb = shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf))
-            body.set_body_aabb(mut b, s, math.aabb_inflate(aabb, math.SPECULATIVE_DISTANCE))
-            box = if k == 0 {
-                aabb
-            } else {
-                math.aabb_union(box, aabb)
-            }
-        }
-        body.set_body_aabb(mut b, i, math.aabb_inflate(box, math.SPECULATIVE_DISTANCE))
+    let mut tight = !has_children(b, i)
+    let box = if tight {
+        bounds(b, i, xf)
     } else {
-        let box = bounds(b, i, xf)
-        body.set_body_aabb(mut b, i, box)
+        loose_bounds(b, i, xf)
     }
+    body.set_body_aabb(mut b, i, box)
     // A changed static platform can reach a sleeping body with no old support edge.
     if body.is_enabled(b, i) && !body.is_dynamic(b, i) {
         for j in 0u32 .. b.count {
-            if body.is_sleeping(b, j) && !body.is_apart(b.boxes[i], b.boxes[j]) {
-                body.wake_index(mut b, j)
+            if !body.is_sleeping(b, j) || body.is_apart(b.boxes[i], b.boxes[j]) {
+                continue
             }
+            if !tight {
+                let box = bounds(b, i, xf)
+                body.set_body_aabb(mut b, i, box)
+                tight = true
+                if body.is_apart(b.boxes[i], b.boxes[j]) {
+                    continue
+                }
+            }
+            body.wake_index(mut b, j)
         }
     }
 }
