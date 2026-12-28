@@ -120,8 +120,6 @@ pub type MassProperties {
     mass: f32,
     center: math.Vec3,
     inertia: math.Mat3,
-    min_extent: f32,
-    max_extent: math.Vec3,
 }
 
 // Pluggable static-world query contract (Hirsel uses scoped callback records in place of traits).
@@ -1846,6 +1844,40 @@ pub fn shape_aabb(kind: ShapeKind, xf: math.Transform) -> math.Aabb noalloc {
     }
 }
 
+pub fn shape_extent(kind: ShapeKind, center: math.Vec3) -> (f32, math.Vec3) noalloc {
+    match kind {
+        Sphere(center: c, radius) => {
+            let ext = math.v3_add(
+                math.v3_abs(math.v3_sub(c, center)),
+                math3d.Vec3(x: radius, y: radius, z: radius),
+            )
+            (radius, ext)
+        },
+        Capsule(cap) => {
+            let r = cap.radius
+            let a = math.v3_abs(math.v3_sub(cap.a, center))
+            let b = math.v3_abs(math.v3_sub(cap.b, center))
+            let ext = math.v3_add(math.v3_max(a, b), math3d.Vec3(x: r, y: r, z: r))
+            (r, ext)
+        },
+        Box(half_extents: h) => {
+            let min_ext = math.v3_min_elem(h)
+            let ext = math.v3_add(h, math.v3_abs(center))
+            (min_ext, ext)
+        },
+        Hull(hull) => {
+            let mut ext = math.VEC3_ZERO
+            let vc: u64 = int.widen(hull.vertex_count)
+            let mut vi: u64 = 0
+            while vi < vc {
+                ext = math.v3_max(ext, math.v3_abs(math.v3_sub(corner(hull.points, vi), center)))
+                vi += 1
+            }
+            (hull.min_extent, ext)
+        },
+    }
+}
+
 pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
     let density = s.material.density
     match s.kind {
@@ -1853,8 +1885,7 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             let vol = (4.0 / 3.0) * math.PI * radius * radius * radius
             let mass = density * vol
             let inertia = math.sphere_inertia(mass, radius)
-            let ext = math3d.Vec3(x: radius, y: radius, z: radius)
-            MassProperties(mass, center, inertia, min_extent: radius, max_extent: ext)
+            MassProperties(mass, center, inertia)
         },
         Capsule(cap) => {
             let seg = math.v3_sub(cap.b, cap.a)
@@ -1864,24 +1895,13 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             let mass = density * vol
             let center = math.v3_scale(0.5, math.v3_add(cap.a, cap.b))
             let inertia = math.capsule_inertia(mass, cap.a, cap.b, r)
-            let half = math.v3_add(
-                math.v3_abs(math.v3_scale(0.5, seg)),
-                math3d.Vec3(x: r, y: r, z: r),
-            )
-            MassProperties(mass, center, inertia, min_extent: r, max_extent: half)
+            MassProperties(mass, center, inertia)
         },
         Box(half_extents: h) => {
             let vol = 8.0 * h.x * h.y * h.z
             let mass = density * vol
             let inertia = math.box_inertia(mass, h)
-            let min_ext = math.v3_min_elem(h)
-            MassProperties(
-                mass,
-                center: math.VEC3_ZERO,
-                inertia,
-                min_extent: min_ext,
-                max_extent: h,
-            )
+            MassProperties(mass, center: math.VEC3_ZERO, inertia)
         },
         Hull(
             hull,
@@ -1889,8 +1909,6 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
             mass: density * hull.volume,
             center: hull.center,
             inertia: math.m3_scale(density, hull.central_inertia),
-            min_extent: hull.min_extent,
-            max_extent: hull.max_extent,
         ),
     }
 }

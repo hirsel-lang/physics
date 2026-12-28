@@ -20,6 +20,8 @@ pub const BODY_FLAG_ALLOW_FAST_ROT: u32 = 128u32
 
 pub const BODY_FLAG_SPEED_CAPPED: u32 = 256u32
 
+pub const BODY_FLAG_CUSTOM_MASS: u32 = 1024u32
+
 // The lifecycle bits `state_word` adds to a body's flags for state hashing.
 const STATE_WORD_SLEEPING: u32 = 4u32
 
@@ -51,6 +53,7 @@ pub type BodyDef {
     is_bullet: bool,
     enable_gyroscopic_torque: bool,
     shape: shape.Shape,
+    mass: Option[shape.MassProperties],
 }
 
 pub type BodySim {
@@ -320,6 +323,7 @@ pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
         is_bullet: false,
         enable_gyroscopic_torque: false,
         shape: s,
+        mass: None,
     )
 }
 
@@ -523,6 +527,45 @@ pkg fn touch(mut store: BodyStore) noalloc {
     store.has_fast_flags = true
 }
 
+fn check_mass_properties(props: shape.MassProperties, is_dyn: bool) noalloc {
+    if !math.is_finite(props.mass) {
+        fail("nonfinite body mass")
+    }
+    if is_dyn {
+        if !float.gt(props.mass, 0.0) {
+            fail("dynamic body mass must be positive")
+        }
+    } else if !float.ge(props.mass, 0.0) {
+        fail("negative body mass")
+    }
+    if !math.is_valid_vec3(props.center) {
+        fail("nonfinite body mass center")
+    }
+    let m = props.inertia
+    if !math.is_valid_vec3(m.cx) || !math.is_valid_vec3(m.cy) || !math.is_valid_vec3(m.cz) {
+        fail("nonfinite body inertia")
+    }
+    if !float.ge(m.cx.x, 0.0) || !float.ge(m.cy.y, 0.0) || !float.ge(m.cz.z, 0.0) {
+        fail("negative body inertia diagonal")
+    }
+    let scale = math.max_f32(
+        math.max_f32(m.cx.x, math.max_f32(m.cy.y, m.cz.z)),
+        math.max_f32(
+            math.max_f32(math.abs_f32(m.cx.y), math.abs_f32(m.cy.x)),
+            math.max_f32(
+                math.max_f32(math.abs_f32(m.cx.z), math.abs_f32(m.cz.x)),
+                math.max_f32(math.abs_f32(m.cy.z), math.abs_f32(m.cz.y)),
+            ),
+        ),
+    )
+    let tol = 1.0e-5 * scale
+    if float.gt(math.abs_f32(m.cx.y - m.cy.x), tol)
+        || float.gt(math.abs_f32(m.cx.z - m.cz.x), tol)
+        || float.gt(math.abs_f32(m.cy.z - m.cz.y), tol) {
+        fail("body inertia is not symmetric")
+    }
+}
+
 // Add a body in the most recently freed slot, or else in the next unused one.
 pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     if !math.is_valid_vec3(def.position) {
@@ -530,6 +573,17 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     }
     if !float.ge(def.time_to_sleep, 0.0) {
         fail("body time_to_sleep is negative or NaN")
+    }
+    let is_dyn: bool = match def.kind {
+        Dynamic => true,
+        Static | Kinematic => false,
+    }
+    let (props, custom_mass): (shape.MassProperties, bool) = match def.mass {
+        Some(custom) => {
+            check_mass_properties(custom, is_dyn)
+            (custom, true)
+        },
+        None => (shape.shape_mass_properties(def.shape), false),
     }
     let idx: u32 = if store.life.free_count > 0u32 {
         store.life.free_count -= 1u32
@@ -539,11 +593,7 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         store.count += 1u32
         store.count - 1u32
     }
-    let props = shape.shape_mass_properties(def.shape)
-    let is_dyn: bool = match def.kind {
-        Dynamic => true,
-        Static | Kinematic => false,
-    }
+    let (min_extent, max_extent) = shape.shape_extent(def.shape.kind, props.center)
     let inv_mass: f32 = if is_dyn && float.gt(props.mass, 0.0) {
         1.0 / props.mass
     } else {
@@ -580,6 +630,9 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     if def.enable_gyroscopic_torque {
         flags = flags | BODY_FLAG_ENABLE_GYRO
     }
+    if custom_mass {
+        flags = flags | BODY_FLAG_CUSTOM_MASS
+    }
     let g_scale: f32 = if is_dyn {
         def.gravity_scale
     } else {
@@ -593,10 +646,10 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         } else {
             0.0
         },
-        min_extent: props.min_extent,
+        min_extent,
         inertia_local,
         inv_inertia_local,
-        max_extent: props.max_extent,
+        max_extent,
     )
     let state = BodyState(
         motion: motion_row(vector(def.linear_velocity), vector(def.angular_velocity)),
@@ -797,9 +850,15 @@ pub fn set_body_sleep_velocity(mut store: BodyStore, idx: u32, v: f32) noalloc {
     store.boxes[int.widen(idx)][3] = v
 }
 
-/// Give a body another shape. Its bounds, mass and inertia stay as they are.
+/// Give a body another shape. A body with custom mass keeps its mass, centre and inertia and
+/// updates its extents; otherwise bounds, mass and inertia stay as they are.
 pub fn set_shape(mut store: BodyStore, idx: u32, to: shape.Shape) noalloc {
     store.shapes[int.widen(idx)] = to
+    if (store.sims.flags[idx] & BODY_FLAG_CUSTOM_MASS) != 0u32 {
+        let (min_extent, max_extent) = shape.shape_extent(to.kind, body_local_center(store, idx))
+        store.sims.min_extent[idx] = min_extent
+        store.sims.max_extent[idx] = max_extent
+    }
     store.metas.contact_revision[idx] = int.wrapping_add(store.metas.contact_revision[idx], 1u32)
     touch(mut store)
 }
@@ -1287,31 +1346,40 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
     wake_index(mut store, idx)
 }
 
-pub fn set_mass_and_inertia(
-    mut store: BodyStore,
-    id: BodyId,
-    mass: f32,
-    local_inertia: math.Mat3,
-) noalloc {
+pub fn set_mass(mut store: BodyStore, id: BodyId, props: shape.MassProperties) noalloc {
     let idx = id.index
-    if !is_dynamic(store, idx) {
-        return
-    }
+    let is_dyn = is_dynamic(store, idx)
+    check_mass_properties(props, is_dyn)
+    let i64: u64 = int.widen(idx)
     touch(mut store)
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
-    store.sims.mass[idx] = mass
-    let inv_mass = if float.gt(mass, 0.0) {
-        1.0 / mass
-    } else {
-        0.0
+    store.sims.flags[idx] = store.sims.flags[idx] | BODY_FLAG_CUSTOM_MASS
+    let old_center = body_center(store, idx)
+    let xf = body_transform(store, idx)
+    let new_center = math.tf_point(xf, props.center)
+    store.damping_mass[i64][4] = props.center.x
+    store.damping_mass[i64][5] = props.center.y
+    store.damping_mass[i64][6] = props.center.z
+    set_pose(mut store, idx, xf, new_center)
+    let delta_v = math.v3_cross(
+        angular_velocity(store.states, idx),
+        math.v3_sub(new_center, old_center),
+    )
+    let new_v = math.v3_add(linear_velocity(store.states, idx), delta_v)
+    set_linear_velocity(mut store.states, idx, new_v)
+    let (min_extent, max_extent) = shape.shape_extent(store.shapes[i64].kind, props.center)
+    store.sims.min_extent[idx] = min_extent
+    store.sims.max_extent[idx] = max_extent
+    if is_dyn {
+        store.sims.mass[idx] = props.mass
+        let inv_mass = 1.0 / props.mass
+        store.damping_mass[i64][2] = inv_mass
+        let sym_i = math.sym3_from_mat3(props.inertia)
+        let sym_inv = math.sym3_from_mat3(math.b3_invert3(props.inertia))
+        store.sims.inertia_local[idx] = sym_i
+        store.sims.inv_inertia_local[idx] = sym_inv
+        set_turn(mut store, idx, math.sym3_rotate(xf.q, sym_inv), inv_mass)
     }
-    store.damping_mass[int.widen(idx)][2] = inv_mass
-    let sym_i = math.sym3_from_mat3(local_inertia)
-    let sym_inv = math.sym3_from_mat3(math.b3_invert3(local_inertia))
-    store.sims.inertia_local[idx] = sym_i
-    store.sims.inv_inertia_local[idx] = sym_inv
-    let q = body_rotation(store, idx)
-    set_turn(mut store, idx, math.sym3_rotate(q, sym_inv), inv_mass)
 }
 
 pub fn get_transform(store: BodyStore, id: BodyId) -> math.Transform noalloc {

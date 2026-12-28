@@ -1138,8 +1138,9 @@ fn law_kept_candidates_replay_wakes_filters_and_contacts_after_restore() -> Resu
                 cy: math3d.Vec3(x: 0.0, y: 0.05, z: 0.0),
                 cz: math3d.Vec3(x: 0.0, y: 0.0, z: 0.1),
             )
-            body.set_mass_and_inertia(mut w.bodies, some, 0.3, inertia)
-            body.set_mass_and_inertia(mut oracle.bodies, some, 0.3, inertia)
+            let props = shape.MassProperties(mass: 0.3, center: math.VEC3_ZERO, inertia)
+            body.set_mass(mut w.bodies, some, props)
+            body.set_mass(mut oracle.bodies, some, props)
         }
         // A fast body in the open, and then a fixed one put where its next step takes it.
         if tick == 270u32 {
@@ -2661,7 +2662,11 @@ fn restored_pair_and_teleport() {
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
     result.unwrap(snapshot.restore_snapshot(mut w, snap))
-    body.set_mass_and_inertia(mut w.bodies, id, 1.0, math.MAT3_IDENTITY)
+    body.set_mass(
+        mut w.bodies,
+        id,
+        shape.MassProperties(mass: 1.0, center: math.VEC3_ZERO, inertia: math.MAT3_IDENTITY),
+    )
     step_world(mut w, dt)
     assert(w.contacts.count == 0u32)
     result.unwrap(snapshot.restore_snapshot(mut w, snap))
@@ -7132,7 +7137,8 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
     // Inner radius: the centre lies a quarter of each leg in, so the slanted face is nearest:
     // (1 - 3/4) / |(1/a, 1/b, 1/c)| = 0.25 / sqrt(1/4 + 1 + 1/9).
     let inv_legs_sq: f32 = 0.25 + 1.0 + 1.0 / 9.0
-    assert(near_f32(tm.min_extent, 0.25 / float.sqrt(inv_legs_sq), 1.0e-5))
+    let (t_min_ext, _) = shape.shape_extent(Hull(th), tm.center)
+    assert(near_f32(t_min_ext, 0.25 / float.sqrt(inv_legs_sq), 1.0e-5))
     // A box from its 27-point lattice: only the corners survive, and coplanar triangles merge.
     let h = v3(0.4, 0.25, 0.7)
     let bh = hull_of(box_cloud(h))
@@ -7147,7 +7153,8 @@ fn law_convex_hull_mass_matches_closed_form() -> Result[(), ()] {
         cz: v3(0.0, 0.0, m / 3.0 * (h.x * h.x + h.y * h.y)),
     )
     assert(m3_near(bm.inertia, want_b, 1.0e-6))
-    assert(near_f32(bm.min_extent, 0.25, 1.0e-6) && v3_near(bm.max_extent, h, 1.0e-6))
+    let (b_min_ext, b_max_ext) = shape.shape_extent(Hull(bh), bm.center)
+    assert(near_f32(b_min_ext, 0.25, 1.0e-6) && v3_near(b_max_ext, h, 1.0e-6))
     // A 15-gon pyramid has 16 corners and fits: V = (1/3) (15/2) r^2 sin(2 pi / 15) h.
     let mut cone: List[math.Vec3] = list.with_capacity(17u64)
     let mut k: u32 = 0u32
@@ -8132,4 +8139,558 @@ fn law_hull_hitbox_answers_rays() -> Result[(), ()] {
             && v3_near(mid_point, v3(4.8, 0.2, 1.6), 1.0e-4),
     )
     holds(near_f32(mid.fraction, 0.34, 1.0e-5) && v3_near(mid.normal, n, 1.0e-5))
+}
+
+fn diag_m3(ix: f32, iy: f32, iz: f32) -> math.Mat3 noalloc {
+    math.Mat3(cx: v3(ix, 0.0, 0.0), cy: v3(0.0, iy, 0.0), cz: v3(0.0, 0.0, iz))
+}
+
+fn check_mass_refused(
+    kind: body.BodyKind,
+    via_set: bool,
+    props: shape.MassProperties,
+    expected: String,
+) {
+    let refused = isolate(
+        scoped fn() -> () {
+            let mut tw = new_world(default_world_config(1.0))
+            let sh = shape.make_box(v3(0.5, 0.5, 0.5), shape.default_material())
+            if via_set {
+                let id = create_body(mut tw, body.default_body_def(kind, sh))
+                body.set_mass(mut tw.bodies, id, props)
+            } else {
+                let mut d = body.default_body_def(kind, sh)
+                d.mass = Some(props)
+                let _ = create_body(mut tw, d)
+            }
+        },
+    )
+    match result.unwrap(take refused) {
+        Error(take causes) => {
+            let mut matched = false
+            for cause in causes {
+                if let Fail(message) = cause.kind {
+                    if message == expected {
+                        matched = true
+                    }
+                }
+            }
+            assert(matched)
+        },
+        Ok(..) => fail("invalid mass properties were accepted"),
+    }
+}
+
+/// Custom mass mechanics — verifies force/impulse through an offset centre of mass vs off-centre
+/// across 3-axis rotations with unequal (and off-diagonal) inertia, mirrored and balanced force
+/// pairs, parabolic/linear free flight with orbiting origin, bit-exact equivalence between default
+/// and explicit hull mass, and continuous sweep with a centre of mass outside the shape.
+@test
+fn law_custom_mass_mechanics_and_free_flight() -> Result[(), ()] {
+    let mat = shape.default_material()
+    let box_shape = shape.make_box(v3(0.5, 0.5, 0.5), mat)
+    let mass: f32 = 4.0
+    let local_c = v3(0.7, -0.3, 0.5)
+    let ix: f32 = 2.0
+    let iy: f32 = 5.0
+    let iz: f32 = 10.0
+    // Principal inertia tilted in body frame so off-diagonal inertia entries are non-zero.
+    let q_tilt = math.q_normalize(math3d.Quat(x: 0.2, y: -0.35, z: 0.15, w: 0.9))
+    let r_tilt = math.m3_from_quat(q_tilt)
+    let inertia = math.m3_mul(math.m3_mul(r_tilt, diag_m3(ix, iy, iz)), math.m3_transpose(r_tilt))
+    let props = shape.MassProperties(mass, center: local_c, inertia)
+    let rots: Inline[
+        math.Quat,
+        6,
+    ] = [
+        math.QUAT_IDENTITY,
+        math.q_from_axis_angle(math.VEC3_AXIS_X, 0.5 * math.PI),
+        math.q_from_axis_angle(math.VEC3_AXIS_Y, 0.5 * math.PI),
+        math.q_from_axis_angle(math.VEC3_AXIS_Z, 0.5 * math.PI),
+        math.q_mul(
+            math.q_from_axis_angle(math.VEC3_AXIS_X, 0.65),
+            math.q_from_axis_angle(math.VEC3_AXIS_Y, -0.92),
+        ),
+        math.q_normalize(math3d.Quat(x: 0.3, y: -0.5, z: 0.7, w: 0.4)),
+    ]
+    let dt: f32 = 1.0 / 60.0
+    let force = v3(12.0, -8.0, 20.0)
+    let imp = v3(6.0, -4.0, 10.0)
+    let local_arm = v3(0.4, 0.9, -0.6)
+    for k in 0u64 .. 6u64 {
+        let q = math.q_normalize(rots[k])
+        let p0 = v3(1.5, -2.0, 3.25)
+        let c_world = math.v3_add(p0, math.q_rotate(q, local_c))
+        let q_principal = math.q_mul(q, q_tilt)
+        let r_world = math.q_rotate(q, local_arm)
+        // Force through CoM -> v = (dt/m)*F, w = 0.
+        let mut cfg = default_world_config(1.0)
+        cfg.solver.gravity = math.VEC3_ZERO
+        cfg.solver.substep_count = 1u32
+        cfg.solver.enable_sleep = false
+        let mut wf = new_world(cfg)
+        let mut def = body.default_body_def(Dynamic, box_shape)
+        def.position = p0
+        def.rotation = q
+        def.enable_sleep = false
+        def.mass = Some(props)
+        let bf_com = create_body(mut wf, def)
+        let p_off = math.v3_add(p0, v3(10.0, 0.0, 0.0))
+        let c_off = math.v3_add(p_off, math.q_rotate(q, local_c))
+        let mut def_off = def
+        def_off.position = p_off
+        let bf_off = create_body(mut wf, def_off)
+        body.apply_force_at_point(mut wf.bodies, bf_com, force, c_world)
+        body.apply_force_at_point(mut wf.bodies, bf_off, force, math.v3_add(c_off, r_world))
+        step_world(mut wf, dt)
+        let want_vf = math.v3_scale(dt / mass, force)
+        assert(v3_near(body.get_linear_velocity(wf.bodies, bf_com), want_vf, 1.0e-5))
+        assert(v3_near(body.get_angular_velocity(wf.bodies, bf_com), math.VEC3_ZERO, 1.0e-5))
+        let tau_f = math.v3_cross(r_world, force)
+        let tau_fp = math.q_inv_rotate(q_principal, tau_f)
+        let want_wf = math.q_rotate(
+            q_principal,
+            v3(dt * tau_fp.x / ix, dt * tau_fp.y / iy, dt * tau_fp.z / iz),
+        )
+        assert(v3_near(body.get_linear_velocity(wf.bodies, bf_off), want_vf, 1.0e-5))
+        assert(v3_near(body.get_angular_velocity(wf.bodies, bf_off), want_wf, 1.0e-5))
+        // Impulse through CoM vs off-centre -> exact dv = J/m, dw = I^-1 (r x J).
+        let mut wi = new_world(cfg)
+        let bi_com = create_body(mut wi, def)
+        let bi_off = create_body(mut wi, def)
+        body.apply_impulse_at_point(mut wi.bodies, bi_com, imp, c_world)
+        body.apply_impulse_at_point(mut wi.bodies, bi_off, imp, math.v3_add(c_world, r_world))
+        let want_vi = math.v3_scale(1.0 / mass, imp)
+        assert(v3_near(body.get_linear_velocity(wi.bodies, bi_com), want_vi, 1.0e-5))
+        assert(v3_near(body.get_angular_velocity(wi.bodies, bi_com), math.VEC3_ZERO, 1.0e-5))
+        let tau_j = math.v3_cross(r_world, imp)
+        let tau_jp = math.q_inv_rotate(q_principal, tau_j)
+        let want_wi = math.q_rotate(q_principal, v3(tau_jp.x / ix, tau_jp.y / iy, tau_jp.z / iz))
+        assert(v3_near(body.get_linear_velocity(wi.bodies, bi_off), want_vi, 1.0e-5))
+        assert(v3_near(body.get_angular_velocity(wi.bodies, bi_off), want_wi, 1.0e-5))
+    }
+    // Mirrored forces give opposite spins; balanced pair gives zero spin; couple gives pure spin.
+    let mut cfg_sym = default_world_config(1.0)
+    cfg_sym.solver.gravity = math.VEC3_ZERO
+    cfg_sym.solver.substep_count = 1u32
+    cfg_sym.solver.enable_sleep = false
+    let mut w_sym = new_world(cfg_sym)
+    let q_sym = math.q_normalize(rots[5])
+    let p_sym = v3(-1.0, 2.0, 0.5)
+    let c_sym = math.v3_add(p_sym, math.q_rotate(q_sym, local_c))
+    let r_sym = math.q_rotate(q_sym, local_arm)
+    let mut d_sym = body.default_body_def(Dynamic, box_shape)
+    d_sym.position = p_sym
+    d_sym.rotation = q_sym
+    d_sym.enable_sleep = false
+    d_sym.mass = Some(props)
+    let b_pos = create_body(mut w_sym, d_sym)
+    let mut d_neg = d_sym
+    d_neg.position = math.v3_add(p_sym, v3(10.0, 0.0, 0.0))
+    let c_neg = math.v3_add(d_neg.position, math.q_rotate(q_sym, local_c))
+    let b_neg = create_body(mut w_sym, d_neg)
+    let mut d_bal = d_sym
+    d_bal.position = math.v3_add(p_sym, v3(20.0, 0.0, 0.0))
+    let c_bal = math.v3_add(d_bal.position, math.q_rotate(q_sym, local_c))
+    let b_bal = create_body(mut w_sym, d_bal)
+    let mut d_cpl = d_sym
+    d_cpl.position = math.v3_add(p_sym, v3(30.0, 0.0, 0.0))
+    let c_cpl = math.v3_add(d_cpl.position, math.q_rotate(q_sym, local_c))
+    let b_cpl = create_body(mut w_sym, d_cpl)
+    body.apply_force_at_point(mut w_sym.bodies, b_pos, force, math.v3_add(c_sym, r_sym))
+    body.apply_force_at_point(mut w_sym.bodies, b_neg, force, math.v3_sub(c_neg, r_sym))
+    body.apply_force_at_point(mut w_sym.bodies, b_bal, force, math.v3_add(c_bal, r_sym))
+    body.apply_force_at_point(mut w_sym.bodies, b_bal, force, math.v3_sub(c_bal, r_sym))
+    body.apply_force_at_point(mut w_sym.bodies, b_cpl, force, math.v3_add(c_cpl, r_sym))
+    body.apply_force_at_point(
+        mut w_sym.bodies,
+        b_cpl,
+        math.v3_neg(force),
+        math.v3_sub(c_cpl, r_sym),
+    )
+    step_world(mut w_sym, dt)
+    let w_pos = body.get_angular_velocity(w_sym.bodies, b_pos)
+    let w_neg = body.get_angular_velocity(w_sym.bodies, b_neg)
+    assert(float.gt(math.v3_len(w_pos), 0.05))
+    assert(v3_near(w_pos, math.v3_neg(w_neg), 1.0e-5))
+    assert(v3_near(body.get_angular_velocity(w_sym.bodies, b_bal), math.VEC3_ZERO, 1.0e-5))
+    assert(v3_near(
+        body.get_linear_velocity(w_sym.bodies, b_bal),
+        math.v3_scale(2.0 * dt / mass, force),
+        1.0e-5,
+    ))
+    assert(v3_near(body.get_linear_velocity(w_sym.bodies, b_cpl), math.VEC3_ZERO, 1.0e-5))
+    assert(v3_near(
+        body.get_angular_velocity(w_sym.bodies, b_cpl),
+        math.v3_scale(2.0, w_pos),
+        1.0e-5,
+    ))
+    // Free flight: spinning body with offset CoM follows exact straight line (g=0) and parabola
+    // (under gravity) while the body's origin circles the CoM at radius |local_center|.
+    let fly_lc = v3(1.2, -0.4, 0.6)
+    let fly_r = math.v3_len(fly_lc)
+    let fly_v0 = v3(3.0, 5.0, -2.0)
+    let fly_w0 = v3(0.0, 4.0, 0.0)
+    let fly_p0 = v3(1.0, 2.0, -0.5)
+    let fly_c0 = math.v3_add(fly_p0, fly_lc)
+    let fly_props = shape.MassProperties(
+        mass: 3.0,
+        center: fly_lc,
+        inertia: diag_m3(2.0, 5.0, 10.0),
+    )
+    for with_g in [false, true] {
+        let mut cfg_fly = default_world_config(1.0)
+        cfg_fly.solver.gravity = if with_g {
+            v3(0.0, -9.8, 0.0)
+        } else {
+            math.VEC3_ZERO
+        }
+        cfg_fly.solver.enable_sleep = false
+        let mut w_fly = new_world(cfg_fly)
+        let mut d_fly = body.default_body_def(Dynamic, box_shape)
+        d_fly.position = fly_p0
+        d_fly.linear_velocity = fly_v0
+        d_fly.angular_velocity = fly_w0
+        d_fly.enable_sleep = false
+        d_fly.mass = Some(fly_props)
+        let b_fly = create_body(mut w_fly, d_fly)
+        let h: f32 = dt / float.from_int(cfg_fly.solver.substep_count)
+        let mut tick: u32 = 1u32
+        while tick <= 60u32 {
+            step_world(mut w_fly, dt)
+            let steps: f32 = float.from_int(tick * cfg_fly.solver.substep_count)
+            let t = steps * h
+            let g = cfg_fly.solver.gravity
+            // Symplectic Euler exact sum: c(K) = c0 + K*h*v0 + 0.5*K*(K+1)*h^2*g.
+            let c_exact = math.v3_add(
+                math.v3_mul_add(fly_c0, t, fly_v0),
+                math.v3_scale(0.5 * steps * (steps + 1.0) * h * h, g),
+            )
+            let v_exact = math.v3_mul_add(fly_v0, t, g)
+            let xf = body.get_transform(w_fly.bodies, b_fly)
+            let c = body.body_center(w_fly.bodies, b_fly.index)
+            assert(v3_near(c, c_exact, 2.0e-4))
+            assert(v3_near(body.get_linear_velocity(w_fly.bodies, b_fly), v_exact, 1.0e-4))
+            assert(v3_near(xf.p, math.v3_sub(c, math.q_rotate(xf.q, fly_lc)), 1.0e-5))
+            assert(near_f32(math.v3_len(math.v3_sub(xf.p, c)), fly_r, 1.0e-5))
+            tick += 1u32
+        }
+        // After 1 s at 4 rad/s (> pi), the origin has swung to the opposite side in x.
+        let xf_end = body.get_transform(w_fly.bodies, b_fly)
+        let c_end = body.body_center(w_fly.bodies, b_fly.index)
+        assert(float.gt(xf_end.p.x - c_end.x, 0.5))
+    }
+    // Route invariant: a hull with its own MassProperties passed via BodyDef.mass behaves bit for
+    // bit like the same hull with mass = None.
+    let o = v3(1.5, -0.75, 2.0)
+    let mut tet: List[math.Vec3] = list.with_capacity(4u64)
+    list.push(mut tet, o)
+    list.push(mut tet, math.v3_add(o, v3(2.0, 0.0, 0.0)))
+    list.push(mut tet, math.v3_add(o, v3(0.0, 1.0, 0.0)))
+    list.push(mut tet, math.v3_add(o, v3(0.0, 0.0, 3.0)))
+    let th = hull_of(tet)
+    let hull_mat = shape.ShapeMaterial(
+        friction: 0.5,
+        restitution: 0.2,
+        rolling_resistance: 0.0,
+        density: 2.5,
+    )
+    let hull_shape = shape.Shape(kind: Hull(th), material: hull_mat)
+    let hull_props = shape.shape_mass_properties(hull_shape)
+    let mut w_auto = new_world(default_world_config(1.0))
+    let mut w_explicit = new_world(default_world_config(1.0))
+    let mut floor_def = body.default_body_def(Static, shape.make_box(v3(20.0, 1.0, 20.0), mat))
+    floor_def.position = v3(0.0, -1.0, 0.0)
+    let _ = create_body(mut w_auto, floor_def)
+    let _ = create_body(mut w_explicit, floor_def)
+    let mut hd_auto = body.default_body_def(Dynamic, hull_shape)
+    hd_auto.position = v3(0.0, 3.0, 0.0)
+    hd_auto.rotation = math.q_normalize(math3d.Quat(x: 0.2, y: -0.3, z: 0.4, w: 0.8))
+    hd_auto.linear_velocity = v3(1.2, -0.5, -0.8)
+    hd_auto.angular_velocity = v3(1.5, -2.0, 0.7)
+    let mut hd_exp = hd_auto
+    hd_exp.mass = Some(hull_props)
+    let id_auto = create_body(mut w_auto, hd_auto)
+    let id_exp = create_body(mut w_explicit, hd_exp)
+    assert(
+        float.to_bits32(w_auto.bodies.sims.min_extent[id_auto.index])
+            == float.to_bits32(w_explicit.bodies.sims.min_extent[id_exp.index]),
+    )
+    let ma = w_auto.bodies.sims.max_extent[id_auto.index]
+    let me = w_explicit.bodies.sims.max_extent[id_exp.index]
+    assert(
+        float.to_bits32(ma.x) == float.to_bits32(me.x)
+            && float.to_bits32(ma.y) == float.to_bits32(me.y)
+            && float.to_bits32(ma.z) == float.to_bits32(me.z),
+    )
+    for _ in 0u32 .. 90u32 {
+        step_world(mut w_auto, dt)
+        step_world(mut w_explicit, dt)
+        let xa = body.get_transform(w_auto.bodies, id_auto)
+        let xe = body.get_transform(w_explicit.bodies, id_exp)
+        let va = body.get_linear_velocity(w_auto.bodies, id_auto)
+        let ve = body.get_linear_velocity(w_explicit.bodies, id_exp)
+        let wa = body.get_angular_velocity(w_auto.bodies, id_auto)
+        let we = body.get_angular_velocity(w_explicit.bodies, id_exp)
+        assert(
+            float.to_bits32(xa.p.x) == float.to_bits32(xe.p.x)
+                && float.to_bits32(xa.p.y) == float.to_bits32(xe.p.y)
+                && float.to_bits32(xa.p.z) == float.to_bits32(xe.p.z)
+                && float.to_bits32(xa.q.x) == float.to_bits32(xe.q.x)
+                && float.to_bits32(xa.q.y) == float.to_bits32(xe.q.y)
+                && float.to_bits32(xa.q.z) == float.to_bits32(xe.q.z)
+                && float.to_bits32(xa.q.w) == float.to_bits32(xe.q.w)
+                && float.to_bits32(va.x) == float.to_bits32(ve.x)
+                && float.to_bits32(va.y) == float.to_bits32(ve.y)
+                && float.to_bits32(va.z) == float.to_bits32(ve.z)
+                && float.to_bits32(wa.x) == float.to_bits32(we.x)
+                && float.to_bits32(wa.y) == float.to_bits32(we.y)
+                && float.to_bits32(wa.z) == float.to_bits32(we.z)
+                && w_auto.contacts.count == w_explicit.contacts.count,
+        )
+    }
+    // Centre outside the shape: min_extent stays the shape's inner radius, max_extent reaches to
+    // the farthest surface from center, and a fast non-bullet body is still swept against a wall.
+    let (
+        sp_min,
+        sp_max,
+    ) = shape.shape_extent(Sphere(center: v3(0.5, 0.0, 0.0), radius: 0.3), v3(-2.0, 1.0, 0.0))
+    assert(near_f32(sp_min, 0.3, 1.0e-6) && v3_near(sp_max, v3(2.8, 1.3, 0.3), 1.0e-6))
+    let (
+        cp_min,
+        cp_max,
+    ) = shape.shape_extent(
+        Capsule(math3d.Capsule(a: v3(0.0, -0.5, 0.0), b: v3(0.0, 0.5, 0.0), radius: 0.25)),
+        v3(3.0, 0.2, 0.0),
+    )
+    assert(near_f32(cp_min, 0.25, 1.0e-6) && v3_near(cp_max, v3(3.25, 0.95, 0.25), 1.0e-6))
+    let thin_box = shape.make_box(v3(0.2, 0.2, 0.2), mat)
+    let out_c = v3(4.0, 0.0, 0.0)
+    let (bx_min, bx_max) = shape.shape_extent(thin_box.kind, out_c)
+    assert(near_f32(bx_min, 0.2, 1.0e-6) && v3_near(bx_max, v3(4.2, 0.2, 0.2), 1.0e-6))
+    let mut cfg_sw = default_world_config(1.0)
+    cfg_sw.solver.gravity = math.VEC3_ZERO
+    let mut w_sw = new_world(cfg_sw)
+    let mut wall_def = body.default_body_def(Static, shape.make_box(v3(0.125, 5.0, 5.0), mat))
+    wall_def.position = v3(3.125, 0.0, 0.0)
+    let _ = create_body(mut w_sw, wall_def)
+    let mut fast_def = body.default_body_def(Dynamic, thin_box)
+    fast_def.position = v3(1.0, 0.0, 0.0)
+    fast_def.linear_velocity = v3(60.0, 0.0, 0.0)
+    fast_def.is_bullet = false
+    fast_def.enable_sleep = false
+    fast_def
+        .mass = Some(shape.MassProperties(mass: 1.0, center: out_c, inertia: math.MAT3_IDENTITY))
+    let b_fast = create_body(mut w_sw, fast_def)
+    for _ in 0u32 .. 15u32 {
+        step_world(mut w_sw, dt)
+        let p = body.get_transform(w_sw.bodies, b_fast).p
+        assert(float.lt(p.x, 3.0))
+    }
+    holds(true)
+}
+
+/// Live `set_mass` lifecycle and input validation — calling `set_mass` on a moving, spinning,
+/// touching and jointed body preserves origin and origin velocity, invalidates cached pairs,
+/// movement rows and joint plans, and replays bit-exactly through snapshot/restore. Also verifies
+/// `set_shape` with and without custom mass, static/kinematic mass handling, and input refusals.
+@test
+fn law_set_mass_lifecycle_and_validation() -> Result[(), ()] {
+    let mat = shape.ShapeMaterial(
+        friction: 0.15,
+        restitution: 0.1,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+    let dt: f32 = 1.0 / 60.0
+    let mut cfg = default_world_config(1.0)
+    cfg.solver.enable_sleep = false
+    let mut w = new_world(cfg)
+    let mut floor_def = body.default_body_def(Static, shape.make_box(v3(20.0, 1.0, 20.0), mat))
+    floor_def.position = v3(0.0, -1.0, 0.0)
+    let _ = create_body(mut w, floor_def)
+    let box_sh = shape.make_box(v3(0.5, 0.5, 0.5), mat)
+    let mut da = body.default_body_def(Dynamic, box_sh)
+    da.position = v3(0.0, 0.5, 0.0)
+    da.linear_velocity = v3(0.8, 0.0, 0.3)
+    da.angular_velocity = v3(0.0, 6.0, 0.0)
+    da.enable_sleep = false
+    let a = create_body(mut w, da)
+    let mut db = body.default_body_def(Dynamic, box_sh)
+    db.position = v3(1.5, 0.5, 0.0)
+    db.linear_velocity = v3(0.8, 0.0, 0.3)
+    db.enable_sleep = false
+    let b = create_body(mut w, db)
+    let mut dc = body.default_body_def(Dynamic, box_sh)
+    dc.position = v3(0.0, 2.0, 0.0)
+    dc.enable_sleep = false
+    let c = create_body(mut w, dc)
+    let _ = add_spherical_joint(
+        mut w,
+        a,
+        b,
+        spherical_def(v3(0.5, 0.0, 0.0), v3(-1.0, 0.0, 0.0), false),
+    )
+    let mut dj = distance_joint(a.index, c.index)
+    dj.length = 0.5
+    dj.local_anchor_a = v3(0.0, 0.5, 0.0)
+    dj.local_anchor_b = v3(0.0, -0.5, 0.0)
+    let _ = add_distance_joint(mut w, dj)
+    // Run 10 ticks so floor contacts, movers and spherical joint plans are live and cached.
+    for _ in 0u32 .. 10u32 {
+        step_world(mut w, dt)
+    }
+    assert(w.contacts.count > 0u32)
+    let old_xf = body.get_transform(w.bodies, a)
+    let old_c = body.body_center(w.bodies, a.index)
+    let old_v = body.get_linear_velocity(w.bodies, a)
+    let old_w = body.get_angular_velocity(w.bodies, a)
+    assert(float.gt(math.v3_len(old_w), 0.5))
+    let old_origin_v = math.v3_add(old_v, math.v3_cross(old_w, math.v3_sub(old_xf.p, old_c)))
+    let old_rev = body.contact_revision(w.bodies, a.index)
+    let new_lc = v3(0.6, 0.4, -0.5)
+    let new_props = shape.MassProperties(mass: 5.0, center: new_lc, inertia: diag_m3(3.0, 6.0, 9.0))
+    body.set_mass(mut w.bodies, a, new_props)
+    // Origin, rotation and angular velocity unchanged; center moved; origin velocity preserved.
+    let mid_xf = body.get_transform(w.bodies, a)
+    assert(
+        float.to_bits32(mid_xf.p.x) == float.to_bits32(old_xf.p.x)
+            && float.to_bits32(mid_xf.p.y) == float.to_bits32(old_xf.p.y)
+            && float.to_bits32(mid_xf.p.z) == float.to_bits32(old_xf.p.z)
+            && float.to_bits32(mid_xf.q.x) == float.to_bits32(old_xf.q.x)
+            && float.to_bits32(mid_xf.q.y) == float.to_bits32(old_xf.q.y)
+            && float.to_bits32(mid_xf.q.z) == float.to_bits32(old_xf.q.z)
+            && float.to_bits32(mid_xf.q.w) == float.to_bits32(old_xf.q.w),
+    )
+    let new_c = body.body_center(w.bodies, a.index)
+    assert(v3_near(new_c, math.tf_point(old_xf, new_lc), 1.0e-5))
+    let new_v = body.get_linear_velocity(w.bodies, a)
+    let new_w = body.get_angular_velocity(w.bodies, a)
+    assert(v3_near(new_w, old_w, 1.0e-6))
+    assert(float.gt(math.v3_len(math.v3_sub(new_v, old_v)), 0.2))
+    let new_origin_v = math.v3_add(new_v, math.v3_cross(new_w, math.v3_sub(mid_xf.p, new_c)))
+    assert(v3_near(new_origin_v, old_origin_v, 1.0e-5))
+    assert(body.contact_revision(w.bodies, a.index) != old_rev)
+    assert((w.bodies.sims.flags[a.index] & body.BODY_FLAG_CUSTOM_MASS) != 0u32)
+    assert(near_f32(w.bodies.sims.min_extent[a.index], 0.5, 1.0e-6))
+    assert(v3_near(w.bodies.sims.max_extent[a.index], v3(1.1, 0.9, 1.0), 1.0e-6))
+    // Snapshot, restore and replay bit-exact; also verify movers, joints and pairs refreshed.
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(snapshot.capture_into(mut snap, w))
+    let mut restored = new_world(cfg)
+    snapshot.reserve_restore(mut restored, snap)
+    result.unwrap(snapshot.restore_snapshot(mut restored, snap))
+    step_world(mut w, dt)
+    step_world(mut restored, dt)
+    let p1 = body.get_transform(w.bodies, a).p
+    assert(float.lt(math.v3_len(math.v3_sub(p1, old_xf.p)), 0.25))
+    let anc_a = math.tf_point(body.get_transform(w.bodies, a), v3(0.5, 0.0, 0.0))
+    let anc_b = math.tf_point(body.get_transform(w.bodies, b), v3(-1.0, 0.0, 0.0))
+    assert(float.lt(math.v3_len(math.v3_sub(anc_a, anc_b)), 0.08))
+    assert(hash_world_sha256(w) == hash_world_sha256(restored))
+    for tick in 2u32 .. 41u32 {
+        step_world(mut w, dt)
+        step_world(mut restored, dt)
+        if tick == 20u32 || tick == 40u32 {
+            assert(hash_world_sha256(w) == hash_world_sha256(restored))
+            let aa = math.tf_point(body.get_transform(w.bodies, a), v3(0.5, 0.0, 0.0))
+            let ab = math.tf_point(body.get_transform(w.bodies, b), v3(-1.0, 0.0, 0.0))
+            assert(float.lt(math.v3_len(math.v3_sub(aa, ab)), 0.15))
+        }
+    }
+    // `set_shape` on a body with custom mass (including after snapshot restore) keeps mass and
+    // updates only extents; without custom mass it behaves as before.
+    body.set_shape(mut restored.bodies, a.index, shape.make_box(v3(1.5, 0.3, 2.0), mat))
+    assert(near_f32(restored.bodies.sims.mass[a.index], 5.0, 1.0e-6))
+    assert(near_f32(body.body_inv_mass(restored.bodies, a.index), 0.2, 1.0e-6))
+    assert(v3_near(body.body_local_center(restored.bodies, a.index), new_lc, 1.0e-6))
+    assert(near_f32(restored.bodies.sims.min_extent[a.index], 0.3, 1.0e-6))
+    assert(v3_near(restored.bodies.sims.max_extent[a.index], v3(2.1, 0.7, 2.5), 1.0e-6))
+    body.set_shape(mut restored.bodies, b.index, shape.make_box(v3(1.5, 0.3, 2.0), mat))
+    assert(near_f32(restored.bodies.sims.min_extent[b.index], 0.5, 1.0e-6))
+    assert(v3_near(restored.bodies.sims.max_extent[b.index], v3(0.5, 0.5, 0.5), 1.0e-6))
+    // Static and kinematic bodies ignore mass/inertia but keep centre and extents.
+    let mut w_sk = new_world(cfg)
+    let sk_c = v3(0.5, -0.25, 0.75)
+    let mut sdef = body.default_body_def(Static, box_sh)
+    sdef.position = v3(2.0, 1.0, -1.0)
+    sdef.mass = Some(shape.MassProperties(mass: 10.0, center: sk_c, inertia: math.MAT3_IDENTITY))
+    let sid = create_body(mut w_sk, sdef)
+    assert(float.eq(w_sk.bodies.sims.mass[sid.index], 0.0))
+    assert(float.eq(body.body_inv_mass(w_sk.bodies, sid.index), 0.0))
+    assert(v3_near(body.body_local_center(w_sk.bodies, sid.index), sk_c, 1.0e-6))
+    assert(v3_near(body.body_center(w_sk.bodies, sid.index), v3(2.5, 0.75, -0.25), 1.0e-6))
+    assert(v3_near(w_sk.bodies.sims.max_extent[sid.index], v3(1.0, 0.75, 1.25), 1.0e-6))
+    let mut sdef0 = body.default_body_def(Static, box_sh)
+    sdef0.mass = Some(shape.MassProperties(mass: 0.0, center: sk_c, inertia: math.MAT3_ZERO))
+    let _ = create_body(mut w_sk, sdef0)
+    let mut kdef = body.default_body_def(Kinematic, box_sh)
+    kdef.position = v3(0.0, 3.0, 0.0)
+    kdef.linear_velocity = v3(1.0, 0.0, 0.0)
+    kdef.angular_velocity = v3(0.0, 2.0, 0.0)
+    let kid = create_body(mut w_sk, kdef)
+    body.set_mass(
+        mut w_sk.bodies,
+        kid,
+        shape.MassProperties(mass: 8.0, center: v3(1.0, 0.0, 0.0), inertia: math.MAT3_IDENTITY),
+    )
+    assert(float.eq(w_sk.bodies.sims.mass[kid.index], 0.0))
+    assert(float.eq(body.body_inv_mass(w_sk.bodies, kid.index), 0.0))
+    assert(v3_near(body.body_local_center(w_sk.bodies, kid.index), v3(1.0, 0.0, 0.0), 1.0e-6))
+    // w x (new_c - old_c) = (0, 2, 0) x (1, 0, 0) = (0, 0, -2), so v becomes (1, 0, -2).
+    assert(v3_near(body.get_linear_velocity(w_sk.bodies, kid), v3(1.0, 0.0, -2.0), 1.0e-6))
+    // Validation refusals in both `add_body` and `set_mass`.
+    let nan = float.from_bits32(0x7fc0_0000u32)
+    let inf = float.from_bits32(0x7f80_0000u32)
+    let bad_mass_cases: Inline[
+        (f32, String),
+        4,
+    ] = [
+        (nan, "nonfinite body mass"),
+        (inf, "nonfinite body mass"),
+        (0.0, "dynamic body mass must be positive"),
+        (-2.0, "dynamic body mass must be positive"),
+    ]
+    for k in 0u64 .. 4u64 {
+        let (mval, msg) = bad_mass_cases[k]
+        let bad = shape.MassProperties(
+            mass: mval,
+            center: math.VEC3_ZERO,
+            inertia: math.MAT3_IDENTITY,
+        )
+        check_mass_refused(Dynamic, false, bad, msg)
+        check_mass_refused(Dynamic, true, bad, msg)
+    }
+    check_mass_refused(
+        Static,
+        false,
+        shape.MassProperties(mass: -1.0, center: math.VEC3_ZERO, inertia: math.MAT3_ZERO),
+        "negative body mass",
+    )
+    check_mass_refused(
+        Dynamic,
+        true,
+        shape.MassProperties(mass: 1.0, center: v3(0.0, nan, 0.0), inertia: math.MAT3_IDENTITY),
+        "nonfinite body mass center",
+    )
+    check_mass_refused(
+        Dynamic,
+        true,
+        shape.MassProperties(mass: 1.0, center: math.VEC3_ZERO, inertia: diag_m3(1.0, inf, 1.0)),
+        "nonfinite body inertia",
+    )
+    check_mass_refused(
+        Dynamic,
+        true,
+        shape.MassProperties(mass: 1.0, center: math.VEC3_ZERO, inertia: diag_m3(1.0, -0.01, 1.0)),
+        "negative body inertia diagonal",
+    )
+    let asym = math.Mat3(cx: v3(2.0, 0.1, 0.0), cy: v3(-0.1, 2.0, 0.0), cz: v3(0.0, 0.0, 2.0))
+    check_mass_refused(
+        Dynamic,
+        true,
+        shape.MassProperties(mass: 1.0, center: math.VEC3_ZERO, inertia: asym),
+        "body inertia is not symmetric",
+    )
+    holds(true)
 }

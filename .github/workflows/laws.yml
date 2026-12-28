@@ -55,6 +55,7 @@ jobs:
         hirsel.ai/physics@1/physics/law_contact_permutation_preserves_rows_and_shell_ties
         hirsel.ai/physics@1/physics/law_convex_hull_box_behaves_like_box
         hirsel.ai/physics@1/physics/law_convex_hull_mass_matches_closed_form
+        hirsel.ai/physics@1/physics/law_custom_mass_mechanics_and_free_flight
         hirsel.ai/physics@1/physics/law_each_body_sleeps_after_its_own_time
         hirsel.ai/physics@1/physics/law_edits_between_steps_reach_kept_pairs
         hirsel.ai/physics@1/physics/law_every_contact_can_warm_start
@@ -79,6 +80,7 @@ jobs:
         hirsel.ai/physics@1/physics/law_resting_hull_voxel_tests_do_not_grow_with_the_patch
         hirsel.ai/physics@1/physics/law_restitution_keeps_unarmed_corrections_in_color_order
         hirsel.ai/physics@1/physics/law_rewind_uses_ricochet_legs_and_retains_wall_contact
+        hirsel.ai/physics@1/physics/law_set_mass_lifecycle_and_validation
         hirsel.ai/physics@1/physics/law_singular_contact_does_not_zero_its_neighbours_friction
         hirsel.ai/physics@1/physics/law_speed_caps_apply_each_substep_and_only_to_their_own_body
         hirsel.ai/physics@1/physics/law_spherical_anchors_swing_twist_and_lifecycle
