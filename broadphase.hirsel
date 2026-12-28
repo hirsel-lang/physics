@@ -21,45 +21,10 @@ const MARGIN_FRACTION: f32 = 0.125
 // Bounds reach this far ahead along the velocity, so a steady body is searched for once in a while.
 const LOOKAHEAD: f32 = 0.1
 
-const EMPTY_NODE: Node = Node(
-    box: [
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-        -INFINITY,
-    ],
-)
-
-const INFINITY: f32 = float.from_bits32(0x7f80_0000u32)
-
-// Rebuild a tree after this many updates per box it holds.
-const STALE_LIMIT: u64 = 8
-
 type Record {
     min: math.Vec3,
     max: math.Vec3,
     kind: u32,
-    slot: u32,
     // The `fixed_version` in which this box overlapped nothing fixed.
     clear_in: u64,
 }
@@ -69,28 +34,11 @@ type Reach {
     row: Inline[f32, 48],
 }
 
-// Four lanes of min x, y, z and max x, y, z. An unused lane is an inverted box.
-type Node {
-    box: Inline[f32, 24],
-}
-
-// Level 0 nodes hold body boxes; a node of level L holds the boxes of four nodes of level L - 1.
-type Tree {
-    nodes: List[Node],
-    slots: List[u32],
-    first: Inline[u64, 17],
-    top: u32,
-    count: u64,
-    // Updates since the tree was built, and since its inner boxes were last right.
-    stale: u64,
-    touched: u64,
-}
-
 pub opaque type Broadphase {
     records: List[Record],
     tracked: u32,
-    moving: Tree,
-    fixed: Tree,
+    moving: math3d.dynamic_bvh.Tree,
+    fixed: math3d.dynamic_bvh.Tree,
     // Changes with `fixed`. Never zero.
     fixed_version: u64,
     pairs: List[u64],
@@ -106,9 +54,9 @@ pub opaque type Broadphase {
     fresh: List[u64],
     changed: List[u32],
     dirty: List[bool],
-    keys: List[f32],
+    edits: List[math3d.BvhItem],
     hits: List[u32],
-    stack: Inline[u64, 46],
+    stack: math3d.dynamic_bvh.Stack,
     valid: bool,
     // The records of the awake bodies as they were at body revision `reach_seen`, while `reach_valid`.
     reach: List[Reach],
@@ -125,30 +73,10 @@ pub opaque type Broadphase {
     // The candidates with an awake dynamic body at body revision `live_seen`, while `live_valid`.
     live: List[u32],
     live_pairs: List[u64],
+    offsets: List[u64],
     live_count: u64,
     live_seen: u32,
     live_valid: bool,
-}
-
-fn new_tree(cap: u64) -> Tree {
-    let mut first: Inline[u64, 17] = [0u64; 17]
-    let mut nodes = 0u64
-    let mut width = cap
-    let mut level = 0u64
-    loop {
-        width = (width + 3) / 4
-        first[level] = nodes
-        nodes += width
-        level += 1
-        if width <= 1 {
-            break
-        }
-    }
-    let mut rows: List[Node] = list.with_capacity(nodes)
-    list.fill(mut rows, nodes, EMPTY_NODE)
-    let mut slots: List[u32] = list.with_capacity(cap)
-    list.fill(mut slots, cap, 0u32)
-    Tree(nodes: rows, slots, first, top: 0u32, count: 0, stale: 0, touched: 0)
 }
 
 pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
@@ -158,7 +86,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(
         mut records,
         n,
-        Record(min: math.VEC3_ZERO, max: math.VEC3_ZERO, kind: ABSENT, slot: 0u32, clear_in: 0),
+        Record(min: math.VEC3_ZERO, max: math.VEC3_ZERO, kind: ABSENT, clear_in: 0),
     )
     let mut pairs: List[u64] = list.with_capacity(cap)
     list.fill(mut pairs, cap, 0u64)
@@ -172,8 +100,8 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     list.fill(mut changed, n, 0u32)
     let mut dirty: List[bool] = list.with_capacity(n)
     list.fill(mut dirty, n, false)
-    let mut keys: List[f32] = list.with_capacity(n)
-    list.fill(mut keys, n, 0.0f32)
+    let zero = math3d.Aabb(min: math.VEC3_ZERO, max: math.VEC3_ZERO)
+    let edits = list.filled(n, math3d.BvhItem(id: 0u32, bounds: zero))
     let mut hits: List[u32] = list.with_capacity(n)
     list.fill(mut hits, n, 0u32)
     let mut reach: List[Reach] = list.with_capacity((n + 7) / 8)
@@ -189,8 +117,8 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     Broadphase(
         records,
         tracked: 0u32,
-        moving: new_tree(n),
-        fixed: new_tree(n),
+        moving: math3d.dynamic_bvh.new(body_capacity),
+        fixed: math3d.dynamic_bvh.new(body_capacity),
         fixed_version: 1,
         pairs,
         pair_count: 0,
@@ -203,7 +131,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         fresh,
         changed,
         dirty,
-        keys,
+        edits,
         hits,
         stack: [0u64; 46],
         reach,
@@ -216,6 +144,7 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
         seen: 0u32,
         live,
         live_pairs,
+        offsets: list.filled(n, 0u64),
         live_count: 0,
         live_seen: 0u32,
         live_valid: false,
@@ -228,8 +157,8 @@ pkg fn no_broadphase() -> Broadphase noalloc {
     Broadphase(
         records: list.new(),
         tracked: 0u32,
-        moving: no_tree(),
-        fixed: no_tree(),
+        moving: math3d.dynamic_bvh.empty(),
+        fixed: math3d.dynamic_bvh.empty(),
         fixed_version: 1,
         pairs: list.new(),
         pair_count: 0,
@@ -242,7 +171,7 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         fresh: list.new(),
         changed: list.new(),
         dirty: list.new(),
-        keys: list.new(),
+        edits: list.new(),
         hits: list.new(),
         stack: [0u64; 46],
         reach: list.new(),
@@ -255,298 +184,12 @@ pkg fn no_broadphase() -> Broadphase noalloc {
         seen: 0u32,
         live: list.new(),
         live_pairs: list.new(),
+        offsets: list.new(),
         live_count: 0,
         live_seen: 0u32,
         live_valid: false,
         valid: false,
     )
-}
-
-fn no_tree() -> Tree noalloc {
-    Tree(
-        nodes: list.new(),
-        slots: list.new(),
-        first: [0u64; 17],
-        top: 0u32,
-        count: 0,
-        stale: 0,
-        touched: 0,
-    )
-}
-
-fn set_box(mut tree: Tree, node: u64, lane: u64, lo: math.Vec3, hi: math.Vec3) noalloc {
-    tree.nodes[node].box[lane] = lo.x
-    tree.nodes[node].box[lane + 4] = lo.y
-    tree.nodes[node].box[lane + 8] = lo.z
-    tree.nodes[node].box[lane + 12] = hi.x
-    tree.nodes[node].box[lane + 16] = hi.y
-    tree.nodes[node].box[lane + 20] = hi.z
-}
-
-fn lower(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
-    simd.select(simd.lt(a, b), a, b)
-}
-
-fn higher(a: contact.Lane, b: contact.Lane) -> contact.Lane noalloc {
-    simd.select(simd.gt(a, b), a, b)
-}
-
-fn refit_node(mut tree: Tree, level: u64, k: u64) noalloc {
-    let box = view tree.nodes[tree.first[level] + k].box
-    let min_z: contact.Lane = inline.lanes(box, 8u64)
-    let max_z: contact.Lane = inline.lanes(box, 20u64)
-    // Each lane set is one corner, with z twice.
-    let low = contact.down(
-        contact.Wide3(x: inline.lanes(box, 0u64), y: inline.lanes(box, 4u64), z: min_z),
-        min_z,
-    )
-    let high = contact.down(
-        contact.Wide3(x: inline.lanes(box, 12u64), y: inline.lanes(box, 16u64), z: max_z),
-        max_z,
-    )
-    let lo = lower(lower(low.a, low.b), lower(low.c, low.d))
-    let hi = higher(higher(high.a, high.b), higher(high.c, high.d))
-    let parent = tree.first[level + 1] + k / 4
-    set_box(
-        mut tree,
-        parent,
-        k % 4,
-        math3d.Vec3(x: simd.extract(lo, 0), y: simd.extract(lo, 1), z: simd.extract(lo, 2)),
-        math3d.Vec3(x: simd.extract(hi, 0), y: simd.extract(hi, 1), z: simd.extract(hi, 2)),
-    )
-}
-
-fn refit(mut tree: Tree) noalloc {
-    let mut nodes = (tree.count + 3) / 4
-    for level in 0u64 .. int.widen(tree.top) {
-        for k in 0u64 .. nodes {
-            refit_node(mut tree, level, k)
-        }
-        nodes = (nodes + 3) / 4
-    }
-}
-
-fn refit_path(mut tree: Tree, slot: u64) noalloc {
-    let mut k = slot / 4
-    for level in 0u64 .. int.widen(tree.top) {
-        refit_node(mut tree, level, k)
-        k /= 4
-    }
-}
-
-fn center_on(r: Record, axis: u32) -> f32 noalloc {
-    match axis {
-        0u32 => r.min.x + r.max.x,
-        1u32 => r.min.y + r.max.y,
-        _ => r.min.z + r.max.z,
-    }
-}
-
-// Move the lowest boxes along the longest axis of `slots[start .. end]` before `middle`.
-fn split(
-    mut slots: List[u32],
-    mut keys: List[f32],
-    records: List[Record],
-    start: u64,
-    end: u64,
-    middle: u64,
-) noalloc {
-    let first = records[slots[start]]
-    let mut lo = math.v3_add(first.min, first.max)
-    let mut hi = lo
-    for at in start + 1 .. end {
-        let r = records[slots[at]]
-        let c = math.v3_add(r.min, r.max)
-        lo = math.v3_min(lo, c)
-        hi = math.v3_max(hi, c)
-    }
-    let size = math.v3_sub(hi, lo)
-    let axis: u32 = if float.ge(size.x, size.y) && float.ge(size.x, size.z) {
-        0u32
-    } else if float.ge(size.y, size.z) {
-        1u32
-    } else {
-        2u32
-    }
-    for at in start .. end {
-        keys[at] = center_on(records[slots[at]], axis)
-    }
-    let mut from = start
-    let mut to = end
-    while from + 1 < to {
-        let pivot = keys[(from + to) / 2]
-        let mut i = from
-        let mut j = to
-        while i < j {
-            while float.lt(keys[i], pivot) {
-                i += 1
-            }
-            while float.lt(pivot, keys[j - 1]) {
-                j -= 1
-            }
-            if i < j {
-                j -= 1
-                let key = keys[i]
-                keys[i] = keys[j]
-                keys[j] = key
-                let slot = slots[i]
-                slots[i] = slots[j]
-                slots[j] = slot
-                i += 1
-            }
-        }
-        if middle < j {
-            to = j
-        } else if middle >= i {
-            from = i
-        } else {
-            break
-        }
-    }
-}
-
-fn build(
-    mut tree: Tree,
-    mut records: List[Record],
-    mut keys: List[f32],
-    kind: u32,
-    count: u32,
-) noalloc {
-    let mut n = 0u64
-    for i in 0u32 .. count {
-        if records[i].kind == kind {
-            tree.slots[n] = i
-            n += 1
-        }
-    }
-    tree.count = n
-    tree.stale = 0
-    tree.touched = 0
-    tree.top = 0u32
-    let mut width = 4u64
-    while width < n {
-        width *= 4
-        tree.top += 1u32
-    }
-    while width > 4 {
-        let q = width / 4
-        let mut start = 0u64
-        while start + q < n {
-            let mut end = start + width
-            if end > n {
-                end = n
-            }
-            if start + 2 * q < end {
-                split(mut tree.slots, mut keys, records, start, end, start + 2 * q)
-                split(mut tree.slots, mut keys, records, start, start + 2 * q, start + q)
-                if start + 3 * q < end {
-                    split(mut tree.slots, mut keys, records, start + 2 * q, end, start + 3 * q)
-                }
-            } else {
-                split(mut tree.slots, mut keys, records, start, end, start + q)
-            }
-            start += width
-        }
-        width = q
-    }
-    let mut nodes = (n + 3) / 4
-    for level in 0u64 .. int.widen(tree.top) + 1 {
-        for k in 0u64 .. nodes {
-            let node = tree.first[level] + k
-            tree.nodes[node] = EMPTY_NODE
-        }
-        nodes = (nodes + 3) / 4
-    }
-    for slot in 0u64 .. n {
-        let i = tree.slots[slot]
-        records[i].slot = int.truncate(slot)
-        let r = records[i]
-        set_box(mut tree, slot / 4, slot % 4, r.min, r.max)
-    }
-    refit(mut tree)
-}
-
-// Give body `i` a new last slot, or answer false when the tree must be rebuilt to hold it.
-fn append(mut tree: Tree, mut records: List[Record], i: u32) -> bool noalloc {
-    let slot = tree.count
-    if slot == list.len(tree.slots) || slot >> int.widen(2u32 * (tree.top + 1u32)) != 0 {
-        return false
-    }
-    let mut k = slot
-    for level in 0u64 .. int.widen(tree.top) + 1 {
-        if k % 4 != 0 {
-            break
-        }
-        k /= 4
-        let node = tree.first[level] + k
-        tree.nodes[node] = EMPTY_NODE
-    }
-    tree.slots[slot] = i
-    records[i].slot = int.truncate(slot)
-    tree.count += 1
-    tree.stale += STALE_LIMIT * 2
-    true
-}
-
-fn query(
-    tree: Tree,
-    lo: math.Vec3,
-    hi: math.Vec3,
-    mut hits: List[u32],
-    mut stack: Inline[u64, 46],
-) -> u64 noalloc {
-    if tree.count == 0 {
-        return 0
-    }
-    let lo_x: contact.Lane = simd.splat(lo.x)
-    let lo_y: contact.Lane = simd.splat(lo.y)
-    let lo_z: contact.Lane = simd.splat(lo.z)
-    let hi_x: contact.Lane = simd.splat(hi.x)
-    let hi_y: contact.Lane = simd.splat(hi.y)
-    let hi_z: contact.Lane = simd.splat(hi.z)
-    let mut found = 0u64
-    // One entry per pending node. A u32 body count needs at most 16 levels and
-    // 1 + 3 * 15 pending nodes. Keep the whole node index below its level.
-    stack[0] = int.widen(tree.top) << 32u64
-    let mut depth = 1u64
-    while depth > 0 {
-        depth -= 1
-        let entry = stack[depth]
-        let level = entry >> 32u64
-        let k: u64 = entry & 0xffff_ffffu64
-        let box = view tree.nodes[tree.first[level] + k].box
-        let min_x: contact.Lane = inline.lanes(box, 0u64)
-        let min_y: contact.Lane = inline.lanes(box, 4u64)
-        let min_z: contact.Lane = inline.lanes(box, 8u64)
-        let max_x: contact.Lane = inline.lanes(box, 12u64)
-        let max_y: contact.Lane = inline.lanes(box, 16u64)
-        let max_z: contact.Lane = inline.lanes(box, 20u64)
-        let mut mask = simd.bitmask(
-            simd.le(min_x, hi_x)
-                & simd.ge(max_x, lo_x)
-                & simd.le(min_y, hi_y)
-                & simd.ge(max_y, lo_y)
-                & simd.le(min_z, hi_z)
-                & simd.ge(max_z, lo_z),
-        )
-        if level == 0u64 {
-            while mask != 0 {
-                let child = 4 * k + int.widen(int.trailing_zeros(mask))
-                mask = mask & (mask - 1)
-                hits[found] = tree.slots[child]
-                found += 1
-            }
-        } else {
-            let next_level = (level - 1u64) << 32u64
-            while mask != 0 {
-                let child = 4 * k + int.widen(int.trailing_zeros(mask))
-                mask = mask & (mask - 1)
-                stack[depth] = next_level | child
-                depth += 1
-            }
-        }
-    }
-    found
 }
 
 fn is_inside(a: math.Aabb, r: Record) -> bool noalloc {
@@ -574,44 +217,6 @@ fn kind_of(bodies: body.BodyStore, i: u32) -> u32 noalloc {
     } else {
         FIXED
     }
-}
-
-fn leave(mut tree: Tree, slot: u32) noalloc {
-    let at: u64 = int.widen(slot)
-    set_box(
-        mut tree,
-        at / 4,
-        at % 4,
-        math3d.Vec3(x: INFINITY, y: INFINITY, z: INFINITY),
-        math3d.Vec3(x: -INFINITY, y: -INFINITY, z: -INFINITY),
-    )
-    tree.stale += 1
-    tree.touched += tree.count
-}
-
-fn settle(
-    mut tree: Tree,
-    mut records: List[Record],
-    mut keys: List[f32],
-    kind: u32,
-    end: u32,
-    changed: List[u32],
-    count: u64,
-    rebuild: bool,
-) noalloc {
-    if rebuild || tree.stale > STALE_LIMIT * tree.count {
-        build(mut tree, mut records, mut keys, kind, end)
-    } else if tree.touched * int.widen(tree.top) > tree.count / 3 {
-        refit(mut tree)
-    } else if tree.touched > 0 {
-        for c in 0u64 .. count {
-            let r = records[changed[c]]
-            if r.kind == kind {
-                refit_path(mut tree, int.widen(r.slot))
-            }
-        }
-    }
-    tree.touched = 0
 }
 
 // Above every pair.
@@ -868,6 +473,33 @@ fn list_left(mut b: Broadphase, bodies: body.BodyStore) -> u64 noalloc {
     count
 }
 
+// A stable pass on one body slot of a pair.
+fn by_slot(
+    keys: List[u64],
+    n: u64,
+    shift: u64,
+    end: u64,
+    mut offsets: List[u64],
+    mut out: List[u64],
+) noalloc {
+    list.fill_slice(mut offsets, 0, end, 0u64)
+    for k in 0u64 .. n {
+        offsets[(keys[k] >> shift) & 0xffff_ffffu64] += 1
+    }
+    let mut at = 0u64
+    for i in 0u64 .. end {
+        let count = offsets[i]
+        offsets[i] = at
+        at += count
+    }
+    for k in 0u64 .. n {
+        let key = keys[k]
+        let i = (key >> shift) & 0xffff_ffffu64
+        out[offsets[i]] = key
+        offsets[i] += 1
+    }
+}
+
 // Bring the candidates up to date with every enabled body's bounds. They are in slot order and hold
 // every pair with a moving body whose bounds overlap. None when a bound is not finite; then nothing
 // is kept. Allocates only when there are more candidates than ever before.
@@ -880,10 +512,11 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     if !was_valid {
         b.fixed_version += 1
         b.live_valid = false
+        b.reach_valid = false
         b.version += 1
         b.pair_count = 0
-        b.moving.count = 0
-        b.fixed.count = 0
+        math3d.dynamic_bvh.clear(mut b.moving)
+        math3d.dynamic_bvh.clear(mut b.fixed)
         for i in 0u32 .. b.tracked {
             b.records[i].kind = ABSENT
         }
@@ -894,8 +527,8 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     }
     b.tracked = bodies.count
     let mut count = 0u64
-    let mut rebuild_moving = !was_valid
-    let mut rebuild_fixed = !was_valid
+    let mut moving = 0u64
+    let mut fixed = list.len(b.edits)
     let noted = only_active && b.left_valid && b.left_seen == bodies.revision
     b.left_valid = false
     if noted {
@@ -936,9 +569,11 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         let old = b.records[i]
         if kind != old.kind {
             if old.kind == MOVING {
-                leave(mut b.moving, old.slot)
+                let h = option.unwrap(math3d.dynamic_bvh.handle(b.moving, i))
+                result.unwrap(math3d.dynamic_bvh.remove(mut b.moving, h))
             } else if old.kind == FIXED {
-                leave(mut b.fixed, old.slot)
+                let h = option.unwrap(math3d.dynamic_bvh.handle(b.fixed, i))
+                result.unwrap(math3d.dynamic_bvh.remove(mut b.fixed, h))
             }
         }
         b.records[i].kind = kind
@@ -972,31 +607,14 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             b.records[i].max = box.max
         }
         let r = b.records[i]
-        if !math.is_valid_vec3(r.min) || !math.is_valid_vec3(r.max) {
-            b.tracked = end
-            return None
-        }
-        if kind == MOVING {
-            if kind != old.kind && !rebuild_moving {
-                rebuild_moving = !append(mut b.moving, mut b.records, i)
-            }
-            if !rebuild_moving {
-                let slot: u64 = int.widen(b.records[i].slot)
-                set_box(mut b.moving, slot / 4, slot % 4, r.min, r.max)
-                b.moving.stale += 1
-                b.moving.touched += 1
-            }
+        let at = if kind == MOVING {
+            moving += 1
+            moving - 1
         } else {
-            if kind != old.kind && !rebuild_fixed {
-                rebuild_fixed = !append(mut b.fixed, mut b.records, i)
-            }
-            if !rebuild_fixed {
-                let slot: u64 = int.widen(b.records[i].slot)
-                set_box(mut b.fixed, slot / 4, slot % 4, r.min, r.max)
-                b.fixed.stale += 1
-                b.fixed.touched += 1
-            }
+            fixed -= 1
+            fixed
         }
+        b.edits[at] = math3d.BvhItem(id: i, bounds: math3d.Aabb(min: r.min, max: r.max))
     }
     if count == 0 {
         b.valid = true
@@ -1011,34 +629,44 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     } else {
         b.reach_valid = false
     }
-    settle(mut b.moving, mut b.records, mut b.keys, MOVING, end, b.changed, count, rebuild_moving)
-    settle(mut b.fixed, mut b.records, mut b.keys, FIXED, end, b.changed, count, rebuild_fixed)
+    if result.is_err(math3d.dynamic_bvh.set_many(mut b.moving, list.slice(b.edits, 0, moving)))
+        || result
+            .is_err(math3d.dynamic_bvh.set_many(
+            mut b.fixed,
+            list.slice(b.edits, fixed, list.len(b.edits)),
+        )) {
+        b.tracked = end
+        b.reach_valid = false
+        return None
+    }
     for c in 0u64 .. count {
         b.dirty[b.changed[c]] = true
     }
+    let all_moving = moving == math3d.dynamic_bvh.len(b.moving)
     let mut fresh = 0u64
     for c in 0u64 .. count {
         let i = b.changed[c]
         let r = b.records[i]
-        if r.kind == ABSENT {
+        if r.kind == ABSENT || (r.kind == FIXED && all_moving) {
             continue
         }
         for search_fixed in [false, true] {
             if search_fixed && r.kind == FIXED {
                 break
             }
+            let box = math3d.Aabb(min: r.min, max: r.max)
             let found = if search_fixed {
-                query(b.fixed, r.min, r.max, mut b.hits, mut b.stack)
+                result.unwrap(math3d.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack))
             } else {
-                query(b.moving, r.min, r.max, mut b.hits, mut b.stack)
+                result.unwrap(math3d.dynamic_bvh.query_aabb(b.moving, box, mut b.hits, mut b.stack))
             }
             if search_fixed && found == 0 {
                 b.records[i].clear_in = b.fixed_version
             }
             for h in 0u64 .. found {
                 let j = b.hits[h]
-                // Two changed bodies find each other; the lower one keeps the pair.
-                if j == i || (b.dirty[j] && j < i) {
+                // When every mover changed it already found its fixed partners.
+                if j == i || (j < i && b.dirty[j] && !(all_moving && search_fixed)) {
                     continue
                 }
                 if fresh == list.len(b.fresh) {
@@ -1049,13 +677,18 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             }
         }
     }
-    contact.shell_sort(
-        mut b.fresh,
-        fresh,
-        fn(x: u64, y: u64) -> bool noalloc {
-            x < y
-        },
-    )
+    if fresh >= int.widen(end) / 2 && fresh > 64 && fresh <= list.len(b.live_pairs) {
+        by_slot(b.fresh, fresh, 0, int.widen(end), mut b.offsets, mut b.live_pairs)
+        by_slot(b.live_pairs, fresh, 32, int.widen(end), mut b.offsets, mut b.fresh)
+    } else {
+        contact.shell_sort(
+            mut b.fresh,
+            fresh,
+            fn(x: u64, y: u64) -> bool noalloc {
+                x < y
+            },
+        )
+    }
     // A changed active body can only affect pairs in the awake list.
     let was_live = only_active && b.live_valid && b.live_seen == b.seen
     if b.pair_count > list.len(b.removed) {
@@ -1183,7 +816,7 @@ pkg fn live_at(b: Broadphase, k: u64) -> u64 noalloc {
 pkg fn start_live(mut b: Broadphase, awake: u32) -> bool noalloc {
     b.live_valid = false
     b.live_count = 0
-    b.moving.count > int.widen(awake)
+    math3d.dynamic_bvh.len(b.moving) > int.widen(awake)
 }
 
 pkg fn add_live(mut b: Broadphase, at: u64) noalloc {
@@ -1237,5 +870,8 @@ pkg fn find_fixed(mut b: Broadphase, i: u32, box: math.Aabb) -> Option[u64] noal
     if b.records[i].clear_in == b.fixed_version && is_inside(box, b.records[i]) {
         return Some(0)
     }
-    Some(query(b.fixed, box.min, box.max, mut b.hits, mut b.stack))
+    match math3d.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack) {
+        Ok(count) => Some(count),
+        Error(_) => None,
+    }
 }
