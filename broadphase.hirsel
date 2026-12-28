@@ -625,6 +625,22 @@ fn same_live_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
     n == fresh
 }
 
+fn same_all_pairs(b: Broadphase, fresh: u64) -> bool noalloc {
+    let mut n = 0u64
+    for at in 0u64 .. b.pair_count {
+        let key = b.pairs[at]
+        let first: u32 = int.truncate(key >> 32u64)
+        let second: u32 = int.truncate(key)
+        if b.dirty[first] || b.dirty[second] {
+            if n == fresh || b.fresh[n] != key {
+                return false
+            }
+            n += 1
+        }
+    }
+    n == fresh
+}
+
 fn keep_reach(mut b: Broadphase, k: u32, i: u32) noalloc {
     let at: u64 = int.widen(k / 8u32)
     let lane: u64 = int.widen(k % 8u32)
@@ -909,7 +925,17 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     // A changed active body can only affect pairs in the awake list. When
     // their keys match, both the ordered array and every live index still hold.
     let was_live = only_active && b.live_valid && b.live_seen == b.seen
-    if was_live && same_live_pairs(b, fresh) {
+    let unchanged = if was_live {
+        same_live_pairs(b, fresh)
+    } else if was_valid {
+        same_all_pairs(b, fresh)
+    } else {
+        false
+    }
+    if unchanged {
+        if !was_live {
+            b.live_valid = false
+        }
         for c in 0u64 .. count {
             b.dirty[b.changed[c]] = false
         }
