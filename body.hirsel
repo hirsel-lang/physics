@@ -203,9 +203,8 @@ pub type PoseRow {
     revision: u64,
     // The rotation, then the centre of mass and a zero.
     turned: Inline[f32, 8],
-    position: Simd[f32, 4],
-    min: Simd[f32, 4],
-    max: Simd[f32, 4],
+    // The rotation, then the position.
+    placed: Inline[f32, 8],
     // The centre and the radius of a sphere, or a radius below zero. Only the pair walk sets it.
     ball: Simd[f32, 4],
 }
@@ -222,9 +221,7 @@ const NO_POSE_ROW: PoseRow = PoseRow(
     stamp: 0u64,
     revision: 0u64,
     turned: [0.0f32; 8],
-    position: simd.splat(0.0f32),
-    min: simd.splat(0.0f32),
-    max: simd.splat(0.0f32),
+    placed: [0.0f32; 8],
     ball: simd.splat(-1.0f32),
 )
 
@@ -871,13 +868,25 @@ pkg fn is_awake_dynamic(store: BodyStore, idx: u32) -> bool noalloc {
 // Pack the pose and the bounds of a body for this step's pair walk.
 pkg fn pack_pose(mut store: BodyStore, idx: u32) noalloc {
     let i: u64 = int.widen(idx)
-    let zero4: contact.Lane = simd.splat(0.0f32)
-    let turned: contact.Lane8 = inline.lanes(store.turned[i], 0u64)
-    let lo: contact.Lane = inline.lanes(store.boxes[i], 0u64)
-    inline.set_lanes(mut store.poses[idx].turned, 0u64, turned)
-    store.poses[idx].position = inline.lanes(store.positions[i], 0u64)
-    store.poses[idx].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
-    store.poses[idx].max = inline.lanes(store.boxes[i], 4u64)
+    inline.set_lanes(mut store.poses[idx].turned, 0u64, lanes8(store.turned[i]))
+    let turn: contact.Lane = inline.lanes(store.turned[i], 0u64)
+    let at: contact.Lane = inline.lanes(store.positions[i], 0u64)
+    inline.set_lanes(mut store.poses[idx].placed, 0u64, turn)
+    inline.set_lanes(mut store.poses[idx].placed, 4u64, at)
+}
+
+fn lanes8(row: Inline[f32, 8]) -> contact.Lane8 noalloc {
+    inline.lanes(row, 0u64)
+}
+
+// Whether two rows of `BodyStore.boxes` are apart.
+pkg fn is_apart(a: Inline[f32, 8], b: Inline[f32, 8]) -> bool noalloc {
+    let low_a: contact.Lane = inline.lanes(a, 0u64)
+    let high_a: contact.Lane = inline.lanes(a, 4u64)
+    let low_b: contact.Lane = inline.lanes(b, 0u64)
+    let high_b: contact.Lane = inline.lanes(b, 4u64)
+    // The fourth numbers are not bounds.
+    (simd.bitmask(simd.gt(low_a, high_b) | simd.gt(low_b, high_a)) & 7u64) != 0u64
 }
 
 pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {

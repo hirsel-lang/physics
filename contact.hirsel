@@ -824,7 +824,7 @@ pkg const NO_BALL_META: BallMeta = BallMeta(
 // One 8-wide batch of sphere pair math data in 32-byte SoA arrays so every math pass compiles to
 // 256-bit SIMD loops.
 pub type BallBatch {
-    // Packed 16-byte `PoseRow.position` and `PoseRow.ball` for bodies A and B (4 x 8 floats each).
+    // Positions and `PoseRow.ball` for bodies A and B (4 x 8 floats each).
     raw: Inline[f32, 128],
     // AoS `[qa, qb]` rows (8 x 8 floats) copied straight to `CachedPair.turned`.
     turned: Inline[f32, 64],
@@ -912,7 +912,11 @@ pkg fn push_ball(
     }
 }
 
-// Pack 16-byte `PoseRow.position`, `PoseRow.ball`, and `[qa, qb]` for one batch. Taking `mut batch`
+fn lanes_at(row: Inline[f32, 8], at: u64) -> Lane noalloc {
+    inline.lanes(row, at)
+}
+
+// Pack positions, `PoseRow.ball`, and `[qa, qb]` for one batch. Taking `mut batch`
 // and `mut m` directly avoids repeating list bounds checks on each lane store.
 fn gather_one_batch(mut batch: BallBatch, mut m: BallMeta, poses: List[body.PoseRow]) noalloc {
     let used = m.used
@@ -937,22 +941,22 @@ fn gather_one_batch(mut batch: BallBatch, mut m: BallMeta, poses: List[body.Pose
     let pb5 = view poses[m.body_b[5]]
     let pb6 = view poses[m.body_b[6]]
     let pb7 = view poses[m.body_b[7]]
-    inline.set_lanes(mut batch.raw, 0u64, pa0.position)
-    inline.set_lanes(mut batch.raw, 4u64, pa4.position)
-    inline.set_lanes(mut batch.raw, 8u64, pa1.position)
-    inline.set_lanes(mut batch.raw, 12u64, pa5.position)
-    inline.set_lanes(mut batch.raw, 16u64, pa2.position)
-    inline.set_lanes(mut batch.raw, 20u64, pa6.position)
-    inline.set_lanes(mut batch.raw, 24u64, pa3.position)
-    inline.set_lanes(mut batch.raw, 28u64, pa7.position)
-    inline.set_lanes(mut batch.raw, 32u64, pb0.position)
-    inline.set_lanes(mut batch.raw, 36u64, pb4.position)
-    inline.set_lanes(mut batch.raw, 40u64, pb1.position)
-    inline.set_lanes(mut batch.raw, 44u64, pb5.position)
-    inline.set_lanes(mut batch.raw, 48u64, pb2.position)
-    inline.set_lanes(mut batch.raw, 52u64, pb6.position)
-    inline.set_lanes(mut batch.raw, 56u64, pb3.position)
-    inline.set_lanes(mut batch.raw, 60u64, pb7.position)
+    inline.set_lanes(mut batch.raw, 0u64, lanes_at(pa0.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 4u64, lanes_at(pa4.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 8u64, lanes_at(pa1.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 12u64, lanes_at(pa5.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 16u64, lanes_at(pa2.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 20u64, lanes_at(pa6.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 24u64, lanes_at(pa3.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 28u64, lanes_at(pa7.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 32u64, lanes_at(pb0.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 36u64, lanes_at(pb4.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 40u64, lanes_at(pb1.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 44u64, lanes_at(pb5.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 48u64, lanes_at(pb2.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 52u64, lanes_at(pb6.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 56u64, lanes_at(pb3.placed, 4u64))
+    inline.set_lanes(mut batch.raw, 60u64, lanes_at(pb7.placed, 4u64))
     inline.set_lanes(mut batch.raw, 64u64, pa0.ball)
     inline.set_lanes(mut batch.raw, 68u64, pa4.ball)
     inline.set_lanes(mut batch.raw, 72u64, pa1.ball)
@@ -1360,11 +1364,12 @@ fn write_ball_row(mut row: CachedPair, batch: BallBatch, m: u64, apart: u64) noa
     }
 }
 
-// Write one sphere result to its `CachedPair` row and directly into its `PairFour.reuse` lane
-// using compile-time constant lane offsets. All 6 parameters fit in registers.
+// Write one sphere result to its `CachedPair` row and directly into its lane of
+// `PairEight.reuse`.
 fn write_ball_pair(
     mut row: CachedPair,
     mut four: PairFour,
+    mut eight: PairEight,
     batch: BallBatch,
     m: u64,
     apart: u64,
@@ -1385,77 +1390,23 @@ fn write_ball_pair(
     if four.marks[OUTDATED] == 0u32 && !update_four {
         four.marks[OUTDATED] = 1u32
     }
+    let lane: u64 = int.widen((four.marks[PLACE] & 1u32) << 2u32 | lane_u32 & 3u32)
     if update_four {
-        match lane_u32 {
-            0u32 => {
-                four.reuse[0] = simd.extract(qa, 0)
-                four.reuse[4] = simd.extract(qa, 1)
-                four.reuse[8] = simd.extract(qa, 2)
-                four.reuse[12] = simd.extract(qa, 3)
-                four.reuse[16] = simd.extract(qb, 0)
-                four.reuse[20] = simd.extract(qb, 1)
-                four.reuse[24] = simd.extract(qb, 2)
-                four.reuse[28] = simd.extract(qb, 3)
-                four.reuse[32] = simd.extract(rq, 0)
-                four.reuse[36] = simd.extract(rq, 1)
-                four.reuse[40] = simd.extract(rq, 2)
-                four.reuse[44] = simd.extract(rq, 3)
-                four.reuse[48] = simd.extract(rp, 0)
-                four.reuse[52] = simd.extract(rp, 1)
-                four.reuse[56] = simd.extract(rp, 2)
-            },
-            1u32 => {
-                four.reuse[1] = simd.extract(qa, 0)
-                four.reuse[5] = simd.extract(qa, 1)
-                four.reuse[9] = simd.extract(qa, 2)
-                four.reuse[13] = simd.extract(qa, 3)
-                four.reuse[17] = simd.extract(qb, 0)
-                four.reuse[21] = simd.extract(qb, 1)
-                four.reuse[25] = simd.extract(qb, 2)
-                four.reuse[29] = simd.extract(qb, 3)
-                four.reuse[33] = simd.extract(rq, 0)
-                four.reuse[37] = simd.extract(rq, 1)
-                four.reuse[41] = simd.extract(rq, 2)
-                four.reuse[45] = simd.extract(rq, 3)
-                four.reuse[49] = simd.extract(rp, 0)
-                four.reuse[53] = simd.extract(rp, 1)
-                four.reuse[57] = simd.extract(rp, 2)
-            },
-            2u32 => {
-                four.reuse[2] = simd.extract(qa, 0)
-                four.reuse[6] = simd.extract(qa, 1)
-                four.reuse[10] = simd.extract(qa, 2)
-                four.reuse[14] = simd.extract(qa, 3)
-                four.reuse[18] = simd.extract(qb, 0)
-                four.reuse[22] = simd.extract(qb, 1)
-                four.reuse[26] = simd.extract(qb, 2)
-                four.reuse[30] = simd.extract(qb, 3)
-                four.reuse[34] = simd.extract(rq, 0)
-                four.reuse[38] = simd.extract(rq, 1)
-                four.reuse[42] = simd.extract(rq, 2)
-                four.reuse[46] = simd.extract(rq, 3)
-                four.reuse[50] = simd.extract(rp, 0)
-                four.reuse[54] = simd.extract(rp, 1)
-                four.reuse[58] = simd.extract(rp, 2)
-            },
-            _ => {
-                four.reuse[3] = simd.extract(qa, 0)
-                four.reuse[7] = simd.extract(qa, 1)
-                four.reuse[11] = simd.extract(qa, 2)
-                four.reuse[15] = simd.extract(qa, 3)
-                four.reuse[19] = simd.extract(qb, 0)
-                four.reuse[23] = simd.extract(qb, 1)
-                four.reuse[27] = simd.extract(qb, 2)
-                four.reuse[31] = simd.extract(qb, 3)
-                four.reuse[35] = simd.extract(rq, 0)
-                four.reuse[39] = simd.extract(rq, 1)
-                four.reuse[43] = simd.extract(rq, 2)
-                four.reuse[47] = simd.extract(rq, 3)
-                four.reuse[51] = simd.extract(rp, 0)
-                four.reuse[55] = simd.extract(rp, 1)
-                four.reuse[59] = simd.extract(rp, 2)
-            },
-        }
+        eight.reuse[0u64 + lane] = simd.extract(qa, 0)
+        eight.reuse[8u64 + lane] = simd.extract(qa, 1)
+        eight.reuse[16u64 + lane] = simd.extract(qa, 2)
+        eight.reuse[24u64 + lane] = simd.extract(qa, 3)
+        eight.reuse[32u64 + lane] = simd.extract(qb, 0)
+        eight.reuse[40u64 + lane] = simd.extract(qb, 1)
+        eight.reuse[48u64 + lane] = simd.extract(qb, 2)
+        eight.reuse[56u64 + lane] = simd.extract(qb, 3)
+        eight.reuse[64u64 + lane] = simd.extract(rq, 0)
+        eight.reuse[72u64 + lane] = simd.extract(rq, 1)
+        eight.reuse[80u64 + lane] = simd.extract(rq, 2)
+        eight.reuse[88u64 + lane] = simd.extract(rq, 3)
+        eight.reuse[96u64 + lane] = simd.extract(rp, 0)
+        eight.reuse[104u64 + lane] = simd.extract(rp, 1)
+        eight.reuse[112u64 + lane] = simd.extract(rp, 2)
     }
     if ((apart >> m) & 1u64) == 0u64 {
         let nm: Lane = inline.lanes(batch.nm_aos, off4)
@@ -1472,7 +1423,7 @@ fn write_ball_pair(
             inline.set_lanes(mut row.extent_roll, 4u64, zero4)
             inline.set_lanes(mut row.impulses.solved, 0u64, zero8)
             if update_four {
-                four.reuse[76u64 + int.widen(lane_u32)] = drift_hit
+                eight.reuse[144u64 + lane] = drift_hit
             }
         }
     } else if row.point_count > 0u32 {
@@ -1482,15 +1433,16 @@ fn write_ball_pair(
         row.extent_roll[3] = drift_miss
         inline.set_lanes(mut row.face, 0u64, vec3_row(math.VEC3_AXIS_Y, 0.0))
         if update_four {
-            four.reuse[76u64 + int.widen(lane_u32)] = drift_miss
+            eight.reuse[144u64 + lane] = drift_miss
         }
     }
 }
 
-// Write sphere results to `CachedPair` rows and directly update up-to-date `PairFour.reuse` lanes.
+// Write sphere results to `CachedPair` rows and update the lanes of `PairEight.reuse` that are up to date.
 fn store_balls(
     mut rows: List[CachedPair],
     mut fours: List[PairFour],
+    mut eights: List[PairEight],
     meta: List[BallMeta],
     batches: List[BallBatch],
     count: u64,
@@ -1504,7 +1456,16 @@ fn store_balls(
             let at: u64 = int.widen(bm.at[m])
             let g = bm.group[m]
             if g != NO_GROUP {
-                write_ball_pair(mut rows[at], mut fours[g], batch, m, apart, bm.lane[m])
+                let e: u64 = int.widen(fours[g].marks[PLACE] >> 1u32)
+                write_ball_pair(
+                    mut rows[at],
+                    mut fours[g],
+                    mut eights[e],
+                    batch,
+                    m,
+                    apart,
+                    bm.lane[m],
+                )
             } else {
                 write_ball_row(mut rows[at], batch, m, apart)
             }
@@ -1516,6 +1477,7 @@ fn store_balls(
 pkg fn flush_balls(
     mut rows: List[CachedPair],
     mut fours: List[PairFour],
+    mut eights: List[PairEight],
     mut queue: BallQueue,
     poses: List[body.PoseRow],
 ) noalloc {
@@ -1532,7 +1494,7 @@ pkg fn flush_balls(
     balls_tf_inv(mut queue.batches, count)
     balls_sphere_gap(mut queue.batches, count)
     balls_world_points(mut queue.batches, count)
-    store_balls(mut rows, mut fours, queue.meta, queue.batches, count)
+    store_balls(mut rows, mut fours, mut eights, queue.meta, queue.batches, count)
     queue.count = 0u64
     queue.used = 0u32
 }
@@ -1663,6 +1625,10 @@ pkg const SWITCHED: u64 = 6u64
 // Not zero when a cache row changed after `load_four` read it.
 pkg const OUTDATED: u64 = 7u64
 
+// Where the reuse data of the group is: twice the index in `eights`, and one for the second half. A
+// group keeps its place when others join before it.
+pkg const PLACE: u64 = 8u64
+
 // Four pairs of the last pair walk, with what their cache rows give the reuse test.
 pub type PairFour {
     body_a: Inline[u32, 4],
@@ -1675,13 +1641,40 @@ pub type PairFour {
     recycled: Inline[u32, 4],
     // The numbers at `LANES` and the other places below. As fields of their own they would make the
     // list store its rows unlike an argument, and each call would copy the whole group.
-    marks: Inline[u32, 8],
+    marks: Inline[u32, 12],
     // All ones when the manifold still holds in this step. Only set for a group in `moved`.
     holds: Inline[u32, 4],
-    // SoA reuse data: rotation_a (0..16), rotation_b (16..32), relative_q (32..48),
-    // relative_p (48..64), extent+tolerance (64..80).
-    reuse: Inline[f32, 80],
 }
+
+// What the reuse test needs of two groups, the pairs of one group in each half.
+pub type PairEight {
+    body_a: Inline[u32, 8],
+    body_b: Inline[u32, 8],
+    // Rows of eight: the four numbers of rotation_a, rotation_b and relative_q, three of relative_p,
+    // three of the extent, and the tolerance.
+    reuse: Inline[f32, 152],
+}
+
+const NO_EIGHT: PairEight = PairEight(body_a: [0u32; 8], body_b: [0u32; 8], reuse: [0.0f32; 152])
+
+// What the reuse test found for a `PairEight`.
+pub type Verdict {
+    // All ones when the manifold of a pair still holds.
+    holds: Inline[u32, 8],
+    // The square of what the drift leaves for the turn.
+    slack: Inline[f32, 8],
+    // The rotation of the first body, a row for each of its numbers.
+    rotation_a: Inline[f32, 32],
+    // Eight numbers for each half, not all zero when a pair of that half is apart.
+    gaps: Inline[u32, 16],
+}
+
+const NO_VERDICT: Verdict = Verdict(
+    holds: [0u32; 8],
+    slack: [0.0f32; 8],
+    rotation_a: [0.0f32; 32],
+    gaps: [0u32; 16],
+)
 
 const NO_FOUR: PairFour = PairFour(
     body_a: [0u32; 4],
@@ -1690,9 +1683,8 @@ const NO_FOUR: PairFour = PairFour(
     row: [0u32; 4],
     point_count: [0u32; 4],
     recycled: [0u32; 4],
-    marks: [0u32; 8],
+    marks: [0u32; 12],
     holds: [0u32; 4],
-    reuse: [0.0f32; 80],
 )
 
 // The pairs of the last walk over the candidates. While the candidates, the bodies and every overlap
@@ -1700,6 +1692,8 @@ const NO_FOUR: PairFour = PairFour(
 pub type PairWalk {
     fours: List[PairFour],
     count: u64,
+    eights: List[PairEight],
+    verdicts: List[Verdict],
     // The groups of this step with a manifold that no longer holds, or that did not in the last step.
     moved: List[u64],
     moved_count: u64,
@@ -1746,9 +1740,15 @@ fn new_pair_walk(cap: u64) -> PairWalk {
     list.fill(mut fours, cap / 4u64 + 1u64, NO_FOUR)
     let mut moved: List[u64] = list.with_capacity(cap / 4u64 + 1u64)
     list.fill(mut moved, cap / 4u64 + 1u64, 0u64)
+    let mut eights: List[PairEight] = list.with_capacity(cap / 8u64 + 1u64)
+    list.fill(mut eights, cap / 8u64 + 1u64, NO_EIGHT)
+    let mut verdicts: List[Verdict] = list.with_capacity(cap / 8u64 + 1u64)
+    list.fill(mut verdicts, cap / 8u64 + 1u64, NO_VERDICT)
     PairWalk(
         fours,
         count: 0u64,
+        eights,
+        verdicts,
         moved,
         moved_count: 0u64,
         misses: list.new(),
@@ -1841,33 +1841,15 @@ pkg fn add_miss(mut walk: PairWalk, key: u64) noalloc {
     walk.miss_count += 1u64
 }
 
-// The first miss from `from` on that may overlap: its bounds do, or the walk has not met one of its
-// bodies.
+// The first miss from `from` on whose bounds overlap.
 pkg fn skip_misses(walk: PairWalk, bodies: body.BodyStore, from: u64) -> u64 noalloc {
     let mut m = from
     while m < walk.miss_count {
         let key = walk.misses[m]
         let i = key >> 32u64
         let j = key & 0xffff_ffffu64
-        let roles = int.wrapping_sub(bodies.poses[i].stamp, bodies.pose_step)
-            | int.wrapping_sub(bodies.poses[j].stamp, bodies.pose_step)
-        if roles >= body.POSE_STEP {
-            let bi = view bodies.boxes[i]
-            let bj = view bodies.boxes[j]
-            let lo_i: Lane = inline.lanes(bi, 0u64)
-            let hi_i: Lane = inline.lanes(bi, 4u64)
-            let lo_j: Lane = inline.lanes(bj, 0u64)
-            let hi_j: Lane = inline.lanes(bj, 4u64)
-            let apart = simd.lt(hi_i, lo_j) | simd.gt(lo_i, hi_j)
-            if (simd.bitmask(apart) & 7u64) == 0u64 {
-                break
-            }
-        } else {
-            let apart = simd.lt(bodies.poses[i].max, bodies.poses[j].min)
-                | simd.gt(bodies.poses[i].min, bodies.poses[j].max)
-            if simd.bitmask(apart) == 0u64 {
-                break
-            }
+        if !body.is_apart(bodies.boxes[i], bodies.boxes[j]) {
+            break
         }
         m += 1u64
     }
@@ -1914,6 +1896,20 @@ pkg fn add_walk_body(mut walk: PairWalk, idx: u32, revision: u64) noalloc {
     walk.revisions = int.wrapping_add(walk.revisions, revision)
 }
 
+// Make room for one more group.
+fn ensure_group_room(mut walk: PairWalk) {
+    let n = list.len(walk.fours)
+    if walk.count == n {
+        list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
+        list.fill(mut walk.moved, larger(n) - n, 0u64)
+    }
+    let m = list.len(walk.eights)
+    if walk.count >> 1u64 == m {
+        list.fill(mut walk.eights, larger(m) - m, NO_EIGHT)
+        list.fill(mut walk.verdicts, larger(m) - m, NO_VERDICT)
+    }
+}
+
 // Add a group of `used` pairs. The lanes after them repeat the first.
 pkg fn add_four(
     mut walk: PairWalk,
@@ -1922,13 +1918,10 @@ pkg fn add_four(
     body_b: Inline[u32, 4],
     at: Inline[u32, 4],
     is_static: u32,
+    fits: Inline[u32, 4],
 ) {
+    ensure_group_room(mut walk)
     let f = walk.count
-    let n = list.len(walk.fours)
-    if f == n {
-        list.fill(mut walk.fours, larger(n) - n, NO_FOUR)
-        list.fill(mut walk.moved, larger(n) - n, 0u64)
-    }
     walk.fours[f].body_a = body_a
     walk.fours[f].body_b = body_b
     walk.fours[f].at = at
@@ -1936,6 +1929,9 @@ pkg fn add_four(
     walk.fours[f].marks[LANES] = (1u32 << used) - 1u32
     walk.fours[f].marks[JOINED] = 0u32
     walk.fours[f].marks[OUTDATED] = 1u32
+    walk.fours[f].marks[PLACE] = int.truncate(f)
+    walk.fours[f].holds = fits
+    walk.count = f + 1u64
 }
 
 // Let the lanes without a pair repeat one with a pair. A group without pairs repeats a body with itself,
@@ -1960,13 +1956,12 @@ fn repeat_lanes(mut four: PairFour) noalloc {
 }
 
 // Take the pairs of group `f` that are now apart out of the walk and the cache.
-pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noalloc {
+pkg fn part_pairs(mut pool: ContactPool, f: u64, boxes: List[Inline[f32, 8]]) noalloc {
     let mut lanes = pool.walk.fours[f].marks[LANES]
     for k in 0u32 .. 4u32 {
         let i = pool.walk.fours[f].body_a[k]
         let j = pool.walk.fours[f].body_b[k]
-        let gap = simd.lt(poses[i].max, poses[j].min) | simd.gt(poses[i].min, poses[j].max)
-        if (lanes >> k & 1u32) == 0u32 || simd.bitmask(gap) == 0u64 {
+        if (lanes >> k & 1u32) == 0u32 || !body.is_apart(boxes[int.widen(i)], boxes[int.widen(j)]) {
             continue
         }
         lanes &= ~(1u32 << k)
@@ -1981,7 +1976,8 @@ pkg fn part_pairs(mut pool: ContactPool, f: u64, poses: List[body.PoseRow]) noal
     pool.walk.fours[f].marks[LANES] = lanes
     pool.walk.reordered = true
     repeat_lanes(mut pool.walk.fours[f])
-    load_four(mut pool.walk.fours[f], pool.pairs.rows)
+    let e: u64 = int.widen(pool.walk.fours[f].marks[PLACE] >> 1u32)
+    load_four(mut pool.walk.fours[f], mut pool.walk.eights[e], pool.pairs.rows)
 }
 
 // Whether lane `k` of a group holds a pair that comes before `key`.
@@ -2139,12 +2135,9 @@ pkg fn join_pair(mut pool: ContactPool, key: u64, is_static: bool, from: u64) ->
             }
         } else {
             // No room: the pairs after it get a group of their own.
-            let n = list.len(pool.walk.fours)
-            if pool.walk.count == n {
-                list.fill(mut pool.walk.fours, larger(n) - n, NO_FOUR)
-                list.fill(mut pool.walk.moved, larger(n) - n, 0u64)
-            }
+            ensure_group_room(mut pool.walk)
             list.copy_within(mut pool.walk.fours, f, f + 1u64, pool.walk.count - f)
+            pool.walk.fours[f + 1u64].marks[PLACE] = int.truncate(pool.walk.count)
             pool.walk.count += 1u64
             let before = (1u32 << k) - 1u32
             keep_lanes(mut pool.walk.fours[f], before)
@@ -2195,7 +2188,12 @@ pkg fn reorder_pairs(mut pool: ContactPool) noalloc {
 
 // Load what the reuse test needs from the cache rows of a group. The shuffles are written out: through
 // a helper, each vector would pass through memory.
-pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
+pkg fn load_four(mut four: PairFour, mut eight: PairEight, rows: List[CachedPair]) noalloc {
+    let half: u64 = int.widen((four.marks[PLACE] & 1u32) << 2u32)
+    let ids_a: Simd[u32, 4] = inline.lanes(four.body_a, 0u64)
+    let ids_b: Simd[u32, 4] = inline.lanes(four.body_b, 0u64)
+    inline.set_lanes(mut eight.body_a, half, ids_a)
+    inline.set_lanes(mut eight.body_b, half, ids_b)
     let a: u64 = int.widen(four.at[0])
     let b: u64 = int.widen(four.at[1])
     let c: u64 = int.widen(four.at[2])
@@ -2212,33 +2210,61 @@ pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
     let qa_bd = simd.shuffle(b_a, d_a, [0u8, 4, 1, 5])
     let qa_ac_hi = simd.shuffle(a_a, c_a, [2u8, 6, 3, 7])
     let qa_bd_hi = simd.shuffle(b_a, d_a, [2u8, 6, 3, 7])
-    inline.set_lanes(mut four.reuse, 0u64, simd.shuffle(qa_ac, qa_bd, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 4u64, simd.shuffle(qa_ac, qa_bd, [2u8, 6, 3, 7]))
-    inline.set_lanes(mut four.reuse, 8u64, simd.shuffle(qa_ac_hi, qa_bd_hi, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 12u64, simd.shuffle(qa_ac_hi, qa_bd_hi, [2u8, 6, 3, 7]))
+    inline.set_lanes(mut eight.reuse, 0u64 + half, simd.shuffle(qa_ac, qa_bd, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 8u64 + half, simd.shuffle(qa_ac, qa_bd, [2u8, 6, 3, 7]))
+    inline.set_lanes(
+        mut eight.reuse,
+        16u64 + half,
+        simd.shuffle(qa_ac_hi, qa_bd_hi, [0u8, 4, 1, 5]),
+    )
+    inline.set_lanes(
+        mut eight.reuse,
+        24u64 + half,
+        simd.shuffle(qa_ac_hi, qa_bd_hi, [2u8, 6, 3, 7]),
+    )
     let qb_ac = simd.shuffle(a_b, c_b, [0u8, 4, 1, 5])
     let qb_bd = simd.shuffle(b_b, d_b, [0u8, 4, 1, 5])
     let qb_ac_hi = simd.shuffle(a_b, c_b, [2u8, 6, 3, 7])
     let qb_bd_hi = simd.shuffle(b_b, d_b, [2u8, 6, 3, 7])
-    inline.set_lanes(mut four.reuse, 16u64, simd.shuffle(qb_ac, qb_bd, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 20u64, simd.shuffle(qb_ac, qb_bd, [2u8, 6, 3, 7]))
-    inline.set_lanes(mut four.reuse, 24u64, simd.shuffle(qb_ac_hi, qb_bd_hi, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 28u64, simd.shuffle(qb_ac_hi, qb_bd_hi, [2u8, 6, 3, 7]))
+    inline.set_lanes(mut eight.reuse, 32u64 + half, simd.shuffle(qb_ac, qb_bd, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 40u64 + half, simd.shuffle(qb_ac, qb_bd, [2u8, 6, 3, 7]))
+    inline.set_lanes(
+        mut eight.reuse,
+        48u64 + half,
+        simd.shuffle(qb_ac_hi, qb_bd_hi, [0u8, 4, 1, 5]),
+    )
+    inline.set_lanes(
+        mut eight.reuse,
+        56u64 + half,
+        simd.shuffle(qb_ac_hi, qb_bd_hi, [2u8, 6, 3, 7]),
+    )
     let rq_ac = simd.shuffle(rows[a].relative_q, rows[c].relative_q, [0u8, 4, 1, 5])
     let rq_bd = simd.shuffle(rows[b].relative_q, rows[d].relative_q, [0u8, 4, 1, 5])
     let rq_ac_hi = simd.shuffle(rows[a].relative_q, rows[c].relative_q, [2u8, 6, 3, 7])
     let rq_bd_hi = simd.shuffle(rows[b].relative_q, rows[d].relative_q, [2u8, 6, 3, 7])
-    inline.set_lanes(mut four.reuse, 32u64, simd.shuffle(rq_ac, rq_bd, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 36u64, simd.shuffle(rq_ac, rq_bd, [2u8, 6, 3, 7]))
-    inline.set_lanes(mut four.reuse, 40u64, simd.shuffle(rq_ac_hi, rq_bd_hi, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 44u64, simd.shuffle(rq_ac_hi, rq_bd_hi, [2u8, 6, 3, 7]))
+    inline.set_lanes(mut eight.reuse, 64u64 + half, simd.shuffle(rq_ac, rq_bd, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 72u64 + half, simd.shuffle(rq_ac, rq_bd, [2u8, 6, 3, 7]))
+    inline.set_lanes(
+        mut eight.reuse,
+        80u64 + half,
+        simd.shuffle(rq_ac_hi, rq_bd_hi, [0u8, 4, 1, 5]),
+    )
+    inline.set_lanes(
+        mut eight.reuse,
+        88u64 + half,
+        simd.shuffle(rq_ac_hi, rq_bd_hi, [2u8, 6, 3, 7]),
+    )
     let rp_ac = simd.shuffle(rows[a].relative_p, rows[c].relative_p, [0u8, 4, 1, 5])
     let rp_bd = simd.shuffle(rows[b].relative_p, rows[d].relative_p, [0u8, 4, 1, 5])
     let rp_ac_hi = simd.shuffle(rows[a].relative_p, rows[c].relative_p, [2u8, 6, 3, 7])
     let rp_bd_hi = simd.shuffle(rows[b].relative_p, rows[d].relative_p, [2u8, 6, 3, 7])
-    inline.set_lanes(mut four.reuse, 48u64, simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 52u64, simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7]))
-    inline.set_lanes(mut four.reuse, 56u64, simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 96u64 + half, simd.shuffle(rp_ac, rp_bd, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 104u64 + half, simd.shuffle(rp_ac, rp_bd, [2u8, 6, 3, 7]))
+    inline.set_lanes(
+        mut eight.reuse,
+        112u64 + half,
+        simd.shuffle(rp_ac_hi, rp_bd_hi, [0u8, 4, 1, 5]),
+    )
     let a_e: Lane = inline.lanes(rows[a].extent_roll, 0u64)
     let b_e: Lane = inline.lanes(rows[b].extent_roll, 0u64)
     let c_e: Lane = inline.lanes(rows[c].extent_roll, 0u64)
@@ -2247,10 +2273,10 @@ pkg fn load_four(mut four: PairFour, rows: List[CachedPair]) noalloc {
     let e_bd = simd.shuffle(b_e, d_e, [0u8, 4, 1, 5])
     let e_ac_hi = simd.shuffle(a_e, c_e, [2u8, 6, 3, 7])
     let e_bd_hi = simd.shuffle(b_e, d_e, [2u8, 6, 3, 7])
-    inline.set_lanes(mut four.reuse, 64u64, simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 68u64, simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7]))
-    inline.set_lanes(mut four.reuse, 72u64, simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5]))
-    inline.set_lanes(mut four.reuse, 76u64, simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7]))
+    inline.set_lanes(mut eight.reuse, 120u64 + half, simd.shuffle(e_ac, e_bd, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 128u64 + half, simd.shuffle(e_ac, e_bd, [2u8, 6, 3, 7]))
+    inline.set_lanes(mut eight.reuse, 136u64 + half, simd.shuffle(e_ac_hi, e_bd_hi, [0u8, 4, 1, 5]))
+    inline.set_lanes(mut eight.reuse, 144u64 + half, simd.shuffle(e_ac_hi, e_bd_hi, [2u8, 6, 3, 7]))
     four.marks[OUTDATED] = 0u32
 }
 
@@ -3064,11 +3090,11 @@ fn rolling_mass(turns: List[Inline[f32, 8]], a: u32, b: u32) -> math.Mat3 noallo
 }
 
 // The first four numbers of two rows, and the last four.
-fn first4(a: Lane8, b: Lane8) -> Lane8 noalloc {
+pkg fn first4(a: Lane8, b: Lane8) -> Lane8 noalloc {
     simd.shuffle(a, b, [0u8, 1, 2, 3, 8, 9, 10, 11])
 }
 
-fn last4(a: Lane8, b: Lane8) -> Lane8 noalloc {
+pkg fn last4(a: Lane8, b: Lane8) -> Lane8 noalloc {
     simd.shuffle(a, b, [4u8, 5, 6, 7, 12, 13, 14, 15])
 }
 

@@ -582,158 +582,254 @@ fn mix_rolling(a: f32, b: f32, ka: shape.ShapeKind, kb: shape.ShapeKind) -> f32 
     math.max_f32(a, b) * r
 }
 
-// Whether each kept manifold still holds, for four pairs at a time. Box3D's test: neither body
-// turned far since the full collision, and the bodies drifted less than the tolerance. Then whether the
-// bounds of a pair are apart, in a lane for each axis.
-fn test_four(
-    four: contact.PairFour,
+// Whether the first body of a pair did not turn far since the full collision and the bodies drifted
+// less than the tolerance, for eight pairs at a time. Each pass over `eights` is a function of its own: together
+// they need more registers than there are.
+fn test_drift(
+    eights: List[contact.PairEight],
+    from: u64,
+    end: u64,
     poses: List[body.PoseRow],
-) -> (Simd[u32, 4], Simd[u32, 4]) noalloc {
-    let a0 = four.body_a[0]
-    let a1 = four.body_a[1]
-    let a2 = four.body_a[2]
-    let a3 = four.body_a[3]
-    let b0 = four.body_b[0]
-    let b1 = four.body_b[1]
-    let b2 = four.body_b[2]
-    let b3 = four.body_b[3]
-    let ra0 = view poses[a0]
-    let ra1 = view poses[a1]
-    let ra2 = view poses[a2]
-    let ra3 = view poses[a3]
-    let rb0 = view poses[b0]
-    let rb1 = view poses[b1]
-    let rb2 = view poses[b2]
-    let rb3 = view poses[b3]
-    let two: contact.Lane = simd.splat(2.0)
-    let quarter_turns: contact.Lane = simd.splat(4.0)
-    let least: contact.Lane = simd.splat(0.99240388)
-    let qa_0: contact.Lane = inline.lanes(ra0.turned, 0u64)
-    let qa_1: contact.Lane = inline.lanes(ra1.turned, 0u64)
-    let qa_2: contact.Lane = inline.lanes(ra2.turned, 0u64)
-    let qa_3: contact.Lane = inline.lanes(ra3.turned, 0u64)
-    let qa_02 = simd.shuffle(qa_0, qa_2, [0u8, 4, 1, 5])
-    let qa_13 = simd.shuffle(qa_1, qa_3, [0u8, 4, 1, 5])
-    let qax = simd.shuffle(qa_02, qa_13, [0u8, 4, 1, 5])
-    let qay = simd.shuffle(qa_02, qa_13, [2u8, 6, 3, 7])
-    let qa_02_hi = simd.shuffle(qa_0, qa_2, [2u8, 6, 3, 7])
-    let qa_13_hi = simd.shuffle(qa_1, qa_3, [2u8, 6, 3, 7])
-    let qaz = simd.shuffle(qa_02_hi, qa_13_hi, [0u8, 4, 1, 5])
-    let qaw = simd.shuffle(qa_02_hi, qa_13_hi, [2u8, 6, 3, 7])
-    let qb_0: contact.Lane = inline.lanes(rb0.turned, 0u64)
-    let qb_1: contact.Lane = inline.lanes(rb1.turned, 0u64)
-    let qb_2: contact.Lane = inline.lanes(rb2.turned, 0u64)
-    let qb_3: contact.Lane = inline.lanes(rb3.turned, 0u64)
-    let qb_02 = simd.shuffle(qb_0, qb_2, [0u8, 4, 1, 5])
-    let qb_13 = simd.shuffle(qb_1, qb_3, [0u8, 4, 1, 5])
-    let qbx = simd.shuffle(qb_02, qb_13, [0u8, 4, 1, 5])
-    let qby = simd.shuffle(qb_02, qb_13, [2u8, 6, 3, 7])
-    let qb_02_hi = simd.shuffle(qb_0, qb_2, [2u8, 6, 3, 7])
-    let qb_13_hi = simd.shuffle(qb_1, qb_3, [2u8, 6, 3, 7])
-    let qbz = simd.shuffle(qb_02_hi, qb_13_hi, [0u8, 4, 1, 5])
-    let qbw = simd.shuffle(qb_02_hi, qb_13_hi, [2u8, 6, 3, 7])
-    let r0ax: contact.Lane = inline.lanes(four.reuse, 0u64)
-    let r0ay: contact.Lane = inline.lanes(four.reuse, 4u64)
-    let r0az: contact.Lane = inline.lanes(four.reuse, 8u64)
-    let r0aw: contact.Lane = inline.lanes(four.reuse, 12u64)
-    let da = simd.add(
-        simd.add(simd.add(simd.mul(qax, r0ax), simd.mul(qay, r0ay)), simd.mul(qaz, r0az)),
-        simd.mul(qaw, r0aw),
-    )
-    let r0bx: contact.Lane = inline.lanes(four.reuse, 16u64)
-    let r0by: contact.Lane = inline.lanes(four.reuse, 20u64)
-    let r0bz: contact.Lane = inline.lanes(four.reuse, 24u64)
-    let r0bw: contact.Lane = inline.lanes(four.reuse, 28u64)
-    let db = simd.add(
-        simd.add(simd.add(simd.mul(qbx, r0bx), simd.mul(qby, r0by)), simd.mul(qbz, r0bz)),
-        simd.mul(qbw, r0bw),
-    )
-    let level = simd.gt(simd.mul(da, da), least) & simd.gt(simd.mul(db, db), least)
-    // The pose of the second body in the frame of the first.
-    let pa_0 = ra0.position
-    let pa_1 = ra1.position
-    let pa_2 = ra2.position
-    let pa_3 = ra3.position
-    let pa_02 = simd.shuffle(pa_0, pa_2, [0u8, 4, 1, 5])
-    let pa_13 = simd.shuffle(pa_1, pa_3, [0u8, 4, 1, 5])
-    let pax = simd.shuffle(pa_02, pa_13, [0u8, 4, 1, 5])
-    let pay = simd.shuffle(pa_02, pa_13, [2u8, 6, 3, 7])
-    let pa_02_hi = simd.shuffle(pa_0, pa_2, [2u8, 6, 3, 7])
-    let pa_13_hi = simd.shuffle(pa_1, pa_3, [2u8, 6, 3, 7])
-    let paz = simd.shuffle(pa_02_hi, pa_13_hi, [0u8, 4, 1, 5])
-    let pb_0 = rb0.position
-    let pb_1 = rb1.position
-    let pb_2 = rb2.position
-    let pb_3 = rb3.position
-    let pb_02 = simd.shuffle(pb_0, pb_2, [0u8, 4, 1, 5])
-    let pb_13 = simd.shuffle(pb_1, pb_3, [0u8, 4, 1, 5])
-    let pbx = simd.shuffle(pb_02, pb_13, [0u8, 4, 1, 5])
-    let pby = simd.shuffle(pb_02, pb_13, [2u8, 6, 3, 7])
-    let pb_02_hi = simd.shuffle(pb_0, pb_2, [2u8, 6, 3, 7])
-    let pb_13_hi = simd.shuffle(pb_1, pb_3, [2u8, 6, 3, 7])
-    let pbz = simd.shuffle(pb_02_hi, pb_13_hi, [0u8, 4, 1, 5])
-    let vx = simd.sub(pbx, pax)
-    let vy = simd.sub(pby, pay)
-    let vz = simd.sub(pbz, paz)
-    let tx = simd.sub(simd.mul(qay, vz), simd.mul(qaz, vy))
-    let ty = simd.sub(simd.mul(qaz, vx), simd.mul(qax, vz))
-    let tz = simd.sub(simd.mul(qax, vy), simd.mul(qay, vx))
-    let ux = simd.sub(tx, simd.mul(qaw, vx))
-    let uy = simd.sub(ty, simd.mul(qaw, vy))
-    let uz = simd.sub(tz, simd.mul(qaw, vz))
-    let cx = simd.sub(simd.mul(qay, uz), simd.mul(qaz, uy))
-    let cy = simd.sub(simd.mul(qaz, ux), simd.mul(qax, uz))
-    let cz = simd.sub(simd.mul(qax, uy), simd.mul(qay, ux))
-    let rpx: contact.Lane = inline.lanes(four.reuse, 48u64)
-    let rpy: contact.Lane = inline.lanes(four.reuse, 52u64)
-    let rpz: contact.Lane = inline.lanes(four.reuse, 56u64)
-    let gx = simd.sub(rpx, simd.add(vx, simd.mul(two, cx)))
-    let gy = simd.sub(rpy, simd.add(vy, simd.mul(two, cy)))
-    let gz = simd.sub(rpz, simd.add(vz, simd.mul(two, cz)))
-    let gap = simd.add(simd.add(simd.mul(gx, gx), simd.mul(gy, gy)), simd.mul(gz, gz))
-    let tolerance: contact.Lane = inline.lanes(four.reuse, 76u64)
-    let near = simd.lt(gap, simd.mul(tolerance, tolerance))
-    let slack = simd.sub(tolerance, simd.sqrt(gap))
-    let mx = simd.sub(simd.mul(qby, qaz), simd.mul(qbz, qay))
-    let my = simd.sub(simd.mul(qbz, qax), simd.mul(qbx, qaz))
-    let mz = simd.sub(simd.mul(qbx, qay), simd.mul(qby, qax))
-    let rx = simd.sub(simd.add(mx, simd.mul(qaw, qbx)), simd.mul(qbw, qax))
-    let ry = simd.sub(simd.add(my, simd.mul(qaw, qby)), simd.mul(qbw, qay))
-    let rz = simd.sub(simd.add(mz, simd.mul(qaw, qbz)), simd.mul(qbw, qaz))
-    let rw = simd.add(
-        simd.mul(qaw, qbw),
-        simd.add(simd.add(simd.mul(qax, qbx), simd.mul(qay, qby)), simd.mul(qaz, qbz)),
-    )
-    let ox: contact.Lane = inline.lanes(four.reuse, 32u64)
-    let oy: contact.Lane = inline.lanes(four.reuse, 36u64)
-    let oz: contact.Lane = inline.lanes(four.reuse, 40u64)
-    let ow: contact.Lane = inline.lanes(four.reuse, 44u64)
-    let nx = simd.sub(simd.mul(ry, oz), simd.mul(rz, oy))
-    let ny = simd.sub(simd.mul(rz, ox), simd.mul(rx, oz))
-    let nz = simd.sub(simd.mul(rx, oy), simd.mul(ry, ox))
-    let wx = simd.abs(simd.sub(simd.add(nx, simd.mul(ow, rx)), simd.mul(rw, ox)))
-    let wy = simd.abs(simd.sub(simd.add(ny, simd.mul(ow, ry)), simd.mul(rw, oy)))
-    let wz = simd.abs(simd.sub(simd.add(nz, simd.mul(ow, rz)), simd.mul(rw, oz)))
-    let ex: contact.Lane = inline.lanes(four.reuse, 64u64)
-    let ey: contact.Lane = inline.lanes(four.reuse, 68u64)
-    let ez: contact.Lane = inline.lanes(four.reuse, 72u64)
-    let arcx = simd.add(simd.mul(wy, ez), simd.mul(wz, ey))
-    let arcy = simd.add(simd.mul(wz, ex), simd.mul(wx, ez))
-    let arcz = simd.add(simd.mul(wx, ey), simd.mul(wy, ex))
-    let arc = simd.mul(
-        quarter_turns,
-        simd.add(simd.add(simd.mul(arcx, arcx), simd.mul(arcy, arcy)), simd.mul(arcz, arcz)),
-    )
-    let small = simd.lt(arc, simd.mul(slack, slack))
-    let apart = simd.lt(ra0.max, rb0.min)
-        | simd.gt(ra0.min, rb0.max)
-        | simd.lt(ra1.max, rb1.min)
-        | simd.gt(ra1.min, rb1.max)
-        | simd.lt(ra2.max, rb2.min)
-        | simd.gt(ra2.min, rb2.max)
-        | simd.lt(ra3.max, rb3.min)
-        | simd.gt(ra3.min, rb3.max)
-    (level & near & small, apart)
+    mut verdicts: List[contact.Verdict],
+) noalloc {
+    let two: contact.Lane8 = simd.splat(2.0)
+    let least: contact.Lane8 = simd.splat(0.99240388)
+    for e in from .. end {
+        let eight = view eights[e]
+        let ra0 = view poses[eight.body_a[0]]
+        let ra1 = view poses[eight.body_a[1]]
+        let ra2 = view poses[eight.body_a[2]]
+        let ra3 = view poses[eight.body_a[3]]
+        let ra4 = view poses[eight.body_a[4]]
+        let ra5 = view poses[eight.body_a[5]]
+        let ra6 = view poses[eight.body_a[6]]
+        let ra7 = view poses[eight.body_a[7]]
+        let qa0 = contact.first4(lanes8(ra0.placed), lanes8(ra4.placed))
+        let qa1 = contact.first4(lanes8(ra1.placed), lanes8(ra5.placed))
+        let qa2 = contact.first4(lanes8(ra2.placed), lanes8(ra6.placed))
+        let qa3 = contact.first4(lanes8(ra3.placed), lanes8(ra7.placed))
+        let qa = contact.down8(contact.Wide8(x: qa0, y: qa1, z: qa2), qa3)
+        let qa0x: contact.Lane8 = inline.lanes(eight.reuse, 0u64)
+        let qa0y: contact.Lane8 = inline.lanes(eight.reuse, 8u64)
+        let qa0z: contact.Lane8 = inline.lanes(eight.reuse, 16u64)
+        let qa0w: contact.Lane8 = inline.lanes(eight.reuse, 24u64)
+        let da = simd.add(
+            simd.add(simd.add(simd.mul(qa.a, qa0x), simd.mul(qa.b, qa0y)), simd.mul(qa.c, qa0z)),
+            simd.mul(qa.d, qa0w),
+        )
+        let level = simd.gt(simd.mul(da, da), least)
+        inline.set_lanes(mut verdicts[e].rotation_a, 0u64, qa.a)
+        inline.set_lanes(mut verdicts[e].rotation_a, 8u64, qa.b)
+        inline.set_lanes(mut verdicts[e].rotation_a, 16u64, qa.c)
+        inline.set_lanes(mut verdicts[e].rotation_a, 24u64, qa.d)
+        let pa0 = contact.last4(lanes8(ra0.placed), lanes8(ra4.placed))
+        let pa1 = contact.last4(lanes8(ra1.placed), lanes8(ra5.placed))
+        let pa2 = contact.last4(lanes8(ra2.placed), lanes8(ra6.placed))
+        let pa3 = contact.last4(lanes8(ra3.placed), lanes8(ra7.placed))
+        let pa = contact.down8(contact.Wide8(x: pa0, y: pa1, z: pa2), pa3)
+        let rb0 = view poses[eight.body_b[0]]
+        let rb1 = view poses[eight.body_b[1]]
+        let rb2 = view poses[eight.body_b[2]]
+        let rb3 = view poses[eight.body_b[3]]
+        let rb4 = view poses[eight.body_b[4]]
+        let rb5 = view poses[eight.body_b[5]]
+        let rb6 = view poses[eight.body_b[6]]
+        let rb7 = view poses[eight.body_b[7]]
+        let pb0 = contact.last4(lanes8(rb0.placed), lanes8(rb4.placed))
+        let pb1 = contact.last4(lanes8(rb1.placed), lanes8(rb5.placed))
+        let pb2 = contact.last4(lanes8(rb2.placed), lanes8(rb6.placed))
+        let pb3 = contact.last4(lanes8(rb3.placed), lanes8(rb7.placed))
+        let pb = contact.down8(contact.Wide8(x: pb0, y: pb1, z: pb2), pb3)
+        // The place of the second body from the first.
+        let vx = simd.sub(pb.a, pa.a)
+        let vy = simd.sub(pb.b, pa.b)
+        let vz = simd.sub(pb.c, pa.c)
+        let qax: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 0u64)
+        let qay: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 8u64)
+        let qaz: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 16u64)
+        let qaw: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 24u64)
+        // That place in the frame of the first body.
+        let tx = simd.sub(simd.mul(qay, vz), simd.mul(qaz, vy))
+        let ty = simd.sub(simd.mul(qaz, vx), simd.mul(qax, vz))
+        let tz = simd.sub(simd.mul(qax, vy), simd.mul(qay, vx))
+        let ux = simd.sub(tx, simd.mul(qaw, vx))
+        let uy = simd.sub(ty, simd.mul(qaw, vy))
+        let uz = simd.sub(tz, simd.mul(qaw, vz))
+        let cx = simd.sub(simd.mul(qay, uz), simd.mul(qaz, uy))
+        let cy = simd.sub(simd.mul(qaz, ux), simd.mul(qax, uz))
+        let cz = simd.sub(simd.mul(qax, uy), simd.mul(qay, ux))
+        let rpx: contact.Lane8 = inline.lanes(eight.reuse, 96u64)
+        let rpy: contact.Lane8 = inline.lanes(eight.reuse, 104u64)
+        let rpz: contact.Lane8 = inline.lanes(eight.reuse, 112u64)
+        let gx = simd.sub(rpx, simd.add(vx, simd.mul(two, cx)))
+        let gy = simd.sub(rpy, simd.add(vy, simd.mul(two, cy)))
+        let gz = simd.sub(rpz, simd.add(vz, simd.mul(two, cz)))
+        let gap = simd.add(simd.add(simd.mul(gx, gx), simd.mul(gy, gy)), simd.mul(gz, gz))
+        let tolerance: contact.Lane8 = inline.lanes(eight.reuse, 144u64)
+        let near = simd.lt(gap, simd.mul(tolerance, tolerance))
+        let slack = simd.sub(tolerance, simd.sqrt(gap))
+        inline.set_lanes(mut verdicts[e].holds, 0u64, level & near)
+        inline.set_lanes(mut verdicts[e].slack, 0u64, simd.mul(slack, slack))
+    }
+}
+
+// Whether the second body did not turn far either, and its turn against the first fits in what the
+// drift left.
+fn test_turn(
+    eights: List[contact.PairEight],
+    from: u64,
+    end: u64,
+    poses: List[body.PoseRow],
+    mut verdicts: List[contact.Verdict],
+) noalloc {
+    let least: contact.Lane8 = simd.splat(0.99240388)
+    let quarter_turns: contact.Lane8 = simd.splat(4.0)
+    for e in from .. end {
+        let eight = view eights[e]
+        let rb0 = view poses[eight.body_b[0]]
+        let rb1 = view poses[eight.body_b[1]]
+        let rb2 = view poses[eight.body_b[2]]
+        let rb3 = view poses[eight.body_b[3]]
+        let rb4 = view poses[eight.body_b[4]]
+        let rb5 = view poses[eight.body_b[5]]
+        let rb6 = view poses[eight.body_b[6]]
+        let rb7 = view poses[eight.body_b[7]]
+        let qb0 = contact.first4(lanes8(rb0.placed), lanes8(rb4.placed))
+        let qb1 = contact.first4(lanes8(rb1.placed), lanes8(rb5.placed))
+        let qb2 = contact.first4(lanes8(rb2.placed), lanes8(rb6.placed))
+        let qb3 = contact.first4(lanes8(rb3.placed), lanes8(rb7.placed))
+        let qb = contact.down8(contact.Wide8(x: qb0, y: qb1, z: qb2), qb3)
+        let qb0x: contact.Lane8 = inline.lanes(eight.reuse, 32u64)
+        let qb0y: contact.Lane8 = inline.lanes(eight.reuse, 40u64)
+        let qb0z: contact.Lane8 = inline.lanes(eight.reuse, 48u64)
+        let qb0w: contact.Lane8 = inline.lanes(eight.reuse, 56u64)
+        let db = simd.add(
+            simd.add(simd.add(simd.mul(qb.a, qb0x), simd.mul(qb.b, qb0y)), simd.mul(qb.c, qb0z)),
+            simd.mul(qb.d, qb0w),
+        )
+        let level = simd.gt(simd.mul(db, db), least)
+        let qax: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 0u64)
+        let qay: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 8u64)
+        let qaz: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 16u64)
+        let qaw: contact.Lane8 = inline.lanes(verdicts[e].rotation_a, 24u64)
+        let rw = simd.add(
+            simd.mul(qaw, qb.d),
+            simd.add(simd.add(simd.mul(qax, qb.a), simd.mul(qay, qb.b)), simd.mul(qaz, qb.c)),
+        )
+        let mx = simd.sub(simd.mul(qb.b, qaz), simd.mul(qb.c, qay))
+        let rx = simd.sub(simd.add(mx, simd.mul(qaw, qb.a)), simd.mul(qb.d, qax))
+        let my = simd.sub(simd.mul(qb.c, qax), simd.mul(qb.a, qaz))
+        let ry = simd.sub(simd.add(my, simd.mul(qaw, qb.b)), simd.mul(qb.d, qay))
+        let mz = simd.sub(simd.mul(qb.a, qay), simd.mul(qb.b, qax))
+        let rz = simd.sub(simd.add(mz, simd.mul(qaw, qb.c)), simd.mul(qb.d, qaz))
+        let ox: contact.Lane8 = inline.lanes(eight.reuse, 64u64)
+        let oy: contact.Lane8 = inline.lanes(eight.reuse, 72u64)
+        let oz: contact.Lane8 = inline.lanes(eight.reuse, 80u64)
+        let ow: contact.Lane8 = inline.lanes(eight.reuse, 88u64)
+        let nx = simd.sub(simd.mul(ry, oz), simd.mul(rz, oy))
+        let wx = simd.abs(simd.sub(simd.add(nx, simd.mul(ow, rx)), simd.mul(rw, ox)))
+        let ny = simd.sub(simd.mul(rz, ox), simd.mul(rx, oz))
+        let wy = simd.abs(simd.sub(simd.add(ny, simd.mul(ow, ry)), simd.mul(rw, oy)))
+        let nz = simd.sub(simd.mul(rx, oy), simd.mul(ry, ox))
+        let wz = simd.abs(simd.sub(simd.add(nz, simd.mul(ow, rz)), simd.mul(rw, oz)))
+        let ex: contact.Lane8 = inline.lanes(eight.reuse, 120u64)
+        let ey: contact.Lane8 = inline.lanes(eight.reuse, 128u64)
+        let ez: contact.Lane8 = inline.lanes(eight.reuse, 136u64)
+        let arcx = simd.add(simd.mul(wy, ez), simd.mul(wz, ey))
+        let arcy = simd.add(simd.mul(wz, ex), simd.mul(wx, ez))
+        let arcz = simd.add(simd.mul(wx, ey), simd.mul(wy, ex))
+        let arc = simd.mul(
+            quarter_turns,
+            simd.add(simd.add(simd.mul(arcx, arcx), simd.mul(arcy, arcy)), simd.mul(arcz, arcz)),
+        )
+        let most: contact.Lane8 = inline.lanes(verdicts[e].slack, 0u64)
+        let held: Simd[u32, 8] = inline.lanes(verdicts[e].holds, 0u64)
+        inline.set_lanes(mut verdicts[e].holds, 0u64, held & level & simd.lt(arc, most))
+    }
+}
+
+// Whether the bounds of a pair of each group are apart: a bit of `BOUNDS` in the mask of its `gaps`.
+fn test_bounds(
+    eights: List[contact.PairEight],
+    from: u64,
+    end: u64,
+    boxes: List[Inline[f32, 8]],
+    mut verdicts: List[contact.Verdict],
+) noalloc {
+    for e in from .. end {
+        let eight = view eights[e]
+        let a0 = view boxes[int.widen(eight.body_a[0])]
+        let a1 = view boxes[int.widen(eight.body_a[1])]
+        let a2 = view boxes[int.widen(eight.body_a[2])]
+        let a3 = view boxes[int.widen(eight.body_a[3])]
+        let b0 = view boxes[int.widen(eight.body_b[0])]
+        let b1 = view boxes[int.widen(eight.body_b[1])]
+        let b2 = view boxes[int.widen(eight.body_b[2])]
+        let b3 = view boxes[int.widen(eight.body_b[3])]
+        let g0 = simd.gt(
+            contact.first4(lanes8(a0), lanes8(a1)),
+            contact.last4(lanes8(b0), lanes8(b1)),
+        )
+        let h0 = simd.gt(
+            contact.first4(lanes8(b0), lanes8(b1)),
+            contact.last4(lanes8(a0), lanes8(a1)),
+        )
+        let g2 = simd.gt(
+            contact.first4(lanes8(a2), lanes8(a3)),
+            contact.last4(lanes8(b2), lanes8(b3)),
+        )
+        let h2 = simd.gt(
+            contact.first4(lanes8(b2), lanes8(b3)),
+            contact.last4(lanes8(a2), lanes8(a3)),
+        )
+        inline.set_lanes(mut verdicts[e].gaps, 0u64, g0 | h0 | g2 | h2)
+        let a4 = view boxes[int.widen(eight.body_a[4])]
+        let a5 = view boxes[int.widen(eight.body_a[5])]
+        let a6 = view boxes[int.widen(eight.body_a[6])]
+        let a7 = view boxes[int.widen(eight.body_a[7])]
+        let b4 = view boxes[int.widen(eight.body_b[4])]
+        let b5 = view boxes[int.widen(eight.body_b[5])]
+        let b6 = view boxes[int.widen(eight.body_b[6])]
+        let b7 = view boxes[int.widen(eight.body_b[7])]
+        let g4 = simd.gt(
+            contact.first4(lanes8(a4), lanes8(a5)),
+            contact.last4(lanes8(b4), lanes8(b5)),
+        )
+        let h4 = simd.gt(
+            contact.first4(lanes8(b4), lanes8(b5)),
+            contact.last4(lanes8(a4), lanes8(a5)),
+        )
+        let g6 = simd.gt(
+            contact.first4(lanes8(a6), lanes8(a7)),
+            contact.last4(lanes8(b6), lanes8(b7)),
+        )
+        let h6 = simd.gt(
+            contact.first4(lanes8(b6), lanes8(b7)),
+            contact.last4(lanes8(a6), lanes8(a7)),
+        )
+        inline.set_lanes(mut verdicts[e].gaps, 8u64, g4 | h4 | g6 | h6)
+    }
+}
+
+// The fourth numbers of a row of `BodyStore.boxes` are not bounds.
+const BOUNDS: u64 = 0x77u64
+
+// Box3D's test whether each kept manifold still holds, and whether the bounds of a pair are apart.
+fn test_eights(
+    eights: List[contact.PairEight],
+    from: u64,
+    end: u64,
+    poses: List[body.PoseRow],
+    boxes: List[Inline[f32, 8]],
+    mut verdicts: List[contact.Verdict],
+) noalloc {
+    test_drift(eights, from, end, poses, mut verdicts)
+    test_turn(eights, from, end, poses, mut verdicts)
+    test_bounds(eights, from, end, boxes, mut verdicts)
+}
+
+fn lanes8(row: Inline[f32, 8]) -> contact.Lane8 noalloc {
+    inline.lanes(row, 0u64)
 }
 
 fn moving_extent(bodies: body.BodyStore, i: u32) -> math.Vec3 noalloc {
@@ -932,12 +1028,11 @@ type OpenFour {
     met_sleeper: bool,
 }
 
-// Collide the pairs of the open group and start the next one.
+// Add the open group to the walk and start the next one.
 fn close_four(mut w: World, mut open: OpenFour) {
     if open.lanes == 0u32 {
         return
     }
-    let f = w.contacts.walk.count
     for k in open.lanes .. 4u32 {
         open.body_a[k] = open.body_a[0]
         open.body_b[k] = open.body_b[0]
@@ -950,35 +1045,64 @@ fn close_four(mut w: World, mut open: OpenFour) {
         open.body_b,
         open.at,
         open.is_static,
+        open.fits,
     )
-    let mut kept: Inline[u32, 4] = [0u32; 4]
-    let mut fits_mask = 0u32
-    if (open.fits[0] | open.fits[1] | open.fits[2] | open.fits[3]) != 0u32 {
-        contact.load_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
-        let fits: Simd[u32, 4] = inline.lanes(open.fits, 0u64)
-        fits_mask = int.truncate(simd.bitmask(fits))
-        let (holds, _) = test_four(w.contacts.walk.fours[f], w.bodies.poses)
-        inline.set_lanes(mut kept, 0u64, fits & holds)
-    }
-    contact.ensure_ball_room(
-        mut w.contacts.walk.balls,
-        w.contacts.walk.balls.count * 8u64 + int.widen(w.contacts.walk.balls.used) + 4u64,
-    )
-    collide_four(
-        mut w.contacts.walk.fours,
-        f,
-        mut w.contacts.pairs.rows,
-        mut w.contacts.walk.balls,
-        w.contacts.warm_start,
-        w.bodies,
-        fits_mask,
-        kept,
-        mut w.contacts.hull_work[0],
-    )
-    w.contacts.walk.count = f + 1u64
     open.lanes = 0u32
     open.is_static = 0u32
     open.fits = [0u32; 4]
+}
+
+// Collide the pairs of the groups from `settled` on.
+fn settle_groups(mut w: World, mut settled: u64) {
+    let from = settled
+    let count = w.contacts.walk.count
+    settled = count
+    for f in from .. count {
+        let e: u64 = int.widen(w.contacts.walk.fours[f].marks[contact.PLACE] >> 1u32)
+        contact.load_four(
+            mut w.contacts.walk.fours[f],
+            mut w.contacts.walk.eights[e],
+            w.contacts.pairs.rows,
+        )
+    }
+    // The groups of a new walk have their places in order.
+    test_eights(
+        w.contacts.walk.eights,
+        from >> 1u64,
+        (count + 1u64) >> 1u64,
+        w.bodies.poses,
+        w.bodies.boxes,
+        mut w.contacts.walk.verdicts,
+    )
+    contact.ensure_ball_room(mut w.contacts.walk.balls, (count - from) * 4u64)
+    for f in from .. count {
+        let place: u64 = int.widen(w.contacts.walk.fours[f].marks[contact.PLACE])
+        let fits: Simd[u32, 4] = inline.lanes(w.contacts.walk.fours[f].holds, 0u64)
+        let holds: Simd[
+            u32,
+            4,
+        ] = inline.lanes(w.contacts.walk.verdicts[place >> 1u64].holds, (place & 1u64) << 2u64)
+        let mut kept: Inline[u32, 4] = [0u32; 4]
+        inline.set_lanes(mut kept, 0u64, fits & holds)
+        collide_four(
+            mut w.contacts.walk.fours,
+            f,
+            mut w.contacts.pairs.rows,
+            mut w.contacts.walk.balls,
+            w.contacts.warm_start,
+            w.bodies,
+            int.truncate(simd.bitmask(fits)),
+            kept,
+            mut w.contacts.hull_work[0],
+        )
+    }
+    contact.flush_balls(
+        mut w.contacts.pairs.rows,
+        mut w.contacts.walk.fours,
+        mut w.contacts.walk.eights,
+        mut w.contacts.walk.balls,
+        w.bodies.poses,
+    )
 }
 
 // Collide the pairs of a group whose manifolds no longer hold. Two spheres that keep their row wait in
@@ -1068,10 +1192,15 @@ fn count_four(mut four: contact.PairFour, rows: List[contact.CachedPair]) noallo
     four.marks[contact.BOUNCES] = touches & four.marks[contact.LANES] & bounces
 }
 
-// Minimum positive overlap depth across x, y, z between two packed AABBs, or negative if any axis <= eps.
-fn box_overlap_depth(ra: body.PoseRow, rb: body.PoseRow) -> f32 noalloc {
-    let d0 = simd.sub(ra.max, rb.min)
-    let d1 = simd.sub(rb.max, ra.min)
+// Minimum positive overlap depth across x, y, z between two rows of
+// `BodyStore.boxes`, or negative if any axis <= eps.
+fn box_overlap_depth(a: Inline[f32, 8], b: Inline[f32, 8]) -> f32 noalloc {
+    let min_a: contact.Lane = inline.lanes(a, 0u64)
+    let max_a: contact.Lane = inline.lanes(a, 4u64)
+    let min_b: contact.Lane = inline.lanes(b, 0u64)
+    let max_b: contact.Lane = inline.lanes(b, 4u64)
+    let d0 = simd.sub(max_a, min_b)
+    let d1 = simd.sub(max_b, min_a)
     if (simd.bitmask(simd.eq(d0, d0) & simd.eq(d1, d1)) & 7u64) != 7u64 {
         return -1.0f32
     }
@@ -1101,13 +1230,15 @@ fn max4(v: contact.Lane) -> f32 noalloc {
 }
 
 // Compute conservative linear motion rates `(ok, c_rate, q_rate)` in 4-wide SIMD for a group that
-// just passed `test_four` with all active lanes holding and overlapping.
+// just passed `test_eights` with all active lanes holding and overlapping.
 fn compute_four_bound(
     four: contact.PairFour,
+    eight: contact.PairEight,
     body_lc: List[f32],
     body_spin: List[f32],
     bodies: body.BodyStore,
 ) -> (bool, f64, f64) noalloc {
+    let half: u64 = int.widen((four.marks[contact.PLACE] & 1u32) << 2u32)
     let a0 = four.body_a[0]
     let a1 = four.body_a[1]
     let a2 = four.body_a[2]
@@ -1161,18 +1292,18 @@ fn compute_four_bound(
     let qb_13_hi = simd.shuffle(qb_1, qb_3, [2u8, 6, 3, 7])
     let qbz = simd.shuffle(qb_02_hi, qb_13_hi, [0u8, 4, 1, 5])
     let qbw = simd.shuffle(qb_02_hi, qb_13_hi, [2u8, 6, 3, 7])
-    let r0ax: contact.Lane = inline.lanes(four.reuse, 0u64)
-    let r0ay: contact.Lane = inline.lanes(four.reuse, 4u64)
-    let r0az: contact.Lane = inline.lanes(four.reuse, 8u64)
-    let r0aw: contact.Lane = inline.lanes(four.reuse, 12u64)
-    let r0bx: contact.Lane = inline.lanes(four.reuse, 16u64)
-    let r0by: contact.Lane = inline.lanes(four.reuse, 20u64)
-    let r0bz: contact.Lane = inline.lanes(four.reuse, 24u64)
-    let r0bw: contact.Lane = inline.lanes(four.reuse, 28u64)
-    let ox: contact.Lane = inline.lanes(four.reuse, 32u64)
-    let oy: contact.Lane = inline.lanes(four.reuse, 36u64)
-    let oz: contact.Lane = inline.lanes(four.reuse, 40u64)
-    let ow: contact.Lane = inline.lanes(four.reuse, 44u64)
+    let r0ax: contact.Lane = inline.lanes(eight.reuse, 0u64 + half)
+    let r0ay: contact.Lane = inline.lanes(eight.reuse, 8u64 + half)
+    let r0az: contact.Lane = inline.lanes(eight.reuse, 16u64 + half)
+    let r0aw: contact.Lane = inline.lanes(eight.reuse, 24u64 + half)
+    let r0bx: contact.Lane = inline.lanes(eight.reuse, 32u64 + half)
+    let r0by: contact.Lane = inline.lanes(eight.reuse, 40u64 + half)
+    let r0bz: contact.Lane = inline.lanes(eight.reuse, 48u64 + half)
+    let r0bw: contact.Lane = inline.lanes(eight.reuse, 56u64 + half)
+    let ox: contact.Lane = inline.lanes(eight.reuse, 64u64 + half)
+    let oy: contact.Lane = inline.lanes(eight.reuse, 72u64 + half)
+    let oz: contact.Lane = inline.lanes(eight.reuse, 80u64 + half)
+    let ow: contact.Lane = inline.lanes(eight.reuse, 88u64 + half)
     let q_lo: contact.Lane = simd.splat(0.9999)
     let q_hi: contact.Lane = simd.splat(1.0001)
     let nqa = simd.add(
@@ -1242,10 +1373,10 @@ fn compute_four_bound(
     if simd.bitmask(simd.gt(m_turn, zero)) != 15u64 {
         return (false, 0.0, 0.0)
     }
-    let pa_0 = ra0.position
-    let pa_1 = ra1.position
-    let pa_2 = ra2.position
-    let pa_3 = ra3.position
+    let pa_0: contact.Lane = inline.lanes(ra0.placed, 4u64)
+    let pa_1: contact.Lane = inline.lanes(ra1.placed, 4u64)
+    let pa_2: contact.Lane = inline.lanes(ra2.placed, 4u64)
+    let pa_3: contact.Lane = inline.lanes(ra3.placed, 4u64)
     let pa_02 = simd.shuffle(pa_0, pa_2, [0u8, 4, 1, 5])
     let pa_13 = simd.shuffle(pa_1, pa_3, [0u8, 4, 1, 5])
     let pax = simd.shuffle(pa_02, pa_13, [0u8, 4, 1, 5])
@@ -1253,10 +1384,10 @@ fn compute_four_bound(
     let pa_02_hi = simd.shuffle(pa_0, pa_2, [2u8, 6, 3, 7])
     let pa_13_hi = simd.shuffle(pa_1, pa_3, [2u8, 6, 3, 7])
     let paz = simd.shuffle(pa_02_hi, pa_13_hi, [0u8, 4, 1, 5])
-    let pb_0 = rb0.position
-    let pb_1 = rb1.position
-    let pb_2 = rb2.position
-    let pb_3 = rb3.position
+    let pb_0: contact.Lane = inline.lanes(rb0.placed, 4u64)
+    let pb_1: contact.Lane = inline.lanes(rb1.placed, 4u64)
+    let pb_2: contact.Lane = inline.lanes(rb2.placed, 4u64)
+    let pb_3: contact.Lane = inline.lanes(rb3.placed, 4u64)
     let pb_02 = simd.shuffle(pb_0, pb_2, [0u8, 4, 1, 5])
     let pb_13 = simd.shuffle(pb_1, pb_3, [0u8, 4, 1, 5])
     let pbx = simd.shuffle(pb_02, pb_13, [0u8, 4, 1, 5])
@@ -1309,9 +1440,9 @@ fn compute_four_bound(
     let cx = simd.sub(simd.mul(qay, uz), simd.mul(qaz, uy))
     let cy = simd.sub(simd.mul(qaz, ux), simd.mul(qax, uz))
     let cz = simd.sub(simd.mul(qax, uy), simd.mul(qay, ux))
-    let rpx: contact.Lane = inline.lanes(four.reuse, 48u64)
-    let rpy: contact.Lane = inline.lanes(four.reuse, 52u64)
-    let rpz: contact.Lane = inline.lanes(four.reuse, 56u64)
+    let rpx: contact.Lane = inline.lanes(eight.reuse, 96u64 + half)
+    let rpy: contact.Lane = inline.lanes(eight.reuse, 104u64 + half)
+    let rpz: contact.Lane = inline.lanes(eight.reuse, 112u64 + half)
     let gx = simd.sub(rpx, simd.add(vx, simd.mul(two, cx)))
     let gy = simd.sub(rpy, simd.add(vy, simd.mul(two, cy)))
     let gz = simd.sub(rpz, simd.add(vz, simd.mul(two, cz)))
@@ -1332,10 +1463,10 @@ fn compute_four_bound(
     let wx = simd.abs(simd.sub(simd.add(nx, simd.mul(ow, rx)), simd.mul(rw, ox)))
     let wy = simd.abs(simd.sub(simd.add(ny, simd.mul(ow, ry)), simd.mul(rw, oy)))
     let wz = simd.abs(simd.sub(simd.add(nz, simd.mul(ow, rz)), simd.mul(rw, oz)))
-    let ex: contact.Lane = inline.lanes(four.reuse, 64u64)
-    let ey: contact.Lane = inline.lanes(four.reuse, 68u64)
-    let ez: contact.Lane = inline.lanes(four.reuse, 72u64)
-    let tol: contact.Lane = inline.lanes(four.reuse, 76u64)
+    let ex: contact.Lane = inline.lanes(eight.reuse, 120u64 + half)
+    let ey: contact.Lane = inline.lanes(eight.reuse, 128u64 + half)
+    let ez: contact.Lane = inline.lanes(eight.reuse, 136u64 + half)
+    let tol: contact.Lane = inline.lanes(eight.reuse, 144u64 + half)
     let arcx = simd.add(simd.mul(wy, ez), simd.mul(wz, ey))
     let arcy = simd.add(simd.mul(wz, ex), simd.mul(wx, ez))
     let arcz = simd.add(simd.mul(wx, ey), simd.mul(wy, ex))
@@ -1391,10 +1522,10 @@ fn compute_four_bound(
     }
     let ov: contact.Lane = simd
         .from([
-        box_overlap_depth(ra0, rb0),
-        box_overlap_depth(ra1, rb1),
-        box_overlap_depth(ra2, rb2),
-        box_overlap_depth(ra3, rb3),
+        box_overlap_depth(bodies.boxes[int.widen(a0)], bodies.boxes[int.widen(b0)]),
+        box_overlap_depth(bodies.boxes[int.widen(a1)], bodies.boxes[int.widen(b1)]),
+        box_overlap_depth(bodies.boxes[int.widen(a2)], bodies.boxes[int.widen(b2)]),
+        box_overlap_depth(bodies.boxes[int.widen(a3)], bodies.boxes[int.widen(b3)]),
     ])
     let m_box = simd.sub(ov, eps)
     if simd.bitmask(simd.gt(m_box, zero)) != 15u64 {
@@ -1466,7 +1597,17 @@ fn compute_world_bound(mut walk: contact.PairWalk, bodies: body.BodyStore) noall
         if walk.fours[f].marks[contact.LANES] == 0u32 {
             continue
         }
-        let (ok, cr, qr) = compute_four_bound(walk.fours[f], walk.body_lc, walk.body_spin, bodies)
+        let (
+            ok,
+            cr,
+            qr,
+        ) = compute_four_bound(
+            walk.fours[f],
+            walk.eights[int.widen(walk.fours[f].marks[contact.PLACE] >> 1u32)],
+            walk.body_lc,
+            walk.body_spin,
+            bodies,
+        )
         if !ok {
             backoff_world_bound(mut walk)
             return
@@ -1498,10 +1639,29 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
     let mut moved = 0u64
     for f in 0u64 .. pool.walk.count {
         if pool.walk.fours[f].marks[contact.OUTDATED] != 0u32 {
-            contact.load_four(mut pool.walk.fours[f], pool.pairs.rows)
+            let e: u64 = int.widen(pool.walk.fours[f].marks[contact.PLACE] >> 1u32)
+            contact.load_four(mut pool.walk.fours[f], mut pool.walk.eights[e], pool.pairs.rows)
         }
-        let (holds, gaps) = test_four(pool.walk.fours[f], bodies.poses)
-        let apart = simd.bitmask(gaps) != 0u64
+    }
+    test_eights(
+        pool.walk.eights,
+        0u64,
+        (pool.walk.count + 1u64) >> 1u64,
+        bodies.poses,
+        bodies.boxes,
+        mut pool.walk.verdicts,
+    )
+    for f in 0u64 .. pool.walk.count {
+        let place: u64 = int.widen(pool.walk.fours[f].marks[contact.PLACE])
+        let holds: Simd[
+            u32,
+            4,
+        ] = inline.lanes(pool.walk.verdicts[place >> 1u64].holds, (place & 1u64) << 2u64)
+        let gaps: Simd[
+            u32,
+            8,
+        ] = inline.lanes(pool.walk.verdicts[place >> 1u64].gaps, (place & 1u64) << 3u64)
+        let apart = (simd.bitmask(gaps) & BOUNDS) != 0u64
         if (
             any_fast
                 || apart
@@ -1513,7 +1673,7 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
             pool.walk.moved[moved] = f
             moved += 1u64
             if apart {
-                contact.part_pairs(mut pool, f, bodies.poses)
+                contact.part_pairs(mut pool, f, bodies.boxes)
             }
         }
     }
@@ -1785,9 +1945,9 @@ fn find_misses(mut w: World, candidates: u64) -> bool {
 // More pairs than this join in a new walk: each one searches the groups for its place.
 const MAX_JOINED: u32 = 32u32
 
-// Pack `poses.turned` for met bodies while `all_safe` holds and there are no misses, tracking the
-// step's max per-component displacement and quaternion delta.
-fn pack_poses_safe(
+// Pack `poses.turned` of the met bodies, and find the most a component of a centre and of a rotation
+// changed in the step.
+fn pack_poses(
     met: List[u32],
     packed: u64,
     metas: Columns[body.BodyMeta],
@@ -1826,101 +1986,21 @@ fn pack_poses_safe(
     (revisions, flags, true, 1.74 * step_dc, 2.002 * step_dq)
 }
 
-// Pack all fields of `poses` while `all_safe` holds and `miss_count > 0`, also tracking `max_diff`.
-fn pack_poses_full_safe(
+// Pack `poses.placed` of the met bodies.
+fn pack_places(
     met: List[u32],
     packed: u64,
-    metas: Columns[body.BodyMeta],
-    sims: Columns[body.BodySim],
     turned_list: List[Inline[f32, 8]],
     positions: List[Inline[f32, 4]],
-    boxes: List[Inline[f32, 8]],
-    mut poses: List[body.PoseRow],
-) -> (u64, u32, bool, f64, f64) noalloc {
-    let mut revisions = 0u64
-    let mut flags = 0u32
-    let mut max_diff: contact.Lane8 = simd.splat(0.0)
-    let mut nan_trap: contact.Lane8 = simd.splat(0.0)
-    let zero4: contact.Lane = simd.splat(0.0f32)
-    for b in 0u64 .. packed {
-        let i = met[b]
-        revisions = int.wrapping_add(
-            revisions,
-            (int.widen(metas.contact_revision[i]) << 32u64) | int.widen(sims.contact_revision[i]),
-        )
-        flags |= sims.flags[i]
-        let i64: u64 = int.widen(i)
-        let turned: contact.Lane8 = inline.lanes(turned_list[i64], 0u64)
-        let old_t: contact.Lane8 = inline.lanes(poses[i].turned, 0u64)
-        inline.set_lanes(mut poses[i].turned, 0u64, turned)
-        poses[i].position = inline.lanes(positions[i64], 0u64)
-        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
-        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
-        poses[i].max = inline.lanes(boxes[i64], 4u64)
-        let diff = simd.abs(simd.sub(turned, old_t))
-        max_diff = simd.select(simd.gt(diff, max_diff), diff, max_diff)
-        nan_trap = simd.add(nan_trap, diff)
-    }
-    if simd.bitmask(simd.eq(nan_trap, nan_trap)) != 255u64 {
-        return (revisions, flags, false, 0.0, 0.0)
-    }
-    let s1 = simd.shuffle(max_diff, max_diff, [1u8, 0, 3, 2, 5, 4, 7, 6])
-    let m1 = simd.select(simd.gt(s1, max_diff), s1, max_diff)
-    let s2 = simd.shuffle(m1, m1, [2u8, 3, 0, 1, 6, 7, 4, 5])
-    let m2 = simd.select(simd.gt(s2, m1), s2, m1)
-    let step_dq: f64 = float.widen(simd.extract(m2, 0))
-    let step_dc: f64 = float.widen(simd.extract(m2, 4))
-    (revisions, flags, true, 1.74 * step_dc, 2.002 * step_dq)
-}
-
-// Pack all fields of `poses` for met bodies when `all_safe` is not active.
-fn pack_poses_full(
-    met: List[u32],
-    packed: u64,
-    metas: Columns[body.BodyMeta],
-    sims: Columns[body.BodySim],
-    turned_list: List[Inline[f32, 8]],
-    positions: List[Inline[f32, 4]],
-    boxes: List[Inline[f32, 8]],
-    mut poses: List[body.PoseRow],
-) -> (u64, u32) noalloc {
-    let mut revisions = 0u64
-    let mut flags = 0u32
-    let zero4: contact.Lane = simd.splat(0.0f32)
-    for b in 0u64 .. packed {
-        let i = met[b]
-        revisions = int.wrapping_add(
-            revisions,
-            (int.widen(metas.contact_revision[i]) << 32u64) | int.widen(sims.contact_revision[i]),
-        )
-        flags |= sims.flags[i]
-        let i64: u64 = int.widen(i)
-        let turned: contact.Lane8 = inline.lanes(turned_list[i64], 0u64)
-        inline.set_lanes(mut poses[i].turned, 0u64, turned)
-        poses[i].position = inline.lanes(positions[i64], 0u64)
-        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
-        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
-        poses[i].max = inline.lanes(boxes[i64], 4u64)
-    }
-    (revisions, flags)
-}
-
-// Fill `position`, `min`, and `max` on the transition step when `all_safe` just expired.
-fn pack_poses_rest(
-    met: List[u32],
-    packed: u64,
-    positions: List[Inline[f32, 4]],
-    boxes: List[Inline[f32, 8]],
     mut poses: List[body.PoseRow],
 ) noalloc {
-    let zero4: contact.Lane = simd.splat(0.0f32)
     for b in 0u64 .. packed {
         let i = met[b]
         let i64: u64 = int.widen(i)
-        poses[i].position = inline.lanes(positions[i64], 0u64)
-        let lo: contact.Lane = inline.lanes(boxes[i64], 0u64)
-        poses[i].min = simd.shuffle(lo, zero4, [0u8, 1, 2, 7])
-        poses[i].max = inline.lanes(boxes[i64], 4u64)
+        let turn: contact.Lane = inline.lanes(turned_list[i64], 0u64)
+        let at: contact.Lane = inline.lanes(positions[i64], 0u64)
+        inline.set_lanes(mut poses[i].placed, 0u64, turn)
+        inline.set_lanes(mut poses[i].placed, 4u64, at)
     }
 }
 
@@ -1941,73 +2021,26 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
         }
     }
     let packed = w.contacts.walk.body_count
-    let skip_pack = w.contacts.walk.all_safe && w.contacts.walk.miss_count == 0u64
-    let mut revisions = 0u64
-    let mut flags = 0u32
-    if skip_pack {
-        let (
-            r,
-            fl,
-            ok,
-            dc,
-            dq,
-        ) = pack_poses_safe(
-            w.contacts.walk.bodies,
-            packed,
-            w.bodies.metas,
-            w.bodies.sims,
-            w.bodies.turned,
-            mut w.bodies.poses,
-        )
-        revisions = r
-        flags = fl
-        if ok {
-            w.contacts.walk.cum_dc += dc
-            w.contacts.walk.cum_dq += dq
-        } else {
-            w.contacts.walk.all_safe = false
-        }
+    let (
+        revisions,
+        turned_flags,
+        ok,
+        dc,
+        dq,
+    ) = pack_poses(
+        w.contacts.walk.bodies,
+        packed,
+        w.bodies.metas,
+        w.bodies.sims,
+        w.bodies.turned,
+        mut w.bodies.poses,
+    )
+    let mut flags = turned_flags
+    if !ok {
+        w.contacts.walk.all_safe = false
     } else if w.contacts.walk.all_safe {
-        let (
-            r,
-            fl,
-            ok,
-            dc,
-            dq,
-        ) = pack_poses_full_safe(
-            w.contacts.walk.bodies,
-            packed,
-            w.bodies.metas,
-            w.bodies.sims,
-            w.bodies.turned,
-            w.bodies.positions,
-            w.bodies.boxes,
-            mut w.bodies.poses,
-        )
-        revisions = r
-        flags = fl
-        if ok {
-            w.contacts.walk.cum_dc += dc
-            w.contacts.walk.cum_dq += dq
-        } else {
-            w.contacts.walk.all_safe = false
-        }
-    } else {
-        let (
-            r,
-            fl,
-        ) = pack_poses_full(
-            w.contacts.walk.bodies,
-            packed,
-            w.bodies.metas,
-            w.bodies.sims,
-            w.bodies.turned,
-            w.bodies.positions,
-            w.bodies.boxes,
-            mut w.bodies.poses,
-        )
-        revisions = r
-        flags = fl
+        w.contacts.walk.cum_dc += dc
+        w.contacts.walk.cum_dq += dq
     }
     if revisions != w.contacts.walk.revisions {
         return false
@@ -2088,12 +2121,12 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
             }
         }
     }
-    if skip_pack && !w.contacts.walk.all_safe {
-        pack_poses_rest(
+    if !w.contacts.walk.all_safe {
+        pack_places(
             w.contacts.walk.bodies,
             packed,
+            w.bodies.turned,
             w.bodies.positions,
-            w.bodies.boxes,
             mut w.bodies.poses,
         )
     }
@@ -2115,9 +2148,10 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
 }
 
 // Renew the manifolds of all moved groups, queueing sphere-sphere pairs for one batched 8-wide
-// 256-bit SIMD pass and writing renewed sphere reuse lanes directly into `fours[f]`.
+// 256-bit SIMD pass and writing renewed sphere reuse lanes directly into `eights`.
 fn renew_moved_groups(
     mut fours: List[contact.PairFour],
+    mut eights: List[contact.PairEight],
     moved: List[u64],
     moved_count: u64,
     mut rows: List[contact.CachedPair],
@@ -2222,7 +2256,7 @@ fn renew_moved_groups(
     }
     balls.count = b
     balls.used = 0u32
-    contact.flush_balls(mut rows, mut fours, mut balls, bodies.poses)
+    contact.flush_balls(mut rows, mut fours, mut eights, mut balls, bodies.poses)
 }
 
 // Check whether any moved group changed point count and update contact `recycled` flags in place.
@@ -2273,6 +2307,7 @@ fn collide_same_pairs(mut w: World) -> bool {
     contact.ensure_ball_room(mut w.contacts.walk.balls, w.contacts.walk.moved_count * 4u64)
     renew_moved_groups(
         mut w.contacts.walk.fours,
+        mut w.contacts.walk.eights,
         w.contacts.walk.moved,
         w.contacts.walk.moved_count,
         mut w.contacts.pairs.rows,
@@ -2326,6 +2361,8 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         fits: [0u32; 4],
         met_sleeper: false,
     )
+    // How many groups of the walk are collided.
+    let mut settled = 0u64
     let revision = w.bodies.revision
     let n = w.bodies.count
     let mut end = 0u64
@@ -2421,9 +2458,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         if listing {
             broadphase.add_live(mut w.broadphase, at)
         }
-        let apart = simd.lt(w.bodies.poses[i].max, w.bodies.poses[j].min)
-            | simd.gt(w.bodies.poses[i].min, w.bodies.poses[j].max)
-        if simd.bitmask(apart) != 0u64 {
+        if body.is_apart(w.bodies.boxes[int.widen(i)], w.bodies.boxes[int.widen(j)]) {
             contact.add_miss(mut w.contacts.walk, key)
             continue
         }
@@ -2450,12 +2485,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         if ((role_i | role_j) & body.ROLE_ASLEEP) != 0u64 {
             open.met_sleeper = true
             close_four(mut w, mut open)
-            contact.flush_balls(
-                mut w.contacts.pairs.rows,
-                mut w.contacts.walk.fours,
-                mut w.contacts.walk.balls,
-                w.bodies.poses,
-            )
+            settle_groups(mut w, mut settled)
             if w.contacts.pairs.rows[row].point_count > 0u32 {
                 wake_pair(mut w, i, j, role_i, role_j)
                 if listed && w.bodies.revision != revision {
@@ -2470,12 +2500,7 @@ fn walk_pairs(mut w: World, candidates: Option[u64]) {
         }
     }
     close_four(mut w, mut open)
-    contact.flush_balls(
-        mut w.contacts.pairs.rows,
-        mut w.contacts.walk.fours,
-        mut w.contacts.walk.balls,
-        w.bodies.poses,
-    )
+    settle_groups(mut w, mut settled)
     for f in 0u64 .. w.contacts.walk.count {
         count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
     }
