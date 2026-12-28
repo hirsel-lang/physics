@@ -867,6 +867,7 @@ pub type HitboxShape =
     // The convex hull `hull` of the ring's `HullTable` placed at `xf`.
     | HitHull(xf: math.Transform, hull: u32)
 
+/// `aabb` encloses `shape`: a segment that misses it misses the hitbox.
 pub type HitboxPose {
     active: bool,
     entity_id: u32,
@@ -1053,20 +1054,40 @@ fn same_hitbox(a: HitboxPose, b: HitboxPose) -> bool noalloc {
     b.active && a.entity_id == b.entity_id && a.zone == b.zone
 }
 
-fn matching_pose(frame: PoseFrame, row: u32, pose: HitboxPose) -> HitboxPose noalloc {
-    if row < frame.count {
-        let aligned = frame.poses[int.widen(row)]
-        if same_hitbox(pose, aligned) {
-            return aligned
-        }
+// The row of `frame` with the identity of `pose`, tried at `row` first.
+fn matching_row(frame: PoseFrame, row: u32, pose: HitboxPose) -> Option[u64] noalloc {
+    if row < frame.count && same_hitbox(pose, frame.poses[int.widen(row)]) {
+        return Some(int.widen(row))
     }
     for i in 0u32 .. frame.count {
-        let other = frame.poses[int.widen(i)]
-        if same_hitbox(pose, other) {
-            return other
+        if same_hitbox(pose, frame.poses[int.widen(i)]) {
+            return Some(int.widen(i))
         }
     }
-    HITBOX_POSE_EMPTY
+    None
+}
+
+fn axis_apart(lo0: f32, hi0: f32, lo1: f32, hi1: f32, from: f32, to: f32) -> bool noalloc {
+    let lo = math.min_f32(lo0, lo1)
+    let hi = math.max_f32(hi0, hi1)
+    // More than interpolating rounds by.
+    let pad = (math.abs_f32(lo) + math.abs_f32(hi)) * 1.0e-6
+    float.lt(to, lo - pad) || float.gt(from, hi + pad)
+}
+
+// Whether `seg` misses every capsule between `a` and `b`: each lies within the bounds of the two.
+fn capsules_miss(a: HitboxPose, b: HitboxPose, seg: math.Aabb) -> bool noalloc {
+    let HitCapsule(_) = a.shape else {
+        return false
+    }
+    let HitCapsule(_) = b.shape else {
+        return false
+    }
+    let p = a.aabb
+    let q = b.aabb
+    axis_apart(p.min.x, p.max.x, q.min.x, q.max.x, seg.min.x, seg.max.x)
+        || axis_apart(p.min.z, p.max.z, q.min.z, q.max.z, seg.min.z, seg.max.z)
+        || axis_apart(p.min.y, p.max.y, q.min.y, q.max.y, seg.min.y, seg.max.y)
 }
 
 fn valid_capsule(cap: math.Capsule) -> bool noalloc {
@@ -1164,12 +1185,22 @@ fn pose_segment_hit(
     let mut best_t: f32 = 2.0
     let mut best: Option[HistoricalSegmentHit] = None
     for i in 0u32 .. frame.count {
-        let mut pose = frame.poses[int.widen(i)]
-        if !pose.active || pose.entity_id == ignore_entity_id {
+        let row = view frame.poses[int.widen(i)]
+        if !row.active || row.entity_id == ignore_entity_id {
             continue
         }
+        let mut pose = HITBOX_POSE_EMPTY
         if fractional {
-            pose = interpolate_pose(pose, matching_pose(next, i, pose), alpha, hulls)
+            let Some(k) = matching_row(next, i, row) else {
+                continue
+            }
+            let after = view next.poses[k]
+            if capsules_miss(row, after, seg_aabb) {
+                continue
+            }
+            pose = interpolate_pose(row, after, alpha, hulls)
+        } else if math.aabb_overlaps(seg_aabb, row.aabb) {
+            pose = row
         }
         if pose.active && math.aabb_overlaps(seg_aabb, pose.aabb) {
             if let Some((t, n)) = ray_vs_hitbox(start, end, pose.shape, hulls) {
