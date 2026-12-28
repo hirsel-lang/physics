@@ -205,7 +205,8 @@ pub type PoseRow {
     turned: Inline[f32, 8],
     // The rotation, then the position.
     placed: Inline[f32, 8],
-    // The centre and the radius of a sphere, or a radius below zero. Only the pair walk sets it.
+    // The centre and the radius of a sphere, CAPSULE_BALL, or another radius below zero. Only the pair
+    // walk sets it.
     ball: Simd[f32, 4],
 }
 
@@ -216,6 +217,9 @@ pkg const ROLE_ASLEEP: u64 = 2u64
 
 // `pose_step` rises by this much, which leaves room for the role.
 pkg const POSE_STEP: u64 = 4u64
+
+// The radius in the `ball` of a capsule.
+pkg const CAPSULE_BALL: f32 = -2.0f32
 
 const NO_POSE_ROW: PoseRow = PoseRow(
     stamp: 0u64,
@@ -892,7 +896,8 @@ pkg fn is_apart(a: Inline[f32, 8], b: Inline[f32, 8]) -> bool noalloc {
 pkg fn pack_ball(mut store: BodyStore, idx: u32) noalloc {
     store.poses[idx].ball = match store.shapes[int.widen(idx)].kind {
         Sphere(center: c, radius: r) => inline.lanes([c.x, c.y, c.z, r], 0u64),
-        shape.Capsule(..) | shape.Box(..) | shape.Hull(..) => simd.splat(-1.0f32),
+        shape.Capsule(..) => simd.splat(CAPSULE_BALL),
+        shape.Box(..) | shape.Hull(..) => simd.splat(-1.0f32),
     }
 }
 

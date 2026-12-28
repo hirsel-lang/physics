@@ -1888,6 +1888,42 @@ fn p0_box3d_capsule_contacts() -> Result[(), ()] {
     Ok(())
 }
 
+/// P0 — where the axes of two capsules in one plane cross, the closest points give no direction. The
+/// normal is still a unit vector, in the first collision and in later ones.
+@test
+fn p0_crossed_capsules_keep_a_unit_normal() -> Result[(), ()] {
+    let mut config = default_world_config(0.25)
+    config.solver.gravity = math.VEC3_ZERO
+    let mut w = new_world(config)
+    let long = v3(0.5, 0.0, 0.0)
+    for i in 0u32 .. 36u32 {
+        let mut def = body.default_body_def(
+            Dynamic,
+            shape.make_capsule(math.v3_neg(long), long, 0.1, shape.default_material()),
+        )
+        let side: f32 = if i % 2u32 == 0u32 {
+            -1.0
+        } else {
+            1.0
+        }
+        def.position = v3(3.0 * float.from_int(i / 2u32) + 0.1 * side, 0.0, 0.0)
+        def.rotation = math.q_from_axis_angle(v3(0.0, 0.0, 1.0), 0.35 * float.from_int(i))
+        def.linear_velocity = v3(-side, 0.5 * side, 0.0)
+        let _ = create_body(mut w, def)
+    }
+    for _ in 0u32 .. 3u32 {
+        step_world(mut w, 1.0 / 60.0)
+        assert(w.contacts.pairs.count == 18)
+        for k in 0u64 .. 18u64 {
+            let row = w.contacts.pairs.rows[k]
+            assert(row.point_count == 1u32)
+            let normal = v3(row.face[0], row.face[1], row.face[2])
+            assert(near_f32(math.v3_len(normal), 1.0, 1.0e-5))
+        }
+    }
+    Ok(())
+}
+
 /// P0 scene — a box slides down a 20-degree ramp and sleeps on the same step as in Box3D, within
 /// 2 mm along and 1 mm down.
 @test

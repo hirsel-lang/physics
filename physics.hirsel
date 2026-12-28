@@ -975,6 +975,10 @@ fn meet_body(mut w: World, i: u32) noalloc {
     body.pack_ball(mut w.bodies, i)
     let revision = body.contact_revision(w.bodies, i)
     contact.add_walk_body(mut w.contacts.walk, i, revision)
+    match w.bodies.shapes[int.widen(i)].kind {
+        Capsule(capsule) => contact.meet_capsule(mut w.contacts.walk, i, capsule),
+        shape.Sphere(..) | shape.Box(..) | shape.Hull(..) => {},
+    }
     w.contacts.walk.bounds_ready = false
     let flags = w.bodies.sims.flags[i]
     w.bodies.poses[i].revision = if (flags & body.BODY_FLAG_IS_FAST) == 0u32 {
@@ -1074,7 +1078,7 @@ fn settle_groups(mut w: World, mut settled: u64) {
         w.bodies.boxes,
         mut w.contacts.walk.verdicts,
     )
-    contact.ensure_ball_room(mut w.contacts.walk.balls, (count - from) * 4u64)
+    contact.ensure_queue_room(mut w.contacts.walk, (count - from) * 4u64)
     for f in from .. count {
         let place: u64 = int.widen(w.contacts.walk.fours[f].marks[contact.PLACE])
         let fits: Simd[u32, 4] = inline.lanes(w.contacts.walk.fours[f].holds, 0u64)
@@ -1089,6 +1093,7 @@ fn settle_groups(mut w: World, mut settled: u64) {
             f,
             mut w.contacts.pairs.rows,
             mut w.contacts.walk.balls,
+            mut w.contacts.walk.capsules,
             w.contacts.warm_start,
             w.bodies,
             int.truncate(simd.bitmask(fits)),
@@ -1103,15 +1108,23 @@ fn settle_groups(mut w: World, mut settled: u64) {
         mut w.contacts.walk.balls,
         w.bodies.poses,
     )
+    contact.flush_capsules(
+        mut w.contacts.pairs.rows,
+        mut w.contacts.walk.fours,
+        mut w.contacts.walk.eights,
+        mut w.contacts.walk.capsules,
+        w.bodies.poses,
+    )
 }
 
-// Collide the pairs of a group whose manifolds no longer hold. Two spheres that keep their row wait in
-// `balls` for a batched 8-wide pass.
+// Collide the pairs of a group whose manifolds no longer hold. Two spheres or two capsules that keep
+// their row wait in `balls` or `capsules` for a batched 8-wide pass.
 fn collide_four(
     mut fours: List[contact.PairFour],
     f: u64,
     mut rows: List[contact.CachedPair],
     mut balls: contact.BallQueue,
+    mut capsules: contact.CapsuleQueue,
     warm: contact.WarmStartTable,
     bodies: body.BodyStore,
     fits_mask: u32,
@@ -1142,10 +1155,15 @@ fn collide_four(
         left &= left - 1u32
         let i = fours[f].body_a[k]
         let j = fours[f].body_b[k]
-        if ((fits_mask >> k) & 1u32) != 0u32
-            && !float.lt(simd.extract(bodies.poses[i].ball, 3), 0.0f32)
-            && !float.lt(simd.extract(bodies.poses[j].ball, 3), 0.0f32) {
+        let keeps = ((fits_mask >> k) & 1u32) != 0u32
+        let radius_a = simd.extract(bodies.poses[i].ball, 3)
+        let radius_b = simd.extract(bodies.poses[j].ball, 3)
+        if keeps && !float.lt(radius_a, 0.0f32) && !float.lt(radius_b, 0.0f32) {
             contact.push_ball(mut balls, i, j, fours[f].at[k], f, k)
+        } else if keeps
+            && float.eq(radius_a, body.CAPSULE_BALL)
+            && float.eq(radius_b, body.CAPSULE_BALL) {
+            contact.push_ball(mut capsules.pairs, i, j, fours[f].at[k], f, k)
         } else {
             ran_refill = true
             refill_pair(
@@ -2098,6 +2116,7 @@ fn renew_moved_groups(
     moved_count: u64,
     mut rows: List[contact.CachedPair],
     mut balls: contact.BallQueue,
+    mut capsules: contact.CapsuleQueue,
     warm: contact.WarmStartTable,
     bodies: body.BodyStore,
     any_fast: bool,
@@ -2159,9 +2178,10 @@ fn renew_moved_groups(
             let i = body_a[k]
             let j = body_b[k]
             let at = at_arr[k]
-            if ((fits_mask >> k) & 1u32) != 0u32
-                && !float.lt(simd.extract(bodies.poses[i].ball, 3), 0.0f32)
-                && !float.lt(simd.extract(bodies.poses[j].ball, 3), 0.0f32) {
+            let keeps = ((fits_mask >> k) & 1u32) != 0u32
+            let radius_a = simd.extract(bodies.poses[i].ball, 3)
+            let radius_b = simd.extract(bodies.poses[j].ball, 3)
+            if keeps && !float.lt(radius_a, 0.0f32) && !float.lt(radius_b, 0.0f32) {
                 cur.body_a[u] = i
                 cur.body_b[u] = j
                 cur.at[u] = at
@@ -2174,6 +2194,10 @@ fn renew_moved_groups(
                     b += 1u64
                     u = 0u32
                 }
+            } else if keeps
+                && float.eq(radius_a, body.CAPSULE_BALL)
+                && float.eq(radius_b, body.CAPSULE_BALL) {
+                contact.push_ball(mut capsules.pairs, i, j, at, f, k)
             } else {
                 ran_refill = true
                 refill_pair(
@@ -2199,6 +2223,7 @@ fn renew_moved_groups(
     balls.count = b
     balls.used = 0u32
     contact.flush_balls(mut rows, mut fours, mut eights, mut balls, bodies.poses)
+    contact.flush_capsules(mut rows, mut fours, mut eights, mut capsules, bodies.poses)
 }
 
 // Check whether any moved group changed point count and update contact `recycled` flags in place.
@@ -2246,7 +2271,7 @@ fn collide_same_pairs(mut w: World) -> bool {
         return false
     }
     w.contacts.all_recycled = false
-    contact.ensure_ball_room(mut w.contacts.walk.balls, w.contacts.walk.moved_count * 4u64)
+    contact.ensure_queue_room(mut w.contacts.walk, w.contacts.walk.moved_count * 4u64)
     renew_moved_groups(
         mut w.contacts.walk.fours,
         mut w.contacts.walk.eights,
@@ -2254,6 +2279,7 @@ fn collide_same_pairs(mut w: World) -> bool {
         w.contacts.walk.moved_count,
         mut w.contacts.pairs.rows,
         mut w.contacts.walk.balls,
+        mut w.contacts.walk.capsules,
         w.contacts.warm_start,
         w.bodies,
         w.contacts.walk.any_fast,

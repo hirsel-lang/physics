@@ -106,6 +106,7 @@ jobs:
         hirsel.ai/physics@1/physics/p0_box3d_tire_scene
         hirsel.ai/physics@1/physics/p0_box3d_tower_scene
         hirsel.ai/physics@1/physics/p0_box3d_weld_joint_scene
+        hirsel.ai/physics@1/physics/p0_crossed_capsules_keep_a_unit_normal
         hirsel.ai/physics@1/physics/p0_nonfinite_body_pose_refused
         hirsel.ai/physics@1/physics/p0_upstream_gjk_witnesses
         hirsel.ai/physics@1/physics/p0_upstream_sphere_penetration

@@ -876,8 +876,66 @@ fn new_ball_queue() -> BallQueue {
     BallQueue(meta: list.new(), batches: list.new(), count: 0u64, used: 0u32)
 }
 
+// The axes of eight pairs of capsules, in the frame of the first body.
+pub type AxisBatch {
+    // Where the axis of A starts, and what leads to its end.
+    start_a: Wide8,
+    along_a: Wide8,
+    radius_a: Lane8,
+    start_b: Wide8,
+    along_b: Wide8,
+    radius_b: Lane8,
+    // The products of what leads along A, along B, and from the start of B to that of A.
+    aa: Lane8,
+    bb: Lane8,
+    ab: Lane8,
+    ar: Lane8,
+    br: Lane8,
+    // How far along each axis its nearest point is.
+    s: Lane8,
+    t: Lane8,
+    // The nearest points of the two axes, and their distance.
+    near_a: Wide8,
+    near_b: Wide8,
+    far: Lane8,
+    // All ones when the distance is enough to give a normal.
+    split: Simd[u32, 8],
+}
+
+const NO_AXIS_BATCH: AxisBatch = AxisBatch(
+    start_a: ZERO8,
+    along_a: ZERO8,
+    radius_a: simd.splat(0.0f32),
+    start_b: ZERO8,
+    along_b: ZERO8,
+    radius_b: simd.splat(0.0f32),
+    aa: simd.splat(0.0f32),
+    bb: simd.splat(0.0f32),
+    ab: simd.splat(0.0f32),
+    ar: simd.splat(0.0f32),
+    br: simd.splat(0.0f32),
+    s: simd.splat(0.0f32),
+    t: simd.splat(0.0f32),
+    near_a: ZERO8,
+    near_b: ZERO8,
+    far: simd.splat(0.0f32),
+    split: simd.splat(0u32),
+)
+
+// Queued pairs of capsules. All but the distance of their axes goes as for two spheres.
+pub type CapsuleQueue {
+    pairs: BallQueue,
+    axes: List[AxisBatch],
+    // By body: the first end of a capsule's axis with the radius, then the second end.
+    ends: List[Inline[f32, 8]],
+}
+
+fn new_capsule_queue() -> CapsuleQueue {
+    CapsuleQueue(pairs: new_ball_queue(), axes: list.new(), ends: list.new())
+}
+
 // Make room for at least `pairs` sphere pairs in `queue`.
-pkg fn ensure_ball_room(mut queue: BallQueue, pairs: u64) {
+fn ensure_ball_room(mut queue: BallQueue, pairs: u64) {
     let need = (pairs + 7u64) / 8u64 + 1u64
     let n = list.len(queue.batches)
     if need > n {
@@ -886,7 +944,19 @@ pkg fn ensure_ball_room(mut queue: BallQueue, pairs: u64) {
     }
 }
 
-// Queue one sphere pair for batched 8-wide collision. Caller ensures room first.
+// Make room for `pairs` pairs of spheres, and as many of capsules once the walk has met a capsule.
+pkg fn ensure_queue_room(mut walk: PairWalk, pairs: u64) {
+    ensure_ball_room(mut walk.balls, pairs)
+    let need = list.len(walk.balls.batches)
+    let n = list.len(walk.capsules.axes)
+    if walk.met_capsule && need > n {
+        list.fill(mut walk.capsules.pairs.meta, need - n, NO_BALL_META)
+        list.fill(mut walk.capsules.pairs.batches, need - n, NO_BALL_BATCH)
+        list.fill(mut walk.capsules.axes, need - n, NO_AXIS_BATCH)
+    }
+}
+
+// Queue one pair for batched 8-wide collision. Caller ensures room first.
 pkg fn push_ball(
     mut queue: BallQueue,
     body_a: u32,
@@ -1246,6 +1316,287 @@ fn balls_sphere_gap(mut batches: List[BallBatch], count: u64) noalloc {
     }
 }
 
+// Read the axes of the queued capsules, each in the frame of its body. `along_b` gets the second end.
+fn load_axes(
+    mut axes: List[AxisBatch],
+    meta: List[BallMeta],
+    count: u64,
+    rows: List[Inline[f32, 8]],
+) noalloc {
+    for k in 0u64 .. count {
+        let ids = view meta[k].body_a
+        let p0 = view rows[int.widen(ids[0])]
+        let p1 = view rows[int.widen(ids[1])]
+        let p2 = view rows[int.widen(ids[2])]
+        let p3 = view rows[int.widen(ids[3])]
+        let p4 = view rows[int.widen(ids[4])]
+        let p5 = view rows[int.widen(ids[5])]
+        let p6 = view rows[int.widen(ids[6])]
+        let p7 = view rows[int.widen(ids[7])]
+        let r0: Lane8 = inline.lanes(p0, 0u64)
+        let r1: Lane8 = inline.lanes(p1, 0u64)
+        let r2: Lane8 = inline.lanes(p2, 0u64)
+        let r3: Lane8 = inline.lanes(p3, 0u64)
+        let r4: Lane8 = inline.lanes(p4, 0u64)
+        let r5: Lane8 = inline.lanes(p5, 0u64)
+        let r6: Lane8 = inline.lanes(p6, 0u64)
+        let r7: Lane8 = inline.lanes(p7, 0u64)
+        let start = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let end = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        axes[k].start_a = Wide8(x: start.a, y: start.b, z: start.c)
+        axes[k].radius_a = start.d
+        axes[k]
+            .along_a = Wide8(
+            x: simd.sub(end.a, start.a),
+            y: simd.sub(end.b, start.b),
+            z: simd.sub(end.c, start.c),
+        )
+    }
+    for k in 0u64 .. count {
+        let ids = view meta[k].body_b
+        let p0 = view rows[int.widen(ids[0])]
+        let p1 = view rows[int.widen(ids[1])]
+        let p2 = view rows[int.widen(ids[2])]
+        let p3 = view rows[int.widen(ids[3])]
+        let p4 = view rows[int.widen(ids[4])]
+        let p5 = view rows[int.widen(ids[5])]
+        let p6 = view rows[int.widen(ids[6])]
+        let p7 = view rows[int.widen(ids[7])]
+        let r0: Lane8 = inline.lanes(p0, 0u64)
+        let r1: Lane8 = inline.lanes(p1, 0u64)
+        let r2: Lane8 = inline.lanes(p2, 0u64)
+        let r3: Lane8 = inline.lanes(p3, 0u64)
+        let r4: Lane8 = inline.lanes(p4, 0u64)
+        let r5: Lane8 = inline.lanes(p5, 0u64)
+        let r6: Lane8 = inline.lanes(p6, 0u64)
+        let r7: Lane8 = inline.lanes(p7, 0u64)
+        let start = down8(
+            Wide8(x: first4(r0, r4), y: first4(r1, r5), z: first4(r2, r6)),
+            first4(r3, r7),
+        )
+        let end = down8(Wide8(x: last4(r0, r4), y: last4(r1, r5), z: last4(r2, r6)), last4(r3, r7))
+        axes[k].start_b = Wide8(x: start.a, y: start.b, z: start.c)
+        axes[k].radius_b = start.d
+        axes[k].along_b = Wide8(x: end.a, y: end.b, z: end.c)
+    }
+}
+
+// Bring the axes of the second capsules into the frame of the first, one end in each loop.
+fn turn_axes(mut axes: List[AxisBatch], batches: List[BallBatch], count: u64) noalloc {
+    let two: Lane8 = simd.splat(2.0f32)
+    for k in 0u64 .. count {
+        let v = axes[k].start_b
+        let qx: Lane8 = inline.lanes(batches[k].reuse, 64u64)
+        let qy: Lane8 = inline.lanes(batches[k].reuse, 72u64)
+        let qz: Lane8 = inline.lanes(batches[k].reuse, 80u64)
+        let qw: Lane8 = inline.lanes(batches[k].reuse, 88u64)
+        let ux = simd.add(simd.sub(simd.mul(qy, v.z), simd.mul(qz, v.y)), simd.mul(qw, v.x))
+        let uy = simd.add(simd.sub(simd.mul(qz, v.x), simd.mul(qx, v.z)), simd.mul(qw, v.y))
+        let uz = simd.add(simd.sub(simd.mul(qx, v.y), simd.mul(qy, v.x)), simd.mul(qw, v.z))
+        let tx = simd.sub(simd.mul(qy, uz), simd.mul(qz, uy))
+        let ty = simd.sub(simd.mul(qz, ux), simd.mul(qx, uz))
+        let tz = simd.sub(simd.mul(qx, uy), simd.mul(qy, ux))
+        let x = simd.add(simd.add(v.x, simd.mul(two, tx)), inline.lanes(batches[k].reuse, 96u64))
+        let y = simd.add(simd.add(v.y, simd.mul(two, ty)), inline.lanes(batches[k].reuse, 104u64))
+        let z = simd.add(simd.add(v.z, simd.mul(two, tz)), inline.lanes(batches[k].reuse, 112u64))
+        axes[k].start_b = Wide8(x, y, z)
+    }
+    for k in 0u64 .. count {
+        let v = axes[k].along_b
+        let qx: Lane8 = inline.lanes(batches[k].reuse, 64u64)
+        let qy: Lane8 = inline.lanes(batches[k].reuse, 72u64)
+        let qz: Lane8 = inline.lanes(batches[k].reuse, 80u64)
+        let qw: Lane8 = inline.lanes(batches[k].reuse, 88u64)
+        let ux = simd.add(simd.sub(simd.mul(qy, v.z), simd.mul(qz, v.y)), simd.mul(qw, v.x))
+        let uy = simd.add(simd.sub(simd.mul(qz, v.x), simd.mul(qx, v.z)), simd.mul(qw, v.y))
+        let uz = simd.add(simd.sub(simd.mul(qx, v.y), simd.mul(qy, v.x)), simd.mul(qw, v.z))
+        let tx = simd.sub(simd.mul(qy, uz), simd.mul(qz, uy))
+        let ty = simd.sub(simd.mul(qz, ux), simd.mul(qx, uz))
+        let tz = simd.sub(simd.mul(qx, uy), simd.mul(qy, ux))
+        let x = simd.add(simd.add(v.x, simd.mul(two, tx)), inline.lanes(batches[k].reuse, 96u64))
+        let y = simd.add(simd.add(v.y, simd.mul(two, ty)), inline.lanes(batches[k].reuse, 104u64))
+        let z = simd.add(simd.add(v.z, simd.mul(two, tz)), inline.lanes(batches[k].reuse, 112u64))
+        axes[k]
+            .along_b = Wide8(
+            x: simd.sub(x, axes[k].start_b.x),
+            y: simd.sub(y, axes[k].start_b.y),
+            z: simd.sub(z, axes[k].start_b.z),
+        )
+    }
+}
+
+// `math.clamp` to 0 and 1.
+fn unit8(v: Lane8) -> Lane8 noalloc {
+    let zero: Lane8 = simd.splat(0.0f32)
+    let one: Lane8 = simd.splat(1.0f32)
+    simd.select(simd.lt(v, zero), zero, simd.select(simd.lt(one, v), one, v))
+}
+
+// `math.segment_distance` of the two axes of each pair, in three loops of this size.
+fn multiply_axes(mut axes: List[AxisBatch], count: u64) noalloc {
+    for k in 0u64 .. count {
+        let d1 = axes[k].along_a
+        let d2 = axes[k].along_b
+        let r = Wide8(
+            x: simd.sub(axes[k].start_a.x, axes[k].start_b.x),
+            y: simd.sub(axes[k].start_a.y, axes[k].start_b.y),
+            z: simd.sub(axes[k].start_a.z, axes[k].start_b.z),
+        )
+        axes[k].aa = dot8(d1, d1)
+        axes[k].bb = dot8(d2, d2)
+        axes[k].ab = dot8(d1, d2)
+        axes[k].ar = dot8(d1, r)
+        axes[k].br = dot8(d2, r)
+    }
+}
+
+fn nearest_on_axes(mut axes: List[AxisBatch], count: u64) noalloc {
+    let zero: Lane8 = simd.splat(0.0f32)
+    let one: Lane8 = simd.splat(1.0f32)
+    let least: Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    for k in 0u64 .. count {
+        let a = axes[k].aa
+        let e = axes[k].bb
+        let b = axes[k].ab
+        let c = axes[k].ar
+        let f = axes[k].br
+        let denom = simd.sub(simd.mul(a, e), simd.mul(b, b))
+        let between = unit8(simd.div(simd.sub(simd.mul(b, f), simd.mul(c, e)), denom))
+        let s = simd.select(simd.gt(denom, least), between, zero)
+        let t = simd.div(simd.add(simd.mul(b, s), f), e)
+        let high = simd.gt(t, one)
+        let above = unit8(simd.div(simd.sub(b, c), a))
+        axes[k].s = simd.select(high, above, s)
+        axes[k].t = t
+    }
+    let minus: Lane8 = simd.splat(-1.0f32)
+    for k in 0u64 .. count {
+        let a = axes[k].aa
+        let e = axes[k].bb
+        let t = axes[k].t
+        let point_a = simd.le(a, least)
+        let point_b = simd.le(e, least)
+        let low = simd.lt(t, zero) | point_b
+        let below = unit8(simd.div(simd.mul(minus, axes[k].ar), a))
+        axes[k].s = simd.select(point_a, zero, simd.select(low, below, axes[k].s))
+        let first = simd.select(low, zero, simd.select(simd.gt(t, one), one, t))
+        let only_b = unit8(simd.div(axes[k].br, e))
+        axes[k].t = simd.select(point_b, zero, simd.select(point_a, only_b, first))
+    }
+    for k in 0u64 .. count {
+        let s = axes[k].s
+        let t = axes[k].t
+        axes[k]
+            .near_a = Wide8(
+            x: simd.add(axes[k].start_a.x, simd.mul(s, axes[k].along_a.x)),
+            y: simd.add(axes[k].start_a.y, simd.mul(s, axes[k].along_a.y)),
+            z: simd.add(axes[k].start_a.z, simd.mul(s, axes[k].along_a.z)),
+        )
+        axes[k]
+            .near_b = Wide8(
+            x: simd.add(axes[k].start_b.x, simd.mul(t, axes[k].along_b.x)),
+            y: simd.add(axes[k].start_b.y, simd.mul(t, axes[k].along_b.y)),
+            z: simd.add(axes[k].start_b.z, simd.mul(t, axes[k].along_b.z)),
+        )
+    }
+}
+
+// The normals between the nearest points. False when the axes of a pair meet.
+fn part_axes(mut axes: List[AxisBatch], mut batches: List[BallBatch], count: u64) -> bool noalloc {
+    let one: Lane8 = simd.splat(1.0f32)
+    let speculative: Lane8 = simd.splat(math.SPECULATIVE_DISTANCE)
+    let least: Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    let mut all: Simd[u32, 8] = simd.splat(0xffff_ffffu32)
+    for k in 0u64 .. count {
+        let ox = simd.sub(axes[k].near_b.x, axes[k].near_a.x)
+        let oy = simd.sub(axes[k].near_b.y, axes[k].near_a.y)
+        let oz = simd.sub(axes[k].near_b.z, axes[k].near_a.z)
+        let gap = simd.add(simd.add(simd.mul(ox, ox), simd.mul(oy, oy)), simd.mul(oz, oz))
+        let reach = simd.add(simd.add(axes[k].radius_a, axes[k].radius_b), speculative)
+        batches[k].apart = simd.gt(gap, simd.mul(reach, reach))
+        let far = simd.sqrt(gap)
+        let split = simd.gt(simd.mul(far, far), least)
+        let inverse = simd.div(one, far)
+        axes[k].far = far
+        axes[k].split = split
+        all = all & split
+        batches[k]
+            .n = Wide8(x: simd.mul(inverse, ox), y: simd.mul(inverse, oy), z: simd.mul(inverse, oz))
+    }
+    simd.bitmask(all) == 255u64
+}
+
+// Where the axes of a pair meet, the normal is across the first one.
+fn cross_axes(axes: List[AxisBatch], mut batches: List[BallBatch], count: u64) noalloc {
+    for k in 0u64 .. count {
+        let split = simd.bitmask(axes[k].split)
+        if split == 255u64 {
+            continue
+        }
+        let mut n: Inline[f32, 24] = [0.0f32; 24]
+        inline.set_lanes(mut n, 0u64, batches[k].n.x)
+        inline.set_lanes(mut n, 8u64, batches[k].n.y)
+        inline.set_lanes(mut n, 16u64, batches[k].n.z)
+        let mut d: Inline[f32, 24] = [0.0f32; 24]
+        inline.set_lanes(mut d, 0u64, axes[k].along_a.x)
+        inline.set_lanes(mut d, 8u64, axes[k].along_a.y)
+        inline.set_lanes(mut d, 16u64, axes[k].along_a.z)
+        for m in 0u64 .. 8u64 {
+            if ((split >> m) & 1u64) == 0u64 {
+                let along = math3d.Vec3(x: d[m], y: d[8u64 + m], z: d[16u64 + m])
+                let across = math.b3_perp(math.v3_normalize(along))
+                n[m] = across.x
+                n[8u64 + m] = across.y
+                n[16u64 + m] = across.z
+            }
+        }
+        batches[k]
+            .n = Wide8(
+            x: inline.lanes(n, 0u64),
+            y: inline.lanes(n, 8u64),
+            z: inline.lanes(n, 16u64),
+        )
+    }
+}
+
+// The separations, and the contacts midway between the two surfaces.
+fn meet_axes(axes: List[AxisBatch], mut batches: List[BallBatch], count: u64) noalloc {
+    let half: Lane8 = simd.splat(0.5f32)
+    for k in 0u64 .. count {
+        let ra = axes[k].radius_a
+        let rb = axes[k].radius_b
+        let n = batches[k].n
+        batches[k].sep = simd.sub(axes[k].far, simd.add(ra, rb))
+        batches[k]
+            .mid = Wide8(
+            x: simd.mul(
+                half,
+                simd.add(
+                    simd.add(axes[k].near_a.x, simd.mul(ra, n.x)),
+                    simd.sub(axes[k].near_b.x, simd.mul(rb, n.x)),
+                ),
+            ),
+            y: simd.mul(
+                half,
+                simd.add(
+                    simd.add(axes[k].near_a.y, simd.mul(ra, n.y)),
+                    simd.sub(axes[k].near_b.y, simd.mul(rb, n.y)),
+                ),
+            ),
+            z: simd.mul(
+                half,
+                simd.add(
+                    simd.add(axes[k].near_a.z, simd.mul(ra, n.z)),
+                    simd.sub(axes[k].near_b.z, simd.mul(rb, n.z)),
+                ),
+            ),
+        )
+    }
+}
+
 // Rotate local normals and midpoints to world space and transpose to AoS in two pure 256-bit loops.
 fn balls_world_points(mut batches: List[BallBatch], count: u64) noalloc {
     let zero: Lane8 = simd.splat(0.0f32)
@@ -1332,8 +1683,9 @@ fn balls_world_points(mut batches: List[BallBatch], count: u64) noalloc {
     }
 }
 
-// Write one sphere result to its `CachedPair` row when there is no `PairFour` to update.
-fn write_ball_row(mut row: CachedPair, batch: BallBatch, m: u64, apart: u64) noalloc {
+// Write one result to its `CachedPair` row when there is no `PairFour` to update. `feature` is what the
+// one point of such a pair always has.
+fn write_ball_row(mut row: CachedPair, batch: BallBatch, m: u64, apart: u64, feature: u32) noalloc {
     let off4 = m << 2u64
     let off8 = m << 3u64
     let qa: Lane = inline.lanes(batch.turned, off8)
@@ -1352,19 +1704,21 @@ fn write_ball_row(mut row: CachedPair, batch: BallBatch, m: u64, apart: u64) noa
             let zero4: Lane = simd.splat(0.0f32)
             let zero8: Lane8 = simd.splat(0.0f32)
             row.point_count = 1u32
+            row.feature_ids[0] = feature
             row.extent_roll[3] = 10.0f32 * math.LINEAR_SLOP
             inline.set_lanes(mut row.extent_roll, 4u64, zero4)
             inline.set_lanes(mut row.impulses.solved, 0u64, zero8)
         }
     } else if row.point_count > 0u32 {
         row.points[0] = NO_KEPT_POINT
+        row.feature_ids[0] = 0u32
         row.point_count = 0u32
         row.extent_roll[3] = math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
         inline.set_lanes(mut row.face, 0u64, vec3_row(math.VEC3_AXIS_Y, 0.0))
     }
 }
 
-// Write one sphere result to its `CachedPair` row and directly into its lane of
+// Write one result to its `CachedPair` row and directly into its lane of
 // `PairEight.reuse`.
 fn write_ball_pair(
     mut row: CachedPair,
@@ -1374,6 +1728,7 @@ fn write_ball_pair(
     m: u64,
     apart: u64,
     lane_u32: u32,
+    feature: u32,
 ) noalloc {
     let off4 = m << 2u64
     let off8 = m << 3u64
@@ -1419,6 +1774,7 @@ fn write_ball_pair(
             let zero8: Lane8 = simd.splat(0.0f32)
             let drift_hit = 10.0f32 * math.LINEAR_SLOP
             row.point_count = 1u32
+            row.feature_ids[0] = feature
             row.extent_roll[3] = drift_hit
             inline.set_lanes(mut row.extent_roll, 4u64, zero4)
             inline.set_lanes(mut row.impulses.solved, 0u64, zero8)
@@ -1429,6 +1785,7 @@ fn write_ball_pair(
     } else if row.point_count > 0u32 {
         let drift_miss = math.min_f32(10.0f32 * math.LINEAR_SLOP, math.SPECULATIVE_DISTANCE)
         row.points[0] = NO_KEPT_POINT
+        row.feature_ids[0] = 0u32
         row.point_count = 0u32
         row.extent_roll[3] = drift_miss
         inline.set_lanes(mut row.face, 0u64, vec3_row(math.VEC3_AXIS_Y, 0.0))
@@ -1438,7 +1795,7 @@ fn write_ball_pair(
     }
 }
 
-// Write sphere results to `CachedPair` rows and update the lanes of `PairEight.reuse` that are up to date.
+// Write the results to `CachedPair` rows and update the lanes of `PairEight.reuse` that are up to date.
 fn store_balls(
     mut rows: List[CachedPair],
     mut fours: List[PairFour],
@@ -1446,6 +1803,7 @@ fn store_balls(
     meta: List[BallMeta],
     batches: List[BallBatch],
     count: u64,
+    feature: u32,
 ) noalloc {
     for b in 0u64 .. count {
         let bm = view meta[b]
@@ -1465,15 +1823,28 @@ fn store_balls(
                     m,
                     apart,
                     bm.lane[m],
+                    feature,
                 )
             } else {
-                write_ball_row(mut rows[at], batch, m, apart)
+                write_ball_row(mut rows[at], batch, m, apart, feature)
             }
         }
     }
 }
 
-// Collide every queued sphere pair in 8-wide 256-bit SIMD batches and empty the queue.
+// Close the last batch of a queue. Returns how many there are.
+fn end_queue(mut queue: BallQueue) -> u64 noalloc {
+    let mut count = queue.count
+    if queue.used > 0u32 {
+        queue.meta[count].used = queue.used
+        count += 1u64
+    }
+    queue.count = 0u64
+    queue.used = 0u32
+    count
+}
+
+// Collide every queued pair of spheres in 8-wide 256-bit SIMD batches and empty the queue.
 pkg fn flush_balls(
     mut rows: List[CachedPair],
     mut fours: List[PairFour],
@@ -1481,11 +1852,7 @@ pkg fn flush_balls(
     mut queue: BallQueue,
     poses: List[body.PoseRow],
 ) noalloc {
-    let mut count = queue.count
-    if queue.used > 0u32 {
-        queue.meta[count].used = queue.used
-        count += 1u64
-    }
+    let count = end_queue(mut queue)
     if count == 0u64 {
         return
     }
@@ -1494,9 +1861,34 @@ pkg fn flush_balls(
     balls_tf_inv(mut queue.batches, count)
     balls_sphere_gap(mut queue.batches, count)
     balls_world_points(mut queue.batches, count)
-    store_balls(mut rows, mut fours, mut eights, queue.meta, queue.batches, count)
-    queue.count = 0u64
-    queue.used = 0u32
+    store_balls(mut rows, mut fours, mut eights, queue.meta, queue.batches, count, 0u32)
+}
+
+// The same for pairs of capsules.
+pkg fn flush_capsules(
+    mut rows: List[CachedPair],
+    mut fours: List[PairFour],
+    mut eights: List[PairEight],
+    mut queue: CapsuleQueue,
+    poses: List[body.PoseRow],
+) noalloc {
+    let count = end_queue(mut queue.pairs)
+    if count == 0u64 {
+        return
+    }
+    gather_balls(mut queue.pairs.batches, mut queue.pairs.meta, count, poses)
+    balls_load_turns(mut queue.pairs.batches, queue.pairs.meta, count, poses)
+    balls_tf_inv(mut queue.pairs.batches, count)
+    load_axes(mut queue.axes, queue.pairs.meta, count, queue.ends)
+    turn_axes(mut queue.axes, queue.pairs.batches, count)
+    multiply_axes(mut queue.axes, count)
+    nearest_on_axes(mut queue.axes, count)
+    if !part_axes(mut queue.axes, mut queue.pairs.batches, count) {
+        cross_axes(queue.axes, mut queue.pairs.batches, count)
+    }
+    meet_axes(queue.axes, mut queue.pairs.batches, count)
+    balls_world_points(mut queue.pairs.batches, count)
+    store_balls(mut rows, mut fours, mut eights, queue.pairs.meta, queue.pairs.batches, count, 1u32)
 }
 
 pkg fn set_drift(mut pair: CachedPair, drift: Lane) noalloc {
@@ -1732,7 +2124,10 @@ pub type PairWalk {
     any_fast: bool,
     reordered: bool,
     parted: bool,
+    // Whether a body of the walk is a capsule.
+    met_capsule: bool,
     balls: BallQueue,
+    capsules: CapsuleQueue,
 }
 
 fn new_pair_walk(cap: u64) -> PairWalk {
@@ -1779,21 +2174,27 @@ fn new_pair_walk(cap: u64) -> PairWalk {
         any_fast: false,
         reordered: false,
         parted: false,
+        met_capsule: false,
         balls: new_ball_queue(),
+        capsules: new_capsule_queue(),
     )
 }
 
 // Start a walk over at most `candidates` pairs of at most `bodies` bodies.
 pkg fn start_walk(mut walk: PairWalk, candidates: u64, bodies: u64) {
     clear_misses(mut walk, candidates)
-    ensure_ball_room(mut walk.balls, candidates)
+    walk.met_capsule = false
+    ensure_queue_room(mut walk, candidates)
     walk.balls.count = 0u64
     walk.balls.used = 0u32
+    walk.capsules.pairs.count = 0u64
+    walk.capsules.pairs.used = 0u32
     if bodies > list.len(walk.bodies) {
         let more = bodies - list.len(walk.bodies)
         list.fill(mut walk.bodies, more, 0u32)
         list.fill(mut walk.body_spin, more, 0.0f32)
         list.fill(mut walk.body_lc, more, 0.0f32)
+        list.fill(mut walk.capsules.ends, more, [0.0f32; 8])
     }
     walk.count = 0u64
     walk.body_count = 0u64
@@ -1884,6 +2285,14 @@ pkg fn compact_misses(mut walk: PairWalk, dropped: Inline[u64, 32], count: u32) 
     }
     walk.miss_count = dst
     walk.sorted_misses = sorted
+}
+
+// Note the axis of a capsule the walk meets.
+pkg fn meet_capsule(mut walk: PairWalk, idx: u32, capsule: math3d.Capsule) noalloc {
+    let a = capsule.a
+    let b = capsule.b
+    walk.capsules.ends[int.widen(idx)] = [a.x, a.y, a.z, capsule.radius, b.x, b.y, b.z, 0.0f32]
+    walk.met_capsule = true
 }
 
 // Note a body the walk meets. A walk that wakes a body meets the others again, and is not kept.
