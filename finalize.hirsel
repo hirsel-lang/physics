@@ -515,45 +515,55 @@ fn turn_rows(mut movers: List[body.Mover], mut moves: List[body.Move], at: u64, 
 }
 
 // R * I * R^T, of which the upper triangle is kept.
+// One pass for each row of the result, so that the values of a pass fit in the registers.
 fn turn_inertia(movers: List[body.Mover], mut moves: List[body.Move], at: u64, end: u64) noalloc {
     for g in at .. end {
         let i = movers[g].inv_inertia
-        let rx = moves[g - at].rx
-        let ry = moves[g - at].ry
-        let rz = moves[g - at].rz
+        let rx = contact.Wide8(x: moves[g - at].rx.x, y: moves[g - at].ry.x, z: moves[g - at].rz.x)
         let ix = contact.Wide8(x: i.xx, y: i.xy, z: i.xz)
         let iy = contact.Wide8(x: i.xy, y: i.yy, z: i.yz)
         let iz = contact.Wide8(x: i.xz, y: i.yz, z: i.zz)
-        let rows_x = contact.Wide8(x: rx.x, y: ry.x, z: rz.x)
-        let rows_y = contact.Wide8(x: rx.y, y: ry.y, z: rz.y)
-        let rows_z = contact.Wide8(x: rx.z, y: ry.z, z: rz.z)
-        let tx = contact.Wide8(
-            x: contact.dot8(rows_x, ix),
-            y: contact.dot8(rows_x, iy),
-            z: contact.dot8(rows_x, iz),
+        let t = contact.Wide8(
+            x: contact.dot8(rx, ix),
+            y: contact.dot8(rx, iy),
+            z: contact.dot8(rx, iz),
         )
+        let ry = contact.Wide8(x: moves[g - at].rx.y, y: moves[g - at].ry.y, z: moves[g - at].rz.y)
+        let rz = contact.Wide8(x: moves[g - at].rx.z, y: moves[g - at].ry.z, z: moves[g - at].rz.z)
         moves[g - at]
             .upper = contact.Wide8(
-            x: contact.dot8(tx, rows_x),
-            y: contact.dot8(tx, rows_y),
-            z: contact.dot8(tx, rows_z),
+            x: contact.dot8(t, rx),
+            y: contact.dot8(t, ry),
+            z: contact.dot8(t, rz),
         )
-        let ty = contact.Wide8(
-            x: contact.dot8(rows_y, ix),
-            y: contact.dot8(rows_y, iy),
-            z: contact.dot8(rows_y, iz),
+    }
+    for g in at .. end {
+        let i = movers[g].inv_inertia
+        let ry = contact.Wide8(x: moves[g - at].rx.y, y: moves[g - at].ry.y, z: moves[g - at].rz.y)
+        let ix = contact.Wide8(x: i.xx, y: i.xy, z: i.xz)
+        let iy = contact.Wide8(x: i.xy, y: i.yy, z: i.yz)
+        let iz = contact.Wide8(x: i.xz, y: i.yz, z: i.zz)
+        let t = contact.Wide8(
+            x: contact.dot8(ry, ix),
+            y: contact.dot8(ry, iy),
+            z: contact.dot8(ry, iz),
         )
-        let tz = contact.Wide8(
-            x: contact.dot8(rows_z, ix),
-            y: contact.dot8(rows_z, iy),
-            z: contact.dot8(rows_z, iz),
+        let rz = contact.Wide8(x: moves[g - at].rx.z, y: moves[g - at].ry.z, z: moves[g - at].rz.z)
+        moves[g - at].lower.x = contact.dot8(t, ry)
+        moves[g - at].lower.y = contact.dot8(t, rz)
+    }
+    for g in at .. end {
+        let i = movers[g].inv_inertia
+        let rz = contact.Wide8(x: moves[g - at].rx.z, y: moves[g - at].ry.z, z: moves[g - at].rz.z)
+        let ix = contact.Wide8(x: i.xx, y: i.xy, z: i.xz)
+        let iy = contact.Wide8(x: i.xy, y: i.yy, z: i.yz)
+        let iz = contact.Wide8(x: i.xz, y: i.yz, z: i.zz)
+        let t = contact.Wide8(
+            x: contact.dot8(rz, ix),
+            y: contact.dot8(rz, iy),
+            z: contact.dot8(rz, iz),
         )
-        moves[g - at]
-            .lower = contact.Wide8(
-            x: contact.dot8(ty, rows_y),
-            y: contact.dot8(ty, rows_z),
-            z: contact.dot8(tz, rows_z),
-        )
+        moves[g - at].lower.z = contact.dot8(t, rz)
     }
 }
 

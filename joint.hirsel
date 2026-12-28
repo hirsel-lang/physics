@@ -4385,22 +4385,27 @@ pkg fn integrate_lots(
         cap_held_lots(mut plan, mut bodies, max_linear_speed, max_ang_speed)
     }
     for m in at .. end {
+        // The position is done before the rotation, which needs the registers.
         let l = plan.moves[m]
-        let lot = view plan.lots[l]
+        let at_start = view plan.lots[l]
         let v = contact.Wide8(
-            x: inline.lanes(lot.motion, 0u64),
-            y: inline.lanes(lot.motion, 8u64),
-            z: inline.lanes(lot.motion, 16u64),
+            x: inline.lanes(at_start.motion, 0u64),
+            y: inline.lanes(at_start.motion, 8u64),
+            z: inline.lanes(at_start.motion, 16u64),
         )
+        let px: contact.Lane8 = inline.lanes(at_start.motion, 88u64)
+        let py: contact.Lane8 = inline.lanes(at_start.motion, 96u64)
+        let pz: contact.Lane8 = inline.lanes(at_start.motion, 104u64)
+        let np = contact.add8(contact.Wide8(x: px, y: py, z: pz), contact.scale8(step, v))
+        inline.set_lanes(mut plan.lots[l].motion, 88u64, np.x)
+        inline.set_lanes(mut plan.lots[l].motion, 96u64, np.y)
+        inline.set_lanes(mut plan.lots[l].motion, 104u64, np.z)
+        let lot = view plan.lots[l]
         let w = contact.Wide8(
             x: inline.lanes(lot.motion, 24u64),
             y: inline.lanes(lot.motion, 32u64),
             z: inline.lanes(lot.motion, 40u64),
         )
-        let px: contact.Lane8 = inline.lanes(lot.motion, 88u64)
-        let py: contact.Lane8 = inline.lanes(lot.motion, 96u64)
-        let pz: contact.Lane8 = inline.lanes(lot.motion, 104u64)
-        let np = contact.add8(contact.Wide8(x: px, y: py, z: pz), contact.scale8(step, v))
         let q = contact.Wide8(
             x: inline.lanes(lot.motion, 56u64),
             y: inline.lanes(lot.motion, 64u64),
@@ -4442,9 +4447,6 @@ pkg fn integrate_lots(
             80u64,
             simd.select(sound, simd.mul(scale, s), one),
         )
-        inline.set_lanes(mut plan.lots[l].motion, 88u64, np.x)
-        inline.set_lanes(mut plan.lots[l].motion, 96u64, np.y)
-        inline.set_lanes(mut plan.lots[l].motion, 104u64, np.z)
     }
 }
 
