@@ -979,6 +979,21 @@ pkg fn set_island_link(mut store: BodyStore, idx: u32, root: u32) noalloc {
     store.life.island_id[int.widen(idx)] = root
 }
 
+// When no dynamic-dynamic contact, joint or grounded tire links active bodies, each active body
+// forms its own island and sleeps as soon as its own timer reaches its threshold.
+pkg fn settle_solo_islands(mut store: BodyStore) noalloc {
+    let sleep_flags = BODY_FLAG_DYNAMIC | BODY_FLAG_ENABLE_SLEEP
+    for k in 0u32 .. store.active_count {
+        let i = store.active[int.widen(k)]
+        let i64: u64 = int.widen(i)
+        store.life.island_id[i64] = i
+        if (store.sims.flags[i] & sleep_flags) == sleep_flags
+            && !float.lt(store.life.sleep_time[i64], store.metas.time_to_sleep[i]) {
+            put_to_sleep(mut store, i)
+        }
+    }
+}
+
 // Put an awake body to sleep: it keeps its pose and loses its velocity.
 pkg fn put_to_sleep(mut store: BodyStore, idx: u32) noalloc {
     let i64: u64 = int.widen(idx)

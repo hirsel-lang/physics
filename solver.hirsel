@@ -861,6 +861,167 @@ fn store_free_picked(
     }
 }
 
+type Rows4 {
+    a: contact.Lane,
+    b: contact.Lane,
+    c: contact.Lane,
+    d: contact.Lane,
+}
+
+fn down4(m: contact.Wide3, w: contact.Lane) -> Rows4 noalloc {
+    let t0 = simd.shuffle(m.x, m.y, [0u8, 1, 4, 5])
+    let t1 = simd.shuffle(m.z, w, [0u8, 1, 4, 5])
+    let t2 = simd.shuffle(m.x, m.y, [2u8, 3, 6, 7])
+    let t3 = simd.shuffle(m.z, w, [2u8, 3, 6, 7])
+    Rows4(
+        a: simd.shuffle(t0, t1, [0u8, 2, 4, 6]),
+        b: simd.shuffle(t0, t1, [1u8, 3, 5, 7]),
+        c: simd.shuffle(t2, t3, [0u8, 2, 4, 6]),
+        d: simd.shuffle(t2, t3, [1u8, 3, 5, 7]),
+    )
+}
+
+fn prepare_integration_four(
+    mut bodies: body.BodyStore,
+    cfg: SolverConfig,
+    ctx: StepContext,
+    no_joints: bool,
+    have_contacts: bool,
+    hold_lots: bool,
+    nodes: List[joint.JointNode],
+    active: u64,
+) noalloc {
+    let h = ctx.h
+    let step: contact.Lane = simd.splat(h)
+    let one: contact.Lane = simd.splat(1.0f32)
+    let zero: contact.Lane = simd.splat(0.0f32)
+    let no_bits: Simd[u32, 4] = simd.splat(0u32)
+    let rest = body.REST_POSE
+    let identity: contact.Lane = inline.lanes(rest.row, 4u64)
+    let unturned = simd.to_bits(identity)
+    let max_sq = cfg.max_linear_speed * cfg.max_linear_speed
+    let i0 = bodies.active[0]
+    let i1 = if active > 1u64 {
+        bodies.active[1]
+    } else {
+        i0
+    }
+    let i2 = if active > 2u64 {
+        bodies.active[2]
+    } else {
+        i1
+    }
+    let i3 = if active > 3u64 {
+        bodies.active[3]
+    } else {
+        i2
+    }
+    let mut lin_arr: Inline[f32, 4] = [0.0f32; 4]
+    let mut ang_arr: Inline[f32, 4] = [0.0f32; 4]
+    let mut dvs: Inline[Inline[f32, 4], 4] = [[0.0f32; 4]; 4]
+    let passes = if active > 0u64 {
+        1u64
+    } else {
+        0u64
+    }
+    for _ in 0u64 .. passes {
+        let dm0: contact.Lane = inline.lanes(bodies.damping_mass[int.widen(i0)], 0u64)
+        let dm1: contact.Lane = inline.lanes(bodies.damping_mass[int.widen(i1)], 0u64)
+        let dm2: contact.Lane = inline.lanes(bodies.damping_mass[int.widen(i2)], 0u64)
+        let dm3: contact.Lane = inline.lanes(bodies.damping_mass[int.widen(i3)], 0u64)
+        let dms = down4(contact.Wide3(x: dm0, y: dm1, z: dm2), dm3)
+        let lin_damps = simd.div(one, simd.add(one, simd.mul(step, dms.a)))
+        let ang_damps = simd.div(one, simd.add(one, simd.mul(step, dms.b)))
+        let gs = simd.select(simd.gt(dms.c, zero), dms.d, zero)
+        let fall = simd.mul(step, gs)
+        let dv_all = down4(
+            contact.Wide3(
+                x: simd.mul(fall, simd.splat(cfg.gravity.x)),
+                y: simd.mul(fall, simd.splat(cfg.gravity.y)),
+                z: simd.mul(fall, simd.splat(cfg.gravity.z)),
+            ),
+            zero,
+        )
+        inline.set_lanes(mut lin_arr, 0u64, lin_damps)
+        inline.set_lanes(mut ang_arr, 0u64, ang_damps)
+        inline.set_lanes(mut dvs[0], 0u64, dv_all.a)
+        inline.set_lanes(mut dvs[1], 0u64, dv_all.b)
+        inline.set_lanes(mut dvs[2], 0u64, dv_all.c)
+        inline.set_lanes(mut dvs[3], 0u64, dv_all.d)
+    }
+    let mut count = 0u32
+    let mut gyros = false
+    for k in 0u64 .. active {
+        let i = bodies.active[k]
+        if hold_lots && nodes[int.widen(i)].lot != 0u32 {
+            continue
+        }
+        let gyro = (bodies.sims.flags[i] & body.BODY_FLAG_ENABLE_GYRO) != 0u32
+        let lin_damp = lin_arr[k]
+        let ang_damp = ang_arr[k]
+        let linear_damping: contact.Lane = simd.splat(lin_damp)
+        let angular_damping: contact.Lane = simd.splat(ang_damp)
+        let dv: contact.Lane = inline.lanes(dvs[k], 0u64)
+        if no_joints && !gyro && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
+            let start = bodies.states.motion[i]
+            let start_w: contact.Lane = inline.lanes(start.row, 4u64)
+            let spin = simd.eq(simd.to_bits(start_w), no_bits)
+            let pose = bodies.states.pose[i]
+            let turned: contact.Lane = inline.lanes(pose.row, 4u64)
+            if (simd.bitmask(spin) & 7u64) == 7u64
+                && simd.bitmask(simd.eq(simd.to_bits(turned), unturned)) == 15u64
+                && math.is_finite(ang_damp) {
+                let mut v: contact.Lane = inline.lanes(start.row, 0u64)
+                let mut p: contact.Lane = inline.lanes(pose.row, 0u64)
+                let square = simd.mul(v, v)
+                if cfg.substep_count != 0u32
+                    && float.eq(lin_damp, 1.0)
+                    && (simd.bitmask(simd.eq(simd.to_bits(dv), no_bits)) & 7u64) == 7u64
+                    && float.le(
+                        simd.extract(square, 0) + simd.extract(square, 1) + simd.extract(square, 2),
+                        max_sq,
+                    ) {
+                    v = simd.add(zero, v)
+                    let dp = simd.mul(step, v)
+                    for _ in 0u32 .. cfg.substep_count {
+                        p = simd.add(p, dp)
+                    }
+                } else {
+                    for _ in 0u32 .. cfg.substep_count {
+                        v = simd.add(dv, simd.mul(linear_damping, v))
+                        let square = simd.mul(v, v)
+                        let speed_sq = simd.extract(square, 0)
+                            + simd.extract(square, 1)
+                            + simd.extract(square, 2)
+                        if float.gt(speed_sq, max_sq) {
+                            let ratio = cfg.max_linear_speed / float.sqrt(speed_sq)
+                            let shrink: contact.Lane = simd.splat(ratio)
+                            v = simd.mul(shrink, v)
+                            bodies.sims.flags[i] |= body.BODY_FLAG_SPEED_CAPPED
+                        }
+                        p = simd.add(p, simd.mul(step, v))
+                    }
+                }
+                inline.set_lanes(mut bodies.states.motion[i].row, 0u64, v)
+                inline.set_lanes(mut bodies.states.pose[i].row, 0u64, p)
+                continue
+            }
+        }
+        let at_row: u64 = int.widen(count)
+        bodies.integration[at_row].index = i
+        bodies.integration[at_row].gyro = gyro
+        inline.set_lanes(mut bodies.integration[at_row].damping, 0u64, linear_damping)
+        inline.set_lanes(mut bodies.integration[at_row].damping, 4u64, angular_damping)
+        inline.set_lanes(mut bodies.integration[at_row].gain, 0u64, dv)
+        inline.set_lanes(mut bodies.integration[at_row].gain, 4u64, zero)
+        bodies.awake_rows[0][at_row] = i
+        gyros = gyros || gyro
+        count += 1u32
+    }
+    bodies.awake_count = count
+    bodies.gyros = gyros
+}
+
 // Forces, damping and world inertia remain constant throughout the substeps.
 pkg fn prepare_integration(
     mut bodies: body.BodyStore,
@@ -885,9 +1046,21 @@ pkg fn prepare_integration_with(
     body.list_awake(mut bodies)
     let active: u64 = int.widen(bodies.active_count)
     if active == 0u64 {
-        bodies.awake_rows[0] = [bodies.capacity; 8]
         bodies.awake_count = 0u32
         bodies.gyros = false
+        return
+    }
+    if active <= 4u64 && !bodies.has_wrench {
+        prepare_integration_four(
+            mut bodies,
+            cfg,
+            ctx,
+            no_joints,
+            have_contacts,
+            hold_lots,
+            nodes,
+            active,
+        )
         return
     }
     finalize.list_movers(mut bodies)
@@ -1212,7 +1385,23 @@ fn gain_speed(
     rows: List[body.Integration],
     count: u32,
 ) noalloc {
-    let pairs = (int.widen(count) + 1u64) >> 1u64
+    let n: u64 = int.widen(count)
+    if n < 8u64 {
+        for k in 0u64 .. n {
+            let a = view rows[k]
+            let i = a.index
+            let v0: contact.Lane = inline.lanes(states.motion[i].row, 0u64)
+            let v1: contact.Lane = inline.lanes(states.motion[i].row, 4u64)
+            let d0: contact.Lane = inline.lanes(a.damping, 0u64)
+            let d1: contact.Lane = inline.lanes(a.damping, 4u64)
+            let g0: contact.Lane = inline.lanes(a.gain, 0u64)
+            let g1: contact.Lane = inline.lanes(a.gain, 4u64)
+            inline.set_lanes(mut states.motion[i].row, 0u64, simd.add(g0, simd.mul(d0, v0)))
+            inline.set_lanes(mut states.motion[i].row, 4u64, simd.add(g1, simd.mul(d1, v1)))
+        }
+        return
+    }
+    let pairs = (n + 1u64) >> 1u64
     for i in 0u64 .. pairs {
         let a = view rows[i * 2u64]
         let b = view rows[i * 2u64 + 1u64]
@@ -1309,6 +1498,115 @@ fn cap_speed(
     }
 }
 
+fn step_positions_four(
+    mut bodies: body.BodyStore,
+    h: f32,
+    lin_sq: f32,
+    ang_sq: f32,
+    n: u64,
+    allow_cap: bool,
+) -> bool noalloc {
+    let i0 = bodies.awake_rows[0][0]
+    let i1 = if n > 1u64 {
+        bodies.awake_rows[0][1]
+    } else {
+        i0
+    }
+    let i2 = if n > 2u64 {
+        bodies.awake_rows[0][2]
+    } else {
+        i1
+    }
+    let i3 = if n > 3u64 {
+        bodies.awake_rows[0][3]
+    } else {
+        i2
+    }
+    let cap_arr: Inline[f32, 8] = [lin_sq, lin_sq, lin_sq, lin_sq, ang_sq, ang_sq, ang_sq, ang_sq]
+    let low_arr: Inline[f32, 8] = [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let step: contact.Lane8 = simd.splat(h)
+    let half: contact.Lane8 = simd.splat(0.5f32)
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let one: contact.Lane8 = simd.splat(1.0f32)
+    let tiny: contact.Lane8 = simd.splat(1000.0 * math.FLT_MIN)
+    let passes = if n > 0u64 {
+        1u64
+    } else {
+        0u64
+    }
+    for _ in 0u64 .. passes {
+        let cap_sq: contact.Lane8 = inline.lanes(cap_arr, 0u64)
+        let vw = contact.across8(
+            inline.lanes(bodies.states.motion[i0].row, 0u64),
+            inline.lanes(bodies.states.motion[i1].row, 0u64),
+            inline.lanes(bodies.states.motion[i2].row, 0u64),
+            inline.lanes(bodies.states.motion[i3].row, 0u64),
+        )
+        let over = simd.gt(contact.dot8(vw, vw), cap_sq)
+        bodies.moves[0].v.x = simd.select(over, one, zero)
+        bodies.moves[0].w = contact.scale8(step, vw)
+        let pq = contact.down8(
+            contact.Wide8(
+                x: inline.lanes(bodies.states.pose[i0].row, 0u64),
+                y: inline.lanes(bodies.states.pose[i1].row, 0u64),
+                z: inline.lanes(bodies.states.pose[i2].row, 0u64),
+            ),
+            inline.lanes(bodies.states.pose[i3].row, 0u64),
+        )
+        bodies.moves[0].low = contact.Wide8(x: pq.a, y: pq.b, z: pq.c)
+        bodies.moves[0].v.y = pq.d
+    }
+    if allow_cap && simd.any(simd.gt(bodies.moves[0].v.x, zero)) {
+        return true
+    }
+    for _ in 0u64 .. passes {
+        let low_val: contact.Lane8 = inline.lanes(low_arr, 0u64)
+        let low_mask = simd.gt(low_val, zero)
+        let step_vw = bodies.moves[0].w
+        let qx = bodies.moves[0].low.x
+        let qy = bodies.moves[0].low.y
+        let qz = bodies.moves[0].low.z
+        let qw = bodies.moves[0].v.y
+        let np_x = simd.add(qx, step_vw.x)
+        let np_y = simd.add(qy, step_vw.y)
+        let np_z = simd.add(qz, step_vw.z)
+        let d = contact.scale8(half, step_vw)
+        let cross_x = simd.sub(simd.mul(d.y, qz), simd.mul(d.z, qy))
+        let cross_y = simd.sub(simd.mul(d.z, qx), simd.mul(d.x, qz))
+        let cross_z = simd.sub(simd.mul(d.x, qy), simd.mul(d.y, qx))
+        let dot = simd.add(simd.add(simd.mul(d.x, qx), simd.mul(d.y, qy)), simd.mul(d.z, qz))
+        let x = simd.add(qx, simd.add(cross_x, simd.mul(qw, d.x)))
+        let y = simd.add(qy, simd.add(cross_y, simd.mul(qw, d.y)))
+        let z = simd.add(qz, simd.add(cross_z, simd.mul(qw, d.z)))
+        let s = simd.sub(qw, dot)
+        let length = simd.add(
+            simd.add(simd.add(simd.mul(x, x), simd.mul(y, y)), simd.mul(z, z)),
+            simd.mul(s, s),
+        )
+        let sound = simd.gt(length, tiny)
+        let scale = simd.div(one, simd.sqrt(length))
+        let nqx = simd.select(sound, simd.mul(scale, x), zero)
+        let nqy = simd.select(sound, simd.mul(scale, y), zero)
+        let nqz = simd.select(sound, simd.mul(scale, z), zero)
+        let nqs = simd.select(sound, simd.mul(scale, s), one)
+        bodies.moves[0]
+            .high = contact.Wide8(
+            x: simd.select(low_mask, np_x, nqx),
+            y: simd.select(low_mask, np_y, nqy),
+            z: simd.select(low_mask, np_z, nqz),
+        )
+        bodies.moves[0].v.z = simd.select(low_mask, zero, nqs)
+    }
+    for _ in 0u64 .. passes {
+        let res = contact.down8(bodies.moves[0].high, bodies.moves[0].v.z)
+        inline.set_lanes(mut bodies.states.pose[i0].row, 0u64, res.a)
+        inline.set_lanes(mut bodies.states.pose[i1].row, 0u64, res.b)
+        inline.set_lanes(mut bodies.states.pose[i2].row, 0u64, res.c)
+        inline.set_lanes(mut bodies.states.pose[i3].row, 0u64, res.d)
+    }
+    false
+}
+
 // Move and turn the awake bodies, in the operation order of Box3D solver.c:166-209. As in
 // `contact.push_span`, each part is a loop of its own over a few groups.
 pkg fn integrate_positions(
@@ -1317,7 +1615,22 @@ pkg fn integrate_positions(
     inv_dt: f32,
     max_linear_speed: f32,
 ) noalloc {
+    let n: u64 = int.widen(bodies.awake_count)
+    if n == 0u64 {
+        return
+    }
     let max_ang_speed = math.MAX_ROTATION * inv_dt
+    if n <= 4u64 {
+        let lin_sq = max_linear_speed * max_linear_speed
+        let ang_sq = max_ang_speed * max_ang_speed
+        if step_positions_four(mut bodies, h, lin_sq, ang_sq, n, true) {
+            for k in 0u64 .. n {
+                cap_speed(mut bodies, bodies.awake_rows[0][k], max_linear_speed, max_ang_speed)
+            }
+            let _ = step_positions_four(mut bodies, h, lin_sq, ang_sq, n, false)
+        }
+        return
+    }
     let max_lin_sq: contact.Lane8 = simd.splat(max_linear_speed * max_linear_speed)
     let max_ang_sq: contact.Lane8 = simd.splat(max_ang_speed * max_ang_speed)
     let step: contact.Lane8 = simd.splat(h)
@@ -1825,121 +2138,39 @@ pkg fn finalize_bodies_with_joints(
 ) noalloc {
     let n = bodies.count
     let half_inv_dt = 0.5 * ctx.inv_dt
-    finalize.list_movers(mut bodies)
-    broadphase.start_left(mut broad, bodies)
     let clear_flags = bodies.has_fast_flags
     let had_sleep = body.has_sleep_times(bodies)
     let mut any_slept_step = false
     let mut any_fast_step = false
     let mut sweep_count = 0u64
     let count: u64 = int.widen(bodies.active_count)
-    let rows = (count + 7) / 8
-    let full_rows = count >> 3u64
-    let mut at = 0u64
-    while at < rows {
-        let mut end = at + finalize.SPAN
-        if end >= rows {
-            end = rows
-        }
-        finalize.move_rows(
-            mut bodies.movers,
-            bodies.mover_ids,
-            bodies.states,
-            mut bodies.moves,
-            at,
-            end,
-            ctx.dt,
-            half_inv_dt,
-            cfg.enable_sleep,
-            cfg.enable_continuous,
-        )
-        broadphase.note_left(mut broad, bodies.moves, at, end)
-        let mut any_fast = 0u64
-        for g in at .. end {
-            let ids = view bodies.mover_ids[g]
-            let first = g * 8u64
-            let width = if count - first < 8u64 {
-                count - first
-            } else {
-                8u64
+    if count > 0u64 {
+        finalize.list_movers(mut bodies)
+        broadphase.start_left(mut broad, bodies)
+        let rows = (count + 7) / 8
+        let full_rows = count >> 3u64
+        let mut at = 0u64
+        while at < rows {
+            let mut end = at + finalize.SPAN
+            if end >= rows {
+                end = rows
             }
-            let valid = if width < 8u64 {
-                (1u64 << width) - 1u64
-            } else {
-                255u64
-            }
-            let sleeping = bodies.moves[g - at].sleeping & valid
-            if sleeping == 0u64 {
-                if had_sleep {
-                    body.clear_sleep_times(mut bodies, ids, width)
-                }
-            } else {
-                any_slept_step = true
-                body.advance_sleep_times(mut bodies, ids, width, sleeping, ctx.dt)
-            }
-            let fast = bodies.moves[g - at].fast & valid
-            if fast != 0u64 {
-                any_fast |= fast
-                let mut need = if !static_world.is_empty {
-                    fast
-                } else {
-                    broadphase.swept_mask(broad, g, ids, fast)
-                }
-                while need != 0u64 {
-                    let lane: u64 = int.widen(int.trailing_zeros(need))
-                    need = need & (need - 1u64)
-                    let i = ids[lane]
-                    bodies.sweeps[
-                        sweep_count
-                    ] = body.Sweep(
-                        k: int.truncate(first + lane),
-                        bounds: bodies.metas.aabb[i],
-                        center: body.body_center(bodies, i),
-                        rotation: body.body_rotation(bodies, i),
-                    )
-                    sweep_count += 1
-                }
-            }
-        }
-        let full_end = if end > full_rows {
-            full_rows
-        } else {
-            end
-        }
-        if at < full_end {
-            if clear_flags {
-                finalize.clear_fast_flags(bodies.mover_ids, mut bodies.sims, at, full_end)
-            }
-            finalize.store_rows_plain(
+            finalize.move_rows(
+                mut bodies.movers,
                 bodies.mover_ids,
-                bodies.moves,
-                mut bodies.turned,
-                mut bodies.positions,
-                mut bodies.turns,
-                mut bodies.states,
-                mut bodies.metas,
+                bodies.states,
+                mut bodies.moves,
                 at,
-                full_end,
+                end,
+                ctx.dt,
+                half_inv_dt,
+                cfg.enable_sleep,
+                cfg.enable_continuous,
             )
-        }
-        if full_end < end {
-            let tail_width = count - full_end * 8u64
-            finalize.store_tail(
-                bodies.mover_ids[full_end],
-                bodies.moves[full_end - at],
-                mut bodies.sims,
-                mut bodies.turned,
-                mut bodies.positions,
-                mut bodies.turns,
-                mut bodies.states,
-                mut bodies.metas,
-                tail_width,
-                clear_flags,
-            )
-        }
-        if any_fast != 0u64 {
-            any_fast_step = true
+            broadphase.note_left(mut broad, bodies.moves, at, end)
+            let mut any_fast = 0u64
             for g in at .. end {
+                let ids = view bodies.mover_ids[g]
                 let first = g * 8u64
                 let width = if count - first < 8u64 {
                     count - first
@@ -1951,18 +2182,102 @@ pkg fn finalize_bodies_with_joints(
                 } else {
                     255u64
                 }
-                let mut fast = bodies.moves[g - at].fast & valid
+                let sleeping = bodies.moves[g - at].sleeping & valid
+                if sleeping == 0u64 {
+                    if had_sleep {
+                        body.clear_sleep_times(mut bodies, ids, width)
+                    }
+                } else {
+                    any_slept_step = true
+                    body.advance_sleep_times(mut bodies, ids, width, sleeping, ctx.dt)
+                }
+                let fast = bodies.moves[g - at].fast & valid
                 if fast != 0u64 {
-                    let ids = view bodies.mover_ids[g]
-                    while fast != 0u64 {
-                        let lane: u64 = int.widen(int.trailing_zeros(fast))
-                        fast = fast & (fast - 1u64)
-                        bodies.sims.flags[ids[lane]] |= body.BODY_FLAG_IS_FAST
+                    any_fast |= fast
+                    let mut need = if !static_world.is_empty {
+                        fast
+                    } else {
+                        broadphase.swept_mask(broad, g, ids, fast)
+                    }
+                    while need != 0u64 {
+                        let lane: u64 = int.widen(int.trailing_zeros(need))
+                        need = need & (need - 1u64)
+                        let i = ids[lane]
+                        bodies.sweeps[
+                            sweep_count
+                        ] = body.Sweep(
+                            k: int.truncate(first + lane),
+                            bounds: bodies.metas.aabb[i],
+                            center: body.body_center(bodies, i),
+                            rotation: body.body_rotation(bodies, i),
+                        )
+                        sweep_count += 1
                     }
                 }
             }
+            let full_end = if end > full_rows {
+                full_rows
+            } else {
+                end
+            }
+            if at < full_end {
+                if clear_flags {
+                    finalize.clear_fast_flags(bodies.mover_ids, mut bodies.sims, at, full_end)
+                }
+                finalize.store_rows_plain(
+                    bodies.mover_ids,
+                    bodies.moves,
+                    mut bodies.turned,
+                    mut bodies.positions,
+                    mut bodies.turns,
+                    mut bodies.states,
+                    mut bodies.metas,
+                    at,
+                    full_end,
+                )
+            }
+            if full_end < end {
+                let tail_width = count - full_end * 8u64
+                finalize.store_tail(
+                    bodies.mover_ids[full_end],
+                    bodies.moves[full_end - at],
+                    mut bodies.sims,
+                    mut bodies.turned,
+                    mut bodies.positions,
+                    mut bodies.turns,
+                    mut bodies.states,
+                    mut bodies.metas,
+                    tail_width,
+                    clear_flags,
+                )
+            }
+            if any_fast != 0u64 {
+                any_fast_step = true
+                for g in at .. end {
+                    let first = g * 8u64
+                    let width = if count - first < 8u64 {
+                        count - first
+                    } else {
+                        8u64
+                    }
+                    let valid = if width < 8u64 {
+                        (1u64 << width) - 1u64
+                    } else {
+                        255u64
+                    }
+                    let mut fast = bodies.moves[g - at].fast & valid
+                    if fast != 0u64 {
+                        let ids = view bodies.mover_ids[g]
+                        while fast != 0u64 {
+                            let lane: u64 = int.widen(int.trailing_zeros(fast))
+                            fast = fast & (fast - 1u64)
+                            bodies.sims.flags[ids[lane]] |= body.BODY_FLAG_IS_FAST
+                        }
+                    }
+                }
+            }
+            at = end
         }
-        at = end
     }
     if bodies.has_wrench {
         finalize.clear_wrenches(mut bodies)
@@ -2025,6 +2340,26 @@ pkg fn finalize_bodies_with_joints(
                 }
             }
             bodies.settled = true
+        }
+        let mut any_edge = !list.is_empty(distance)
+            || !list.is_empty(weld)
+            || !list.is_empty(revolute)
+            || !list.is_empty(spherical)
+            || veh_count > 0u32
+        if !any_edge {
+            let cc = pool.count
+            let mut ci: u32 = 0u32
+            while ci < cc {
+                if !pool.contacts.is_static[ci] {
+                    any_edge = true
+                    break
+                }
+                ci += 1u32
+            }
+        }
+        if !any_edge {
+            body.settle_solo_islands(mut bodies)
+            return
         }
         // Contact packing and integration are done. Reuse their per-body scratch as a veto
         // at each root: one member still moving or short of rest keeps the whole island awake.
