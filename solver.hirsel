@@ -353,7 +353,6 @@ fn step_free_const_span(
 
 // Branchless 4-substep integration for free non-spinning bodies; writes output to `low`/`high`
 // leaving `v`/`shift` intact. Returns non-zero if any lane exceeded `max_sq` on any substep.
-// Split into two 2-substep passes so every vector stays in YMM registers without spilling.
 fn step_free_uncapped4(
     mut moves: List[body.Move],
     at: u64,
@@ -365,30 +364,17 @@ fn step_free_uncapped4(
     let max_sq8: contact.Lane8 = simd.splat(max_sq)
     let mut any_over = 0u64
     for g in at .. end {
+        let mut v = moves[g - at].v
+        let mut p = moves[g - at].shift
         let dv = moves[g - at].upper
         let damp = moves[g - at].speed
-        let v1 = contact.add8(dv, contact.scale8(damp, moves[g - at].v))
-        let o1 = simd.gt(contact.dot8(v1, v1), max_sq8)
-        let p1 = contact.add8(moves[g - at].shift, contact.scale8(step, v1))
-        let v2 = contact.add8(dv, contact.scale8(damp, v1))
-        let o2 = simd.gt(contact.dot8(v2, v2), max_sq8)
-        let p2 = contact.add8(p1, contact.scale8(step, v2))
-        any_over |= simd.bitmask(o1 | o2)
-        moves[g - at].low = v2
-        moves[g - at].high = p2
-    }
-    for g in at .. end {
-        let dv = moves[g - at].upper
-        let damp = moves[g - at].speed
-        let v3 = contact.add8(dv, contact.scale8(damp, moves[g - at].low))
-        let o3 = simd.gt(contact.dot8(v3, v3), max_sq8)
-        let p3 = contact.add8(moves[g - at].high, contact.scale8(step, v3))
-        let v4 = contact.add8(dv, contact.scale8(damp, v3))
-        let o4 = simd.gt(contact.dot8(v4, v4), max_sq8)
-        let p4 = contact.add8(p3, contact.scale8(step, v4))
-        any_over |= simd.bitmask(o3 | o4)
-        moves[g - at].low = v4
-        moves[g - at].high = p4
+        for _ in 0u32 .. 4u32 {
+            v = contact.add8(dv, contact.scale8(damp, v))
+            any_over |= simd.bitmask(simd.gt(contact.dot8(v, v), max_sq8))
+            p = contact.add8(p, contact.scale8(step, v))
+        }
+        moves[g - at].low = v
+        moves[g - at].high = p
     }
     any_over
 }
