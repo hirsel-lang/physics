@@ -1170,7 +1170,7 @@ pkg fn sleep_island(mut store: BodyStore, idx: u32) noalloc {
 // Take slot `idx` out of its island: the other members wake, and every member becomes its own island
 // until the next step links them again. The caller wakes the bodies that touch it
 // (`contact.forget_body_and_wake`).
-fn leave_island(mut store: BodyStore, idx: u32) noalloc {
+pkg fn leave_island(mut store: BodyStore, idx: u32) noalloc {
     store.settled = false
     let r = island_of(store, idx)
     let mut j: u32 = 0u32
@@ -1380,10 +1380,15 @@ pub fn set_mass(mut store: BodyStore, id: BodyId, props: shape.MassProperties) n
     let idx = id.index
     let is_dyn = is_dynamic(store, idx)
     check_mass_properties(props, is_dyn)
+    store.sims.flags[idx] = store.sims.flags[idx] | BODY_FLAG_CUSTOM_MASS
+    apply_mass(mut store, idx, props)
+}
+
+pkg fn apply_mass(mut store: BodyStore, idx: u32, props: shape.MassProperties) noalloc {
+    let is_dyn = is_dynamic(store, idx)
     let i64: u64 = int.widen(idx)
     touch(mut store)
     store.sims.contact_revision[idx] = int.wrapping_add(store.sims.contact_revision[idx], 1u32)
-    store.sims.flags[idx] = store.sims.flags[idx] | BODY_FLAG_CUSTOM_MASS
     let old_center = body_center(store, idx)
     let xf = body_transform(store, idx)
     let new_center = math.tf_point(xf, props.center)
@@ -1406,7 +1411,11 @@ pub fn set_mass(mut store: BodyStore, id: BodyId, props: shape.MassProperties) n
     store.sims.max_extent[idx] = max_extent
     if is_dyn {
         store.sims.mass[idx] = props.mass
-        let inv_mass = 1.0 / props.mass
+        let inv_mass = if float.gt(props.mass, 0.0) {
+            1.0 / props.mass
+        } else {
+            0.0
+        }
         store.damping_mass[i64][2] = inv_mass
         let sym_i = math.sym3_from_mat3(props.inertia)
         let sym_inv = math.sym3_from_mat3(math.b3_invert3(props.inertia))

@@ -2012,24 +2012,35 @@ fn shifted_inertia(i: math.SymMat3, mass: f32, d: math.Vec3) -> math.SymMat3 noa
 }
 
 pub fn compound_mass_properties(children: List[ChildShape]) -> MassProperties noalloc {
+    sum_properties(
+        int.narrow(list.len(children)),
+        fn(k: u32) -> (MassProperties, math.Transform) noalloc {
+            (shape_mass_properties(children[k].shape), children[k].pose)
+        },
+    )
+}
+
+pkg fn sum_properties(
+    n: u32,
+    at: scoped fn(u32) -> (MassProperties, math.Transform) noalloc,
+) -> MassProperties noalloc {
     let mut mass = 0.0f32
     let mut center = math.VEC3_ZERO
-    assert(list.len(children) > 0)
-    for child in children {
-        let p = shape_mass_properties(child.shape)
-        let c = math.tf_point(child.pose, p.center)
+    assert(n > 0)
+    for k in 0u32 .. n {
+        let (p, pose) = at(k)
+        let c = math.tf_point(pose, p.center)
         mass += p.mass
         center = math.v3_mul_add(center, p.mass, c)
     }
     if float.gt(mass, 0.0) {
         center = math.v3_scale(1.0 / mass, center)
-
     }
     let mut inertia = math.SYM_MAT3_ZERO
-    for child in children {
-        let p = shape_mass_properties(child.shape)
-        let c = math.tf_point(child.pose, p.center)
-        let rotated = math.sym3_rotate(child.pose.q, math.sym3_from_mat3(p.inertia))
+    for k in 0u32 .. n {
+        let (p, pose) = at(k)
+        let c = math.tf_point(pose, p.center)
+        let rotated = math.sym3_rotate(pose.q, math.sym3_from_mat3(p.inertia))
         inertia = math.sym3_add(inertia, shifted_inertia(rotated, p.mass, math.v3_sub(c, center)))
     }
     MassProperties(mass, center, inertia: math.sym3_to_mat3(inertia))

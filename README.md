@@ -16,7 +16,7 @@ Additional algorithmic mechanisms studied from:
 
 - `math` — Box3D exact-order `f32` math primitives (`Mat3`, `SymMat2`, `SymMat3`, `Transform`, `Softness`, `b3MakeSoft`, `b3Perp`, `b3IntegrateRotation`, `b3QuatFromExponentialMap`, `b3Invert2/3`, `b3Solve2/3`, `b3SolvePointConstraint`), re-exporting `hirsel.ai/math3d` public geometry types (`Vec2`, `Vec3`, `Quat`, `Aabb`, `Capsule`, `Ray`).
 - `shape` — `Sphere`, `Capsule`, `Box` (OBB), `SmallHull` half-edge polyhedra (`make_box_hull`, or `make_convex_hull` from a point cloud: at most 16 corners and 28 faces, coplanar faces merged, Box3D volume-integral mass and inertia; a larger or flat cloud is refused as `TooManyVertices` or `Degenerate`), and the pluggable `StaticWorld` query interface.
-- `body` — `Columns[BodySim]`, `List[BodyState]`, `Columns[BodyMeta]` rigid-body storage with one `Shape` per body in `shapes`, forces/impulses, islands, and sleeping (each body sleeps once its whole island has rested for every member's `BodyDef.time_to_sleep`, default 0.5 s). A body's lifecycle (free, disabled, awake, sleeping, generation, island) is private; `physics` changes it only through `disable_body`, `enable_body`, `sleep_body`, `wake_body` and `recycle_body`, which keep the broad phase, contact cache and islands consistent. A recycled slot is reused by the next `create_body` with a bumped generation, and `is_current` tells a stale `BodyId` apart.
+- `body` — `Columns[BodySim]`, `List[BodyState]`, `Columns[BodyMeta]` rigid-body storage with one or more solid shapes per body, forces/impulses, islands, and sleeping (each body sleeps once its whole island has rested for every member's `BodyDef.time_to_sleep`, default 0.5 s). A body's lifecycle (free, disabled, awake, sleeping, generation, island) is private; `physics` changes it only through `disable_body`, `enable_body`, `sleep_body`, `wake_body` and `recycle_body`, which keep the broad phase, contact cache and islands consistent. A recycled slot is reused by the next `create_body` with a bumped generation, and `is_current` tells a stale `BodyId` apart.
 - `narrowphase` — Sphere/Capsule/Box/SmallHull narrowphase (hull-vs-sphere by exact closest feature, Box3D `b3CollideHullAndSphere`; hull- and box-vs-capsule by `b3CollideHullAndCapsule`, so a capsule lying or standing on a face keeps both ends), SAT + Sutherland-Hodgman + Box3D 4-point manifold reduction (`collide_hulls_unreduced` returns the clip before reduction), and Box3D's GJK distance (`b3ShapeDistance`, on core points with the radii kept apart) and root-finding time of impact (`b3TimeOfImpact`).
 - `voxel_collide` — Shape, box and ray queries directly over `hirsel.ai/voxel`'s `32^3` L2→L1→L0 occupancy pyramids at a caller-chosen voxel size: direct chunk lookup in the voxel world, a cheap capsule reject ahead of the exact sphere and capsule narrow phase, canonical voxel shapes for boxes and hulls (each exposed voxel's box grown toward its solid neighbours, the distinct shapes collected in a bounded sorted table that rescans past its last key when full, one unreduced hull clip per shape, and its points kept only where they lie on a voxel of that shape and that voxel alone does not offer a shallower way out, as parry's guard does), a deep exit for a shape the face contacts cannot free (none at all, or the guard dropped points and pushing along the kept ones still leaves it in solid voxels): the shortest translation, along a voxel axis or one of the shape's face normals, that clears every voxel it penetrates, so a resting box's narrow phase count follows the shapes under it and not the patch size; `shape_overlaps_voxels`, a yes/no overlap test by the same rule (`first_overlapping_voxel` also returns the voxel and the narrow phases it ran) that stops at the first solid voxel holding the shape deeper than `LINEAR_SLOP` and never runs the deep exit; O(1) 6-neighbor internal-edge normal clamping (the separation taken along the clamped normal), coplanar 4-point manifold merging that keeps the deepest point, and Amanatides-Woo DDA raycasting. `with_static_world` hands out the `StaticWorld` queries the character, vehicle and projectile steps collide against.
 - `contact` — Canonical `u64` contact ordering, open-addressing warm-start cache, and 8-wide SoA `ContactWide8` bundles. The solver kernels are `Simd[f32, 8]` loops over spans of bundles.
@@ -27,9 +27,54 @@ Additional algorithmic mechanisms studied from:
 - `character` — Kinematic swept-capsule controller (`b3SolvePlanes`, 4-bump/5-plane slide, stairs with progress check, slope limit (contacts that block a slide down stand as ground, after Jolt `CharacterVirtual`: a V-groove, or a steep lip pinned against a wall or overhang), stance clearance, vaulting, moving-platform tracking, and coyote and jump-buffer jump windows that only the jump decision reads). `step_character` reads every movement tunable from its `CharacterConfig` (speeds, ground acceleration and friction, air control, jump speed, step-up, floor snap, slope limit, vault window, coyote and jump-buffer times; `CHARACTER_CONFIG_DEFAULT` holds the defaults); capsule geometry stays the `CHAR_*` constants that the hitboxes share.
 - `vehicle` — Wheeled (`TireJoint` + anti-roll + pitch/roll guard), Tracked (8-ray skid-steer), and Helicopter (6-DOF rigid-body flight model with ground effect). Wheel and ground-effect rays see the voxel world and every other body, the vehicle's own excepted; a wheel standing on a dynamic body pushes it down with the equal and opposite impulse. A wheel stands on what its ray first hits within its travel, at the hit face's true normal, unless that face is steeper than 80 degrees from world up (a stair riser, a wall), which is no ground, as Jolt's `VehicleCollisionTesterRay` rejects it; over nothing or a wall it hangs at its suspension limit. Collective runs from 0 (`min_lift_ratio` × m·g, a descent) to 1 (`max_lift_ratio` × m·g); the defaults 0.45 and 1.55 put the hover at 0.5, and `hover_collective` returns it for any `HeliConfig`. `wheel_support` gives a client the support (body, point, normal, distance) a wheel stands on, exactly as the server's vehicle step computes it; it reads any caller-owned `BodyStore` and skips one `ignore` body (the step passes the vehicle's own), so a client needs no `World` and changes no body to ask. A vehicle whose chassis sleeps is not stepped: no force, no rays. Each grounded tire is an island edge between the chassis and the body under it, so they sleep together and a support that moves wakes the vehicle; `notify_voxel_edit` also wakes a sleeping vehicle whose wheel rays meet the edit.
 - `ballistics` — Fixed-step gravity + quadratic drag, multi-segment DDA material penetration & ricochet, one `ProjectileHit` per shot per tick (shot, point, normal, voxel or body struck), and 64-tick `PoseRing` hitbox rewind queries over frames whose hitbox capacity the caller sets (`new_pose_frame`, `new_pose_ring`). A hitbox is a capsule, an OBB or a convex hull. Hulls live once each in a `HullTable` (`new_hull_table`), built before any frame names them and never changed; a hull hitbox (`make_hull_hitbox`) holds only its transform and hull id, so every ring slot is the size of an OBB hitbox (78 bytes) and rings that share hulls share one table. Every ring query takes the table, and `ray_vs_hitbox` tests a segment against any recorded hitbox.
-- Body pairs keep the last full collision and refresh separations from the original anchors while the relative motion stays within Box3D’s recycling limits. Voxel manifolds are regenerated each step. Use `body.set_transform`, `body.set_shape`, `body.set_mass`, `body.set_body_meta` and `body.set_body_sim` for edits so that a changed body invalidates its cached pairs.
+- Body pairs keep the last full collision and refresh separations from the original anchors while the relative motion stays within Box3D’s recycling limits. Voxel manifolds are regenerated each step. Use `body.set_transform`, `physics.set_body_children`, `body.set_mass`, `body.set_body_meta` and `body.set_body_sim` for edits so that a changed body invalidates its cached pairs.
 - `snapshot` — caller-owned `PhysicsSnapshot` slots for bit-exact replay and SHA-256 state hashing.
 - `physics` — Pre-allocated `World` and fixed-tick orchestrator. A tick allocates nothing (`bound bytes 0`) while its contacts fit the storage the world already has. `contact_capacity` reserves that storage; a tick that needs more extends it and drops no contact, and the size never changes a result.
+
+## Several solids on one body
+
+Use `create_body` for one shape at the body origin. For a compound, set
+`WorldConfig.child_shape_capacity` before creating the world. It reserves
+slots across all child lists, including those on disabled bodies. The default
+is zero. Reserve `contact_capacity` for the peak number of overlapping
+**shape pairs** and voxel contacts. Creation and edits allocate nothing.
+Stepping fits in the reserve while the pairs and contacts do. An overflow
+grows contact storage, while exceeding the child slot limit fails.
+
+```hirsel
+let cube = physics.shape.make_box(physics.math.v3(0.5, 0.5, 0.5), physics.shape.default_material())
+let mut tip = physics.math.TRANSFORM_IDENTITY
+tip.p.x = 2.0
+let parts: List[physics.shape.ChildShape] = [
+    physics.shape.ChildShape(shape: cube, pose: physics.math.TRANSFORM_IDENTITY),
+    physics.shape.ChildShape(shape: cube, pose: tip),
+]
+let def = physics.body.default_body_def(Dynamic, cube)
+let id = physics.create_compound_body(mut world, def, parts)
+tip.p.x = 3.0
+physics.set_child_pose(mut world, id, 1, tip)
+```
+
+The nonempty list replaces `def.shape`. Each pose is relative to the body
+origin and uses a unit quaternion. Each contact uses the touching child's
+material. Children on the same body never collide. Their masses add by
+density, including any overlapping volume. The engine rotates each inertia
+and shifts it to the common centre. An explicit `def.mass` or `body.set_mass`
+keeps mass, centre and inertia fixed across geometry changes.
+
+Read a child with `compound.child(world.bodies, id.index, k)` for zero-based
+`k` below `compound.count(world.bodies, id.index)`. Body hits from
+`ballistics.raycast_bodies`, projectiles and wheel supports report this
+ordinal as `child`. A lone identity child uses the ordinary body slot.
+Its first local edit needs one free child slot.
+
+`set_child_pose` keeps the body id, ordinal and pose. Use `set_child_poses`
+with a list of `ChildMove(child, pose)` to refresh mass and bounds once.
+These kinematic edits preserve angular velocity and the velocity at the
+body origin. They add no impulse. Apply any actuator reaction separately.
+Moved children lose their contact history and the other children keep
+their warm starts. `set_body_children` replaces the entire list, reassigns
+ordinals, discards the old contacts and wakes touching bodies.
 
 ## Stepping
 
@@ -54,7 +99,7 @@ physics.snapshot.restore_snapshot(mut world, slot)?
 
 Both operations are `noalloc` and return `Result[(), physics.snapshot.SnapshotError]`. Capture replaces the previous tick in that slot. Restore leaves it available for another replay. An empty restore or malformed storage returns `InvalidSnapshot`. A fixed capacity mismatch or insufficient room returns `SnapshotCapacity`. On failure the previous capture or destination world stays intact.
 
-The slot reserves the world's body, character, vehicle and projectile capacities, current contact and pair storage, resting supports and joint list capacities. If these grow beyond the slot, allocate a larger slot during setup. To replay in a second world, match its body, character, vehicle and projectile capacities and call `physics.snapshot.reserve_restore(mut other, slot)` once to provision its contact and joint storage. Ordinary stepping can still grow contact storage.
+The slot reserves the world's body, character, vehicle and projectile capacities, current contact and pair storage, resting supports and joint list capacities. If these grow beyond the slot, allocate a larger slot during setup. To replay in a second world, match its body, child shape, character, vehicle and projectile capacities and call `physics.snapshot.reserve_restore(mut other, slot)` once to provision its contact and joint storage. Ordinary stepping can still grow contact storage.
 
 Capture keeps body generations and free-slot order, sleep and island state, contact manifolds and impulses, the current terrain warm starts, joint state and order, characters, vehicles, projectiles, hits and settings. Terrain stays with the caller. Record its revision beside the tick. Use `voxel.with_terrain_at` for historical collision queries. For a full replay step, supply the grid at that revision to `step_world_with_voxels`, then repeat edits, `notify_voxel_edit` calls and inputs in their original order.
 

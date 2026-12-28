@@ -3241,3 +3241,72 @@ pub fn hash_world_sha256(w: World) -> Inline[u8, 32] noalloc {
         w.spherical_joints,
     )
 }
+
+fn refresh_solids(mut w: World, i: u32) noalloc {
+    for ci in 0u32 .. w.char_count {
+        if w.characters.ground_body_id[ci] == i {
+            w.characters.ground_body_id[ci] = contact.BODY_INDEX_STATIC
+        }
+    }
+    vehicle.forget_support_body(mut w.vehicles, w.veh_count, mut w.bodies, i)
+    compound.refresh(mut w.bodies, i)
+}
+
+/// Replace the whole list, keeping the body id and pose. Ordinals now name
+/// the new list. All former contacts are forgotten before reusing slots.
+pub fn set_body_children(mut w: World, id: body.BodyId, children: List[shape.ChildShape]) noalloc {
+    assert(body.is_current(w.bodies, id) && list.len(children) > 0)
+    let i = id.index
+    let single = compound.is_single(children)
+    if !single {
+        let old = if compound.has_children(w.bodies, i) {
+            compound.count(w.bodies, i)
+        } else {
+            0u32
+        }
+        assert(
+            list.len(children)
+                <= list.len(w.bodies.solids.ids) - int.widen(w.bodies.solids.used - old),
+        )
+    }
+    contact.forget_body_and_wake(mut w.contacts, mut w.bodies, i)
+    compound.release(mut w.bodies.solids, i)
+    if single {
+        body.set_shape(mut w.bodies, i, children[0].shape)
+    } else {
+        compound.install(mut w.bodies, i, children)
+    }
+    refresh_solids(mut w, i)
+}
+
+pub type ChildMove {
+    child: u32,
+    pose: math.Transform,
+}
+
+fn move_solid(mut w: World, i: u32, edit: ChildMove) noalloc {
+    assert(edit.child < compound.count(w.bodies, i))
+    let s = compound.slot(w.bodies, i, edit.child)
+    contact.forget_collider(mut w.contacts, mut w.bodies, i, s)
+    compound.move_local(mut w.bodies, i, edit.child, edit.pose)
+}
+
+/// Kinematic reshape. The body origin keeps its velocity and the angular
+/// velocity stays fixed. No impulse is added. Apply a piston's reaction separately.
+pub fn set_child_pose(mut w: World, id: body.BodyId, child: u32, pose: math.Transform) noalloc {
+    assert(body.is_current(w.bodies, id))
+    move_solid(mut w, id.index, ChildMove(child, pose))
+    refresh_solids(mut w, id.index)
+}
+
+/// Apply edits in order, refreshing mass and bounds once. Untouched children
+/// keep their cached impulses. Empty batches do nothing.
+pub fn set_child_poses(mut w: World, id: body.BodyId, edits: List[ChildMove]) noalloc {
+    assert(body.is_current(w.bodies, id))
+    if list.len(edits) > 0 {
+        for edit in edits {
+            move_solid(mut w, id.index, edit)
+        }
+        refresh_solids(mut w, id.index)
+    }
+}

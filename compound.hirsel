@@ -217,7 +217,7 @@ pkg fn pack(mut b: body.BodyStore) noalloc {
     }
 }
 
-fn expand(b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) noalloc {
+fn expand(b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) {
     if i == j || body.is_apart(b.boxes[i], b.boxes[j]) {
         return
     }
@@ -229,8 +229,12 @@ fn expand(b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) n
         for d in 0u32 .. count(b, j) {
             let t = slot(b, j, d)
             if !body.is_apart(b.boxes[s], b.boxes[t]) {
-                assert(n < list.len(pairs))
-                pairs[n] = broadphase.pair_key(s, t)
+                let key = broadphase.pair_key(s, t)
+                if n == list.len(pairs) {
+                    list.push(mut pairs, key)
+                } else {
+                    pairs[n] = key
+                }
                 n += 1
             }
         }
@@ -242,7 +246,7 @@ pkg fn candidates(
     broad: broadphase.Broadphase,
     found: Option[u64],
     mut pairs: List[u64],
-) -> u64 noalloc {
+) -> u64 {
     let mut n = 0u64
     match found {
         Some(total) => {
@@ -295,4 +299,70 @@ pkg fn copy_solids(mut dst: Solids, src: Solids) noalloc {
     list.copy_from_slice(mut dst.free, 0, src.free)
     list.copy_from_slice(mut dst.owners, 0, src.owners)
     list.copy_from_slice(mut dst.local, 0, src.local)
+}
+
+// An identity singleton initially uses the body slot. Its first local edit
+// promotes it once, retaining its public ordinal (zero).
+pkg fn move_local(mut b: body.BodyStore, i: u32, k: u32, to: math.Transform) noalloc {
+    if !has_children(b, i) {
+        let start = b.solids.used
+        let s = b.solids.free[start]
+        b.solids.ids[start] = s
+        b.solids.owners[s - b.capacity - 1u32] = i
+        b.shapes[s] = b.shapes[i]
+        b.solids.spans[i] = Span(start, count: 1)
+        b.solids.used += 1
+    }
+    let s = slot(b, i, k)
+    b.solids.local[s - b.capacity - 1u32] = to
+}
+
+fn properties(b: body.BodyStore, i: u32) -> shape.MassProperties noalloc {
+    if !has_children(b, i) {
+        return shape.shape_mass_properties(b.shapes[i])
+    }
+    shape.sum_properties(
+        count(b, i),
+        fn(k: u32) -> (shape.MassProperties, math.Transform) noalloc {
+            let s = slot(b, i, k)
+            (shape.shape_mass_properties(b.shapes[s]), b.solids.local[s - b.capacity - 1u32])
+        },
+    )
+}
+
+pkg fn refresh(mut b: body.BodyStore, i: u32) noalloc {
+    body.leave_island(mut b, i)
+    body.wake_index(mut b, i)
+    if b.sims.flags[i] & body.BODY_FLAG_CUSTOM_MASS == 0 {
+        let props = properties(b, i)
+        body.apply_mass(mut b, i, props)
+    } else {
+        let center = body.body_local_center(b, i)
+        let (small, big) = if has_children(b, i) {
+            extent(b, i, center)
+        } else {
+            shape.shape_extent(b.shapes[i].kind, center)
+        }
+        b.sims.min_extent[i] = small
+        b.sims.max_extent[i] = big
+        body.touch(mut b)
+    }
+    let xf = body.body_transform(b, i)
+    let box = bounds(b, i, xf)
+    body.set_body_aabb(mut b, i, box)
+    if has_children(b, i) {
+        for k in 0u32 .. count(b, i) {
+            let s = slot(b, i, k)
+            let aabb = shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf))
+            body.set_body_aabb(mut b, s, math.aabb_inflate(aabb, math.SPECULATIVE_DISTANCE))
+        }
+    }
+    // A changed static platform can reach a sleeping body with no old support edge.
+    if body.is_enabled(b, i) && !body.is_dynamic(b, i) {
+        for j in 0u32 .. b.count {
+            if body.is_sleeping(b, j) && !body.is_apart(b.boxes[i], b.boxes[j]) {
+                body.wake_index(mut b, j)
+            }
+        }
+    }
 }

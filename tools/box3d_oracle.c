@@ -874,6 +874,67 @@ static void emit_cached_axes( FILE* f )
 	fprintf( f, "]\n\n" );
 }
 
+// Four pairs of offset solids. Drop, stack, slide and free spin, in that order.
+static void emit_compounds( FILE* f )
+{
+	fprintf( f, "pub const ORACLE_COMPOUNDS: Inline[Inline[f32, 9], 16] = [" );
+	for ( int kind = 0; kind < 4; ++kind )
+	{
+		for ( int scene = 0; scene < 4; ++scene )
+		{
+			b3WorldDef wd = b3DefaultWorldDef();
+			wd.gravity = (b3Vec3){ 0, scene == 3 ? 0 : -9.81f, 0 };
+			b3WorldId world = b3CreateWorld( &wd );
+			b3ShapeDef sd = b3DefaultShapeDef();
+			sd.density = 1;
+			sd.baseMaterial.friction = 0.6f;
+			b3BodyDef bd = b3DefaultBodyDef();
+			bd.position.y = -0.5f;
+			b3BoxHull ground = b3MakeBoxHull( 20, 0.5f, 20 );
+			b3CreateHullShape( b3CreateBody( world, &bd ), &sd, &ground.base );
+			b3BoxHull hulls[2];
+			b3BodyId top = { 0 };
+			for ( int level = 0; level <= ( scene == 1 ); ++level )
+			{
+				bd.type = b3_dynamicBody;
+				bd.position.y = scene == 0 ? 2 : 0.5f + level;
+				top = b3CreateBody( world, &bd );
+				for ( int i = 0; i < 2; ++i )
+				{
+					float x = i == 0 ? -0.75f : 0.75f;
+					if ( kind == 1 )
+					{
+						b3Sphere sphere = { { x, 0, 0 }, 0.5f };
+						b3CreateSphereShape( top, &sd, &sphere );
+					}
+					else if ( kind == 2 )
+					{
+						b3Capsule capsule = { { x, -0.25f, 0 }, { x, 0.25f, 0 }, 0.25f };
+						b3CreateCapsuleShape( top, &sd, &capsule );
+					}
+					else
+					{
+						hulls[i] = b3MakeOffsetBoxHull( kind == 3 ? 0.3f : 0.5f, 0.5f, 0.5f, (b3Vec3){ x, 0, 0 } );
+						b3CreateHullShape( top, &sd, &hulls[i].base );
+					}
+				}
+			}
+			if ( scene == 2 ) b3Body_SetLinearVelocity( top, (b3Vec3){ 3, 0, 0 } );
+			if ( scene == 3 ) b3Body_SetAngularVelocity( top, (b3Vec3){ 0, 2, 0 } );
+			int steps = scene == 0 ? 120 : 20;
+			for ( int i = 0; i < steps; ++i ) b3World_Step( world, 1.0f / 60.0f, 4 );
+			b3Pos p = b3Body_GetPosition( top );
+			b3Quat q = b3Body_GetRotation( top );
+			b3Vec3 v = b3Body_GetLinearVelocity( top );
+			b3Vec3 w = b3Body_GetAngularVelocity( top );
+			fprintf( f, "%s[%.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f]",
+					 kind || scene ? ", " : "", b3Body_GetMass( top ), p.x, p.y, p.z, q.v.y, q.s, v.x, v.y, w.y );
+			b3DestroyWorld( world );
+		}
+	}
+	fprintf( f, "]\n\n" );
+}
+
 int main( int argc, char** argv )
 {
 	const char* out_path = argc > 1 ? argv[1] : NULL;
@@ -891,6 +952,7 @@ int main( int argc, char** argv )
 	emit_sweeps( f );
 	emit_capsule_contacts( f );
 	emit_cached_axes( f );
+	emit_compounds( f );
 	if ( out_path )
 	{
 		fclose( f );

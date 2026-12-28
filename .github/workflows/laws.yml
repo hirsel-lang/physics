@@ -28,6 +28,15 @@ jobs:
         . --grant Clock
         bench
       required: |
+        hirsel.ai/physics@1/physics/p0_compounds_drop_stack_slide_and_spin
+        hirsel.ai/physics@1/physics/p1_compound_child_motion_keeps_origin_and_sibling_impulses
+        hirsel.ai/physics@1/physics/p2_compound_gap_and_thin_wall_sweep
+        hirsel.ai/physics@1/physics/p3_compound_voxel_contacts_follow_children
+        hirsel.ai/physics@1/physics/p4_compound_character_and_wheel_support
+        hirsel.ai/physics@1/physics/p5_compound_ray_and_projectile_ordinals
+        hirsel.ai/physics@1/physics/p1_compound_partition_preserves_mass_and_rest_height
+        hirsel.ai/physics@1/physics/p6_compound_replace_wake_filter_and_recycle
+        hirsel.ai/physics@1/physics/bits_random_compounds_replay_through_edits
         hirsel.ai/physics@1/physics/p7_many_solids_one_body_without_allocations
         hirsel.ai/physics@1/physics/p6_compound_contacts_keep_each_child_through_restore
         hirsel.ai/physics@1/physics/p1_compound_mass_and_impulse

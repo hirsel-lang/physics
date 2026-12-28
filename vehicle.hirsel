@@ -341,6 +341,7 @@ fn wheel_local_frame(mount: math.Vec3, steer_rad: f32) -> math.Transform noalloc
 // What a downward vehicle ray stands on: the hit, and the body it hit (`contact.BODY_INDEX_STATIC`
 // for the static world). A body hit carries no voxel coordinates or material.
 type RaySupport {
+    child: u32,
     hit: shape.StaticRayHit,
     body_index: u32,
 }
@@ -363,9 +364,9 @@ fn cast_support(
         hit.fraction = body_hit.fraction
         hit.point = math.v3_mul_add(ray.origin, body_hit.fraction * max_dist, ray.dir)
         hit.normal = body_hit.normal
-        RaySupport(hit, body_index: body_hit.body_id)
+        RaySupport(child: body_hit.child, hit, body_index: body_hit.body_id)
     } else {
-        RaySupport(hit: world_hit, body_index: contact.BODY_INDEX_STATIC)
+        RaySupport(child: 0, hit: world_hit, body_index: contact.BODY_INDEX_STATIC)
     }
 }
 
@@ -379,6 +380,7 @@ const WHEEL_MAX_SLOPE_COS: f32 = 0.17364818
 /// fields then hold the ray's unobstructed end, `normal` is world up and `body_index` is
 /// `contact.BODY_INDEX_STATIC`.
 pub type WheelSupport {
+    child: u32,
     grounded: bool,
     // `contact.BODY_INDEX_STATIC` for the voxel world, otherwise the supporting body's index.
     body_index: u32,
@@ -442,6 +444,7 @@ pub fn wheel_support(
     }
     if let Some(n) = ground {
         WheelSupport(
+            child: support.child,
             grounded: true,
             body_index: support.body_index,
             point: hit.point,
@@ -450,6 +453,7 @@ pub fn wheel_support(
         )
     } else {
         WheelSupport(
+            child: 0,
             grounded: false,
             body_index: contact.BODY_INDEX_STATIC,
             point: math.v3_mul_add(mount_world, cast_len, down_dir),

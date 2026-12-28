@@ -1045,3 +1045,73 @@ fn bits_voxel_queries() -> Result[(), ()] {
     )
     Ok(())
 }
+
+// Random orientations and child geometries, including both sides of the
+// paired walk. Restore through an edit before recording each checkpoint.
+@test
+fn bits_random_compounds_replay_through_edits() -> Result[(), ()] {
+    let mut r = new_recording()
+    for seed in 1u32 .. 5u32 {
+        let mat = material(0.45, 0.15, 0.03)
+        let mut w = new_world(solids_config(24))
+        let mut floor = body.default_body_def(Static, shape.make_box(v3(10.0, 0.5, 10.0), mat))
+        floor.position.y = -0.5
+        let _ = create_body(mut w, floor)
+        let mut ids: List[body.BodyId] = list.new()
+        for i in 0u32 .. 8u32 {
+            let mut parts: List[shape.ChildShape] = list.new()
+            for j in 0u32 .. 3u32 {
+                let k = 3 * i + j
+                let mut part = attached(
+                    random_shape(seed, k, mat),
+                    v3(0.4 * float.from_int(j) - 0.4, 0.0, 0.0),
+                )
+                part.pose.q = random_rotation(seed, 300 + 4 * k)
+                list.push(mut parts, part)
+            }
+            let mut def = body.default_body_def(Dynamic, parts[0].shape)
+            def.rotation = random_rotation(seed, 500 + 4 * i)
+            def.position = v3(0.9 * float.from_int(i % 2), 0.7 + 0.9 * float.from_int(i / 2), 0.0)
+            list.push(mut ids, create_compound_body(mut w, def, parts))
+        }
+        for _ in 0u32 .. 36u32 {
+            step_world(mut w, 1.0 / 60.0)
+            rec_world(mut r, w)
+        }
+        let mut snap = snapshot.new_snapshot_slot(w)
+        result.unwrap(snapshot.capture_into(mut snap, w))
+        let mut end: List[Inline[u8, 32]] = list.new()
+        for pass in 0u32 .. 2u32 {
+            if pass == 1 {
+                result.unwrap(snapshot.restore_snapshot(mut w, snap))
+            }
+            for tick in 0u32 .. 48u32 {
+                if tick % 6 == 0 {
+                    let xf = math.Transform(p: v3(0.6, 0.1, 0.0), q: random_rotation(seed, tick))
+                    set_child_pose(mut w, ids[tick / 6], 2, xf)
+                }
+                step_world(mut w, 1.0 / 60.0)
+                for ci in 0u32 .. w.contacts.count {
+                    assert(w.contacts.contacts.body_a[ci] != w.contacts.contacts.body_b[ci])
+                }
+                if pass == 0 {
+                    rec_world(mut r, w)
+                    list.push(mut end, hash_world_sha256(w))
+                } else {
+                    assert(hash_world_sha256(w) == end[tick])
+                }
+            }
+        }
+        checkpoint(mut r)
+    }
+    matches_recording(
+        r,
+        [
+            13646670585092094761u64,
+            14862127399035663288u64,
+            4077036988822552141u64,
+            17028726369900954739u64,
+        ],
+    )
+    Ok(())
+}

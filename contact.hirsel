@@ -2816,13 +2816,19 @@ fn release_loose(mut cache: PairCache) noalloc {
     }
 }
 
-fn forget_pairs(mut cache: PairCache, bodies: body.BodyStore, idx: u32) noalloc {
+fn forget_pairs(mut cache: PairCache, bodies: body.BodyStore, idx: u32, only: u32) noalloc {
     let mut kept = 0u64
     for i in 0u64 .. cache.count {
         let slot = cache.order[i]
         let key = cache.rows[slot].key
-        if compound.owner(bodies, int.truncate(key >> 32u64)) == idx
-            || compound.owner(bodies, int.truncate(key)) == idx {
+        let a: u32 = int.truncate(key >> 32u64)
+        let b: u32 = int.truncate(key)
+        let drop = if only == BODY_INDEX_STATIC {
+            compound.owner(bodies, a) == idx || compound.owner(bodies, b) == idx
+        } else {
+            a == only || b == only
+        }
+        if drop {
             release_pair(mut cache, slot)
         } else {
             cache.order[kept] = slot
@@ -3245,9 +3251,19 @@ pkg fn forget_body_and_wake(
     mut bodies: body.BodyStore,
     body_index: u32,
 ) noalloc {
+    forget_collider(mut pool, mut bodies, body_index, BODY_INDEX_STATIC)
+}
+
+// A specific child loses its history. Its siblings keep their rows and impulses.
+pkg fn forget_collider(
+    mut pool: ContactPool,
+    mut bodies: body.BodyStore,
+    body_index: u32,
+    only: u32,
+) noalloc {
     reorder_pairs(mut pool)
     pool.walk.valid = false
-    forget_pairs(mut pool.pairs, bodies, body_index)
+    forget_pairs(mut pool.pairs, bodies, body_index, only)
     for i in 0u64 .. list.len(pool.pairs.resting) {
         let r = pool.pairs.resting[i]
         if r.touched == body_index {
@@ -3260,12 +3276,27 @@ pkg fn forget_body_and_wake(
     while ci < pool.count {
         let a = pool.contacts.body_a[ci]
         let b = pool.contacts.body_b[ci]
-        if a != body_index && b != body_index {
+        if (a != body_index && b != body_index)
+            || (only != BODY_INDEX_STATIC && !key_names_body(pool.contacts.sort_key[ci], only)) {
             if kept != ci {
                 move_contact(mut pool.contacts, kept, ci)
             }
             kept += 1u32
         } else {
+            if a == BODY_INDEX_STATIC {
+                if let Some(t) = warm_start_slot(pool.warm_start, pool.contacts.sort_key[ci]) {
+                    pool.warm_start.entries.stamp[t] = 0u32
+                }
+                let row: u64 = int.widen(pool.contacts.pair[ci])
+                for k in 0u64 .. pool.pairs.loose_count {
+                    if pool.pairs.loose[k] == row {
+                        pool.pairs.loose_count -= 1
+                        pool.pairs.loose[k] = pool.pairs.loose[pool.pairs.loose_count]
+                        release_pair(mut pool.pairs, row)
+                        break
+                    }
+                }
+            }
             let other = if a == body_index {
                 b
             } else {
@@ -3279,6 +3310,9 @@ pkg fn forget_body_and_wake(
     }
     pool.count = kept
     edited(mut pool)
+    if only != BODY_INDEX_STATIC {
+        return
+    }
     for k in 0u32 .. compound.count(bodies, body_index) {
         forget_warm_start(mut pool.warm_start, compound.slot(bodies, body_index, k))
     }
