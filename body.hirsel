@@ -27,6 +27,8 @@ const STATE_WORD_SLEEPING: u32 = 4u32
 
 const STATE_WORD_ENABLED: u32 = 512u32
 
+/// Only dynamic bodies are moved by a step. Place a kinematic body with `set_transform` each tick. Its
+/// velocity is what contacts, riders and joints feel, and moves nothing by itself.
 pub type BodyKind = Static | Kinematic | Dynamic
 
 pub type BodyId {
