@@ -455,18 +455,21 @@ fn gather_capsule_contacts(
             ni
         }
         if body.is_enabled(bodies, bi) && math.aabb_overlaps(cap_aabb, body.body_aabb(bodies, bi)) {
-            let wm = narrowphase.collide_shapes(
-                bodies.shapes[int.widen(bi)].kind,
-                body.body_transform(bodies, bi),
-                body.body_center(bodies, bi),
-                kind,
-                xf,
-                pos,
-            )
-            let mut k: u32 = 0u32
-            while k < wm.point_count {
-                push_plane(mut out, wm.normal, wm.points[k].separation, bi)
-                k += 1u32
+            for child in 0u32 .. compound.count(bodies, bi) {
+                let s = compound.slot(bodies, bi, child)
+                let wm = narrowphase.collide_shapes(
+                    bodies.shapes[s].kind,
+                    compound.pose(bodies, s, body.body_transform(bodies, bi)),
+                    body.body_center(bodies, bi),
+                    kind,
+                    xf,
+                    pos,
+                )
+                let mut k: u32 = 0u32
+                while k < wm.point_count {
+                    push_plane(mut out, wm.normal, wm.points[k].separation, bi)
+                    k += 1u32
+                }
             }
         }
         ni += 1u32

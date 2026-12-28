@@ -13,6 +13,8 @@ pub const DEFAULT_PROJECTILE_CAP: u32 = 256u32
 
 pub type WorldConfig {
     body_capacity: u32,
+    // Number of solids in child lists, in addition to ordinary single shapes.
+    child_shape_capacity: u32,
     // Contacts to reserve room for. A tick that needs more allocates it, as in Box3D; none is dropped.
     contact_capacity: u32,
     character_capacity: u32,
@@ -29,6 +31,7 @@ pub type WorldConfig {
 pub fn default_world_config(voxel_size_m: f32) -> WorldConfig noalloc {
     WorldConfig(
         body_capacity: DEFAULT_BODY_CAP,
+        child_shape_capacity: 0,
         contact_capacity: DEFAULT_CONTACT_CAP,
         character_capacity: DEFAULT_CHAR_CAP,
         vehicle_capacity: DEFAULT_VEHICLE_CAP,
@@ -93,10 +96,13 @@ pub fn new_world(cfg: WorldConfig) -> World {
         int.widen(cfg.contact_capacity),
         int.widen(cfg.body_capacity),
     )
+    if cfg.child_shape_capacity > 0 {
+        contact.reserve_solids(mut contacts, int.widen(cfg.body_capacity))
+    }
     World(
         tick: 0u32,
         config: cfg,
-        bodies: body.new_body_store(cfg.body_capacity),
+        bodies: body.with_children(cfg.body_capacity, cfg.child_shape_capacity),
         contacts,
         broadphase: broadphase.new_broadphase(cfg.body_capacity, cfg.contact_capacity),
         spherical_filtered,
@@ -124,6 +130,21 @@ pub fn new_world(cfg: WorldConfig) -> World {
 
 pub fn create_body(mut w: World, def: body.BodyDef) -> body.BodyId noalloc {
     body.add_body(mut w.bodies, def)
+}
+
+/// Attach the given solids in list order. They replace the single shape of the definition.
+pub fn create_compound_body(
+    mut w: World,
+    def: body.BodyDef,
+    children: List[shape.ChildShape],
+) -> body.BodyId noalloc {
+    assert(list.len(children) > 0)
+    if compound.is_single(children) {
+        let mut single = def
+        single.shape = children[0].shape
+        return create_body(mut w, single)
+    }
+    body.add_solids(mut w.bodies, def, children)
 }
 
 // Body lifecycle. Each takes a current id (`body.is_current`) and keeps the broad phase, the contact
@@ -845,10 +866,12 @@ fn refill_pair(
     warm: contact.WarmStartTable,
     key: u64,
     bodies: body.BodyStore,
-    i: u32,
-    j: u32,
+    ci: u32,
+    cj: u32,
     mut work: narrowphase.HullWork,
 ) noalloc {
+    let i = compound.owner(bodies, ci)
+    let j = compound.owner(bodies, cj)
     let a = body.body_transform(bodies, i)
     let b = body.body_transform(bodies, j)
     let relative = math.tf_inv_mul(a, b)
@@ -867,11 +890,17 @@ fn refill_pair(
     }
     let old_ids = pair.feature_ids
     let mut manifold = narrowphase.LOCAL_MANIFOLD_EMPTY
+    let mut shape_a = a
+    let mut shape_relative = relative
+    if cj >= bodies.capacity {
+        shape_a = compound.pose(bodies, ci, a)
+        shape_relative = math.tf_inv_mul(shape_a, compound.pose(bodies, cj, b))
+    }
     narrowphase.collide_relative(
         mut manifold,
-        bodies.shapes[int.widen(i)].kind,
-        bodies.shapes[int.widen(j)].kind,
-        relative,
+        bodies.shapes[int.widen(ci)].kind,
+        bodies.shapes[int.widen(cj)].kind,
+        shape_relative,
         mut axis,
         mut work,
     )
@@ -885,14 +914,14 @@ fn refill_pair(
     pair.relative_q = contact.quat_row(relative.q)
     pair.relative_p = contact.vec3_row(relative.p, 0.0)
     if !same_shapes {
-        mix_shapes(mut pair, bodies, i, j)
+        mix_shapes(mut pair, bodies, i, j, ci, cj)
     }
     let drift = contact.drift_row(manifold.point_count)
     contact.set_drift(mut pair, drift)
     contact.keep_local_manifold(
         mut pair,
         manifold,
-        a,
+        shape_a,
         body.body_center(bodies, i),
         body.body_center(bodies, j),
     )
@@ -906,29 +935,36 @@ fn refill_pair(
         contact.keep_impulses(mut pair, contact.NO_IMPULSES)
     } else {
         // The pair may have found the cache full in the last step.
-        let key = contact.make_contact_key(i, j, 0u32, false)
+        let key = contact.make_contact_key(ci, cj, 0u32, false)
         let impulses = contact.stored_impulses(warm, key, pair)
         contact.keep_impulses(mut pair, impulses)
     }
 }
 
 // What a pair keeps of its two shapes until one of them changes.
-fn mix_shapes(mut pair: contact.CachedPair, bodies: body.BodyStore, i: u32, j: u32) noalloc {
+fn mix_shapes(
+    mut pair: contact.CachedPair,
+    bodies: body.BodyStore,
+    i: u32,
+    j: u32,
+    ci: u32,
+    cj: u32,
+) noalloc {
     let extent = math.v3_max(moving_extent(bodies, i), moving_extent(bodies, j))
     inline.set_lanes(mut pair.extent_roll, 0u64, contact.vec3_row(extent, 0.0))
     let friction = mix_friction(
-        bodies.shapes[int.widen(i)].material.friction,
-        bodies.shapes[int.widen(j)].material.friction,
+        bodies.shapes[int.widen(ci)].material.friction,
+        bodies.shapes[int.widen(cj)].material.friction,
     )
     let restitution = mix_restitution(
-        bodies.shapes[int.widen(i)].material.restitution,
-        bodies.shapes[int.widen(j)].material.restitution,
+        bodies.shapes[int.widen(ci)].material.restitution,
+        bodies.shapes[int.widen(cj)].material.restitution,
     )
     let rolling = mix_rolling(
-        bodies.shapes[int.widen(i)].material.rolling_resistance,
-        bodies.shapes[int.widen(j)].material.rolling_resistance,
-        bodies.shapes[int.widen(i)].kind,
-        bodies.shapes[int.widen(j)].kind,
+        bodies.shapes[int.widen(ci)].material.rolling_resistance,
+        bodies.shapes[int.widen(cj)].material.rolling_resistance,
+        bodies.shapes[int.widen(ci)].kind,
+        bodies.shapes[int.widen(cj)].kind,
     )
     let materials: Simd[f32, 4] = simd.from([friction, restitution, rolling, 0.0f32])
     inline.set_lanes(mut pair.face, 4u64, materials)
@@ -2295,6 +2331,77 @@ fn collide_same_pairs(mut w: World) -> bool {
     )
 }
 
+// The same four-lane manifold walk, over the ordered collider pairs of this tick.
+// Its input is rebuilt from the body broad phase, so the miss buffer is available.
+fn walk_solids(mut w: World, found: Option[u64]) {
+    compound.pack(mut w.bodies)
+    let count = compound.candidates(w.bodies, w.broadphase, found, mut w.contacts.walk.misses)
+    let mut open = OpenFour(
+        lanes: 0,
+        body_a: [0; 4],
+        body_b: [0; 4],
+        at: [0; 4],
+        is_static: 0,
+        fits: [0; 4],
+        met_sleeper: false,
+    )
+    let mut settled = 0u64
+    for at in 0u64 .. count {
+        let key = w.contacts.walk.misses[at]
+        let a: u32 = int.truncate(key >> 32u64)
+        let b: u32 = int.truncate(key)
+        let i = compound.owner(w.bodies, a)
+        let j = compound.owner(w.bodies, b)
+        if !body.is_awake_dynamic(w.bodies, i) && !body.is_awake_dynamic(w.bodies, j) {
+            continue
+        }
+        if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
+            continue
+        }
+        let (
+            row,
+            fits,
+        ) = contact.pair_slot(
+            mut w.contacts.pairs,
+            key,
+            w.bodies.poses[a].revision,
+            w.bodies.poses[b].revision,
+        )
+        let k = open.lanes
+        open.body_a[k] = a
+        open.body_b[k] = b
+        open.at[k] = int.narrow(row)
+        if fits {
+            open.fits[k] = 0xffff_ffffu32
+        }
+        if !body.is_dynamic(w.bodies, i) || !body.is_dynamic(w.bodies, j) {
+            open.is_static |= 1u32 << k
+        }
+        open.lanes += 1
+        let sleep_i = body.is_sleeping(w.bodies, i)
+        let sleep_j = body.is_sleeping(w.bodies, j)
+        if sleep_i || sleep_j {
+            close_four(mut w, mut open)
+            settle_groups(mut w, mut settled)
+            if w.contacts.pairs.rows[row].point_count > 0 {
+                if sleep_i {
+                    body.wake_index(mut w.bodies, i)
+                }
+                if sleep_j {
+                    body.wake_index(mut w.bodies, j)
+                }
+            }
+        } else if open.lanes == 4 {
+            close_four(mut w, mut open)
+        }
+    }
+    close_four(mut w, mut open)
+    settle_groups(mut w, mut settled)
+    for f in 0u64 .. w.contacts.walk.count {
+        count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
+    }
+}
+
 // Collide the pairs of bodies whose bounds overlap. False when they make the same contacts as in the
 // last step, with as many points each.
 fn collide_bodies(mut w: World) -> bool {
@@ -2313,7 +2420,11 @@ fn collide_bodies(mut w: World) -> bool {
         broadphase.pair_room(w.broadphase),
         int.widen(w.bodies.count),
     )
-    walk_pairs(mut w, candidates)
+    if w.bodies.solids.used == 0 {
+        walk_pairs(mut w, candidates)
+    } else {
+        walk_solids(mut w, candidates)
+    }
     contact.end_pairs(mut w.contacts.pairs)
     true
 }
@@ -2518,6 +2629,16 @@ fn generate_contacts(
     }
     if collide_bodies(mut w) || !w.contacts.in_place {
         contact.list_pairs(mut w.contacts)
+        if w.bodies.solids.used > 0 {
+            for row in 0u32 .. w.contacts.count {
+                w.contacts.contacts.body_a[
+                    row
+                ] = compound.owner(w.bodies, w.contacts.contacts.body_a[row])
+                w.contacts.contacts.body_b[
+                    row
+                ] = compound.owner(w.bodies, w.contacts.contacts.body_b[row])
+            }
+        }
     } else {
         w.contacts.count = w.contacts.walk.listed
     }
@@ -2530,36 +2651,40 @@ fn generate_contacts(
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {
-                let sh = w.bodies.shapes[int.widen(bi)]
-                voxel_collide.collide_shape_in_scratch(
-                    grid,
-                    w.config.voxel_size_m,
-                    sh.kind,
-                    body.body_transform(w.bodies, bi),
-                    body.body_center(w.bodies, bi),
-                    mut scratch,
-                )
-                let mut mi: u32 = 0u32
-                while mi < scratch.set.count {
-                    let mm = scratch.set.manifolds[mi]
-                    let fric = mix_friction(sh.material.friction, 0.7)
-                    let rest = sh.material.restitution
-                    let roll = sh.material.rolling_resistance * shape_rolling_radius(sh.kind)
-                    if float.gt(rest, 0.0) {
-                        ctx.any_restitution = true
-                    }
-                    solver.prepare_single_contact(
-                        mut w.contacts,
-                        contact.BODY_INDEX_STATIC,
-                        bi,
-                        mm.sub_key,
-                        true,
-                        fric,
-                        rest,
-                        roll,
-                        mm.manifold,
+                for k in 0u32 .. compound.count(w.bodies, bi) {
+                    let s = compound.slot(w.bodies, bi, k)
+                    let sh = view w.bodies.shapes[s]
+                    voxel_collide.collide_shape_in_scratch(
+                        grid,
+                        w.config.voxel_size_m,
+                        sh.kind,
+                        compound.pose(w.bodies, s, body.body_transform(w.bodies, bi)),
+                        body.body_center(w.bodies, bi),
+                        mut scratch,
                     )
-                    mi += 1u32
+                    let mut mi: u32 = 0u32
+                    while mi < scratch.set.count {
+                        let mm = scratch.set.manifolds[mi]
+                        let fric = mix_friction(sh.material.friction, 0.7)
+                        let rest = sh.material.restitution
+                        let roll = sh.material.rolling_resistance * shape_rolling_radius(sh.kind)
+                        if float.gt(rest, 0.0) {
+                            ctx.any_restitution = true
+                        }
+                        solver.prepare_single_contact(
+                            mut w.contacts,
+                            contact.BODY_INDEX_STATIC,
+                            bi,
+                            s,
+                            mm.sub_key,
+                            true,
+                            fric,
+                            rest,
+                            roll,
+                            mm.manifold,
+                        )
+                        mi += 1u32
+                    }
                 }
             }
             bi += 1u32

@@ -68,6 +68,7 @@ pub fn prepare_single_contact(
     mut pool: contact.ContactPool,
     body_a: u32,
     body_b: u32,
+    collider_b: u32,
     sub_key: u32,
     is_static: bool,
     friction: f32,
@@ -75,7 +76,7 @@ pub fn prepare_single_contact(
     rolling_resistance: f32,
     manifold: narrowphase.WorldManifold,
 ) {
-    let key = contact.make_contact_key(body_a, body_b, sub_key, is_static)
+    let key = contact.make_contact_key(body_a, collider_b, sub_key, is_static)
     let at = contact.loose_row(mut pool.pairs)
     let materials: contact.Lane = inline.lanes(
         [friction, restitution, rolling_resistance, 0.0f32],
@@ -1963,6 +1964,36 @@ fn translation_clears(
     float.gt(gap, 32.0 * math.FLT_EPSILON * scale - inset)
 }
 
+fn sweep_solids(
+    bodies: body.BodyStore,
+    i: u32,
+    sj: u32,
+    sj_xf: math.Transform,
+    sweep: narrowphase.Sweep,
+    initial: f32,
+) -> f32 noalloc {
+    let mut best_frac = initial
+    for k in 0u32 .. compound.count(bodies, i) {
+        let moving_slot = compound.slot(bodies, i, k)
+        let motion = compound.sweep(bodies, moving_slot, sweep)
+        for d in 0u32 .. compound.count(bodies, sj) {
+            let fixed_slot = compound.slot(bodies, sj, d)
+            let toi = narrowphase.time_of_impact(
+                bodies.shapes[fixed_slot].kind,
+                compound.pose(bodies, fixed_slot, sj_xf),
+                bodies.shapes[moving_slot].kind,
+                motion,
+                1.0,
+            )
+            // Shapes that touch at the start are the contact solver's.
+            if toi.hit && float.gt(toi.fraction, 0.0) && float.lt(toi.fraction, best_frac) {
+                best_frac = toi.fraction
+            }
+        }
+    }
+    best_frac
+}
+
 // Sweep body `i` from where it was before the step to where it is now.
 // If it hits something fixed on the way, leave it there and return true. `swept_aabb` bounds the way
 // and `fixed` is what `broadphase.find_fixed` answers for it.
@@ -1987,6 +2018,7 @@ fn stop_at_impact(
     let sweep = narrowphase.Sweep(local_center: lc, c0, c1, q0, q1)
     let mut best_frac: f32 = 1.0
     let mut world_normal: Option[math.Vec3] = None
+    let mut struck = i
     let mut end: u64 = int.widen(bodies.count)
     if let Some(count) = fixed {
         end = count
@@ -2007,64 +2039,88 @@ fn stop_at_impact(
             }
             // Always over the whole step, so the earliest hit does not depend on the
             // order bodies are visited in.
-            let toi = narrowphase.time_of_impact(
-                bodies.shapes[int.widen(sj)].kind,
-                sj_xf,
-                bodies.shapes[int.widen(i)].kind,
-                sweep,
-                1.0,
-            )
-            // Shapes that touch at the start are the contact solver's.
-            if toi.hit && float.gt(toi.fraction, 0.0) && float.lt(toi.fraction, best_frac) {
-                best_frac = toi.fraction
+            if bodies.solids.used == 0 {
+                let toi = narrowphase.time_of_impact(
+                    bodies.shapes[sj].kind,
+                    sj_xf,
+                    bodies.shapes[i].kind,
+                    sweep,
+                    1.0,
+                )
+                if toi.hit && float.gt(toi.fraction, 0.0) && float.lt(toi.fraction, best_frac) {
+                    best_frac = toi.fraction
+                }
+            } else {
+                best_frac = sweep_solids(bodies, i, sj, sj_xf, sweep, best_frac)
             }
         }
     }
     // Sweep against StaticWorld (e.g. VoxelWorldCollider) via ray/sub-sweep
-    let disp = math.v3_sub(c1, c0)
-    let disp_len = math.v3_len(disp)
-    if !static_world.is_empty && float.gt(disp_len, 1.0e-5) {
-        let dir = math.v3_scale(1.0 / disp_len, disp)
-        let ray = math3d.Ray(origin: c0, dir)
-        // No surface leads the centre by more than the bounds do, so a ray that misses
-        // from there needs no support point.
-        let corner = math3d.Vec3(
-            x: if float.ge(dir.x, 0.0) {
-                start.bounds.max.x
-            } else {
-                start.bounds.min.x
-            },
-            y: if float.ge(dir.y, 0.0) {
-                start.bounds.max.y
-            } else {
-                start.bounds.min.y
-            },
-            z: if float.ge(dir.z, 0.0) {
-                start.bounds.max.z
-            } else {
-                start.bounds.min.z
-            },
-        )
-        let most_lead = math.v3_dot(math.v3_sub(corner, c0), dir)
-        let mut hit = static_world.raycast(ray, disp_len + most_lead + math.VOXEL_REST_OFFSET)
-        let mut lead_dist: f32 = 0.0
-        if hit.hit {
-            // Offset ray start to leading surface of shape along travel direction
-            let xf0 = math.Transform(p: math.v3_sub(c0, math.q_rotate(q0, lc)), q: q0)
-            let lead_pt = shape.shape_support(bodies.shapes[int.widen(i)].kind, xf0, dir)
-            lead_dist = math.v3_dot(math.v3_sub(lead_pt, c0), dir)
-            hit = static_world.raycast(ray, disp_len + lead_dist + math.VOXEL_REST_OFFSET)
-        }
-        if hit.hit {
-            let hit_dist = hit.fraction * (disp_len + lead_dist + math.VOXEL_REST_OFFSET)
-            let safe_dist = math.max_f32(
-                0.0,
-                hit_dist - lead_dist - math.VOXEL_REST_OFFSET - math.TOI_RIGID_SEPARATION,
+    if !static_world.is_empty {
+        for k in 0u32 .. compound.count(bodies, i) {
+            let s = compound.slot(bodies, i, k)
+            let motion = compound.sweep(bodies, s, sweep)
+            let xf0 = math.Transform(
+                p: math.v3_sub(c0, math.q_rotate(motion.q0, motion.local_center)),
+                q: motion.q0,
             )
-            let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
-            if float.lt(frac, best_frac) {
-                best_frac = frac
-                world_normal = Some(hit.normal)
+            let mut from = c0
+            let mut to = c1
+            if s >= bodies.capacity {
+                let at = shape.shape_mass_properties(bodies.shapes[s]).center
+                let offset = math.v3_sub(at, motion.local_center)
+                from = math.v3_add(c0, math.q_rotate(motion.q0, offset))
+                to = math.v3_add(c1, math.q_rotate(motion.q1, offset))
+            }
+            let disp = math.v3_sub(to, from)
+            let disp_len = math.v3_len(disp)
+            if float.gt(disp_len, 1.0e-5) {
+                let dir = math.v3_scale(1.0 / disp_len, disp)
+                let ray = math3d.Ray(origin: from, dir)
+                // No surface leads the centre by more than the bounds do, so a ray that misses
+                // from there needs no support point.
+                let corner = math3d.Vec3(
+                    x: if float.ge(dir.x, 0.0) {
+                        start.bounds.max.x
+                    } else {
+                        start.bounds.min.x
+                    },
+                    y: if float.ge(dir.y, 0.0) {
+                        start.bounds.max.y
+                    } else {
+                        start.bounds.min.y
+                    },
+                    z: if float.ge(dir.z, 0.0) {
+                        start.bounds.max.z
+                    } else {
+                        start.bounds.min.z
+                    },
+                )
+                let most_lead = math.v3_dot(math.v3_sub(corner, from), dir)
+                let mut hit = static_world.raycast(
+                    ray,
+                    disp_len + most_lead + math.VOXEL_REST_OFFSET,
+                )
+                let mut lead_dist: f32 = 0.0
+                if hit.hit {
+                    // Offset ray start to leading surface of shape along travel direction
+                    let lead_pt = shape.shape_support(bodies.shapes[s].kind, xf0, dir)
+                    lead_dist = math.v3_dot(math.v3_sub(lead_pt, from), dir)
+                    hit = static_world.raycast(ray, disp_len + lead_dist + math.VOXEL_REST_OFFSET)
+                }
+                if hit.hit {
+                    let hit_dist = hit.fraction * (disp_len + lead_dist + math.VOXEL_REST_OFFSET)
+                    let safe_dist = math.max_f32(
+                        0.0,
+                        hit_dist - lead_dist - math.VOXEL_REST_OFFSET - math.TOI_RIGID_SEPARATION,
+                    )
+                    let frac = math.clamp(safe_dist / disp_len, 0.0, 1.0)
+                    if float.lt(frac, best_frac) {
+                        best_frac = frac
+                        world_normal = Some(hit.normal)
+                        struck = s
+                    }
+                }
             }
         }
     }
@@ -2088,17 +2144,14 @@ fn stop_at_impact(
     if let Some(normal) = world_normal {
         let vn = math.v3_dot(v_toi, normal)
         if float.lt(vn, 0.0) {
-            let e = math.clamp(bodies.shapes[int.widen(i)].material.restitution, 0.0, 1.0)
+            let e = math.clamp(bodies.shapes[struck].material.restitution, 0.0, 1.0)
             v_toi = math.v3_mul_sub(v_toi, (1.0 + e) * vn, normal)
         }
     }
     body.set_linear_velocity(mut bodies.states, i, v_toi)
     let inv_m = body.body_inv_mass(bodies, i)
     body.set_turn(mut bodies, i, math.sym3_rotate(q_toi, bodies.sims.inv_inertia_local[i]), inv_m)
-    let stopped_aabb = math.aabb_inflate(
-        shape.shape_aabb(bodies.shapes[int.widen(i)].kind, xf),
-        math.SPECULATIVE_DISTANCE,
-    )
+    let stopped_aabb = compound.bounds(bodies, i, xf)
     body.set_body_aabb(mut bodies, i, stopped_aabb)
     true
 }
@@ -2176,7 +2229,7 @@ pkg fn finalize_bodies_with_joints(
                 let fast = bodies.moves[g - at].fast & valid
                 if fast != 0u64 {
                     any_fast |= fast
-                    let mut need = if !static_world.is_empty {
+                    let mut need = if !static_world.is_empty || bodies.solids.used > 0 {
                         fast
                     } else {
                         broadphase.swept_mask(broad, g, ids, fast)
@@ -2271,7 +2324,15 @@ pkg fn finalize_bodies_with_joints(
     for at in 0u64 .. sweep_count {
         let k = bodies.sweeps[at].k
         let i = bodies.active[int.widen(k)]
-        let swept_aabb = math.aabb_union(bodies.sweeps[at].bounds, body.body_aabb(bodies, i))
+        let mut swept_aabb = math.aabb_union(bodies.sweeps[at].bounds, body.body_aabb(bodies, i))
+        if compound.has_children(bodies, i) {
+            let c0 = bodies.sweeps[at].center
+            let c1 = body.body_center(bodies, i)
+            swept_aabb = math.aabb_inflate(
+                math3d.Aabb(min: math.v3_min(c0, c1), max: math.v3_max(c0, c1)),
+                math.v3_len(bodies.sims.max_extent[i]) + math.SPECULATIVE_DISTANCE,
+            )
+        }
         let fixed = broadphase.find_fixed(mut broad, i, swept_aabb)
         if let Some(found) = fixed {
             if found == 0 && static_world.is_empty {

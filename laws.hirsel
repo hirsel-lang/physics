@@ -8694,3 +8694,138 @@ fn law_set_mass_lifecycle_and_validation() -> Result[(), ()] {
     )
     holds(true)
 }
+
+fn attached(s: shape.Shape, offset: math.Vec3) -> shape.ChildShape noalloc {
+    shape.ChildShape(shape: s, pose: math.Transform(p: offset, q: math.QUAT_IDENTITY))
+}
+
+fn solids_config(n: u32) -> WorldConfig noalloc {
+    let mut cfg = default_world_config(1.0)
+    cfg.body_capacity = 12
+    cfg.child_shape_capacity = n
+    cfg.character_capacity = 1
+    cfg.vehicle_capacity = 1
+    cfg.projectile_capacity = 4
+    cfg.contact_capacity = 128
+    cfg
+}
+
+@test
+fn p1_compound_mass_and_impulse() -> Result[(), ()] {
+    let cube = shape.make_box(v3(0.5, 0.5, 0.5), shape.default_material())
+    let mut heavy = cube
+    heavy.material.density = 3.0
+    let mut parts: List[
+        shape.ChildShape,
+    ] = [attached(cube, v3(-1.0, 0.0, 0.0)), attached(heavy, v3(1.0, 0.0, 0.0))]
+    let mut w = new_world(solids_config(8))
+    let mut def = body.default_body_def(Dynamic, cube)
+    def.position = v3(2.0, 3.0, -4.0)
+    def.rotation = math.q_from_axis_angle(math.VEC3_AXIS_Z, 0.5 * math.PI)
+    for sign in ([1.0f32, -1.0] : Inline[f32, 2]) {
+        parts[0].pose.p.x = -sign
+        parts[1].pose.p.x = sign
+        let id = create_compound_body(mut w, def, parts)
+        let i = id.index
+        assert(near_f32(w.bodies.sims.mass[i], 4.0, 1.0e-6))
+        assert(v3_near(body.body_center(w.bodies, i), v3(2.0, 3.0 + sign * 0.5, -4.0), 1.0e-5))
+        let inertia = w.bodies.sims.inertia_local[i]
+        assert(near_f32(inertia.xx, 2.0 / 3.0, 1.0e-6))
+        assert(near_f32(inertia.yy, 11.0 / 3.0, 1.0e-6))
+        assert(near_f32(inertia.zz, 11.0 / 3.0, 1.0e-6))
+        let impulse = v3(4.0, 0.0, 0.0)
+        body.apply_impulse_at_point(mut w.bodies, id, impulse, v3(2.0, 3.0 + sign, -4.0))
+        assert(v3_near(body.get_linear_velocity(w.bodies, id), math.VEC3_AXIS_X, 1.0e-5))
+        assert(v3_near(
+            body.get_angular_velocity(w.bodies, id),
+            v3(0.0, 0.0, -sign * 6.0 / 11.0),
+            1.0e-5,
+        ))
+    }
+    parts[1].shape = cube
+    parts[1].pose.p.x = -parts[0].pose.p.x
+    let id = create_compound_body(mut w, def, parts)
+    body.apply_impulse_at_point(mut w.bodies, id, math.VEC3_AXIS_X, def.position)
+    assert(v3_same_bits(body.get_angular_velocity(w.bodies, id), math.VEC3_ZERO))
+    Ok(())
+}
+
+@test
+fn p6_compound_contacts_keep_each_child_through_restore() -> Result[(), ()] {
+    let mut w = new_world(solids_config(4))
+    let cube = shape.make_box(v3(0.5, 0.5, 0.5), shape.default_material())
+    let mut parts: List[
+        shape.ChildShape,
+    ] = [attached(cube, v3(-1.0, 0.0, 0.0)), attached(cube, v3(1.0, 0.0, 0.0))]
+    parts[0].shape.material.friction = 0.0
+    parts[1].shape.material.restitution = 0.75
+    let mut def = body.default_body_def(Dynamic, cube)
+    def.position = v3(0.0, 0.5, 0.0)
+    let id = create_compound_body(mut w, def, parts)
+    let mut ground = body.default_body_def(Static, cube)
+    ground.position.y = -0.5
+    let floor = create_compound_body(mut w, ground, parts)
+    let mut snap = snapshot.new_snapshot_slot(w)
+    result.unwrap(
+        bound bytes 0 {
+            step_world(mut w, 1.0 / 60.0)
+            assert(w.contacts.count == 2)
+            assert(w.contacts.contacts.sort_key[0] != w.contacts.contacts.sort_key[1])
+            let left = w.contacts.contacts.pair[0]
+            let right = w.contacts.contacts.pair[1]
+            assert(float.eq(w.contacts.pairs.rows[left].face[4], 0.0))
+            assert(float.eq(w.contacts.pairs.rows[right].face[5], 0.75))
+            for ci in 0u32 .. w.contacts.count {
+                assert(w.contacts.contacts.body_a[ci] == id.index)
+                assert(w.contacts.contacts.body_b[ci] == floor.index)
+            }
+            step_world(mut w, 1.0 / 60.0)
+            assert(w.contacts.contacts.recycled[0] && w.contacts.contacts.recycled[1])
+            result.unwrap(snapshot.capture_into(mut snap, w))
+        },
+    )
+    let start = hash_world_sha256(w)
+    for _ in 0u32 .. 40u32 {
+        step_world(mut w, 1.0 / 60.0)
+    }
+    let finish = hash_world_sha256(w)
+    recycle_body(mut w, floor)
+    parts[1].pose.p.x = 5.0
+    let changed = create_compound_body(mut w, ground, parts)
+    assert(changed.index == floor.index && changed.generation != floor.generation)
+    result.unwrap(snapshot.restore_snapshot(mut w, snap))
+    assert(hash_world_sha256(w) == start)
+    for _ in 0u32 .. 40u32 {
+        step_world(mut w, 1.0 / 60.0)
+    }
+    assert(hash_world_sha256(w) == finish)
+    Ok(())
+}
+
+@test
+fn p7_many_solids_one_body_without_allocations() -> Result[(), ()] {
+    let cube = shape.make_box(v3(0.5, 0.5, 0.5), shape.default_material())
+    let mut parts: List[shape.ChildShape] = list.with_capacity(121)
+    for k in 0u32 .. 121u32 {
+        let x: f32 = float.from_int(k % 11)
+        let z: f32 = float.from_int(k / 11)
+        list.push(mut parts, attached(cube, v3(x, 0.0, z)))
+    }
+    let mut w = new_world(solids_config(484))
+    let mut def = body.default_body_def(Dynamic, cube)
+    def.gravity_scale = 0.0
+    result.unwrap(
+        bound bytes 0 {
+            for k in 0u32 .. 4u32 {
+                def.position.x = 12.0 * float.from_int(k)
+                let id = create_compound_body(mut w, def, parts)
+                assert(near_f32(w.bodies.sims.mass[id.index], 121.0, 1.0e-4))
+            }
+            for _ in 0u32 .. 5u32 {
+                step_world(mut w, 1.0 / 60.0)
+                assert(w.contacts.count == 0 && w.contacts.pairs.count == 0)
+            }
+        },
+    )
+    Ok(())
+}

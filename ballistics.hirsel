@@ -130,6 +130,7 @@ pub type ProjectileHit {
     point: math.Vec3,
     normal: math.Vec3,
     target: HitTarget,
+    child: u32,
 }
 
 pub const PROJECTILE_HIT_NONE: ProjectileHit = ProjectileHit(
@@ -137,6 +138,7 @@ pub const PROJECTILE_HIT_NONE: ProjectileHit = ProjectileHit(
     point: math.VEC3_ZERO,
     normal: math.VEC3_AXIS_Y,
     target: HitBody(body_id: 0u32),
+    child: 0,
 )
 
 pub type ProjectilePool {
@@ -452,7 +454,8 @@ pub fn ray_vs_hull(
     Some((tmin, math.q_rotate(xf.q, local_n)))
 }
 
-pkg type BodyRayHit {
+pub type BodyRayHit {
+    child: u32,
     hit: bool,
     fraction: f32,
     normal: math.Vec3,
@@ -461,13 +464,19 @@ pkg type BodyRayHit {
 
 // Nearest enabled rigid body other than `skip` that the segment p0 -> p1 enters; ties go to the
 // lower body index. Pass `contact.BODY_INDEX_STATIC` to skip none.
-pkg fn raycast_bodies(
+pub fn raycast_bodies(
     bodies: body.BodyStore,
     p0: math.Vec3,
     p1: math.Vec3,
     skip: u32,
 ) -> BodyRayHit noalloc {
-    let mut best = BodyRayHit(hit: false, fraction: 2.0, normal: math.VEC3_AXIS_Y, body_id: 0u32)
+    let mut best = BodyRayHit(
+        child: 0,
+        hit: false,
+        fraction: 2.0,
+        normal: math.VEC3_AXIS_Y,
+        body_id: 0u32,
+    )
     let seg_box = math3d.Aabb(
         min: math3d.Vec3(
             x: math.min_f32(p0.x, p1.x),
@@ -485,29 +494,33 @@ pkg fn raycast_bodies(
         if bi != skip
             && body.is_enabled(bodies, bi)
             && math.aabb_overlaps(seg_box, body.body_aabb(bodies, bi)) {
-            let xf = body.body_transform(bodies, bi)
-            let found = match bodies.shapes[int.widen(bi)].kind {
-                Sphere(center: c, radius: r) => {
-                    let wc = math.tf_point(xf, c)
-                    ray_vs_capsule(p0, p1, math3d.Capsule(a: wc, b: wc, radius: r))
-                },
-                Capsule(
-                    cap,
-                ) => ray_vs_capsule(
-                    p0,
-                    p1,
-                    math3d.Capsule(
-                        a: math.tf_point(xf, cap.a),
-                        b: math.tf_point(xf, cap.b),
-                        radius: cap.radius,
+            let base = body.body_transform(bodies, bi)
+            for k in 0u32 .. compound.count(bodies, bi) {
+                let s = compound.slot(bodies, bi, k)
+                let xf = compound.pose(bodies, s, base)
+                let found = match bodies.shapes[s].kind {
+                    Sphere(center: c, radius: r) => {
+                        let wc = math.tf_point(xf, c)
+                        ray_vs_capsule(p0, p1, math3d.Capsule(a: wc, b: wc, radius: r))
+                    },
+                    Capsule(
+                        cap,
+                    ) => ray_vs_capsule(
+                        p0,
+                        p1,
+                        math3d.Capsule(
+                            a: math.tf_point(xf, cap.a),
+                            b: math.tf_point(xf, cap.b),
+                            radius: cap.radius,
+                        ),
                     ),
-                ),
-                Box(half_extents: half) => ray_vs_obb(p0, p1, xf, half),
-                Hull(hull) => ray_vs_hull(p0, p1, xf, hull),
-            }
-            if let Some((t, n)) = found {
-                if float.lt(t, best.fraction) {
-                    best = BodyRayHit(hit: true, fraction: t, normal: n, body_id: bi)
+                    Box(half_extents: half) => ray_vs_obb(p0, p1, xf, half),
+                    Hull(hull) => ray_vs_hull(p0, p1, xf, hull),
+                }
+                if let Some((t, n)) = found {
+                    if float.lt(t, best.fraction) {
+                        best = BodyRayHit(child: k, hit: true, fraction: t, normal: n, body_id: bi)
+                    }
                 }
             }
         }
@@ -601,6 +614,7 @@ pub fn trace_ballistic_segment(
             shot: 0u32,
             point: entry_pos,
             normal: hit.normal,
+            child: 0,
             target: HitVoxel(vx: hit.vx, vy: hit.vy, vz: hit.vz, material_id: hit.material_id),
         )
         if !struck {
@@ -798,6 +812,7 @@ pub fn step_projectiles(
                     point: trace_end,
                     normal: body_hit.normal,
                     target: HitBody(body_id: body_hit.body_id),
+                    child: body_hit.child,
                 )
             }
             if seg.struck {

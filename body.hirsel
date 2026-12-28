@@ -304,6 +304,7 @@ pub type BodyStore {
     slept: bool,
     count: u32,
     capacity: u32,
+    solids: compound.Solids,
 }
 
 pub fn default_body_def(kind: BodyKind, s: shape.Shape) -> BodyDef noalloc {
@@ -422,7 +423,13 @@ const NO_MOVE: Move = Move(
 )
 
 pub fn new_body_store(cap: u32) -> BodyStore {
+    with_children(cap, 0)
+}
+
+pkg fn with_children(cap: u32, children: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
+    let slots = cap64 + int.widen(children)
+    assert(slots <= 0x7fff_ffffu64)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64 + 1u64)
     // The lists of wide rows start on a cache line and never grow, so no load or store of eight lanes from
     // a row of 32 bytes crosses into the next line.
@@ -433,8 +440,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     columns.fill(mut sims, cap64 + 1u64, EMPTY_SIM)
     list.fill(mut states, cap64 + 2u64, empty_state())
     columns.fill(mut metas, cap64, empty_meta())
-    let mut shapes: List[shape.Shape] = list.with_capacity(cap64)
-    list.fill(mut shapes, cap64, empty_shape())
+    let mut shapes: List[shape.Shape] = list.with_capacity(slots + 1u64)
+    list.fill(mut shapes, slots + 1u64, empty_shape())
     let life = new_life(cap64)
     let mut integration: List[Integration] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
@@ -442,8 +449,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut turned, cap64 + 1u64, REST_TURNED)
     let mut positions: List[Inline[f32, 4]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut positions, cap64 + 1u64, [0.0f32; 4])
-    let mut boxes: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
-    list.fill(mut boxes, cap64 + 1u64, [0.0f32; 8])
+    let mut boxes: List[Inline[f32, 8]] = list.with_capacity_aligned(slots + 1u64, 64)
+    list.fill(mut boxes, slots + 1u64, [0.0f32; 8])
     let mut damping_mass: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut damping_mass, cap64 + 1u64, [0.0f32; 8])
     let mut turns: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
@@ -453,8 +460,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     let mut awake_rows: List[Inline[u32, 8]] = list.with_capacity_aligned(cap64 / 8 + 1, 64)
     list.fill(mut awake_rows, cap64 / 8 + 1, [cap; 8])
     // The last row stands for the world, like the last rows of `sims` and `states`.
-    let mut poses: List[PoseRow] = list.with_capacity_aligned(cap64 + 1u64, 64)
-    list.fill(mut poses, cap64 + 1u64, NO_POSE_ROW)
+    let mut poses: List[PoseRow] = list.with_capacity_aligned(slots + 1u64, 64)
+    list.fill(mut poses, slots + 1u64, NO_POSE_ROW)
     let mut contact_depth: List[u32] = list.with_capacity(cap64)
     list.fill(mut contact_depth, cap64, 0u32)
     let mut contact_colors: List[u32] = list.with_capacity(cap64)
@@ -519,6 +526,7 @@ pub fn new_body_store(cap: u32) -> BodyStore {
         slept: false,
         count: 0u32,
         capacity: cap,
+        solids: compound.new(cap, children),
     )
 }
 
@@ -568,12 +576,21 @@ fn check_mass_properties(props: shape.MassProperties, is_dyn: bool) noalloc {
 
 // Add a body in the most recently freed slot, or else in the next unused one.
 pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
+    add_solids(mut store, def, list.new())
+}
+
+pkg fn add_solids(
+    mut store: BodyStore,
+    def: BodyDef,
+    children: List[shape.ChildShape],
+) -> BodyId noalloc {
     if !math.is_valid_vec3(def.position) {
         fail("nonfinite body position")
     }
     if !float.ge(def.time_to_sleep, 0.0) {
         fail("body time_to_sleep is negative or NaN")
     }
+    let single = list.len(children) == 0
     let is_dyn: bool = match def.kind {
         Dynamic => true,
         Static | Kinematic => false,
@@ -583,7 +600,11 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
             check_mass_properties(custom, is_dyn)
             (custom, true)
         },
-        None => (shape.shape_mass_properties(def.shape), false),
+        None => if single {
+            (shape.shape_mass_properties(def.shape), false)
+        } else {
+            (shape.compound_mass_properties(children), false)
+        },
     }
     let idx: u32 = if store.life.free_count > 0u32 {
         store.life.free_count -= 1u32
@@ -593,7 +614,12 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         store.count += 1u32
         store.count - 1u32
     }
-    let (min_extent, max_extent) = shape.shape_extent(def.shape.kind, props.center)
+    let (min_extent, max_extent) = if single {
+        shape.shape_extent(def.shape.kind, props.center)
+    } else {
+        compound.install(mut store, idx, children)
+        compound.extent(store, idx, props.center)
+    }
     let inv_mass: f32 = if is_dyn && float.gt(props.mass, 0.0) {
         1.0 / props.mass
     } else {
@@ -655,7 +681,11 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
         motion: motion_row(vector(def.linear_velocity), vector(def.angular_velocity)),
         pose: REST_POSE,
     )
-    let aabb = math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
+    let aabb = if single {
+        math.aabb_inflate(shape.shape_aabb(def.shape.kind, xf), math.SPECULATIVE_DISTANCE)
+    } else {
+        compound.bounds(store, idx, xf)
+    }
     let meta = BodyMeta(
         contact_revision: 0u32,
         kind: def.kind,
@@ -686,7 +716,9 @@ pub fn add_body(mut store: BodyStore, def: BodyDef) -> BodyId noalloc {
     store.wrenches[i64] = [0.0f32; 8]
     set_body_state(mut store.states, idx, state)
     set_body_meta(mut store.metas, idx, meta)
-    store.shapes[i64] = def.shape
+    if single {
+        store.shapes[i64] = def.shape
+    }
     store.sims.contact_revision[idx] = 0u32
     store.metas.contact_revision[idx] = 0u32
     let generation = store.life.generation[i64] + 1u32
@@ -853,6 +885,7 @@ pub fn set_body_sleep_velocity(mut store: BodyStore, idx: u32, v: f32) noalloc {
 /// Give a body another shape. A body with custom mass keeps its mass, centre and inertia and
 /// updates its extents; otherwise bounds, mass and inertia stay as they are.
 pub fn set_shape(mut store: BodyStore, idx: u32, to: shape.Shape) noalloc {
+    assert(!compound.has_children(store, idx))
     store.shapes[int.widen(idx)] = to
     if (store.sims.flags[idx] & BODY_FLAG_CUSTOM_MASS) != 0u32 {
         let (min_extent, max_extent) = shape.shape_extent(to.kind, body_local_center(store, idx))
@@ -1191,6 +1224,7 @@ pkg fn free_index(mut store: BodyStore, idx: u32) noalloc {
     store.wrenches[i64] = [0.0f32; 8]
     set_body_state(mut store.states, idx, empty_state())
     set_body_meta(mut store.metas, idx, empty_meta())
+    compound.release(mut store.solids, idx)
     store.shapes[i64] = empty_shape()
     store.life.state[i64] = Free
     store.life.sleep_time[i64] = 0.0
@@ -1337,12 +1371,8 @@ pub fn set_transform(mut store: BodyStore, id: BodyId, pos: math.Vec3, rot: math
         let inv_mass = body_inv_mass(store, idx)
         set_turn(mut store, idx, math.sym3_rotate(q, store.sims.inv_inertia_local[idx]), inv_mass)
     }
-    let sh = store.shapes[int.widen(idx)]
-    set_body_aabb(
-        mut store,
-        idx,
-        math.aabb_inflate(shape.shape_aabb(sh.kind, xf), math.SPECULATIVE_DISTANCE),
-    )
+    let bounds = compound.bounds(store, idx, xf)
+    set_body_aabb(mut store, idx, bounds)
     wake_index(mut store, idx)
 }
 
@@ -1367,7 +1397,11 @@ pub fn set_mass(mut store: BodyStore, id: BodyId, props: shape.MassProperties) n
     )
     let new_v = math.v3_add(linear_velocity(store.states, idx), delta_v)
     set_linear_velocity(mut store.states, idx, new_v)
-    let (min_extent, max_extent) = shape.shape_extent(store.shapes[i64].kind, props.center)
+    let (min_extent, max_extent) = if compound.has_children(store, idx) {
+        compound.extent(store, idx, props.center)
+    } else {
+        shape.shape_extent(store.shapes[i64].kind, props.center)
+    }
     store.sims.min_extent[idx] = min_extent
     store.sims.max_extent[idx] = max_extent
     if is_dyn {

@@ -23,6 +23,8 @@ pub opaque type PhysicsSnapshot {
     config: physics.WorldConfig,
     bodies: List[BodySnapshot],
     body_life: body.BodyLife,
+    solids: compound.Solids,
+    children: List[shape.Shape],
     // Contacts index the compact prefix of retained pairs followed by the loose rows.
     contacts: List[contact.ActiveContact],
     pairs: List[contact.CachedPair],
@@ -59,6 +61,8 @@ pub fn new_snapshot_slot(w: physics.World) -> PhysicsSnapshot {
         has_wrench: false,
         bodies: list.with_capacity(bodies),
         body_life: body.new_life(bodies),
+        solids: compound.new(w.bodies.capacity, w.config.child_shape_capacity),
+        children: list.with_capacity(int.widen(w.config.child_shape_capacity)),
         contacts: list.with_capacity(contacts),
         pairs: list.with_capacity(rows),
         retained: 0,
@@ -148,7 +152,9 @@ fn world_storage(w: physics.World) -> bool noalloc {
         && list.len(w.bodies.damping_mass) >= n
         && list.len(w.bodies.turns) >= n
         && list.len(w.bodies.wrenches) >= n
-        && list.len(w.bodies.shapes) >= n
+        && list.len(w.bodies.shapes) >= n + 1 + int.widen(w.config.child_shape_capacity)
+        && list.len(w.bodies.solids.ids) == int.widen(w.config.child_shape_capacity)
+        && int.widen(w.bodies.solids.used) <= list.len(w.bodies.solids.ids)
         && list.len(w.spherical_colors) >= n
         && columns.len(w.characters) >= int.widen(w.char_capacity)
         && columns.len(w.vehicles) >= int.widen(w.veh_capacity)
@@ -166,6 +172,7 @@ fn world_storage(w: physics.World) -> bool noalloc {
 
 fn compatible(w: physics.World, cfg: physics.WorldConfig) -> bool noalloc {
     w.bodies.capacity == cfg.body_capacity
+        && w.config.child_shape_capacity == cfg.child_shape_capacity
         && w.char_capacity == cfg.character_capacity
         && w.veh_capacity == cfg.vehicle_capacity
         && w.projectiles.capacity == cfg.projectile_capacity
@@ -276,6 +283,11 @@ pub fn capture_into(
     slot.slept = w.bodies.slept
     slot.has_wrench = w.bodies.has_wrench
     body.copy_life(mut slot.body_life, w.bodies.life)
+    compound.copy_solids(mut slot.solids, w.bodies.solids)
+    list.clear(mut slot.children)
+    for k in 0u32 .. slot.solids.used {
+        assert(list.push_within(mut slot.children, w.bodies.shapes[slot.solids.ids[k]]))
+    }
     list.clear(mut slot.bodies)
     for i in 0u64 .. int.widen(w.bodies.count) {
         let row = BodySnapshot(
@@ -371,6 +383,10 @@ pub fn restore_snapshot(
         w.bodies.states[i] = row.state
         let _ = columns.set(mut w.bodies.metas, i, row.meta)
         w.bodies.shapes[i] = row.shape
+    }
+    compound.copy_solids(mut w.bodies.solids, slot.solids)
+    for k in 0u32 .. slot.solids.used {
+        w.bodies.shapes[slot.solids.ids[k]] = slot.children[k]
     }
     body.copy_life(mut w.bodies.life, slot.body_life)
     body.touch(mut w.bodies)
@@ -469,6 +485,82 @@ fn sha_add_pair(mut h: std.sha256.Sha256, pair: contact.CachedPair) noalloc {
     }
 }
 
+fn sha_add_solid(mut h: std.sha256.Sha256, sh: shape.Shape) noalloc {
+    sha_add_f32(mut h, sh.material.density)
+    sha_add_f32(mut h, sh.material.friction)
+    sha_add_f32(mut h, sh.material.restitution)
+    sha_add_f32(mut h, sh.material.rolling_resistance)
+    match sh.kind {
+        Sphere(center, radius) => {
+            sha_add_u32(mut h, 1)
+            sha_add_v3(mut h, center)
+            sha_add_f32(mut h, radius)
+        },
+        Capsule(c) => {
+            sha_add_u32(mut h, 2)
+            sha_add_v3(mut h, c.a)
+            sha_add_v3(mut h, c.b)
+            sha_add_f32(mut h, c.radius)
+        },
+        Box(half_extents) => {
+            sha_add_u32(mut h, 3)
+            sha_add_v3(mut h, half_extents)
+        },
+        Hull(hull) => {
+            sha_add_u32(mut h, 4)
+            sha_add_u32(mut h, int.widen(hull.vertex_count))
+            for k in 0u64 .. int.widen(hull.vertex_count) {
+                sha_add_v3(mut h, shape.corner(hull.points, k))
+            }
+            sha_add_u32(mut h, int.widen(hull.face_count))
+            for k in 0u64 .. int.widen(hull.face_count) {
+                let p = shape.plane(hull.planes, k)
+                sha_add_v3(mut h, p.normal)
+                sha_add_f32(mut h, p.offset)
+                sha_add_u32(mut h, int.widen(hull.faces[k].edge))
+                sha_add_u32(mut h, int.widen(hull.faces[k].count))
+                sha_add_u64(mut h, hull.faces[k].pairs)
+            }
+            sha_add_u32(mut h, int.widen(hull.edge_count))
+            for k in 0u64 .. int.widen(hull.edge_count) {
+                let e = hull.edges[k]
+                sha_add_u32(mut h, int.widen(e.origin))
+                sha_add_u32(mut h, int.widen(e.twin))
+                sha_add_u32(mut h, int.widen(e.face))
+                sha_add_u32(mut h, int.widen(e.next))
+            }
+        },
+    }
+}
+
+fn sha_add_children(mut h: std.sha256.Sha256, b: body.BodyStore) noalloc {
+    sha_add_u32(mut h, b.solids.used)
+    for i in 0u32 .. b.count {
+        if !compound.has_children(b, i) {
+            continue
+        }
+        sha_add_u32(mut h, i)
+        sha_add_u32(mut h, compound.count(b, i))
+        sha_add_f32(mut h, b.sims.mass[i])
+        sha_add_v3(mut h, body.body_local_center(b, i))
+        let inertia = math.sym3_to_mat3(b.sims.inertia_local[i])
+        sha_add_v3(mut h, inertia.cx)
+        sha_add_v3(mut h, inertia.cy)
+        sha_add_v3(mut h, inertia.cz)
+        for k in 0u32 .. compound.count(b, i) {
+            let s = compound.slot(b, i, k)
+            sha_add_u32(mut h, s)
+            let local = b.solids.local[s - b.capacity - 1u32]
+            sha_add_v3(mut h, local.p)
+            sha_add_quat(mut h, local.q)
+            sha_add_solid(mut h, b.shapes[s])
+        }
+    }
+    for k in int.widen(b.solids.used) .. list.len(b.solids.free) {
+        sha_add_u32(mut h, b.solids.free[k])
+    }
+}
+
 pub fn hash_state_sha256(
     bodies: body.BodyStore,
     pairs: contact.PairCache,
@@ -491,6 +583,9 @@ pub fn hash_state_sha256(
         sha_add_u32(mut h, body.state_word(bodies, bi))
         sha_add_u64(mut h, body.contact_revision(bodies, bi))
         bi += 1u32
+    }
+    if bodies.solids.used > 0 {
+        sha_add_children(mut h, bodies)
     }
     sha_add_u64(mut h, pairs.count)
     for i in 0u64 .. pairs.count {

@@ -2816,12 +2816,13 @@ fn release_loose(mut cache: PairCache) noalloc {
     }
 }
 
-fn forget_pairs(mut cache: PairCache, idx: u32) noalloc {
+fn forget_pairs(mut cache: PairCache, bodies: body.BodyStore, idx: u32) noalloc {
     let mut kept = 0u64
     for i in 0u64 .. cache.count {
         let slot = cache.order[i]
         let key = cache.rows[slot].key
-        if int.truncate(key >> 32u64) == idx || int.truncate(key) == idx {
+        if compound.owner(bodies, int.truncate(key >> 32u64)) == idx
+            || compound.owner(bodies, int.truncate(key)) == idx {
             release_pair(mut cache, slot)
         } else {
             cache.order[kept] = slot
@@ -3244,7 +3245,9 @@ pkg fn forget_body_and_wake(
     mut bodies: body.BodyStore,
     body_index: u32,
 ) noalloc {
-    forget_pairs(mut pool.pairs, body_index)
+    reorder_pairs(mut pool)
+    pool.walk.valid = false
+    forget_pairs(mut pool.pairs, bodies, body_index)
     for i in 0u64 .. list.len(pool.pairs.resting) {
         let r = pool.pairs.resting[i]
         if r.touched == body_index {
@@ -3276,7 +3279,9 @@ pkg fn forget_body_and_wake(
     }
     pool.count = kept
     edited(mut pool)
-    forget_warm_start(mut pool.warm_start, body_index)
+    for k in 0u32 .. compound.count(bodies, body_index) {
+        forget_warm_start(mut pool.warm_start, compound.slot(bodies, body_index, k))
+    }
 }
 
 // The rows changed: neither the walk nor the schedule knows them.
@@ -7453,4 +7458,26 @@ fn smaller64(a: u64, b: u64) -> u64 noalloc {
     } else {
         b
     }
+}
+
+// One batch per touching pair covers a single body with many independent contacts.
+// During a sorted merge both the old rows and all the new rows can be live.
+pkg fn reserve_solids(mut pool: ContactPool, bodies: u64) {
+    let n: u64 = int.widen(pool.capacity)
+    grow_pairs(mut pool.pairs, 2 * n)
+    reserve_batches(mut pool, n)
+    reserve_group_scratch(mut pool.schedule, bodies, n)
+    let groups = (n + 3) / 4 + bodies
+    let fours = list.len(pool.walk.fours)
+    if groups > fours {
+        list.fill(mut pool.walk.fours, groups - fours, NO_FOUR)
+        list.fill(mut pool.walk.moved, groups - fours, 0u64)
+    }
+    let eights = list.len(pool.walk.eights)
+    let need = (groups + 1) / 2
+    if need > eights {
+        list.fill(mut pool.walk.eights, need - eights, NO_EIGHT)
+        list.fill(mut pool.walk.verdicts, need - eights, NO_VERDICT)
+    }
+    ensure_queue_room(mut pool.walk, n + 4)
 }

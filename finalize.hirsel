@@ -80,31 +80,40 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
                 bodies.active[count - 1]
             }
             ids[lane] = i
-            match bodies.shapes[int.widen(i)].kind {
-                Sphere(center, radius) => {
-                    put3(mut a, lane, center)
-                    put3(mut b, lane, center)
-                    reach[lane] = radius
-                    spheres += 1u32
-                },
-                Capsule(cap) => {
-                    put3(mut a, lane, cap.a)
-                    put3(mut b, lane, cap.b)
-                    reach[lane] = cap.radius
-                },
-                Box(half_extents) => {
-                    put3(mut a, lane, half_extents)
-                    reach[lane] = IS_BOX
-                    boxes += 1u32
-                },
-                Hull(hull) => {
-                    let bounds = local_bounds(hull)
-                    put3(mut a, lane, math.aabb_extents(bounds))
-                    put3(mut b, lane, math.aabb_center(bounds))
-                    reach[lane] = IS_BOX
-                    boxes += 1u32
-                    hulls += 1u32
-                },
+            if compound.has_children(bodies, i) {
+                let bounds = compound.local_bounds(bodies, i)
+                put3(mut a, lane, math.aabb_extents(bounds))
+                put3(mut b, lane, math.aabb_center(bounds))
+                reach[lane] = IS_BOX
+                boxes += 1u32
+                hulls += 1u32
+            } else {
+                match bodies.shapes[int.widen(i)].kind {
+                    Sphere(center, radius) => {
+                        put3(mut a, lane, center)
+                        put3(mut b, lane, center)
+                        reach[lane] = radius
+                        spheres += 1u32
+                    },
+                    Capsule(cap) => {
+                        put3(mut a, lane, cap.a)
+                        put3(mut b, lane, cap.b)
+                        reach[lane] = cap.radius
+                    },
+                    Box(half_extents) => {
+                        put3(mut a, lane, half_extents)
+                        reach[lane] = IS_BOX
+                        boxes += 1u32
+                    },
+                    Hull(hull) => {
+                        let bounds = local_bounds(hull)
+                        put3(mut a, lane, math.aabb_extents(bounds))
+                        put3(mut b, lane, math.aabb_center(bounds))
+                        reach[lane] = IS_BOX
+                        boxes += 1u32
+                        hulls += 1u32
+                    },
+                }
             }
             let dm = view bodies.damping_mass[int.widen(i)]
             let im = dm[2]

@@ -1,0 +1,298 @@
+//! Collider slots. The body slot is its collider for an ordinary single shape.
+//! Child lists occupy ranges in ids. Moving a range never renumbers a live collider.
+
+pub type Span {
+    start: u32,
+    count: u32,
+}
+
+const EMPTY: Span = Span(start: 0, count: 0)
+
+pub type Solids {
+    spans: List[Span],
+    ids: List[u32],
+    free: List[u32],
+    owners: List[u32],
+    local: List[math.Transform],
+    used: u32,
+}
+
+pkg fn new(cap: u32, limit: u32) -> Solids {
+    let n: u64 = int.widen(limit)
+    let mut free = list.filled(n, 0u32)
+    for k in 0u32 .. limit {
+        free[k] = cap + 1u32 + k
+    }
+    Solids(
+        spans: list.filled(
+            if limit > 0 {
+                int.widen(cap)
+            } else {
+                0u64
+            },
+            EMPTY,
+        ),
+        ids: list.filled(n, 0u32),
+        free,
+        owners: list.filled(n, 0u32),
+        local: list.filled(n, math.TRANSFORM_IDENTITY),
+        used: 0,
+    )
+}
+
+pkg fn is_single(children: List[shape.ChildShape]) -> bool noalloc {
+    let t = children[0].pose
+    list.len(children) == 1
+        && float.eq(t.p.x, 0.0)
+        && float.eq(t.p.y, 0.0)
+        && float.eq(t.p.z, 0.0)
+        && float.eq(t.q.x, 0.0)
+        && float.eq(t.q.y, 0.0)
+        && float.eq(t.q.z, 0.0)
+        && float.eq(t.q.w, 1.0)
+}
+
+pkg fn has_children(b: body.BodyStore, i: u32) -> bool noalloc {
+    b.solids.used != 0 && b.solids.spans[i].count != 0
+}
+
+pub fn count(b: body.BodyStore, i: u32) -> u32 noalloc {
+    if has_children(b, i) {
+        b.solids.spans[i].count
+    } else {
+        1u32
+    }
+}
+
+pkg fn slot(b: body.BodyStore, i: u32, k: u32) -> u32 noalloc {
+    if has_children(b, i) {
+        b.solids.ids[b.solids.spans[i].start + k]
+    } else {
+        i
+    }
+}
+
+pkg fn owner(b: body.BodyStore, s: u32) -> u32 noalloc {
+    if s < b.capacity {
+        s
+    } else {
+        b.solids.owners[s - b.capacity - 1u32]
+    }
+}
+
+pkg fn pose(b: body.BodyStore, s: u32, xf: math.Transform) -> math.Transform noalloc {
+    if s < b.capacity {
+        xf
+    } else {
+        math.tf_mul(xf, b.solids.local[s - b.capacity - 1u32])
+    }
+}
+
+pub fn child(b: body.BodyStore, i: u32, k: u32) -> shape.ChildShape noalloc {
+    assert(k < count(b, i))
+    let s = slot(b, i, k)
+    shape.ChildShape(
+        shape: b.shapes[s],
+        pose: if s < b.capacity {
+            math.TRANSFORM_IDENTITY
+        } else {
+            b.solids.local[s - b.capacity - 1u32]
+        },
+    )
+}
+
+pkg fn release(mut solids: Solids, i: u32) noalloc {
+    if solids.used == 0 {
+        return
+    }
+    let old = solids.spans[i]
+    if old.count == 0 {
+        return
+    }
+    let end = old.start + old.count
+    solids.used -= old.count
+    list.copy_from_slice(
+        mut solids.free,
+        int.widen(solids.used),
+        list.slice(solids.ids, int.widen(old.start), int.widen(end)),
+    )
+    list.copy_within(
+        mut solids.ids,
+        int.widen(end),
+        int.widen(old.start),
+        int.widen(solids.used - old.start),
+    )
+    solids.spans[i] = EMPTY
+    if solids.used == 0 {
+        let cap: u32 = int.narrow(list.len(solids.spans))
+        for j in 0u32 .. int.narrow(list.len(solids.free)) {
+            solids.free[j] = cap + 1u32 + j
+        }
+    }
+    for j in 0u64 .. list.len(solids.spans) {
+        if solids.spans[j].start > old.start {
+            solids.spans[j].start -= old.count
+        }
+    }
+}
+
+pkg fn install(mut b: body.BodyStore, i: u32, children: List[shape.ChildShape]) noalloc {
+    let n: u32 = int.narrow(list.len(children))
+    let first = b.solids.used
+    assert(int.widen(first) + list.len(children) <= list.len(b.solids.ids))
+    b.solids.spans[i] = Span(start: first, count: n)
+    for k in 0u32 .. n {
+        let s = b.solids.free[first + k]
+        b.solids.ids[first + k] = s
+        b.solids.owners[s - b.capacity - 1u32] = i
+        b.solids.local[s - b.capacity - 1u32] = children[k].pose
+        b.shapes[s] = children[k].shape
+    }
+    b.solids.used += n
+}
+
+pkg fn local_bounds(b: body.BodyStore, i: u32) -> math.Aabb noalloc {
+    let first = slot(b, i, 0)
+    let mut box = shape.shape_aabb(b.shapes[first].kind, b.solids.local[first - b.capacity - 1u32])
+    for k in 1u32 .. count(b, i) {
+        let s = slot(b, i, k)
+        box = math.aabb_union(
+            box,
+            shape.shape_aabb(b.shapes[s].kind, b.solids.local[s - b.capacity - 1u32]),
+        )
+    }
+    box
+}
+
+pkg fn extent(b: body.BodyStore, i: u32, center: math.Vec3) -> (f32, math.Vec3) noalloc {
+    let mut least = math.FLT_MAX
+    for k in 0u32 .. count(b, i) {
+        let s = slot(b, i, k)
+        let (radius, _) = shape.shape_extent(b.shapes[s].kind, math.VEC3_ZERO)
+        least = math.min_f32(least, radius)
+    }
+    let box = local_bounds(b, i)
+    (least, math.v3_max(math.v3_sub(center, box.min), math.v3_sub(box.max, center)))
+}
+
+pkg fn bounds(b: body.BodyStore, i: u32, xf: math.Transform) -> math.Aabb noalloc {
+    if !has_children(b, i) {
+        return math.aabb_inflate(shape.shape_aabb(b.shapes[i].kind, xf), math.SPECULATIVE_DISTANCE)
+    }
+    let s = slot(b, i, 0)
+    let mut box = shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf))
+    for k in 1u32 .. count(b, i) {
+        let other = slot(b, i, k)
+        box = math.aabb_union(box, shape.shape_aabb(b.shapes[other].kind, pose(b, other, xf)))
+    }
+    math.aabb_inflate(box, math.SPECULATIVE_DISTANCE)
+}
+
+// Cache poses in the parent frame. A retained manifold measures drift of the
+// bodies and has arms measured from their centres of mass, even for an offset box.
+pkg fn pack(mut b: body.BodyStore) noalloc {
+    for i in 0u32 .. b.count {
+        if !body.is_enabled(b, i) {
+            continue
+        }
+        body.pack_pose(mut b, i)
+        b.poses[i].ball = simd.splat(-1.0f32)
+        b.poses[i].revision = if b.sims.flags[i] & body.BODY_FLAG_IS_FAST != 0 {
+            body.NO_REVISION
+        } else {
+            body.contact_revision(b, i)
+        }
+        let xf = body.body_transform(b, i)
+        if has_children(b, i) {
+            for k in 0u32 .. count(b, i) {
+                let s = slot(b, i, k)
+                b.poses[s] = b.poses[i]
+                let box = math.aabb_inflate(
+                    shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf)),
+                    math.SPECULATIVE_DISTANCE,
+                )
+                body.set_body_aabb(mut b, s, box)
+            }
+        }
+    }
+}
+
+fn expand(b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) noalloc {
+    if i == j || body.is_apart(b.boxes[i], b.boxes[j]) {
+        return
+    }
+    for a in 0u32 .. count(b, i) {
+        let s = slot(b, i, a)
+        if body.is_apart(b.boxes[s], b.boxes[j]) {
+            continue
+        }
+        for d in 0u32 .. count(b, j) {
+            let t = slot(b, j, d)
+            if !body.is_apart(b.boxes[s], b.boxes[t]) {
+                assert(n < list.len(pairs))
+                pairs[n] = broadphase.pair_key(s, t)
+                n += 1
+            }
+        }
+    }
+}
+
+pkg fn candidates(
+    b: body.BodyStore,
+    broad: broadphase.Broadphase,
+    found: Option[u64],
+    mut pairs: List[u64],
+) -> u64 noalloc {
+    let mut n = 0u64
+    match found {
+        Some(total) => {
+            for k in 0u64 .. total {
+                let key = broadphase.pair_at(broad, k)
+                expand(b, int.truncate(key >> 32u64), int.truncate(key), mut pairs, mut n)
+            }
+        },
+        None => {
+            for i in 0u32 .. b.count {
+                if body.is_enabled(b, i) {
+                    for j in i + 1u32 .. b.count {
+                        if body.is_enabled(b, j)
+                            && (body.is_dynamic(b, i) || body.is_dynamic(b, j)) {
+                            expand(b, i, j, mut pairs, mut n)
+                        }
+                    }
+                }
+            }
+        },
+    }
+    contact.shell_sort(
+        mut pairs,
+        n,
+        fn(x: u64, y: u64) -> bool noalloc {
+            x < y
+        },
+    )
+    n
+}
+
+pkg fn sweep(b: body.BodyStore, s: u32, motion: narrowphase.Sweep) -> narrowphase.Sweep noalloc {
+    if s < b.capacity {
+        return motion
+    }
+    let local = b.solids.local[s - b.capacity - 1u32]
+    narrowphase.Sweep(
+        local_center: math.tf_inv_point(local, motion.local_center),
+        c0: motion.c0,
+        c1: motion.c1,
+        q0: math.q_mul(motion.q0, local.q),
+        q1: math.q_mul(motion.q1, local.q),
+    )
+}
+
+pkg fn copy_solids(mut dst: Solids, src: Solids) noalloc {
+    dst.used = src.used
+    list.copy_from_slice(mut dst.spans, 0, src.spans)
+    list.copy_from_slice(mut dst.ids, 0, src.ids)
+    list.copy_from_slice(mut dst.free, 0, src.free)
+    list.copy_from_slice(mut dst.owners, 0, src.owners)
+    list.copy_from_slice(mut dst.local, 0, src.local)
+}
