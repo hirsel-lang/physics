@@ -504,14 +504,19 @@ fn query(
                 & simd.le(min_z, hi_z)
                 & simd.ge(max_z, lo_z),
         )
-        while mask != 0 {
-            let child = 4 * k + int.widen(int.trailing_zeros(mask))
-            mask = mask & (mask - 1)
-            if level == 0u64 {
+        if level == 0u64 {
+            while mask != 0 {
+                let child = 4 * k + int.widen(int.trailing_zeros(mask))
+                mask = mask & (mask - 1)
                 hits[found] = tree.slots[child]
                 found += 1
-            } else {
-                stack[depth] = ((level - 1u64) << 32u64) | child
+            }
+        } else {
+            let next_level = (level - 1u64) << 32u64
+            while mask != 0 {
+                let child = 4 * k + int.widen(int.trailing_zeros(mask))
+                mask = mask & (mask - 1)
+                stack[depth] = next_level | child
                 depth += 1
             }
         }
@@ -996,6 +1001,25 @@ pkg fn clears_fixed(b: Broadphase, k: u64, i: u32) -> bool noalloc {
     b.valid
         && ((b.left[k / 8] >> (k % 8)) & 1u64) == 0u64
         && b.records[i].clear_in == b.fixed_version
+}
+
+// Which lanes of `fast` in group `g` need a sweep check against fixed bodies.
+pkg fn swept_mask(b: Broadphase, g: u64, ids: Inline[u32, 8], fast: u64) -> u64 noalloc {
+    if !b.valid {
+        return fast
+    }
+    let left = b.left[g]
+    let mut need = fast & left
+    let mut stay = fast & ~left
+    let ver = b.fixed_version
+    while stay != 0u64 {
+        let lane: u64 = int.widen(int.trailing_zeros(stay))
+        stay = stay & (stay - 1u64)
+        if b.records[ids[lane]].clear_in != ver {
+            need |= 1u64 << lane
+        }
+    }
+    need
 }
 
 // Fill `hits` with every static or kinematic body whose bounds overlap the box, in no set order. The

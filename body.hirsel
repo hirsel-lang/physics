@@ -466,8 +466,8 @@ pub fn new_body_store(cap: u32) -> BodyStore {
     list.fill(mut mover_ids, cap64 / 8 + 1, [0u32; 8])
     let mut mover_gains: List[MoverGain] = list.with_capacity(cap64 / 8 + 1)
     list.fill(mut mover_gains, cap64 / 8 + 1, NO_MOVER_GAIN)
-    let mut moves: List[Move] = list.with_capacity(4)
-    list.fill(mut moves, 4, NO_MOVE)
+    let mut moves: List[Move] = list.with_capacity(8)
+    list.fill(mut moves, 8, NO_MOVE)
     let mut sweeps: List[Sweep] = list.with_capacity(cap64)
     list.fill(
         mut sweeps,

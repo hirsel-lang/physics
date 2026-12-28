@@ -4,7 +4,7 @@
 // operations of `math.hirsel` in their order, so a body's result does not depend on its neighbours.
 
 // How many rows one pass moves before the next pass starts. `bodies.moves` has as many.
-pkg const SPAN: u64 = 4
+pkg const SPAN: u64 = 8
 
 pkg const TURNED: u64 = 0
 
