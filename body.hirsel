@@ -106,6 +106,8 @@ pub opaque type BodyLife {
 pub type Integration {
     index: u32,
     gyro: bool,
+    // Fills the row up to 96 bytes, so the vectors below start at multiples of 32.
+    rest: Inline[u32, 6],
     // For the linear speed in lanes 0 to 3 and the angular one in the others, as in the body's row.
     damping: Inline[f32, 8],
     gain: Inline[f32, 8],
@@ -115,6 +117,7 @@ pub type Integration {
 pkg const NO_INTEGRATION: Integration = Integration(
     index: 0u32,
     gyro: false,
+    rest: [0u32; 6],
     damping: [1.0f32; 8],
     gain: [0.0f32; 8],
 )
@@ -135,6 +138,8 @@ pub type MoverGain {
     angular_damping: contact.Lane8,
     gravity_scale: contact.Lane8,
     gyro_mask: u64,
+    // Fills the row up to a multiple of 32 bytes.
+    rest: Inline[u64, 3],
 }
 
 // What finalize needs of eight awake bodies and only `touch` can change, by lanes,
@@ -190,6 +195,8 @@ pub type Move {
     sleeping: u64,
     // Lanes that moved far enough to be swept (or are bullets) and are not sleeping.
     fast: u64,
+    // Fills the row up to a multiple of 64 bytes.
+    rest: Inline[u64, 2],
 }
 
 // No body's contact revision: both halves would need 2^32 - 1 edits.
@@ -197,10 +204,6 @@ pkg const NO_REVISION: u64 = 0xffff_ffff_ffff_ffffu64
 
 // The pose of a body at the start of contact generation, as rows that load four at a time.
 pub type PoseRow {
-    // The `pose_step` of the walk that packed this row, plus the body's role in it.
-    stamp: u64,
-    // The contact revision, or NO_REVISION for a body that moves fast. Only the pair walk sets it.
-    revision: u64,
     // The rotation, then the centre of mass and a zero.
     turned: Inline[f32, 8],
     // The rotation, then the position.
@@ -208,6 +211,10 @@ pub type PoseRow {
     // The centre and the radius of a sphere, CAPSULE_BALL, or another radius below zero. Only the pair
     // walk sets it.
     ball: Simd[f32, 4],
+    // The `pose_step` of the walk that packed this row, plus the body's role in it.
+    stamp: u64,
+    // The contact revision, or NO_REVISION for a body that moves fast. Only the pair walk sets it.
+    revision: u64,
 }
 
 // What a dynamic body is to the pair walk. Only an awake one makes a pair. The others have no role.
@@ -249,7 +256,7 @@ pub type BodyStore {
     has_wrench: bool,
     // Whether any body may carry BODY_FLAG_HAD_TOI or BODY_FLAG_IS_FAST to clear on finalize.
     has_fast_flags: bool,
-    states: Columns[BodyState],
+    states: List[BodyState],
     metas: Columns[BodyMeta],
     // Apart from `metas`: a hull takes several kilobytes, and a step that reuses its contacts reads
     // none of it. Change one with `set_shape`.
@@ -363,6 +370,7 @@ const NO_MOVER_GAIN: MoverGain = MoverGain(
     angular_damping: simd.splat(0.0f32),
     gravity_scale: simd.splat(0.0f32),
     gyro_mask: 0u64,
+    rest: [0u64; 3],
 )
 
 const NO_MOVER: Mover = Mover(
@@ -403,23 +411,24 @@ const NO_MOVE: Move = Move(
     rows: [[0.0f32; 24]; 8],
     sleeping: 0u64,
     fast: 0u64,
+    rest: [0u64; 2],
 )
 
 pub fn new_body_store(cap: u32) -> BodyStore {
     let cap64: u64 = int.widen(cap)
     let mut sims: Columns[BodySim] = columns.with_capacity(cap64 + 1u64)
-    let mut states: Columns[BodyState] = columns.with_capacity(cap64 + 2u64)
+    // The lists of wide rows start on a cache line and never grow, so no load or store of eight lanes from
+    // a row of 32 bytes crosses into the next line.
+    let mut states: List[BodyState] = list.with_capacity_aligned(cap64 + 2u64, 64)
     let mut metas: Columns[BodyMeta] = columns.with_capacity(cap64)
     // The row at `cap` supplies zero inverse mass, inertia and motion for terrain. The contact solver
     // writes the speeds nobody needs to the row after it.
     columns.fill(mut sims, cap64 + 1u64, EMPTY_SIM)
-    columns.fill(mut states, cap64 + 2u64, empty_state())
+    list.fill(mut states, cap64 + 2u64, empty_state())
     columns.fill(mut metas, cap64, empty_meta())
     let mut shapes: List[shape.Shape] = list.with_capacity(cap64)
     list.fill(mut shapes, cap64, empty_shape())
     let life = new_life(cap64)
-    // These lists start on a cache line and never grow, so no load of eight lanes from a row of 32 bytes
-    // crosses into the next line.
     let mut integration: List[Integration] = list.with_capacity_aligned(cap64 + 1u64, 64)
     list.fill(mut integration, cap64 + 1u64, NO_INTEGRATION)
     let mut turned: List[Inline[f32, 8]] = list.with_capacity_aligned(cap64 + 1u64, 64)
@@ -707,35 +716,35 @@ pkg fn is_unturned(pose: BodyPose) -> bool noalloc {
     simd.bitmask(simd.eq(simd.to_bits(turned), identity)) == 15u64
 }
 
-pub fn linear_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v: contact.Lane = inline.lanes(states.motion[idx].row, 0u64)
+pub fn linear_velocity(states: List[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v: contact.Lane = inline.lanes(states[idx].motion.row, 0u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
-pub fn set_linear_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    inline.set_lanes(mut states.motion[idx].row, 0u64, vector(v))
+pub fn set_linear_velocity(mut states: List[BodyState], idx: u32, v: math.Vec3) noalloc {
+    inline.set_lanes(mut states[idx].motion.row, 0u64, vector(v))
 }
 
-pub fn angular_velocity(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v: contact.Lane = inline.lanes(states.motion[idx].row, 4u64)
+pub fn angular_velocity(states: List[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v: contact.Lane = inline.lanes(states[idx].motion.row, 4u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
-pub fn set_angular_velocity(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    inline.set_lanes(mut states.motion[idx].row, 4u64, vector(v))
+pub fn set_angular_velocity(mut states: List[BodyState], idx: u32, v: math.Vec3) noalloc {
+    inline.set_lanes(mut states[idx].motion.row, 4u64, vector(v))
 }
 
-pub fn delta_position(states: Columns[BodyState], idx: u32) -> math.Vec3 noalloc {
-    let v: contact.Lane = inline.lanes(states.pose[idx].row, 0u64)
+pub fn delta_position(states: List[BodyState], idx: u32) -> math.Vec3 noalloc {
+    let v: contact.Lane = inline.lanes(states[idx].pose.row, 0u64)
     math3d.Vec3(x: simd.extract(v, 0), y: simd.extract(v, 1), z: simd.extract(v, 2))
 }
 
-pub fn set_delta_position(mut states: Columns[BodyState], idx: u32, v: math.Vec3) noalloc {
-    inline.set_lanes(mut states.pose[idx].row, 0u64, vector(v))
+pub fn set_delta_position(mut states: List[BodyState], idx: u32, v: math.Vec3) noalloc {
+    inline.set_lanes(mut states[idx].pose.row, 0u64, vector(v))
 }
 
-pub fn delta_rotation(states: Columns[BodyState], idx: u32) -> math.Quat noalloc {
-    let q: contact.Lane = inline.lanes(states.pose[idx].row, 4u64)
+pub fn delta_rotation(states: List[BodyState], idx: u32) -> math.Quat noalloc {
+    let q: contact.Lane = inline.lanes(states[idx].pose.row, 4u64)
     math3d.Quat(
         x: simd.extract(q, 0),
         y: simd.extract(q, 1),
@@ -744,13 +753,13 @@ pub fn delta_rotation(states: Columns[BodyState], idx: u32) -> math.Quat noalloc
     )
 }
 
-pub fn set_delta_rotation(mut states: Columns[BodyState], idx: u32, q: math.Quat) noalloc {
-    inline.set_lanes(mut states.pose[idx].row, 4u64, simd.from([q.x, q.y, q.z, q.w]))
+pub fn set_delta_rotation(mut states: List[BodyState], idx: u32, q: math.Quat) noalloc {
+    inline.set_lanes(mut states[idx].pose.row, 4u64, simd.from([q.x, q.y, q.z, q.w]))
 }
 
-pub fn set_body_state(mut states: Columns[BodyState], idx: u32, st: BodyState) noalloc {
-    states.motion[idx] = st.motion
-    states.pose[idx] = st.pose
+pub fn set_body_state(mut states: List[BodyState], idx: u32, st: BodyState) noalloc {
+    states[idx].motion = st.motion
+    states[idx].pose = st.pose
 }
 
 pub fn set_body_meta(mut metas: Columns[BodyMeta], idx: u32, meta: BodyMeta) noalloc {

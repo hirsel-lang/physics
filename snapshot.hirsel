@@ -140,7 +140,7 @@ fn world_storage(w: physics.World) -> bool noalloc {
         && w.config.projectile_capacity == w.projectiles.capacity
         && body.life_fits(w.bodies.life, n)
         && columns.len(w.bodies.sims) >= n
-        && columns.len(w.bodies.states) >= n
+        && list.len(w.bodies.states) >= n
         && columns.len(w.bodies.metas) >= n
         && list.len(w.bodies.turned) >= n
         && list.len(w.bodies.positions) >= n
@@ -286,7 +286,7 @@ pub fn capture_into(
             damping_mass: w.bodies.damping_mass[i],
             turn: w.bodies.turns[i],
             wrench: w.bodies.wrenches[i],
-            state: option.unwrap(columns.get(w.bodies.states, i)),
+            state: w.bodies.states[i],
             meta: option.unwrap(columns.get(w.bodies.metas, i)),
             shape: w.bodies.shapes[i],
         )
@@ -368,7 +368,7 @@ pub fn restore_snapshot(
         w.bodies.damping_mass[i] = row.damping_mass
         w.bodies.turns[i] = row.turn
         w.bodies.wrenches[i] = row.wrench
-        let _ = columns.set(mut w.bodies.states, i, row.state)
+        w.bodies.states[i] = row.state
         let _ = columns.set(mut w.bodies.metas, i, row.meta)
         w.bodies.shapes[i] = row.shape
     }

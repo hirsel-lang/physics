@@ -216,27 +216,27 @@ fn load_torque_gains_span(
 
 fn load_free_motion(
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
 ) noalloc {
     for g in at .. end {
         let ids = view mover_ids[g]
-        let l0: contact.Lane8 = inline.lanes(states.motion[ids[0]].row, 0u64)
-        let h0: contact.Lane8 = inline.lanes(states.motion[ids[4]].row, 0u64)
+        let l0: contact.Lane8 = inline.lanes(states[ids[0]].motion.row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(states[ids[4]].motion.row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(states.motion[ids[1]].row, 0u64)
-        let h1: contact.Lane8 = inline.lanes(states.motion[ids[5]].row, 0u64)
+        let l1: contact.Lane8 = inline.lanes(states[ids[1]].motion.row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(states[ids[5]].motion.row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(states.motion[ids[2]].row, 0u64)
-        let h2: contact.Lane8 = inline.lanes(states.motion[ids[6]].row, 0u64)
+        let l2: contact.Lane8 = inline.lanes(states[ids[2]].motion.row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(states[ids[6]].motion.row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(states.motion[ids[3]].row, 0u64)
-        let h3: contact.Lane8 = inline.lanes(states.motion[ids[7]].row, 0u64)
+        let l3: contact.Lane8 = inline.lanes(states[ids[3]].motion.row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(states[ids[7]].motion.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         moves[g - at].v = contact.across8(p0, p1, p2, p3)
@@ -246,33 +246,33 @@ fn load_free_motion(
 
 fn load_free_pose(
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
 ) noalloc {
     for g in at .. end {
         let ids = view mover_ids[g]
-        let a0 = view states.pose[ids[0]]
-        let a4 = view states.pose[ids[4]]
+        let a0 = view states[ids[0]].pose
+        let a4 = view states[ids[4]].pose
         let l0: contact.Lane8 = inline.lanes(a0.row, 0u64)
         let h0: contact.Lane8 = inline.lanes(a4.row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a1 = view states.pose[ids[1]]
-        let a5 = view states.pose[ids[5]]
+        let a1 = view states[ids[1]].pose
+        let a5 = view states[ids[5]].pose
         let l1: contact.Lane8 = inline.lanes(a1.row, 0u64)
         let h1: contact.Lane8 = inline.lanes(a5.row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a2 = view states.pose[ids[2]]
-        let a6 = view states.pose[ids[6]]
+        let a2 = view states[ids[2]].pose
+        let a6 = view states[ids[6]].pose
         let l2: contact.Lane8 = inline.lanes(a2.row, 0u64)
         let h2: contact.Lane8 = inline.lanes(a6.row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a3 = view states.pose[ids[3]]
-        let a7 = view states.pose[ids[7]]
+        let a3 = view states[ids[3]].pose
+        let a7 = view states[ids[7]].pose
         let l3: contact.Lane8 = inline.lanes(a3.row, 0u64)
         let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
@@ -422,7 +422,7 @@ fn step_free_span(
 fn store_free_motion(
     mover_ids: List[Inline[u32, 8]],
     moves: List[body.Move],
-    mut states: Columns[body.BodyState],
+    mut states: List[body.BodyState],
     at: u64,
     end: u64,
 ) noalloc {
@@ -431,42 +431,42 @@ fn store_free_motion(
         let ids = view mover_ids[g]
         let v = contact.down8(moves[g - at].low, zero)
         inline.set_lanes(
-            mut states.motion[ids[0]].row,
+            mut states[ids[0]].motion.row,
             0u64,
             simd.shuffle(v.a, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[4]].row,
+            mut states[ids[4]].motion.row,
             0u64,
             simd.shuffle(v.a, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[1]].row,
+            mut states[ids[1]].motion.row,
             0u64,
             simd.shuffle(v.b, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[5]].row,
+            mut states[ids[5]].motion.row,
             0u64,
             simd.shuffle(v.b, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[2]].row,
+            mut states[ids[2]].motion.row,
             0u64,
             simd.shuffle(v.c, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[6]].row,
+            mut states[ids[6]].motion.row,
             0u64,
             simd.shuffle(v.c, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[3]].row,
+            mut states[ids[3]].motion.row,
             0u64,
             simd.shuffle(v.d, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[7]].row,
+            mut states[ids[7]].motion.row,
             0u64,
             simd.shuffle(v.d, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
@@ -477,7 +477,7 @@ fn store_free_motion(
 fn store_free_pose(
     mover_ids: List[Inline[u32, 8]],
     moves: List[body.Move],
-    mut states: Columns[body.BodyState],
+    mut states: List[body.BodyState],
     at: u64,
     end: u64,
 ) noalloc {
@@ -487,42 +487,42 @@ fn store_free_pose(
         let ids = view mover_ids[g]
         let p = contact.down8(moves[g - at].high, zero)
         inline.set_lanes(
-            mut states.pose[ids[0]].row,
+            mut states[ids[0]].pose.row,
             0u64,
             simd.shuffle(p.a, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[4]].row,
+            mut states[ids[4]].pose.row,
             0u64,
             simd.shuffle(p.a, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[1]].row,
+            mut states[ids[1]].pose.row,
             0u64,
             simd.shuffle(p.b, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[5]].row,
+            mut states[ids[5]].pose.row,
             0u64,
             simd.shuffle(p.b, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[2]].row,
+            mut states[ids[2]].pose.row,
             0u64,
             simd.shuffle(p.c, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[6]].row,
+            mut states[ids[6]].pose.row,
             0u64,
             simd.shuffle(p.c, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[3]].row,
+            mut states[ids[3]].pose.row,
             0u64,
             simd.shuffle(p.d, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[7]].row,
+            mut states[ids[7]].pose.row,
             0u64,
             simd.shuffle(p.d, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
@@ -585,7 +585,7 @@ fn spread_gains(mut moves: List[body.Move], at: u64, end: u64) noalloc {
 // Returns a bitmask of `dg = g - at` slots handled.
 fn check_free_picked(
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     picked: Inline[u64, 8],
     at: u64,
@@ -601,39 +601,39 @@ fn check_free_picked(
         let g = picked[k]
         let dg = g - at
         let ids = view mover_ids[g]
-        let ml0: contact.Lane8 = inline.lanes(states.motion[ids[0]].row, 0u64)
-        let mh0: contact.Lane8 = inline.lanes(states.motion[ids[4]].row, 0u64)
+        let ml0: contact.Lane8 = inline.lanes(states[ids[0]].motion.row, 0u64)
+        let mh0: contact.Lane8 = inline.lanes(states[ids[4]].motion.row, 0u64)
         let mp0 = simd.shuffle(ml0, mh0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let mq0 = simd.shuffle(ml0, mh0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let ml1: contact.Lane8 = inline.lanes(states.motion[ids[1]].row, 0u64)
-        let mh1: contact.Lane8 = inline.lanes(states.motion[ids[5]].row, 0u64)
+        let ml1: contact.Lane8 = inline.lanes(states[ids[1]].motion.row, 0u64)
+        let mh1: contact.Lane8 = inline.lanes(states[ids[5]].motion.row, 0u64)
         let mp1 = simd.shuffle(ml1, mh1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let mq1 = simd.shuffle(ml1, mh1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let ml2: contact.Lane8 = inline.lanes(states.motion[ids[2]].row, 0u64)
-        let mh2: contact.Lane8 = inline.lanes(states.motion[ids[6]].row, 0u64)
+        let ml2: contact.Lane8 = inline.lanes(states[ids[2]].motion.row, 0u64)
+        let mh2: contact.Lane8 = inline.lanes(states[ids[6]].motion.row, 0u64)
         let mp2 = simd.shuffle(ml2, mh2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let mq2 = simd.shuffle(ml2, mh2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let ml3: contact.Lane8 = inline.lanes(states.motion[ids[3]].row, 0u64)
-        let mh3: contact.Lane8 = inline.lanes(states.motion[ids[7]].row, 0u64)
+        let ml3: contact.Lane8 = inline.lanes(states[ids[3]].motion.row, 0u64)
+        let mh3: contact.Lane8 = inline.lanes(states[ids[7]].motion.row, 0u64)
         let mp3 = simd.shuffle(ml3, mh3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let mq3 = simd.shuffle(ml3, mh3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let v = contact.across8(mp0, mp1, mp2, mp3)
         let w = contact.across8(mq0, mq1, mq2, mq3)
         moves[dg].v = v
-        let pl0: contact.Lane8 = inline.lanes(states.pose[ids[0]].row, 0u64)
-        let ph0: contact.Lane8 = inline.lanes(states.pose[ids[4]].row, 0u64)
+        let pl0: contact.Lane8 = inline.lanes(states[ids[0]].pose.row, 0u64)
+        let ph0: contact.Lane8 = inline.lanes(states[ids[4]].pose.row, 0u64)
         let pp0 = simd.shuffle(pl0, ph0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let pq0 = simd.shuffle(pl0, ph0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let pl1: contact.Lane8 = inline.lanes(states.pose[ids[1]].row, 0u64)
-        let ph1: contact.Lane8 = inline.lanes(states.pose[ids[5]].row, 0u64)
+        let pl1: contact.Lane8 = inline.lanes(states[ids[1]].pose.row, 0u64)
+        let ph1: contact.Lane8 = inline.lanes(states[ids[5]].pose.row, 0u64)
         let pp1 = simd.shuffle(pl1, ph1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let pq1 = simd.shuffle(pl1, ph1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let pl2: contact.Lane8 = inline.lanes(states.pose[ids[2]].row, 0u64)
-        let ph2: contact.Lane8 = inline.lanes(states.pose[ids[6]].row, 0u64)
+        let pl2: contact.Lane8 = inline.lanes(states[ids[2]].pose.row, 0u64)
+        let ph2: contact.Lane8 = inline.lanes(states[ids[6]].pose.row, 0u64)
         let pp2 = simd.shuffle(pl2, ph2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let pq2 = simd.shuffle(pl2, ph2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let pl3: contact.Lane8 = inline.lanes(states.pose[ids[3]].row, 0u64)
-        let ph3: contact.Lane8 = inline.lanes(states.pose[ids[7]].row, 0u64)
+        let pl3: contact.Lane8 = inline.lanes(states[ids[3]].pose.row, 0u64)
+        let ph3: contact.Lane8 = inline.lanes(states[ids[7]].pose.row, 0u64)
         let pp3 = simd.shuffle(pl3, ph3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let pq3 = simd.shuffle(pl3, ph3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let shift = contact.across8(pp0, pp1, pp2, pp3)
@@ -746,7 +746,7 @@ fn step_free_picked_general(
 fn store_free_picked(
     mover_ids: List[Inline[u32, 8]],
     moves: List[body.Move],
-    mut states: Columns[body.BodyState],
+    mut states: List[body.BodyState],
     picked: Inline[u64, 8],
     at: u64,
     n: u64,
@@ -759,42 +759,42 @@ fn store_free_picked(
         let ids = view mover_ids[g]
         let v = contact.down8(moves[dg].low, zero)
         inline.set_lanes(
-            mut states.motion[ids[0]].row,
+            mut states[ids[0]].motion.row,
             0u64,
             simd.shuffle(v.a, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[4]].row,
+            mut states[ids[4]].motion.row,
             0u64,
             simd.shuffle(v.a, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[1]].row,
+            mut states[ids[1]].motion.row,
             0u64,
             simd.shuffle(v.b, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[5]].row,
+            mut states[ids[5]].motion.row,
             0u64,
             simd.shuffle(v.b, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[2]].row,
+            mut states[ids[2]].motion.row,
             0u64,
             simd.shuffle(v.c, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[6]].row,
+            mut states[ids[6]].motion.row,
             0u64,
             simd.shuffle(v.c, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.motion[ids[3]].row,
+            mut states[ids[3]].motion.row,
             0u64,
             simd.shuffle(v.d, zero, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.motion[ids[7]].row,
+            mut states[ids[7]].motion.row,
             0u64,
             simd.shuffle(v.d, zero, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
@@ -805,42 +805,42 @@ fn store_free_picked(
         let ids = view mover_ids[g]
         let p = contact.down8(moves[dg].high, zero)
         inline.set_lanes(
-            mut states.pose[ids[0]].row,
+            mut states[ids[0]].pose.row,
             0u64,
             simd.shuffle(p.a, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[4]].row,
+            mut states[ids[4]].pose.row,
             0u64,
             simd.shuffle(p.a, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[1]].row,
+            mut states[ids[1]].pose.row,
             0u64,
             simd.shuffle(p.b, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[5]].row,
+            mut states[ids[5]].pose.row,
             0u64,
             simd.shuffle(p.b, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[2]].row,
+            mut states[ids[2]].pose.row,
             0u64,
             simd.shuffle(p.c, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[6]].row,
+            mut states[ids[6]].pose.row,
             0u64,
             simd.shuffle(p.c, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
         inline.set_lanes(
-            mut states.pose[ids[3]].row,
+            mut states[ids[3]].pose.row,
             0u64,
             simd.shuffle(p.d, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
         )
         inline.set_lanes(
-            mut states.pose[ids[7]].row,
+            mut states[ids[7]].pose.row,
             0u64,
             simd.shuffle(p.d, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
         )
@@ -949,10 +949,10 @@ fn prepare_integration_four(
         let angular_damping: contact.Lane = simd.splat(ang_damp)
         let dv: contact.Lane = inline.lanes(dvs[k], 0u64)
         if no_joints && !gyro && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
-            let start = bodies.states.motion[i]
+            let start = bodies.states[i].motion
             let start_w: contact.Lane = inline.lanes(start.row, 4u64)
             let spin = simd.eq(simd.to_bits(start_w), no_bits)
-            let pose = bodies.states.pose[i]
+            let pose = bodies.states[i].pose
             let turned: contact.Lane = inline.lanes(pose.row, 4u64)
             if (simd.bitmask(spin) & 7u64) == 7u64
                 && simd.bitmask(simd.eq(simd.to_bits(turned), unturned)) == 15u64
@@ -988,8 +988,8 @@ fn prepare_integration_four(
                         p = simd.add(p, simd.mul(step, v))
                     }
                 }
-                inline.set_lanes(mut bodies.states.motion[i].row, 0u64, v)
-                inline.set_lanes(mut bodies.states.pose[i].row, 0u64, p)
+                inline.set_lanes(mut bodies.states[i].motion.row, 0u64, v)
+                inline.set_lanes(mut bodies.states[i].pose.row, 0u64, p)
                 continue
             }
         }
@@ -1293,10 +1293,10 @@ pkg fn prepare_integration_with(
                 if no_joints
                     && !gyro
                     && (!have_contacts || bodies.contact_colors[int.widen(i)] == 0u32) {
-                    let start = bodies.states.motion[i]
+                    let start = bodies.states[i].motion
                     let start_w: contact.Lane = inline.lanes(start.row, 4u64)
                     let spin = simd.eq(simd.to_bits(start_w) | simd.to_bits(dw), no_bits)
-                    let pose = bodies.states.pose[i]
+                    let pose = bodies.states[i].pose
                     let turned: contact.Lane = inline.lanes(pose.row, 4u64)
                     if (simd.bitmask(spin) & 7u64) == 7u64
                         && simd.bitmask(simd.eq(simd.to_bits(turned), unturned)) == 15u64
@@ -1334,8 +1334,8 @@ pkg fn prepare_integration_with(
                                 p = simd.add(p, simd.mul(step, v))
                             }
                         }
-                        inline.set_lanes(mut bodies.states.motion[i].row, 0u64, v)
-                        inline.set_lanes(mut bodies.states.pose[i].row, 0u64, p)
+                        inline.set_lanes(mut bodies.states[i].motion.row, 0u64, v)
+                        inline.set_lanes(mut bodies.states[i].pose.row, 0u64, p)
                         continue
                     }
                 }
@@ -1366,24 +1366,20 @@ pkg fn prepare_integration_with(
 }
 
 // Apply the forces and the damping to every moving body, two rows per turn.
-fn gain_speed(
-    mut states: Columns[body.BodyState],
-    rows: List[body.Integration],
-    count: u32,
-) noalloc {
+fn gain_speed(mut states: List[body.BodyState], rows: List[body.Integration], count: u32) noalloc {
     let n: u64 = int.widen(count)
     if n < 8u64 {
         for k in 0u64 .. n {
             let a = view rows[k]
             let i = a.index
-            let v0: contact.Lane = inline.lanes(states.motion[i].row, 0u64)
-            let v1: contact.Lane = inline.lanes(states.motion[i].row, 4u64)
+            let v0: contact.Lane = inline.lanes(states[i].motion.row, 0u64)
+            let v1: contact.Lane = inline.lanes(states[i].motion.row, 4u64)
             let d0: contact.Lane = inline.lanes(a.damping, 0u64)
             let d1: contact.Lane = inline.lanes(a.damping, 4u64)
             let g0: contact.Lane = inline.lanes(a.gain, 0u64)
             let g1: contact.Lane = inline.lanes(a.gain, 4u64)
-            inline.set_lanes(mut states.motion[i].row, 0u64, simd.add(g0, simd.mul(d0, v0)))
-            inline.set_lanes(mut states.motion[i].row, 4u64, simd.add(g1, simd.mul(d1, v1)))
+            inline.set_lanes(mut states[i].motion.row, 0u64, simd.add(g0, simd.mul(d0, v0)))
+            inline.set_lanes(mut states[i].motion.row, 4u64, simd.add(g1, simd.mul(d1, v1)))
         }
         return
     }
@@ -1391,16 +1387,16 @@ fn gain_speed(
     for i in 0u64 .. pairs {
         let a = view rows[i * 2u64]
         let b = view rows[i * 2u64 + 1u64]
-        let va: contact.Lane8 = inline.lanes(states.motion[a.index].row, 0u64)
-        let vb: contact.Lane8 = inline.lanes(states.motion[b.index].row, 0u64)
+        let va: contact.Lane8 = inline.lanes(states[a.index].motion.row, 0u64)
+        let vb: contact.Lane8 = inline.lanes(states[b.index].motion.row, 0u64)
         let da: contact.Lane8 = inline.lanes(a.damping, 0u64)
         let db: contact.Lane8 = inline.lanes(b.damping, 0u64)
         let ga: contact.Lane8 = inline.lanes(a.gain, 0u64)
         let gb: contact.Lane8 = inline.lanes(b.gain, 0u64)
         let na = simd.add(ga, simd.mul(da, va))
         let nb = simd.add(gb, simd.mul(db, vb))
-        inline.set_lanes(mut states.motion[a.index].row, 0u64, na)
-        inline.set_lanes(mut states.motion[b.index].row, 0u64, nb)
+        inline.set_lanes(mut states[a.index].motion.row, 0u64, na)
+        inline.set_lanes(mut states[b.index].motion.row, 0u64, nb)
     }
 }
 
@@ -1523,21 +1519,21 @@ fn step_positions_four(
     for _ in 0u64 .. passes {
         let cap_sq: contact.Lane8 = inline.lanes(cap_arr, 0u64)
         let vw = contact.across8(
-            inline.lanes(bodies.states.motion[i0].row, 0u64),
-            inline.lanes(bodies.states.motion[i1].row, 0u64),
-            inline.lanes(bodies.states.motion[i2].row, 0u64),
-            inline.lanes(bodies.states.motion[i3].row, 0u64),
+            inline.lanes(bodies.states[i0].motion.row, 0u64),
+            inline.lanes(bodies.states[i1].motion.row, 0u64),
+            inline.lanes(bodies.states[i2].motion.row, 0u64),
+            inline.lanes(bodies.states[i3].motion.row, 0u64),
         )
         let over = simd.gt(contact.dot8(vw, vw), cap_sq)
         bodies.moves[0].v.x = simd.select(over, one, zero)
         bodies.moves[0].w = contact.scale8(step, vw)
         let pq = contact.down8(
             contact.Wide8(
-                x: inline.lanes(bodies.states.pose[i0].row, 0u64),
-                y: inline.lanes(bodies.states.pose[i1].row, 0u64),
-                z: inline.lanes(bodies.states.pose[i2].row, 0u64),
+                x: inline.lanes(bodies.states[i0].pose.row, 0u64),
+                y: inline.lanes(bodies.states[i1].pose.row, 0u64),
+                z: inline.lanes(bodies.states[i2].pose.row, 0u64),
             ),
-            inline.lanes(bodies.states.pose[i3].row, 0u64),
+            inline.lanes(bodies.states[i3].pose.row, 0u64),
         )
         bodies.moves[0].low = contact.Wide8(x: pq.a, y: pq.b, z: pq.c)
         bodies.moves[0].v.y = pq.d
@@ -1585,10 +1581,10 @@ fn step_positions_four(
     }
     for _ in 0u64 .. passes {
         let res = contact.down8(bodies.moves[0].high, bodies.moves[0].v.z)
-        inline.set_lanes(mut bodies.states.pose[i0].row, 0u64, res.a)
-        inline.set_lanes(mut bodies.states.pose[i1].row, 0u64, res.b)
-        inline.set_lanes(mut bodies.states.pose[i2].row, 0u64, res.c)
-        inline.set_lanes(mut bodies.states.pose[i3].row, 0u64, res.d)
+        inline.set_lanes(mut bodies.states[i0].pose.row, 0u64, res.a)
+        inline.set_lanes(mut bodies.states[i1].pose.row, 0u64, res.b)
+        inline.set_lanes(mut bodies.states[i2].pose.row, 0u64, res.c)
+        inline.set_lanes(mut bodies.states[i3].pose.row, 0u64, res.d)
     }
     false
 }
@@ -1642,26 +1638,26 @@ pkg fn integrate_positions(
         let mut rot_diff = zero_u
         for g in at .. end {
             let row = view bodies.awake_rows[g]
-            let m0 = view bodies.states.motion[row[0]]
-            let m4 = view bodies.states.motion[row[4]]
+            let m0 = view bodies.states[row[0]].motion
+            let m4 = view bodies.states[row[4]].motion
             let ml0: contact.Lane8 = inline.lanes(m0.row, 0u64)
             let mh0: contact.Lane8 = inline.lanes(m4.row, 0u64)
             let mp0 = simd.shuffle(ml0, mh0, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let mq0 = simd.shuffle(ml0, mh0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let m1 = view bodies.states.motion[row[1]]
-            let m5 = view bodies.states.motion[row[5]]
+            let m1 = view bodies.states[row[1]].motion
+            let m5 = view bodies.states[row[5]].motion
             let ml1: contact.Lane8 = inline.lanes(m1.row, 0u64)
             let mh1: contact.Lane8 = inline.lanes(m5.row, 0u64)
             let mp1 = simd.shuffle(ml1, mh1, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let mq1 = simd.shuffle(ml1, mh1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let m2 = view bodies.states.motion[row[2]]
-            let m6 = view bodies.states.motion[row[6]]
+            let m2 = view bodies.states[row[2]].motion
+            let m6 = view bodies.states[row[6]].motion
             let ml2: contact.Lane8 = inline.lanes(m2.row, 0u64)
             let mh2: contact.Lane8 = inline.lanes(m6.row, 0u64)
             let mp2 = simd.shuffle(ml2, mh2, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let mq2 = simd.shuffle(ml2, mh2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let m3 = view bodies.states.motion[row[3]]
-            let m7 = view bodies.states.motion[row[7]]
+            let m3 = view bodies.states[row[3]].motion
+            let m7 = view bodies.states[row[7]].motion
             let ml3: contact.Lane8 = inline.lanes(m3.row, 0u64)
             let mh3: contact.Lane8 = inline.lanes(m7.row, 0u64)
             let mp3 = simd.shuffle(ml3, mh3, [0u8, 1, 2, 3, 8, 9, 10, 11])
@@ -1674,26 +1670,26 @@ pkg fn integrate_positions(
             let over = simd.gt(contact.dot8(v, v), max_lin_sq)
                 | simd.gt(contact.dot8(w, w), max_ang_sq)
             bodies.hold[0][0].total = simd.select(over, half, bodies.hold[0][0].total)
-            let p0 = view bodies.states.pose[row[0]]
-            let p4 = view bodies.states.pose[row[4]]
+            let p0 = view bodies.states[row[0]].pose
+            let p4 = view bodies.states[row[4]].pose
             let pl0: contact.Lane8 = inline.lanes(p0.row, 0u64)
             let ph0: contact.Lane8 = inline.lanes(p4.row, 0u64)
             let pp0 = simd.shuffle(pl0, ph0, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let pq0 = simd.shuffle(pl0, ph0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let p1 = view bodies.states.pose[row[1]]
-            let p5 = view bodies.states.pose[row[5]]
+            let p1 = view bodies.states[row[1]].pose
+            let p5 = view bodies.states[row[5]].pose
             let pl1: contact.Lane8 = inline.lanes(p1.row, 0u64)
             let ph1: contact.Lane8 = inline.lanes(p5.row, 0u64)
             let pp1 = simd.shuffle(pl1, ph1, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let pq1 = simd.shuffle(pl1, ph1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let p2 = view bodies.states.pose[row[2]]
-            let p6 = view bodies.states.pose[row[6]]
+            let p2 = view bodies.states[row[2]].pose
+            let p6 = view bodies.states[row[6]].pose
             let pl2: contact.Lane8 = inline.lanes(p2.row, 0u64)
             let ph2: contact.Lane8 = inline.lanes(p6.row, 0u64)
             let pp2 = simd.shuffle(pl2, ph2, [0u8, 1, 2, 3, 8, 9, 10, 11])
             let pq2 = simd.shuffle(pl2, ph2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-            let p3 = view bodies.states.pose[row[3]]
-            let p7 = view bodies.states.pose[row[7]]
+            let p3 = view bodies.states[row[3]].pose
+            let p7 = view bodies.states[row[7]].pose
             let pl3: contact.Lane8 = inline.lanes(p3.row, 0u64)
             let ph3: contact.Lane8 = inline.lanes(p7.row, 0u64)
             let pp3 = simd.shuffle(pl3, ph3, [0u8, 1, 2, 3, 8, 9, 10, 11])
@@ -1729,42 +1725,42 @@ pkg fn integrate_positions(
                 let row = view bodies.awake_rows[g]
                 let ps = contact.down8(bodies.hold[0][g - at].b.v, zero)
                 inline.set_lanes(
-                    mut bodies.states.pose[row[0]].row,
+                    mut bodies.states[row[0]].pose.row,
                     0u64,
                     simd.shuffle(ps.a, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[4]].row,
+                    mut bodies.states[row[4]].pose.row,
                     0u64,
                     simd.shuffle(ps.a, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[1]].row,
+                    mut bodies.states[row[1]].pose.row,
                     0u64,
                     simd.shuffle(ps.b, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[5]].row,
+                    mut bodies.states[row[5]].pose.row,
                     0u64,
                     simd.shuffle(ps.b, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[2]].row,
+                    mut bodies.states[row[2]].pose.row,
                     0u64,
                     simd.shuffle(ps.c, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[6]].row,
+                    mut bodies.states[row[6]].pose.row,
                     0u64,
                     simd.shuffle(ps.c, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[3]].row,
+                    mut bodies.states[row[3]].pose.row,
                     0u64,
                     simd.shuffle(ps.d, id_q, [0u8, 1, 2, 3, 8, 9, 10, 11]),
                 )
                 inline.set_lanes(
-                    mut bodies.states.pose[row[7]].row,
+                    mut bodies.states[row[7]].pose.row,
                     0u64,
                     simd.shuffle(ps.d, id_q, [4u8, 5, 6, 7, 12, 13, 14, 15]),
                 )
@@ -1804,42 +1800,42 @@ pkg fn integrate_positions(
             let qs = contact.down8(bodies.hold[0][g - at].a.face, bodies.hold[0][g - at].parted)
             let ps = contact.down8(bodies.hold[0][g - at].b.v, zero)
             inline.set_lanes(
-                mut bodies.states.pose[row[0]].row,
+                mut bodies.states[row[0]].pose.row,
                 0u64,
                 simd.shuffle(ps.a, qs.a, [0u8, 1, 2, 3, 8, 9, 10, 11]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[4]].row,
+                mut bodies.states[row[4]].pose.row,
                 0u64,
                 simd.shuffle(ps.a, qs.a, [4u8, 5, 6, 7, 12, 13, 14, 15]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[1]].row,
+                mut bodies.states[row[1]].pose.row,
                 0u64,
                 simd.shuffle(ps.b, qs.b, [0u8, 1, 2, 3, 8, 9, 10, 11]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[5]].row,
+                mut bodies.states[row[5]].pose.row,
                 0u64,
                 simd.shuffle(ps.b, qs.b, [4u8, 5, 6, 7, 12, 13, 14, 15]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[2]].row,
+                mut bodies.states[row[2]].pose.row,
                 0u64,
                 simd.shuffle(ps.c, qs.c, [0u8, 1, 2, 3, 8, 9, 10, 11]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[6]].row,
+                mut bodies.states[row[6]].pose.row,
                 0u64,
                 simd.shuffle(ps.c, qs.c, [4u8, 5, 6, 7, 12, 13, 14, 15]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[3]].row,
+                mut bodies.states[row[3]].pose.row,
                 0u64,
                 simd.shuffle(ps.d, qs.d, [0u8, 1, 2, 3, 8, 9, 10, 11]),
             )
             inline.set_lanes(
-                mut bodies.states.pose[row[7]].row,
+                mut bodies.states[row[7]].pose.row,
                 0u64,
                 simd.shuffle(ps.d, qs.d, [4u8, 5, 6, 7, 12, 13, 14, 15]),
             )

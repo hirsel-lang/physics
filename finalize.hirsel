@@ -151,6 +151,7 @@ pkg fn list_movers(mut bodies: body.BodyStore) noalloc {
             angular_damping: inline.lanes(angular_damping, 0u64),
             gravity_scale: inline.lanes(gravity_scale, 0u64),
             gyro_mask,
+            rest: [0u64; 3],
         )
         bodies.movers[
             g
@@ -213,7 +214,7 @@ pkg fn stop_mover(mut bodies: body.BodyStore, k: u32) noalloc {
 pkg fn move_rows(
     mut movers: List[body.Mover],
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
@@ -252,27 +253,27 @@ pkg fn move_rows(
 
 fn load_rows_motion(
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
 ) noalloc {
     for g in at .. end {
         let ids = view mover_ids[g]
-        let l0: contact.Lane8 = inline.lanes(states.motion[ids[0]].row, 0u64)
-        let h0: contact.Lane8 = inline.lanes(states.motion[ids[4]].row, 0u64)
+        let l0: contact.Lane8 = inline.lanes(states[ids[0]].motion.row, 0u64)
+        let h0: contact.Lane8 = inline.lanes(states[ids[4]].motion.row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l1: contact.Lane8 = inline.lanes(states.motion[ids[1]].row, 0u64)
-        let h1: contact.Lane8 = inline.lanes(states.motion[ids[5]].row, 0u64)
+        let l1: contact.Lane8 = inline.lanes(states[ids[1]].motion.row, 0u64)
+        let h1: contact.Lane8 = inline.lanes(states[ids[5]].motion.row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l2: contact.Lane8 = inline.lanes(states.motion[ids[2]].row, 0u64)
-        let h2: contact.Lane8 = inline.lanes(states.motion[ids[6]].row, 0u64)
+        let l2: contact.Lane8 = inline.lanes(states[ids[2]].motion.row, 0u64)
+        let h2: contact.Lane8 = inline.lanes(states[ids[6]].motion.row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let l3: contact.Lane8 = inline.lanes(states.motion[ids[3]].row, 0u64)
-        let h3: contact.Lane8 = inline.lanes(states.motion[ids[7]].row, 0u64)
+        let l3: contact.Lane8 = inline.lanes(states[ids[3]].motion.row, 0u64)
+        let h3: contact.Lane8 = inline.lanes(states[ids[7]].motion.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q3 = simd.shuffle(l3, h3, [4u8, 5, 6, 7, 12, 13, 14, 15])
         let v = contact.across8(p0, p1, p2, p3)
@@ -284,33 +285,33 @@ fn load_rows_motion(
 
 fn load_rows_pose(
     mover_ids: List[Inline[u32, 8]],
-    states: Columns[body.BodyState],
+    states: List[body.BodyState],
     mut moves: List[body.Move],
     at: u64,
     end: u64,
 ) noalloc {
     for g in at .. end {
         let ids = view mover_ids[g]
-        let a0 = view states.pose[ids[0]]
-        let a4 = view states.pose[ids[4]]
+        let a0 = view states[ids[0]].pose
+        let a4 = view states[ids[4]].pose
         let l0: contact.Lane8 = inline.lanes(a0.row, 0u64)
         let h0: contact.Lane8 = inline.lanes(a4.row, 0u64)
         let p0 = simd.shuffle(l0, h0, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q0 = simd.shuffle(l0, h0, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a1 = view states.pose[ids[1]]
-        let a5 = view states.pose[ids[5]]
+        let a1 = view states[ids[1]].pose
+        let a5 = view states[ids[5]].pose
         let l1: contact.Lane8 = inline.lanes(a1.row, 0u64)
         let h1: contact.Lane8 = inline.lanes(a5.row, 0u64)
         let p1 = simd.shuffle(l1, h1, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q1 = simd.shuffle(l1, h1, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a2 = view states.pose[ids[2]]
-        let a6 = view states.pose[ids[6]]
+        let a2 = view states[ids[2]].pose
+        let a6 = view states[ids[6]].pose
         let l2: contact.Lane8 = inline.lanes(a2.row, 0u64)
         let h2: contact.Lane8 = inline.lanes(a6.row, 0u64)
         let p2 = simd.shuffle(l2, h2, [0u8, 1, 2, 3, 8, 9, 10, 11])
         let q2 = simd.shuffle(l2, h2, [4u8, 5, 6, 7, 12, 13, 14, 15])
-        let a3 = view states.pose[ids[3]]
-        let a7 = view states.pose[ids[7]]
+        let a3 = view states[ids[3]].pose
+        let a7 = view states[ids[7]].pose
         let l3: contact.Lane8 = inline.lanes(a3.row, 0u64)
         let h3: contact.Lane8 = inline.lanes(a7.row, 0u64)
         let p3 = simd.shuffle(l3, h3, [0u8, 1, 2, 3, 8, 9, 10, 11])
@@ -857,7 +858,7 @@ pkg fn store_rows_plain(
     mut positions: List[Inline[f32, 4]],
     mut turns: List[Inline[f32, 8]],
     mut boxes: List[Inline[f32, 8]],
-    mut states: Columns[body.BodyState],
+    mut states: List[body.BodyState],
     at: u64,
     full_end: u64,
 ) noalloc {
@@ -877,7 +878,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i0_64], 0u64, simd.from_bits(simd.to_bits(t0) | zero_u))
         inline.set_lanes(mut turns[i0_64], 0u64, u0)
         inline.set_lanes(mut boxes[i0_64], 0u64, b0)
-        inline.set_lanes(mut states.pose[i0].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i0].pose.row, 0u64, rest_w)
 
         let i1 = ids[1]
         let i1_64: u64 = int.widen(i1)
@@ -888,7 +889,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i1_64], 0u64, t1)
         inline.set_lanes(mut turns[i1_64], 0u64, u1)
         inline.set_lanes(mut boxes[i1_64], 0u64, b1)
-        inline.set_lanes(mut states.pose[i1].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i1].pose.row, 0u64, rest_w)
 
         let i2 = ids[2]
         let i2_64: u64 = int.widen(i2)
@@ -899,7 +900,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i2_64], 0u64, t2)
         inline.set_lanes(mut turns[i2_64], 0u64, u2)
         inline.set_lanes(mut boxes[i2_64], 0u64, b2)
-        inline.set_lanes(mut states.pose[i2].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i2].pose.row, 0u64, rest_w)
 
         let i3 = ids[3]
         let i3_64: u64 = int.widen(i3)
@@ -910,7 +911,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i3_64], 0u64, t3)
         inline.set_lanes(mut turns[i3_64], 0u64, u3)
         inline.set_lanes(mut boxes[i3_64], 0u64, b3)
-        inline.set_lanes(mut states.pose[i3].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i3].pose.row, 0u64, rest_w)
 
         let i4 = ids[4]
         let i4_64: u64 = int.widen(i4)
@@ -921,7 +922,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i4_64], 0u64, t4)
         inline.set_lanes(mut turns[i4_64], 0u64, u4)
         inline.set_lanes(mut boxes[i4_64], 0u64, b4)
-        inline.set_lanes(mut states.pose[i4].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i4].pose.row, 0u64, rest_w)
 
         let i5 = ids[5]
         let i5_64: u64 = int.widen(i5)
@@ -932,7 +933,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i5_64], 0u64, t5)
         inline.set_lanes(mut turns[i5_64], 0u64, u5)
         inline.set_lanes(mut boxes[i5_64], 0u64, b5)
-        inline.set_lanes(mut states.pose[i5].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i5].pose.row, 0u64, rest_w)
 
         let i6 = ids[6]
         let i6_64: u64 = int.widen(i6)
@@ -943,7 +944,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i6_64], 0u64, t6)
         inline.set_lanes(mut turns[i6_64], 0u64, u6)
         inline.set_lanes(mut boxes[i6_64], 0u64, b6)
-        inline.set_lanes(mut states.pose[i6].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i6].pose.row, 0u64, rest_w)
 
         let i7 = ids[7]
         let i7_64: u64 = int.widen(i7)
@@ -954,7 +955,7 @@ pkg fn store_rows_plain(
         inline.set_lanes(mut turned[i7_64], 0u64, t7)
         inline.set_lanes(mut turns[i7_64], 0u64, u7)
         inline.set_lanes(mut boxes[i7_64], 0u64, b7)
-        inline.set_lanes(mut states.pose[i7].row, 0u64, rest_w)
+        inline.set_lanes(mut states[i7].pose.row, 0u64, rest_w)
     }
     for g in at .. full_end {
         let move = view moves[g - at]
@@ -1016,7 +1017,7 @@ pkg fn store_tail(
     mut positions: List[Inline[f32, 4]],
     mut turns: List[Inline[f32, 8]],
     mut boxes: List[Inline[f32, 8]],
-    mut states: Columns[body.BodyState],
+    mut states: List[body.BodyState],
     width: u64,
     clear_flags: bool,
 ) noalloc {
@@ -1041,6 +1042,6 @@ pkg fn store_tail(
         inline.set_lanes(mut positions[i64], 0u64, p)
         inline.set_lanes(mut turns[i64], 0u64, u)
         inline.set_lanes(mut boxes[i64], 0u64, b)
-        inline.set_lanes(mut states.pose[i].row, 0u64, rest)
+        inline.set_lanes(mut states[i].pose.row, 0u64, rest)
     }
 }
