@@ -8,11 +8,23 @@ pub type Span {
 
 const EMPTY: Span = Span(start: 0, count: 0)
 
-pub type Frame {
-    pose: math.Transform,
-    radius: f32,
-    epoch: u64,
+// Eight boxes: the low x, y and z of each lane, then the high ones.
+pub type Eight {
+    row: Inline[f32, 48],
 }
+
+const NO_EIGHT: Eight = Eight(row: [0.0f32; 48])
+
+// The eights of one body's tree. The first ones hold its children in spatial order. Each level above
+// holds the bounds of the eights below, up to a level of at most `TOP` eights.
+pub type Tree {
+    start: u32,
+    count: u32,
+}
+
+const NO_TREE: Tree = Tree(start: 0, count: 0)
+
+const TOP: u32 = 4
 
 pub type Solids {
     spans: List[Span],
@@ -23,11 +35,14 @@ pub type Solids {
     used: u32,
     // Derived arrays. Public ordinals and collider slots never follow the spatial order.
     order: List[u64],
-    branches: List[math.Aabb],
-    world: List[math.Aabb],
-    stamp: List[u64],
     bounds: List[math.Aabb],
-    frames: List[Frame],
+    trees: List[Tree],
+    eights: List[Eight],
+    grown: u32,
+    // What the last `find` met, first for one body of a pair and then for the other.
+    hits: List[u32],
+    near: List[Eight],
+    tops: List[Eight],
 }
 
 pkg fn new(cap: u32, limit: u32) -> Solids {
@@ -44,11 +59,13 @@ pkg fn new(cap: u32, limit: u32) -> Solids {
     }
     Solids(
         order: list.filled(n, 0u64),
-        branches: list.filled(n, empty),
-        world: list.filled(n, empty),
-        stamp: list.filled(n, 0u64),
         bounds: list.filled(bodies, empty),
-        frames: list.filled(bodies, Frame(pose: math.TRANSFORM_IDENTITY, radius: 0.0, epoch: 0)),
+        trees: list.filled(bodies, NO_TREE),
+        eights: list.filled(n, NO_EIGHT),
+        grown: 0,
+        hits: list.filled(hit_room(n), 0u32),
+        near: list.filled(hit_room(n) / 8, NO_EIGHT),
+        tops: list.filled(hit_room(n) / 8, NO_EIGHT),
         spans: list.filled(bodies, EMPTY),
         ids: list.filled(n, 0u32),
         free,
@@ -56,6 +73,15 @@ pkg fn new(cap: u32, limit: u32) -> Solids {
         local: list.filled(n, math.TRANSFORM_IDENTITY),
         used: 0,
     )
+}
+
+// Room for the hits of two bodies, each in whole eights.
+fn hit_room(n: u64) -> u64 noalloc {
+    if n == 0 {
+        0u64
+    } else {
+        n + 24
+    }
 }
 
 pkg fn fits(solids: Solids, cap: u32, limit: u32) -> bool noalloc {
@@ -72,11 +98,13 @@ pkg fn fits(solids: Solids, cap: u32, limit: u32) -> bool noalloc {
         && list.len(solids.owners) == n
         && list.len(solids.local) == n
         && list.len(solids.order) == n
-        && list.len(solids.branches) == n
-        && list.len(solids.world) == n
-        && list.len(solids.stamp) == n
+        && solids.grown <= limit
         && list.len(solids.bounds) == bodies
-        && list.len(solids.frames) == bodies
+        && list.len(solids.trees) == bodies
+        && list.len(solids.eights) == n
+        && list.len(solids.hits) == hit_room(n)
+        && list.len(solids.near) == hit_room(n) / 8
+        && list.len(solids.tops) == hit_room(n) / 8
 }
 
 pkg fn is_single(children: List[shape.ChildShape]) -> bool noalloc {
@@ -167,13 +195,16 @@ pkg fn release(mut solids: Solids, i: u32) noalloc {
         int.widen(old.start),
         int.widen(solids.used - old.start),
     )
+    let tree = solids.trees[i]
+    solids.grown -= tree.count
     list.copy_within(
-        mut solids.branches,
-        int.widen(end),
-        int.widen(old.start),
-        int.widen(solids.used - old.start),
+        mut solids.eights,
+        int.widen(tree.start + tree.count),
+        int.widen(tree.start),
+        int.widen(solids.grown - tree.start),
     )
     solids.spans[i] = EMPTY
+    solids.trees[i] = NO_TREE
     if solids.used == 0 {
         let cap: u32 = int.narrow(list.len(solids.spans))
         for j in 0u32 .. int.narrow(list.len(solids.free)) {
@@ -183,7 +214,9 @@ pkg fn release(mut solids: Solids, i: u32) noalloc {
     for j in 0u64 .. list.len(solids.spans) {
         if solids.spans[j].start > old.start {
             solids.spans[j].start -= old.count
-            solids.frames[j].epoch = 0
+        }
+        if solids.trees[j].start > tree.start {
+            solids.trees[j].start -= tree.count
         }
     }
 }
@@ -244,33 +277,12 @@ pkg fn bounds(b: body.BodyStore, i: u32, xf: math.Transform) -> math.Aabb noallo
     math.aabb_inflate(box, math.SPECULATIVE_DISTANCE)
 }
 
-// A branch can retain its padded box until the farthest point has moved
-// by the padding. Only traversal costs depend on this cache. Leaf tests
-// always use the current pose and the ordinary speculative margin.
-const PADDING: f32 = 0.04
-
-fn reuse_frame(mut b: body.BodyStore, i: u32) noalloc {
-    let xf = body.body_transform(b, i)
-    let frame = b.solids.frames[i]
-    let dp = math.v3_len(math.v3_sub(xf.p, frame.pose.p))
-    let dv = math.v3_sub(math.q_vec(xf.q), math.q_vec(frame.pose.q))
-    let dw = xf.q.w - frame.pose.q.w
-    let angle = 2.0 * float.sqrt(math.v3_len_sq(dv) + dw * dw)
-    if frame.epoch == 0 || float.gt(dp + angle * frame.radius, PADDING) {
-        b.solids.frames[i].pose = xf
-        b.solids.frames[i].epoch = b.pose_step + 1
-    }
-}
-
 // Cache poses in the parent frame. A retained manifold measures drift of the
 // bodies and has arms measured from their centres of mass, even for an offset box.
 pkg fn pack(mut b: body.BodyStore) noalloc {
     for i in 0u32 .. b.count {
         if !body.is_enabled(b, i) {
             continue
-        }
-        if has_children(b, i) {
-            reuse_frame(mut b, i)
         }
         body.pack_pose(mut b, i)
         b.poses[i].ball = simd.splat(-1.0f32)
@@ -295,8 +307,6 @@ fn spread(x: f32) -> u32 noalloc {
 pkg fn index_children(mut b: body.BodyStore, i: u32) noalloc {
     // Use the leaf box scratch for local bounds until the tree is built.
     let box = union_local(mut b, i)
-    b.solids.frames[i].epoch = 0
-    b.solids.frames[i].radius = math.v3_len(math.v3_max(math.v3_abs(box.min), math.v3_abs(box.max)))
     b.solids.bounds[i] = box
     let span = b.solids.spans[i]
     let width = math.v3_max_elem(math.v3_sub(box.max, box.min))
@@ -324,123 +334,292 @@ pkg fn index_children(mut b: body.BodyStore, i: u32) noalloc {
             b.solids.order[span.start + j] = item
         }
     }
-    refit(mut b, span)
+    build(mut b, i)
 }
 
-// A binary heap with internal nodes 1..n-1 and leaves n..2n-1. Exactly
-// n-1 boxes, even when the number of children is not a power of two.
-fn leaf(b: body.BodyStore, span: Span, node: u32) -> u32 noalloc {
-    int.truncate(b.solids.order[span.start + (node - span.count)])
+fn above(n: u32) -> u32 noalloc {
+    (n + 7) / 8
 }
 
-fn local_node(b: body.BodyStore, span: Span, node: u32) -> math.Aabb noalloc {
-    if node < span.count {
-        b.solids.branches[span.start + node - 1]
-    } else {
-        body.body_aabb(b, leaf(b, span, node))
-    }
+fn put_box(mut to: Eight, lane: u32, box: math.Aabb) noalloc {
+    let at: u64 = int.widen(lane)
+    to.row[at] = box.min.x
+    to.row[at + 8] = box.min.y
+    to.row[at + 16] = box.min.z
+    to.row[at + 24] = box.max.x
+    to.row[at + 32] = box.max.y
+    to.row[at + 40] = box.max.z
 }
 
-fn refit(mut b: body.BodyStore, span: Span) noalloc {
-    let mut node = span.count
-    while node > 1 {
-        node -= 1
-        let a = local_node(b, span, node * 2)
-        let d = local_node(b, span, node * 2 + 1)
-        b.solids.branches[span.start + node - 1] = math.aabb_union(a, d)
-    }
+fn box_at(from: Eight, lane: u32) -> math.Aabb noalloc {
+    let at: u64 = int.widen(lane)
+    math3d.Aabb(
+        min: math3d.Vec3(x: from.row[at], y: from.row[at + 8], z: from.row[at + 16]),
+        max: math3d.Vec3(x: from.row[at + 24], y: from.row[at + 32], z: from.row[at + 40]),
+    )
 }
 
-// A node only needs a world box if a query reaches it. Branches enclose
-// rotated local bounds. Leaves use exact shape bounds for the paired walk.
-fn world_box(mut b: body.BodyStore, i: u32, span: Span, node: u32) -> math.Aabb noalloc {
-    let stamp = b.pose_step + 1
-    if node >= span.count {
-        let s = leaf(b, span, node)
-        if b.poses[s].stamp != stamp {
-            let xf = pose(b, s, body.body_transform(b, i))
-            let box = math.aabb_inflate(
-                shape.shape_aabb(b.shapes[s].kind, xf),
-                math.SPECULATIVE_DISTANCE,
-            )
-            b.poses[s] = b.poses[i]
-            b.poses[s].stamp = stamp
-            body.set_body_aabb(mut b, s, box)
-            return box
+// Lay out the tree of body `i` over its ordered children. Without one it gets the next free eights.
+fn build(mut b: body.BodyStore, i: u32) noalloc {
+    let span = b.solids.spans[i]
+    if b.solids.trees[i].count == 0 {
+        let mut total = 0u32
+        let mut level = above(span.count)
+        while level > TOP {
+            total += level
+            level = above(level)
         }
+        b.solids.trees[i] = Tree(start: b.solids.grown, count: total + level)
+        b.solids.grown += total + level
+    }
+    let start = b.solids.trees[i].start
+    for k in 0u32 .. span.count {
+        let s: u32 = int.truncate(b.solids.order[span.start + k])
+        let box = body.body_aabb(b, s)
+        put_box(mut b.solids.eights[start + k / 8], k % 8, box)
+    }
+    let mut first = start
+    let mut count = span.count
+    while above(count) > TOP {
+        let next = first + above(count)
+        for g in 0u32 .. above(count) {
+            let mut box = box_at(b.solids.eights[first + g], 0)
+            for lane in 1u32 .. lanes_of(count, g) {
+                box = math.aabb_union(box, box_at(b.solids.eights[first + g], lane))
+            }
+            put_box(mut b.solids.eights[next + g / 8], g % 8, box)
+        }
+        first = next
+        count = above(count)
+    }
+}
+
+// How many lanes of eight `g` hold one of `count` boxes.
+fn lanes_of(count: u32, g: u32) -> u32 noalloc {
+    if count - g * 8 < 8 {
+        count - g * 8
+    } else {
+        8u32
+    }
+}
+
+// A query against boxes in the frame of a body. Everything is doubled, so that the low and the high
+// side of a box need no halving.
+type Probe {
+    turn: contact.Wide8,
+    turn_y: contact.Wide8,
+    turn_z: contact.Wide8,
+    size: contact.Wide8,
+    size_y: contact.Wide8,
+    size_z: contact.Wide8,
+    offset: contact.Wide8,
+    reach: contact.Wide8,
+}
+
+fn splat3(v: math.Vec3) -> contact.Wide8 noalloc {
+    contact.Wide8(x: simd.splat(v.x), y: simd.splat(v.y), z: simd.splat(v.z))
+}
+
+fn probe(xf: math.Transform, bounds: math.Aabb, box: math.Aabb) -> Probe noalloc {
+    let m = math.m3_from_quat(xf.q)
+    let a = math.m3_abs(m)
+    let radius = math.v3_len(math.v3_max(math.v3_abs(bounds.min), math.v3_abs(bounds.max)))
+    let far = math
+        .v3_max_elem(math.v3_max(
+        math.v3_max(math.v3_abs(box.min), math.v3_abs(box.max)),
+        math.v3_abs(xf.p),
+    ))
+    // Rounding must never lose a child that the exact test keeps.
+    let pad = 2.0 * math.SPECULATIVE_DISTANCE + 64.0 * math.FLT_EPSILON * (far + radius)
+    let twice = math.v3_scale(2.0, xf.p)
+    Probe(
+        turn: splat3(math3d.Vec3(x: m.cx.x, y: m.cy.x, z: m.cz.x)),
+        turn_y: splat3(math3d.Vec3(x: m.cx.y, y: m.cy.y, z: m.cz.y)),
+        turn_z: splat3(math3d.Vec3(x: m.cx.z, y: m.cy.z, z: m.cz.z)),
+        size: splat3(math3d.Vec3(x: a.cx.x, y: a.cy.x, z: a.cz.x)),
+        size_y: splat3(math3d.Vec3(x: a.cx.y, y: a.cy.y, z: a.cz.y)),
+        size_z: splat3(math3d.Vec3(x: a.cx.z, y: a.cy.z, z: a.cz.z)),
+        offset: splat3(math.v3_sub(twice, math.v3_add(box.min, box.max))),
+        reach: splat3(math.v3_add(
+            math.v3_sub(box.max, box.min),
+            math3d.Vec3(x: pad, y: pad, z: pad),
+        )),
+    )
+}
+
+// The lanes whose turned box can meet the query: the centres are no farther apart on any axis than
+// the two half sizes together.
+fn meets(e: Eight, p: Probe) -> u64 noalloc {
+    let low_x: contact.Lane8 = inline.lanes(e.row, 0u64)
+    let low_y: contact.Lane8 = inline.lanes(e.row, 8u64)
+    let low_z: contact.Lane8 = inline.lanes(e.row, 16u64)
+    let high_x: contact.Lane8 = inline.lanes(e.row, 24u64)
+    let high_y: contact.Lane8 = inline.lanes(e.row, 32u64)
+    let high_z: contact.Lane8 = inline.lanes(e.row, 40u64)
+    let c = contact.Wide8(
+        x: simd.add(low_x, high_x),
+        y: simd.add(low_y, high_y),
+        z: simd.add(low_z, high_z),
+    )
+    let h = contact.Wide8(
+        x: simd.sub(high_x, low_x),
+        y: simd.sub(high_y, low_y),
+        z: simd.sub(high_z, low_z),
+    )
+    let x = simd.gt(
+        simd.abs(simd.add(dot8(p.turn, c), p.offset.x)),
+        simd.add(dot8(p.size, h), p.reach.x),
+    )
+    let y = simd.gt(
+        simd.abs(simd.add(dot8(p.turn_y, c), p.offset.y)),
+        simd.add(dot8(p.size_y, h), p.reach.y),
+    )
+    let z = simd.gt(
+        simd.abs(simd.add(dot8(p.turn_z, c), p.offset.z)),
+        simd.add(dot8(p.size_z, h), p.reach.z),
+    )
+    simd.bitmask(x | y | z) ^ 255u64
+}
+
+fn dot8(a: contact.Wide8, b: contact.Wide8) -> contact.Lane8 noalloc {
+    simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
+}
+
+// The lanes whose box overlaps the box in the splats.
+fn overlaps(e: Eight, low: contact.Wide8, high: contact.Wide8) -> u64 noalloc {
+    let low_x: contact.Lane8 = inline.lanes(e.row, 0u64)
+    let low_y: contact.Lane8 = inline.lanes(e.row, 8u64)
+    let low_z: contact.Lane8 = inline.lanes(e.row, 16u64)
+    let high_x: contact.Lane8 = inline.lanes(e.row, 24u64)
+    let high_y: contact.Lane8 = inline.lanes(e.row, 32u64)
+    let high_z: contact.Lane8 = inline.lanes(e.row, 40u64)
+    simd.bitmask(
+        simd.gt(low.x, high_x)
+            | simd.gt(low.y, high_y)
+            | simd.gt(low.z, high_z)
+            | simd.lt(high.x, low_x)
+            | simd.lt(high.y, low_y)
+            | simd.lt(high.z, low_z),
+    )
+        ^ 255u64
+}
+
+// The bounds of a child where its body is now, with the ordinary speculative margin.
+fn leaf_box(mut b: body.BodyStore, i: u32, s: u32, xf: math.Transform) -> math.Aabb noalloc {
+    let stamp = b.pose_step + 1
+    if b.poses[s].stamp == stamp {
         return body.body_aabb(b, s)
     }
-    let at = span.start + node - 1
-    let frame = b.solids.frames[i]
-    if b.solids.stamp[at] != frame.epoch {
-        let local = b.solids.branches[at]
-        let xf = frame.pose
-        let center = math.tf_point(xf, math.aabb_center(local))
-        let half = math.m3_mul_v(math.m3_abs(math.m3_from_quat(xf.q)), math.aabb_extents(local))
-        let box = math3d.Aabb(min: math.v3_sub(center, half), max: math.v3_add(center, half))
-        let scale = math.v3_max_elem(math.v3_max(math.v3_abs(center), math.v3_abs(xf.p)))
-        b.solids.world[
-            at
-        ] = math.aabb_inflate(
-            box,
-            math.SPECULATIVE_DISTANCE + PADDING + 32.0 * math.FLT_EPSILON * (scale + frame.radius),
-        )
-        b.solids.stamp[at] = frame.epoch
-    }
-    b.solids.world[at]
+    let box = math.aabb_inflate(
+        shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf)),
+        math.SPECULATIVE_DISTANCE,
+    )
+    b.poses[s] = b.poses[i]
+    b.poses[s].stamp = stamp
+    body.set_body_aabb(mut b, s, box)
+    box
 }
 
-pkg type Search {
-    node: u32,
-    visits: u32,
+pkg type Found {
+    count: u32,
+    // How many boxes of the tree were tested, eight for each eight.
+    tested: u32,
+    bounds: math.Aabb,
 }
 
-pkg const START: Search = Search(node: 1, visits: 0)
-
-// Depth first without a stack. On leaving a subtree, ascend through right
-// children and take the first unvisited right sibling.
-pkg fn next_overlap(
-    mut b: body.BodyStore,
-    i: u32,
-    box: math.Aabb,
-    mut search: Search,
-) -> Option[u32] noalloc {
-    if search.node == 0 {
-        return None
+fn keep(mut solids: Solids, mut found: Found, first: u32, s: u32, box: math.Aabb) noalloc {
+    let k = found.count
+    let g = first + k / 8
+    solids.hits[first * 8 + k] = s
+    put_box(mut solids.near[g], k % 8, box)
+    found.bounds = if k == 0 {
+        box
+    } else {
+        math.aabb_union(found.bounds, box)
     }
+    found.count = k + 1
+}
+
+// List in `hits` the colliders of body `i` whose current bounds overlap `box`, from eight `first` on,
+// and their bounds in `near`.
+pkg fn find(mut b: body.BodyStore, i: u32, box: math.Aabb, first: u32) -> Found noalloc {
+    let mut found = Found(count: 0, tested: 0, bounds: box)
     if !has_children(b, i) {
-        search.node = 0
-        search.visits += 1
-        if math.aabb_overlaps(box, body.body_aabb(b, i)) {
-            return Some(i)
+        let own = body.body_aabb(b, i)
+        found.tested = 1
+        if math.aabb_overlaps(box, own) {
+            keep(mut b.solids, mut found, first, i, own)
         }
-        return None
+        return found
     }
+    let xf = body.body_transform(b, i)
+    let query = probe(xf, b.solids.bounds[i], box)
     let span = b.solids.spans[i]
-    while search.node > 0 {
-        let node = search.node
-        search.visits += 1
-        let hit = math.aabb_overlaps(box, world_box(mut b, i, span, node))
-        if hit && node < span.count {
-            search.node = node * 2
-            continue
-        }
-        let mut up = node
-        while up & 1u32 != 0 {
-            up = up >> 1u32
-        }
-        search.node = if up == 0 {
-            0u32
-        } else {
-            up + 1
-        }
-        if hit {
-            return Some(leaf(b, span, node))
+    // Where each level starts, and how many boxes it has.
+    let mut starts: Inline[u32, 12] = [0u32; 12]
+    let mut counts: Inline[u32, 12] = [0u32; 12]
+    let mut level = 0u32
+    starts[0] = b.solids.trees[i].start
+    counts[0] = span.count
+    while above(counts[level]) > TOP {
+        starts[level + 1] = starts[level] + above(counts[level])
+        counts[level + 1] = above(counts[level])
+        level += 1
+    }
+    // Depth first: the eight being read on each level, and its lanes still to visit.
+    let top = level
+    let mut at: Inline[u32, 12] = [0u32; 12]
+    let mut open: Inline[u64, 12] = [0u64; 12]
+    for g in 0u32 .. above(counts[top]) {
+        level = top
+        at[level] = g
+        found.tested += 8
+        open[level] = meets(b.solids.eights[starts[level] + g], query) & valid(counts[level], g)
+        loop {
+            if open[level] == 0 {
+                if level == top {
+                    break
+                }
+                level += 1
+                continue
+            }
+            let lane: u32 = int.trailing_zeros(open[level])
+            open[level] &= open[level] - 1u64
+            let k = at[level] * 8 + lane
+            if level > 0 {
+                level -= 1
+                at[level] = k
+                found.tested += 8
+                open[
+                    level
+                ] = meets(b.solids.eights[starts[level] + k], query) & valid(counts[level], k)
+                continue
+            }
+            let s: u32 = int.truncate(b.solids.order[span.start + k])
+            let own = leaf_box(mut b, i, s, xf)
+            if math.aabb_overlaps(box, own) {
+                keep(mut b.solids, mut found, first, s, own)
+            }
         }
     }
-    None
+    found
 }
 
+fn valid(count: u32, g: u32) -> u64 noalloc {
+    (1u64 << int.widen(lanes_of(count, g))) - 1u64
+}
+
+fn add_pair(mut pairs: List[u64], mut n: u64, s: u32, t: u32) {
+    let key = broadphase.pair_key(s, t)
+    if n == list.len(pairs) {
+        list.push(mut pairs, key)
+    } else {
+        pairs[n] = key
+    }
+    n += 1
+}
+
+// The pairs of children whose bounds overlap. Only children that reach the other body can.
 fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) {
     if i == j || body.is_apart(b.boxes[i], b.boxes[j]) {
         return
@@ -451,24 +630,49 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
         (j, i)
     }
     let target = body.body_aabb(b, d)
-    let mut outer = START
-    loop {
-        let Some(s) = next_overlap(mut b, a, target, mut outer) else {
-            break
+    let outer = find(mut b, a, target, 0)
+    if outer.count == 0 {
+        return
+    }
+    let first = above(outer.count)
+    let inner = find(mut b, d, outer.bounds, first)
+    if inner.count == 0 {
+        return
+    }
+    let last = above(inner.count)
+    // The bounds of each eight of the other body's hits, eight at a time.
+    let grouped = last > TOP
+    if grouped {
+        for g in 0u32 .. last {
+            let mut box = box_at(b.solids.near[first + g], 0)
+            for lane in 1u32 .. lanes_of(inner.count, g) {
+                box = math.aabb_union(box, box_at(b.solids.near[first + g], lane))
+            }
+            put_box(mut b.solids.tops[g / 8], g % 8, box)
         }
-        let source = body.body_aabb(b, s)
-        let mut inner = START
-        loop {
-            let Some(t) = next_overlap(mut b, d, source, mut inner) else {
-                break
-            }
-            let key = broadphase.pair_key(s, t)
-            if n == list.len(pairs) {
-                list.push(mut pairs, key)
+    }
+    for k in 0u32 .. outer.count {
+        let s = b.solids.hits[k]
+        let box = box_at(b.solids.near[k / 8], k % 8)
+        let low = splat3(box.min)
+        let high = splat3(box.max)
+        for h in 0u32 .. above(last) {
+            let mut groups = if grouped {
+                overlaps(b.solids.tops[h], low, high) & valid(last, h)
             } else {
-                pairs[n] = key
+                valid(last, h)
             }
-            n += 1
+            while groups != 0 {
+                let g = h * 8 + int.trailing_zeros(groups)
+                groups &= groups - 1u64
+                let mut lanes = overlaps(b.solids.near[first + g], low, high)
+                    & valid(inner.count, g)
+                while lanes != 0 {
+                    let t = b.solids.hits[(first + g) * 8 + int.trailing_zeros(lanes)]
+                    lanes &= lanes - 1u64
+                    add_pair(mut pairs, mut n, s, t)
+                }
+            }
         }
     }
 }
@@ -531,14 +735,11 @@ pkg fn copy_solids(mut dst: Solids, src: Solids) noalloc {
     list.copy_from_slice(mut dst.free, 0, src.free)
     list.copy_from_slice(mut dst.owners, 0, src.owners)
     list.copy_from_slice(mut dst.local, 0, src.local)
+    dst.grown = src.grown
     list.copy_from_slice(mut dst.order, 0, src.order)
     list.copy_from_slice(mut dst.bounds, 0, src.bounds)
-    list.copy_from_slice(mut dst.branches, 0, src.branches)
-    // World boxes are scratch. A new frame on the next step refreshes them.
-    for i in 0u64 .. list.len(src.frames) {
-        dst.frames[i].radius = src.frames[i].radius
-        dst.frames[i].epoch = 0
-    }
+    list.copy_from_slice(mut dst.trees, 0, src.trees)
+    list.copy_from_slice(mut dst.eights, 0, list.slice(src.eights, 0, int.widen(src.grown)))
 }
 
 // An identity singleton initially uses the body slot. Its first local edit

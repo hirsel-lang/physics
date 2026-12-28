@@ -9300,19 +9300,14 @@ fn p7_compound_tree_skips_distant_children() -> Result[(), ()] {
                     shape.shape_aabb(cube.kind, p),
                     math.SPECULATIVE_DISTANCE,
                 )
-                let mut search = compound.START
-                loop {
-                    let Some(
-                        slot,
-                    ) = compound.next_overlap(mut w.bodies, b.index, query, mut search) else {
-                        break
-                    }
-                    let index = slot - compound.slot(w.bodies, b.index, 0)
+                let found = compound.find(mut w.bodies, b.index, query, 0)
+                for h in 0u32 .. found.count {
+                    let index = w.bodies.solids.hits[h] - compound.slot(w.bodies, b.index, 0)
                     assert(index < 121 && !seen[index])
                     seen[index] = true
                     hits += 1
                 }
-                visits += search.visits
+                visits += found.tested
                 for j in 0u32 .. 121u32 {
                     let d = math.v3_abs(math.v3_sub(p.p, parts[j].pose.p))
                     assert(seen[j] == (float.le(d.y, 1.0) && float.le(d.z, 1.0)))
@@ -9320,7 +9315,7 @@ fn p7_compound_tree_skips_distant_children() -> Result[(), ()] {
                 }
             }
             // Per axis 2 end cells with 2 neighbours and 9 with 3. Count
-            // internal nodes as well as leaves against the Cartesian bound.
+            // every box of the tree that is tested against the Cartesian bound.
             assert(hits == 31 * 31 && visits < 121 * 121 / 2)
             assert(compound.count(w.bodies, a.index) == 121)
             step_world(mut w, 1.0 / 60.0)
