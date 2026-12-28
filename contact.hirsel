@@ -1255,6 +1255,19 @@ pub type PairWalk {
     bodies: List[u32],
     body_count: u64,
     revisions: u64,
+    // Derived global motion bound: while `all_safe`, every group in the walk still holds.
+    body_spin: List[f32],
+    body_lc: List[f32],
+    bounds_ready: bool,
+    all_safe: bool,
+    cum_dc: f64,
+    cum_dq: f64,
+    safe_c_rate: f64,
+    safe_q_rate: f64,
+    safe_steps: u32,
+    safe_wait: u32,
+    safe_backoff: u32,
+    had_toi: bool,
     // The candidates and the body revision of the walk, while `valid`.
     valid: bool,
     version: u64,
@@ -1284,6 +1297,18 @@ fn new_pair_walk(cap: u64) -> PairWalk {
         bodies: list.new(),
         body_count: 0u64,
         revisions: 0u64,
+        body_spin: list.new(),
+        body_lc: list.new(),
+        bounds_ready: false,
+        all_safe: false,
+        cum_dc: 0.0,
+        cum_dq: 0.0,
+        safe_c_rate: 0.0,
+        safe_q_rate: 0.0,
+        safe_steps: 0u32,
+        safe_wait: 0u32,
+        safe_backoff: 0u32,
+        had_toi: false,
         valid: false,
         version: 0u64,
         revision: 0u32,
@@ -1299,11 +1324,24 @@ fn new_pair_walk(cap: u64) -> PairWalk {
 pkg fn start_walk(mut walk: PairWalk, candidates: u64, bodies: u64) {
     clear_misses(mut walk, candidates)
     if bodies > list.len(walk.bodies) {
-        list.fill(mut walk.bodies, bodies - list.len(walk.bodies), 0u32)
+        let more = bodies - list.len(walk.bodies)
+        list.fill(mut walk.bodies, more, 0u32)
+        list.fill(mut walk.body_spin, more, 0.0f32)
+        list.fill(mut walk.body_lc, more, 0.0f32)
     }
     walk.count = 0u64
     walk.body_count = 0u64
     walk.revisions = 0u64
+    walk.bounds_ready = false
+    walk.all_safe = false
+    walk.cum_dc = 0.0
+    walk.cum_dq = 0.0
+    walk.safe_c_rate = 0.0
+    walk.safe_q_rate = 0.0
+    walk.safe_steps = 0u32
+    walk.safe_wait = 0u32
+    walk.safe_backoff = 0u32
+    walk.had_toi = false
     walk.valid = false
 }
 
