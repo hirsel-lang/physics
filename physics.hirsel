@@ -2913,7 +2913,7 @@ fn step_after_characters(
 ) {
     let mut ctx = solver.make_step_context(w.config.solver, dt)
     let voxel_size_m = w.config.voxel_size_m
-    voxel_collide.with_static_world(
+    voxel_collide.with_terrain(
         grid,
         voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
@@ -2923,7 +2923,7 @@ fn step_after_characters(
     let next_ctx = generate_contacts(mut w, grid, mut ctx)
     ctx = next_ctx
     contact.plan_batches(mut w.contacts, mut w.bodies)
-    voxel_collide.with_static_world(
+    voxel_collide.with_terrain(
         grid,
         voxel_size_m,
         fn(static_world: shape.StaticWorld) noalloc {
@@ -3262,18 +3262,20 @@ pub fn step_world_with_voxels(
     dt: f32,
 ) {
     let voxel_size_m = w.config.voxel_size_m
-    voxel_collide.with_static_world(
-        grid,
-        voxel_size_m,
-        fn(static_world: shape.StaticWorld) noalloc {
-            let mut ci: u32 = 0u32
-            while ci < w.char_count {
-                let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
-                character.set_character(mut w.characters, ci, next_ch)
-                ci += 1u32
-            }
-        },
-    )
+    if w.char_count != 0u32 {
+        voxel_collide.with_static_world(
+            grid,
+            voxel_size_m,
+            fn(static_world: shape.StaticWorld) noalloc {
+                let mut ci: u32 = 0u32
+                while ci < w.char_count {
+                    let next_ch = step_character_at(w, static_world, char_inputs, ci, dt)
+                    character.set_character(mut w.characters, ci, next_ch)
+                    ci += 1u32
+                }
+            },
+        )
+    }
     step_after_characters(
         mut w,
         grid,
