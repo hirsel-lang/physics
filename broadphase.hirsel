@@ -658,7 +658,8 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             let found = if search_fixed {
                 result.unwrap(spatial.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack))
             } else {
-                result.unwrap(spatial.dynamic_bvh.query_aabb(b.moving, box, mut b.hits, mut b.stack))
+                result
+                    .unwrap(spatial.dynamic_bvh.query_aabb(b.moving, box, mut b.hits, mut b.stack))
             }
             if search_fixed && found == 0 {
                 b.records[i].clear_in = b.fixed_version
