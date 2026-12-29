@@ -1993,6 +1993,7 @@ pkg type VoxelScratch {
     table: VoxelKeyTable,
     set: VoxelManifoldSet,
     chunks: ChunkMemo,
+    near: NearChunks,
     body_hull: shape.SmallHull,
     cell: CellWork,
 }
@@ -2003,6 +2004,7 @@ pkg fn new_voxel_scratch() -> VoxelScratch noalloc {
         table: VOXEL_KEY_TABLE_EMPTY,
         set: VOXEL_MANIFOLD_SET_EMPTY,
         chunks: CHUNK_MEMO_EMPTY,
+        near: NO_CHUNKS,
         body_hull: shape.make_box_hull(math.VEC3_ZERO),
         cell: new_cell_work(),
     )
@@ -2014,6 +2016,53 @@ fn reset_groups(mut g: VoxelContactGroups) noalloc {
     g.guard_dropped = 0u32
 }
 
+// The chunks near a body, by the bounds of their solid voxels in cells: the low x, y and z, and past
+// the high ones.
+type NearChunks {
+    // More than 32 when the body reaches more than are listed.
+    count: u32,
+    bounds: Inline[Inline[f32, 6], 32],
+}
+
+const NO_CHUNKS: NearChunks = NearChunks(count: 0u32, bounds: [[0.0f32; 6]; 32])
+
+// List the chunks that `box` reaches for `boxes_near_solid`. False when it reaches no solid voxel.
+pkg fn list_chunks(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    box: math.Aabb,
+    mut scratch: VoxelScratch,
+) -> bool noalloc {
+    let r = cells_of(box, voxel_size_m)
+    let mut n = 0u32
+    for cy in voxel.floor_div32(r.min_vy) .. voxel.floor_div32(r.max_vy) + 1i32 {
+        for cz in voxel.floor_div32(r.min_vz) .. voxel.floor_div32(r.max_vz) + 1i32 {
+            for cx in voxel.floor_div32(r.min_vx) .. voxel.floor_div32(r.max_vx) + 1i32 {
+                let _ = chunk_slot(grid, mut scratch.chunks, cx, cy, cz)
+                let c = scratch.chunks.solid[memo_place(cx, cy, cz)]
+                if !cells_meet(r, c) {
+                    continue
+                }
+                if n < 32u32 {
+                    scratch.near.bounds[
+                        n
+                    ] = [
+                        float.from_int(c.min_x),
+                        float.from_int(c.min_y),
+                        float.from_int(c.min_z),
+                        float.from_int(c.max_x + 1i32),
+                        float.from_int(c.max_y + 1i32),
+                        float.from_int(c.max_z + 1i32),
+                    ]
+                }
+                n += 1u32
+            }
+        }
+    }
+    scratch.near.count = n
+    n != 0u32
+}
+
 fn cells_meet(r: VoxelQueryRange, c: Cells) -> bool noalloc {
     r.min_vx <= c.max_x
         && r.max_vx >= c.min_x
@@ -2021,6 +2070,58 @@ fn cells_meet(r: VoxelQueryRange, c: Cells) -> bool noalloc {
         && r.max_vy >= c.min_y
         && r.min_vz <= c.max_z
         && r.max_vz >= c.min_z
+}
+
+// Which of the first `count` boxes reach a solid voxel. `twice` holds the low x, y and z of eight
+// boxes, then the high ones, all doubled. The boxes lie in the box last given to `list_chunks`.
+pkg fn boxes_near_solid(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    twice: Inline[f32, 48],
+    count: u32,
+    mut scratch: VoxelScratch,
+) -> u64 noalloc {
+    let all = (1u64 << int.widen(count)) - 1u64
+    let mut near = all
+    if scratch.near.count <= 32u32 {
+        let scale: contact.Lane8 = simd.splat(0.5 * (1.0 / voxel_size_m))
+        let low_x: contact.Lane8 = simd.mul(inline.lanes(twice, 0u64), scale)
+        let low_y: contact.Lane8 = simd.mul(inline.lanes(twice, 8u64), scale)
+        let low_z: contact.Lane8 = simd.mul(inline.lanes(twice, 16u64), scale)
+        let high_x: contact.Lane8 = simd.mul(inline.lanes(twice, 24u64), scale)
+        let high_y: contact.Lane8 = simd.mul(inline.lanes(twice, 32u64), scale)
+        let high_z: contact.Lane8 = simd.mul(inline.lanes(twice, 40u64), scale)
+        near = 0u64
+        for k in 0u32 .. scratch.near.count {
+            let c = view scratch.near.bounds[k]
+            near = near
+                | simd.bitmask(
+                    simd.ge(high_x, simd.splat(c[0]))
+                        & simd.ge(high_y, simd.splat(c[1]))
+                        & simd.ge(high_z, simd.splat(c[2]))
+                        & simd.lt(low_x, simd.splat(c[3]))
+                        & simd.lt(low_y, simd.splat(c[4]))
+                        & simd.lt(low_z, simd.splat(c[5])),
+                )
+        }
+        near = near & all
+    }
+    let mut left = near
+    while left != 0u64 {
+        let lane: u32 = int.trailing_zeros(left)
+        left = left & (left - 1u64)
+        let box = math3d.Aabb(
+            min: math.v3_scale(0.5, math.v3(twice[lane], twice[lane + 8u32], twice[lane + 16u32])),
+            max: math.v3_scale(
+                0.5,
+                math.v3(twice[lane + 24u32], twice[lane + 32u32], twice[lane + 40u32]),
+            ),
+        )
+        if !range_has_solid(grid, mut scratch.chunks, cells_of(box, voxel_size_m)) {
+            near = near & ~(1u64 << int.widen(lane))
+        }
+    }
+    near
 }
 
 // `collide_shape_with_voxels` with its result in `scratch.set`.

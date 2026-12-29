@@ -2690,8 +2690,33 @@ fn generate_contacts(
         let mut bi: u32 = 0u32
         while bi < n {
             if body.is_awake_dynamic(w.bodies, bi) {
+                let many = compound.has_children(w.bodies, bi)
+                if many {
+                    let size = w.config.voxel_size_m
+                    let margin = voxel_collide.QUERY_MARGIN
+                    if !voxel_collide.list_chunks(
+                        grid,
+                        size,
+                        compound.reach(w.bodies, bi, margin),
+                        mut scratch,
+                    ) {
+                        bi += 1u32
+                        continue
+                    }
+                    compound.mark(
+                        mut w.bodies,
+                        bi,
+                        margin,
+                        fn(twice: Inline[f32, 48], count: u32) -> u64 noalloc {
+                            voxel_collide.boxes_near_solid(grid, size, twice, count, mut scratch)
+                        },
+                    )
+                }
                 for k in 0u32 .. compound.count(w.bodies, bi) {
                     let s = compound.slot(w.bodies, bi, k)
+                    if many && !compound.marked(w.bodies, s) {
+                        continue
+                    }
                     let sh = view w.bodies.shapes[s]
                     voxel_collide.collide_shape_in_scratch(
                         grid,

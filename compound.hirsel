@@ -579,9 +579,8 @@ fn probe(xf: math.Transform, bounds: math.Aabb, box: math.Aabb) -> Probe noalloc
     )
 }
 
-// The lanes whose turned box can meet the query: the centres are no farther apart on any axis than
-// the two half sizes together.
-fn meets(e: Eight, p: Probe) -> u64 noalloc {
+// Twice the centre of each lane's turned box from the query's, and twice the reach of the two.
+fn turned(e: Eight, p: Probe) -> (contact.Wide8, contact.Wide8) noalloc {
     let low_x: contact.Lane8 = inline.lanes(e.row, 0u64)
     let low_y: contact.Lane8 = inline.lanes(e.row, 8u64)
     let low_z: contact.Lane8 = inline.lanes(e.row, 16u64)
@@ -598,19 +597,108 @@ fn meets(e: Eight, p: Probe) -> u64 noalloc {
         y: simd.sub(high_y, low_y),
         z: simd.sub(high_z, low_z),
     )
-    let x = simd.gt(
-        simd.abs(simd.add(dot8(p.turn, c), p.offset.x)),
-        simd.add(dot8(p.size, h), p.reach.x),
+    (
+        contact.Wide8(
+            x: simd.add(dot8(p.turn, c), p.offset.x),
+            y: simd.add(dot8(p.turn_y, c), p.offset.y),
+            z: simd.add(dot8(p.turn_z, c), p.offset.z),
+        ),
+        contact.Wide8(
+            x: simd.add(dot8(p.size, h), p.reach.x),
+            y: simd.add(dot8(p.size_y, h), p.reach.y),
+            z: simd.add(dot8(p.size_z, h), p.reach.z),
+        ),
     )
-    let y = simd.gt(
-        simd.abs(simd.add(dot8(p.turn_y, c), p.offset.y)),
-        simd.add(dot8(p.size_y, h), p.reach.y),
-    )
-    let z = simd.gt(
-        simd.abs(simd.add(dot8(p.turn_z, c), p.offset.z)),
-        simd.add(dot8(p.size_z, h), p.reach.z),
-    )
+}
+
+// The lanes whose turned box can meet the query: the centres are no farther apart on any axis than
+// the two half sizes together.
+fn meets(e: Eight, p: Probe) -> u64 noalloc {
+    let (c, h) = turned(e, p)
+    let x = simd.gt(simd.abs(c.x), h.x)
+    let y = simd.gt(simd.abs(c.y), h.y)
+    let z = simd.gt(simd.abs(c.z), h.z)
     simd.bitmask(x | y | z) ^ 255u64
+}
+
+// The bounds of body `i` grown by `margin`, and by what rounding can add to those of its children.
+pkg fn reach(b: body.BodyStore, i: u32, margin: f32) -> math.Aabb noalloc {
+    let box = loose_bounds(b, i, body.body_transform(b, i))
+    let far = math.v3_max_elem(math.v3_max(math.v3_abs(box.min), math.v3_abs(box.max)))
+    let size = math.v3_max_elem(math.v3_sub(box.max, box.min))
+    math.aabb_inflate(
+        box,
+        margin - math.SPECULATIVE_DISTANCE + 64.0 * math.FLT_EPSILON * (far + size),
+    )
+}
+
+// Mark the children of body `i` whose bounds, grown by `margin`, may pass `test`. It gets twice the
+// low x, y and z of eight boxes, then twice the high ones, and how many of them there are. A child is
+// only tried when the bounds of its neighbours pass together, so `test` must pass every box around one
+// that passes.
+pkg fn mark(
+    mut b: body.BodyStore,
+    i: u32,
+    margin: f32,
+    test: scoped fn(Inline[f32, 48], u32) -> u64 noalloc,
+) noalloc {
+    let m = margin - math.SPECULATIVE_DISTANCE
+    let grown = math3d.Vec3(x: m, y: m, z: m)
+    let query = probe(
+        body.body_transform(b, i),
+        b.solids.bounds[i],
+        math3d.Aabb(min: math.v3_neg(grown), max: grown),
+    )
+    let tree = b.solids.trees[i]
+    // The eights lie level by level, the children first; `hits` gets the lanes that pass of each.
+    let mut starts: Inline[u32, 12] = [0u32; 12]
+    let mut counts: Inline[u32, 12] = [0u32; 12]
+    let mut level = 0u32
+    counts[0] = b.solids.spans[i].count
+    while above(counts[level]) > TOP {
+        starts[level + 1] = starts[level] + above(counts[level])
+        counts[level + 1] = above(counts[level])
+        level += 1
+    }
+    let top = level
+    loop {
+        for g in 0u32 .. above(counts[level]) {
+            let at = starts[level] + g
+            b.solids.hits[at] = 0
+            if level != top && b.solids.hits[starts[level + 1] + g / 8] >> (g % 8) & 1 == 0 {
+                continue
+            }
+            let (c, h) = turned(b.solids.eights[tree.start + at], query)
+            let low = contact.Wide8(
+                x: simd.sub(c.x, h.x),
+                y: simd.sub(c.y, h.y),
+                z: simd.sub(c.z, h.z),
+            )
+            let high = contact.Wide8(
+                x: simd.add(c.x, h.x),
+                y: simd.add(c.y, h.y),
+                z: simd.add(c.z, h.z),
+            )
+            let mut twice = NO_EIGHT
+            inline.set_lanes(mut twice.row, 0u64, low.x)
+            inline.set_lanes(mut twice.row, 8u64, low.y)
+            inline.set_lanes(mut twice.row, 16u64, low.z)
+            inline.set_lanes(mut twice.row, 24u64, high.x)
+            inline.set_lanes(mut twice.row, 32u64, high.y)
+            inline.set_lanes(mut twice.row, 40u64, high.z)
+            b.solids.hits[at] = int.truncate(test(twice.row, lanes_of(counts[level], g)))
+        }
+        if level == 0 {
+            break
+        }
+        level -= 1
+    }
+}
+
+// Whether the last `mark` of its body marked the child in slot `s`.
+pkg fn marked(b: body.BodyStore, s: u32) -> bool noalloc {
+    let at = b.solids.place[s - b.capacity - 1u32]
+    b.solids.hits[at / 8] >> (at % 8) & 1 != 0
 }
 
 fn dot8(a: contact.Wide8, b: contact.Wide8) -> contact.Lane8 noalloc {
