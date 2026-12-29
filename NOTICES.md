@@ -1,8 +1,14 @@
-# Third-Party Licenses
+# Third-party notices
 
-`hirsel.ai/physics` includes pure-Hirsel ports of algorithms from Box3D (`erincatto/box3d`, commit `c49bcc6`).
+The original Hirsel source in `hirsel.ai/physics` is licensed under the MIT license.
 
 ## Box3D
+
+- **Upstream:** https://github.com/erincatto/box3d
+- **Revision:** `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- **Files:** `body.hirsel`, `broadphase.hirsel`, `character.hirsel`, `contact.hirsel`, `finalize.hirsel`, `joint.hirsel`, `math.hirsel`, `narrowphase.hirsel`, `physics.hirsel`, `shape.hirsel`, `solver.hirsel`, `vehicle.hirsel`, `voxel_collide.hirsel` (and test-only `box3d_corpus.hirsel`)
+- **Status:** Changed — rigid-body solver, contact manifold/constraints, joints, character plane solver, and collision routines ported and adapted to Hirsel.
+- **License:** MIT
 
 ```text
 MIT License

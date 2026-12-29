@@ -4,6 +4,7 @@ pkg_v1.Workspace(
         name: "hirsel.ai/physics",
         version: "1.13.0",
         min_hirsel: "0.6.0",
+        license: Some("MIT"),
         description: Some(
             "Pure-Hirsel cross-architecture deterministic 3D physics engine (Box3D Soft Step port with voxel collision, character controller, vehicles, and ballistics).",
         ),
@@ -27,6 +28,7 @@ pkg_v1.Workspace(
             ("snapshot.hirsel", "snapshot"),
             ("physics.hirsel", "physics"),
         ],
+        assets: Some(["NOTICES.md"]),
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             (
