@@ -1344,15 +1344,36 @@ fn eight_rotate(q: math.Quat, v: EightVectors) -> EightVectors noalloc {
     )
 }
 
-// Minimizing each dot is equivalent to maximizing the dot with the negated normal.
-// Keep the first vertex on ties (including signed zeros) and on unordered comparisons.
-fn support_eight(
-    points: shape.HullPoints,
-    count: u32,
-    normals: EightVectors,
-    mut vertices: Inline[u32, 8],
-) -> Eight noalloc {
-    let one: Simd[u32, 8] = simd.splat(1u32)
+// The lowest dot of each normal with the points. Minimizing each dot is equivalent to maximizing the
+// dot with the negated normal.
+fn support_eight(points: shape.HullPoints, count: u32, normals: EightVectors) -> Eight noalloc {
+    if count == 8u32 {
+        // The corners of a box about the origin, as `shape.make_box_hull` orders them, have their
+        // lowest dot where every product is negative. Rounding is the same for either sign, so this
+        // is the number that the walk below finds.
+        let x: Eight = simd.splat(points.x[0])
+        let y: Eight = simd.splat(points.y[0])
+        let z: Eight = simd.splat(points.z[0])
+        let off = simd.ne(
+            simd.mul(x, simd.from([1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0])),
+            inline.lanes(points.x, 0u64),
+        )
+            | simd.ne(
+                simd.mul(y, simd.from([1.0f32, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])),
+                inline.lanes(points.y, 0u64),
+            )
+            | simd.ne(
+                simd.mul(z, simd.from([1.0f32, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0])),
+                inline.lanes(points.z, 0u64),
+            )
+        if simd.bitmask(off) == 0u64 {
+            return simd
+                .neg(simd.add(
+                simd.add(simd.abs(simd.mul(normals.x, x)), simd.abs(simd.mul(normals.y, y))),
+                simd.abs(simd.mul(normals.z, z)),
+            ))
+        }
+    }
     let mut best = simd.add(
         simd.add(
             simd.mul(normals.x, simd.splat(points.x[0])),
@@ -1360,10 +1381,7 @@ fn support_eight(
         ),
         simd.mul(normals.z, simd.splat(points.z[0])),
     )
-    let mut index: Eight = simd.splat(0.0f32)
-    let mut current: Simd[u32, 8] = simd.splat(0u32)
-    let mut i = 1u32
-    while i < count {
+    for i in 1u32 .. count {
         let x: Eight = simd.splat(points.x[i])
         let y: Eight = simd.splat(points.y[i])
         let z: Eight = simd.splat(points.z[i])
@@ -1371,18 +1389,38 @@ fn support_eight(
             simd.add(simd.mul(normals.x, x), simd.mul(normals.y, y)),
             simd.mul(normals.z, z),
         )
-        current = simd.wrapping_add(current, one)
-        let better = simd.lt(d, best)
-        best = simd.select(better, d, best)
-        index = simd.select(better, simd.from_bits(current), index)
-        i += 1u32
+        best = simd.select(simd.lt(d, best), d, best)
     }
-    inline.set_lanes(mut vertices, 0u64, simd.to_bits(index))
     best
 }
 
-// The best face of `faces` as an axis, with the deepest of `points` on it. The query of B's faces
-// (`inverse` unset) also leaves their planes in A's frame in `turned`.
+// The first of the points whose dot with the normal is `lowest`.
+fn support_vertex(
+    points: shape.HullPoints,
+    count: u32,
+    normal: math.Vec3,
+    lowest: f32,
+) -> u32 noalloc {
+    let n = eight_splat(normal)
+    let least: Eight = simd.splat(lowest)
+    for half in 0u32 .. 2u32 {
+        let at: u64 = int.widen(half * 8u32)
+        let p = EightVectors(
+            x: inline.lanes(points.x, at),
+            y: inline.lanes(points.y, at),
+            z: inline.lanes(points.z, at),
+        )
+        let first: u32 = int.trailing_zeros(simd.bitmask(simd.eq(eight_dot(n, p), least)))
+        let vertex = half * 8u32 + first
+        if first < 8u32 && vertex < count {
+            return vertex
+        }
+    }
+    0u32
+}
+
+// The best face of `faces` as an axis, with the deepest of `points` on it. Leaves the normals in the
+// frame of the points in `turned`, and for the query of B's faces (`inverse` unset) the whole planes.
 fn query_faces(
     faces: shape.SmallHull,
     points: shape.HullPoints,
@@ -1393,7 +1431,6 @@ fn query_faces(
 ) -> (f32, u32, u32) noalloc {
     let mut best = -math.FLT_MAX
     let mut face = 0u32
-    let mut vertex = 0u32
     let n: u32 = int.widen(faces.face_count)
     // The first query uses the inverse rotation for the normals.
     let turn = if inverse {
@@ -1404,7 +1441,7 @@ fn query_faces(
     let lanes: Eight = simd.from([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
     let lowest: Eight = simd.splat(-math.FLT_MAX)
     let shift = eight_splat(transform.p)
-    let mut supports: Inline[u32, 8] = [0u32; 8]
+    let mut supports: Inline[f32, 28] = [0.0; 28]
     let mut seps: Inline[f32, 8] = [0.0; 8]
     let mut next = 0u32
     while next < n {
@@ -1423,16 +1460,17 @@ fn query_faces(
         )
         let offset: Eight = inline.lanes(faces.planes.offset, at)
         let normals = eight_rotate(turn, local)
-        let support = support_eight(points, point_count, normals, mut supports)
+        let support = support_eight(points, point_count, normals)
+        inline.set_lanes(mut supports, at, support)
+        inline.set_lanes(mut turned.x, at, normals.x)
+        inline.set_lanes(mut turned.y, at, normals.y)
+        inline.set_lanes(mut turned.z, at, normals.z)
         // Box3D subtracts the plane offset before the support. Transforming the support
         // point first rounds differently and can reverse a tie between reference faces.
         let plane = if inverse {
             simd.sub(eight_dot(local, shift), offset)
         } else {
             let shifted = simd.sub(simd.neg(eight_dot(normals, shift)), offset)
-            inline.set_lanes(mut turned.x, at, normals.x)
-            inline.set_lanes(mut turned.y, at, normals.y)
-            inline.set_lanes(mut turned.z, at, normals.z)
             inline.set_lanes(mut turned.offset, at, simd.neg(shifted))
             shifted
         }
@@ -1445,19 +1483,21 @@ fn query_faces(
         let apart = simd.bitmask(simd.gt(ranked, simd.splat(math.SPECULATIVE_DISTANCE)))
         if apart != 0u64 {
             let lane: u32 = int.trailing_zeros(apart)
-            return (seps[lane], base + lane, supports[lane])
+            best = seps[lane]
+            face = base + lane
+            break
         }
         let mut above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
         while above != 0u64 {
             let lane: u32 = int.trailing_zeros(above)
             best = seps[lane]
             face = base + lane
-            vertex = supports[lane]
             above = simd.bitmask(simd.gt(ranked, simd.splat(best)))
         }
         next += 8u32
     }
-    (best, face, vertex)
+    let normal = math.v3(turned.x[face], turned.y[face], turned.z[face])
+    (best, face, support_vertex(points, point_count, normal, supports[face]))
 }
 
 // The twin pairs of a hull whose edge can separate it from another by more than `limit`, as bits, going
