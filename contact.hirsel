@@ -2910,6 +2910,8 @@ type Schedule {
     first: Inline[u32, 128],
     colors: u32,
     drafts: u32,
+    // Where the drafts of `pack_sparse` begin, which are laid out in order, or zero without them.
+    packed: u32,
     // Disjoint island groups when a large world splits into several components.
     group_count: u32,
     group_colors: Inline[u32, 16],
@@ -3031,6 +3033,7 @@ fn new_schedule(cap: u64) -> Schedule {
         first: [0u32; 128],
         colors: 0u32,
         drafts: 0u32,
+        packed: 0u32,
         group_count: 1u32,
         group_colors: [0u32; 16],
         group_first: list.new(),
@@ -5043,6 +5046,7 @@ fn draft_batches(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
     pool.schedule.revision = bodies.revision
     pool.schedule.count = end
     pool.schedule.drafts = 0u32
+    pool.schedule.packed = 0u32
     pool.schedule.colors = 0u32
     pool.schedule.group_count = 1u32
     if end == 0u32 {
@@ -5068,6 +5072,89 @@ fn draft_batches(mut pool: ContactPool, mut bodies: body.BodyStore) noalloc {
         bodies.sims,
         mut bodies.contact_colors,
     )
+    let few = pool.schedule.drafts
+    if few > 3u32
+        && few <= 64u32
+        && pool.schedule.count < 4u32 * few
+        && list.len(pool.drafts) >= 2u64 * int.widen(few) {
+        pack_sparse(mut pool.schedule, mut pool.drafts, mut bodies.contact_colors)
+    }
+}
+
+// Draft fewer batches where the colors leave most lanes empty. Contacts that move no body in common
+// can trade places without changing a bit of the result. So each contact, in the order the drafts are
+// solved, goes in the first batch for its number of points past every batch that moves one of its
+// bodies. That is never later than its own draft, so at most as many batches come out. `last` is one
+// more than the last batch that moves a body, and `next` of a batch is the largest `last` its
+// contacts met: batches from there on move none of its bodies before it does.
+fn pack_sparse(mut schedule: Schedule, mut drafts: List[Draft], mut last: List[u32]) noalloc {
+    let end = schedule.count
+    let from = schedule.drafts
+    for k in 0u32 .. from {
+        let draft = view drafts[k]
+        for lane in 0u32 .. draft.used {
+            let row = view schedule.rows[draft.rows[lane & 7u32]]
+            if ((draft.write_a >> lane) & 1u32) != 0u32 {
+                last[row.body_a] = 0u32
+            }
+            if ((draft.write_b >> lane) & 1u32) != 0u32 {
+                last[row.body_b] = 0u32
+            }
+        }
+    }
+    // The batches for each number of points that have an empty lane.
+    let mut open: Inline[u64, 4] = [0u64; 4]
+    let mut count = 0u32
+    let mut colors = schedule.colors
+    while colors != 0u32 {
+        let color = int.trailing_zeros(colors)
+        colors &= colors - 1u32
+        for slot in 4u32 * color .. 4u32 * color + 4u32 {
+            let mut k = schedule.first[slot]
+            while k != end {
+                for lane in 0u32 .. drafts[k].used {
+                    let i = drafts[k].rows[lane & 7u32]
+                    let row = view schedule.rows[i]
+                    let moves_a = (drafts[k].write_a >> lane) & 1u32
+                    let moves_b = (drafts[k].write_b >> lane) & 1u32
+                    let mut after = 0u32
+                    if moves_a != 0u32 {
+                        after = last[row.body_a]
+                    }
+                    if moves_b != 0u32 && last[row.body_b] > after {
+                        after = last[row.body_b]
+                    }
+                    let class = (row.point_count - 1u32) & 3u32
+                    let room = open[class] & (~0u64 << int.widen(after))
+                    let at: u32 = if room == 0u64 {
+                        drafts[from + count] = NO_DRAFT
+                        open[class] |= 1u64 << int.widen(count)
+                        count += 1u32
+                        count - 1u32
+                    } else {
+                        int.trailing_zeros(room)
+                    }
+                    let used = drafts[from + at].used
+                    draft_lane(mut drafts[from + at], used & 7u32, i, moves_a, moves_b)
+                    if used == 7u32 {
+                        open[class] &= ~(1u64 << int.widen(at))
+                    }
+                    if after > drafts[from + at].next {
+                        drafts[from + at].next = after
+                    }
+                    if moves_a != 0u32 {
+                        last[row.body_a] = at + 1u32
+                    }
+                    if moves_b != 0u32 {
+                        last[row.body_b] = at + 1u32
+                    }
+                }
+                k = drafts[k].next
+            }
+        }
+    }
+    schedule.packed = from
+    schedule.drafts = count
 }
 
 // Put a contact in a lane of a draft.
@@ -5202,6 +5289,32 @@ fn lay_lanes(mut batch: ContactWide8, draft: Draft, rows: List[Planned], spare: 
     }
 }
 
+// Lay a draft out as the next batch, in the last span if that has room, holds batches of the same
+// number of points and may be joined.
+fn lay_draft(mut pool: ContactPool, k: u32, spare: u32, joins: bool) noalloc {
+    let draft = view pool.drafts[k]
+    let n: u64 = int.widen(pool.batch_count)
+    lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
+    let points = pool.schedule.rows[draft.rows[0]].point_count
+    let mut s: u64 = int.widen(pool.span_count)
+    if joins && pool.spans[s - 1u64].points == points && n - pool.spans[s - 1u64].at < SPAN {
+        s -= 1u64
+    } else {
+        pool.spans[s] = NO_SPAN
+        pool.spans[s].at = n
+        pool.spans[s].points = points
+        pool.span_count += 1u32
+    }
+    pool.spans[s].end = n + 1u64
+    if draft.write_a != 0u32 {
+        pool.spans[s].moves_a = true
+    }
+    if draft.write_b != 0u32 {
+        pool.spans[s].moves_b = true
+    }
+    pool.batch_count += 1u32
+}
+
 // Lay the drafted batches out by color and number of points. There must be room for them.
 fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
     let end = pool.schedule.count
@@ -5210,94 +5323,53 @@ fn lay_batches(mut pool: ContactPool, bodies: body.BodyStore) noalloc {
     pool.schedule.all_recycled_loaded = false
     pool.schedule.friction_turned = false
     let spare = bodies.capacity + 1u32
-    let mut n = 0u64
-    let mut spans = 0u64
+    pool.batch_count = 0u32
+    pool.span_count = 0u32
+    pool.reverse_groups = false
     pool
         .independent = all_colors != 0u32
         && all_colors < 0x8000_0000u32
         && (all_colors & (all_colors - 1u32)) == 0u32
     let g_count = pool.schedule.group_count
-    if g_count > 1u32 {
-        for g in 0u32 .. g_count {
-            pool.group_spans[int.widen(g)] = spans
-            let base = int.widen(g) * 128u64
-            let mut colors = pool.schedule.group_colors[int.widen(g)]
-            while colors != 0u32 {
-                let color = int.trailing_zeros(colors)
-                colors &= colors - 1u32
-                let mut room = 0u64
-                let mut points = 0u32
-                for slot in 4u32 * color .. 4u32 * color + 4u32 {
-                    let mut k = pool.schedule.group_first[base + int.widen(slot)]
-                    while k != end {
-                        let draft = pool.drafts[int.widen(k)]
-                        lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
-                        let more = pool.schedule.rows[draft.rows[0]].point_count
-                        if room == 0u64 || more != points || color == 31u32 {
-                            pool.spans[spans] = NO_SPAN
-                            pool.spans[spans].at = n
-                            pool.spans[spans].points = more
-                            spans += 1u64
-                            room = SPAN
-                            points = more
-                        }
-                        n += 1u64
-                        room -= 1u64
-                        pool.spans[spans - 1u64].end = n
-                        if draft.write_a != 0u32 {
-                            pool.spans[spans - 1u64].moves_a = true
-                        }
-                        if draft.write_b != 0u32 {
-                            pool.spans[spans - 1u64].moves_b = true
-                        }
-                        k = draft.next
-                    }
-                }
-            }
+    pool.group_count = g_count
+    pool.group_spans[0] = 0u64
+    let packed = pool.schedule.packed
+    if packed != 0u32 {
+        for k in packed .. packed + pool.schedule.drafts {
+            // A span moves a body only once.
+            let joins = pool.span_count != 0u32
+                && int.widen(pool.drafts[k].next) <= pool.spans[pool.span_count - 1u32].at
+            lay_draft(mut pool, k, spare, joins)
         }
-        pool.group_spans[int.widen(g_count)] = spans
-        pool.group_count = g_count
-    } else {
-        let mut colors = all_colors
+        pool.group_spans[1] = int.widen(pool.span_count)
+        return
+    }
+    for g in 0u32 .. g_count {
+        let base = int.widen(g) * 128u64
+        let mut colors = if g_count > 1u32 {
+            pool.schedule.group_colors[int.widen(g)]
+        } else {
+            all_colors
+        }
         while colors != 0u32 {
             let color = int.trailing_zeros(colors)
             colors &= colors - 1u32
-            let mut room = 0u64
-            let mut points = 0u32
+            let mut joins = false
             for slot in 4u32 * color .. 4u32 * color + 4u32 {
-                let mut k = pool.schedule.first[slot]
+                let mut k = if g_count > 1u32 {
+                    pool.schedule.group_first[base + int.widen(slot)]
+                } else {
+                    pool.schedule.first[slot]
+                }
                 while k != end {
-                    let draft = pool.drafts[int.widen(k)]
-                    lay_lanes(mut pool.wide8[n], draft, pool.schedule.rows, spare)
-                    let more = pool.schedule.rows[draft.rows[0]].point_count
-                    if room == 0u64 || more != points || color == 31u32 {
-                        pool.spans[spans] = NO_SPAN
-                        pool.spans[spans].at = n
-                        pool.spans[spans].points = more
-                        spans += 1u64
-                        room = SPAN
-                        points = more
-                    }
-                    n += 1u64
-                    room -= 1u64
-                    pool.spans[spans - 1u64].end = n
-                    if draft.write_a != 0u32 {
-                        pool.spans[spans - 1u64].moves_a = true
-                    }
-                    if draft.write_b != 0u32 {
-                        pool.spans[spans - 1u64].moves_b = true
-                    }
-                    k = draft.next
+                    lay_draft(mut pool, k, spare, joins)
+                    joins = color != 31u32
+                    k = pool.drafts[int.widen(k)].next
                 }
             }
         }
-        pool.group_spans[0] = 0u64
-        pool.group_spans[1] = spans
-        pool.group_count = 1u32
+        pool.group_spans[int.widen(g + 1u32)] = int.widen(pool.span_count)
     }
-    pool.reverse_groups = false
-    pool.batch_count = int.narrow(n)
-    pool.span_count = int.narrow(spans)
 }
 
 // Whether every body of a span is still where the step began.
