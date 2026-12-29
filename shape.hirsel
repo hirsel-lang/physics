@@ -263,7 +263,7 @@ const BOX_HULL_ZERO_EDGE: HullHalfEdge = HullHalfEdge(origin: 0u8, twin: 0u8, fa
 const LEAST_LOOSENESS: f32 = 1.0e-5
 
 // `edge_looseness` of a box: its corners lie on its planes, and its faces meet at right angles.
-const BOX_LOOSENESS: f32 = 1.5e-5
+pkg const BOX_LOOSENESS: f32 = 1.5e-5
 
 const BOX_HULL_TOPOLOGY: SmallHull = SmallHull(
     vertex_count: 8u8,

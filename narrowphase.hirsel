@@ -459,6 +459,25 @@ pub fn reduce_manifold_points(
     out
 }
 
+// `reduce_manifold_points` for up to 16 points, reusing `work`'s polygon and score buffers.
+pkg fn reduce_points_16(
+    normal: math.Vec3,
+    pts: Inline[LocalManifoldPoint, 16],
+    in_count: u32,
+    mut work: HullWork,
+    mut out: LocalManifold,
+) noalloc {
+    for i in 0u32 .. in_count {
+        let p = pts[i]
+        work.poly.x[i] = p.point.x
+        work.poly.y[i] = p.point.y
+        work.poly.z[i] = p.point.z
+        work.poly.separation[i] = p.separation
+        work.poly.feature[i] = p.feature_id
+    }
+    write_kept(mut out, normal, reduce_polygon(normal, mut work.poly, in_count, mut work.scores))
+}
+
 // Sphere vs Sphere in frame A (exact Box3D convex_manifold.c:208-251).
 pub fn collide_spheres(
     center_a: math.Vec3,
@@ -2184,6 +2203,420 @@ pkg fn collide_hulls_clipped(
         out.normal = edges.normal
         out.point_count = 1u32
         out.points[0] = ep
+    }
+}
+
+// Cached rotation-and-size data for a Box(h) colliding against axis-aligned canonical voxel boxes.
+pkg type BoxVoxelCache {
+    // Bit patterns of (q.x, q.y, q.z, q.w, h.x, h.y, h.z, 1.0f32). Zeroed when empty.
+    key: Inline[u32, 8],
+    h_len: f32,
+    hull_ready: bool,
+    // Rotated A-face normals in B's frame (6 faces, padded to 8).
+    na_x: Inline[f32, 8],
+    na_y: Inline[f32, 8],
+    na_z: Inline[f32, 8],
+    // Rotated B-face normals in A's frame (6 faces, padded to 8).
+    nb_x: Inline[f32, 8],
+    nb_y: Inline[f32, 8],
+    nb_z: Inline[f32, 8],
+    // Lowest dot of Box(h) corners along each of the 6 `na` normals.
+    supp_b: Inline[f32, 8],
+    // Plane offsets [hx, hx, hy, hy, hz, hz, 0, 0].
+    off_b: Inline[f32, 8],
+    // Support vertex of Box(h) rotated by `q` (no shift yet), for each of A's 6 faces.
+    sv_rx: Inline[f32, 6],
+    sv_ry: Inline[f32, 6],
+    sv_rz: Inline[f32, 6],
+    // Bitmask of A's 6 faces whose rotated incident-face corners are cached below.
+    inc_ready: u32,
+    inc_rx: Inline[Inline[f32, 4], 6],
+    inc_ry: Inline[Inline[f32, 4], 6],
+    inc_rz: Inline[Inline[f32, 4], 6],
+    inc_fid: Inline[Inline[u32, 4], 6],
+    mat: math.Mat3,
+}
+
+pkg const NO_BOX_VOXEL_CACHE: BoxVoxelCache = BoxVoxelCache(
+    key: [0u32; 8],
+    h_len: 0.0,
+    hull_ready: false,
+    na_x: [0.0; 8],
+    na_y: [0.0; 8],
+    na_z: [0.0; 8],
+    nb_x: [0.0; 8],
+    nb_y: [0.0; 8],
+    nb_z: [0.0; 8],
+    supp_b: [0.0; 8],
+    off_b: [0.0; 8],
+    sv_rx: [0.0; 6],
+    sv_ry: [0.0; 6],
+    sv_rz: [0.0; 6],
+    inc_ready: 0u32,
+    inc_rx: [[0.0; 4]; 6],
+    inc_ry: [[0.0; 4]; 6],
+    inc_rz: [[0.0; 4]; 6],
+    inc_fid: [[0u32; 4]; 6],
+    mat: math.MAT3_ZERO,
+)
+
+fn box_face_normal(f: u32) -> math.Vec3 noalloc {
+    if f == 0u32 {
+        math.v3(-1.0, 0.0, 0.0)
+    } else if f == 1u32 {
+        math.v3(1.0, 0.0, 0.0)
+    } else if f == 2u32 {
+        math.v3(0.0, -1.0, 0.0)
+    } else if f == 3u32 {
+        math.v3(0.0, 1.0, 0.0)
+    } else if f == 4u32 {
+        math.v3(0.0, 0.0, -1.0)
+    } else {
+        math.v3(0.0, 0.0, 1.0)
+    }
+}
+
+fn box_face_offset(ch: math.Vec3, f: u32) -> f32 noalloc {
+    if f <= 1u32 {
+        ch.x
+    } else if f <= 3u32 {
+        ch.y
+    } else {
+        ch.z
+    }
+}
+
+const BOX_FACE_PAIRS: Inline[u64, 6] = [0xfu64, 0xf0u64, 0x328u64, 0xc82u64, 0xa44u64, 0x511u64]
+
+fn box_pairs_on(faces: u64) -> u64 noalloc {
+    let mut left = faces
+    let mut pairs = 0u64
+    while left != 0u64 {
+        pairs = pairs | BOX_FACE_PAIRS[int.trailing_zeros(left)]
+        left = left & (left - 1u64)
+    }
+    pairs
+}
+
+fn box_pairs_between(faces: u64) -> u64 noalloc {
+    let mut left = faces
+    let mut once = 0u64
+    let mut twice = 0u64
+    while left != 0u64 {
+        let pairs = BOX_FACE_PAIRS[int.trailing_zeros(left)]
+        twice = twice | (once & pairs)
+        once = once | pairs
+        left = left & (left - 1u64)
+    }
+    twice
+}
+
+// `edges_near` for an axis-aligned box A with plane offsets `off_a`.
+fn box_edges_near(off_a: Eight, p: math.Vec3, q: math.Vec3, limit: f32, slack: f32) -> u64 noalloc {
+    let p_dot: Eight = simd.from([-p.x, p.x, -p.y, p.y, -p.z, p.z, 0.0f32, 0.0])
+    let q_dot: Eight = simd.from([-q.x, q.x, -q.y, q.y, -q.z, q.z, 0.0f32, 0.0])
+    let of_p = simd.sub(p_dot, off_a)
+    let of_q = simd.sub(q_dot, off_a)
+    let least: Eight = simd.splat(limit)
+    let near_p = simd.bitmask(simd.ge(of_p, least)) & 63u64
+    let near_q = simd.bitmask(simd.ge(of_q, least)) & 63u64
+    if float.le(limit, 0.0) {
+        if near_p == 0u64 || near_q == 0u64 {
+            return 0u64
+        }
+        return box_pairs_on(near_p) & box_pairs_on(near_q)
+    }
+    let low: Eight = simd.splat(-limit - 2.0 * slack)
+    let level_p = simd.bitmask(simd.ge(of_p, low)) & 63u64
+    let level_q = simd.bitmask(simd.ge(of_q, low)) & 63u64
+    (box_pairs_on(near_p) | box_pairs_between(level_p))
+        & (box_pairs_on(near_q) | box_pairs_between(level_q))
+}
+
+fn fill_box_voxel_cache(
+    mut cache: BoxVoxelCache,
+    q: math.Quat,
+    h: math.Vec3,
+    key_u: Simd[u32, 8],
+) noalloc {
+    inline.set_lanes(mut cache.key, 0u64, key_u)
+    cache.h_len = math.v3_len(h)
+    cache.hull_ready = false
+    cache.inc_ready = 0u32
+    let local = EightVectors(
+        x: simd.from([-1.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        y: simd.from([0.0f32, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+        z: simd.from([0.0f32, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]),
+    )
+    let inv_q = math3d.Quat(x: q.x, y: q.y, z: q.z, w: -q.w)
+    let na = eight_rotate(inv_q, local)
+    let nb = eight_rotate(q, local)
+    inline.set_lanes(mut cache.na_x, 0u64, na.x)
+    inline.set_lanes(mut cache.na_y, 0u64, na.y)
+    inline.set_lanes(mut cache.na_z, 0u64, na.z)
+    inline.set_lanes(mut cache.nb_x, 0u64, nb.x)
+    inline.set_lanes(mut cache.nb_y, 0u64, nb.y)
+    inline.set_lanes(mut cache.nb_z, 0u64, nb.z)
+    let supp_b = simd
+        .neg(simd.add(
+        simd.add(
+            simd.abs(simd.mul(na.x, simd.splat(h.x))),
+            simd.abs(simd.mul(na.y, simd.splat(h.y))),
+        ),
+        simd.abs(simd.mul(na.z, simd.splat(h.z))),
+    ))
+    inline.set_lanes(mut cache.supp_b, 0u64, supp_b)
+    cache.off_b = [h.x, h.x, h.y, h.y, h.z, h.z, 0.0, 0.0]
+    cache.mat = math.m3_from_quat(q)
+}
+
+fn fill_box_inc_face(
+    mut cache: BoxVoxelCache,
+    q: math.Quat,
+    h: math.Vec3,
+    f: u32,
+    mut body_hull: shape.SmallHull,
+) noalloc {
+    if !cache.hull_ready {
+        shape.resize_box_faces(mut body_hull, h)
+        cache.hull_ready = true
+    }
+    let na_f = math.v3(cache.na_x[f], cache.na_y[f], cache.na_z[f])
+    let sv = support_vertex(body_hull.points, 8u32, na_f, cache.supp_b[f])
+    let sv_r = math.q_rotate(q, shape.corner(body_hull.points, int.widen(sv)))
+    cache.sv_rx[f] = sv_r.x
+    cache.sv_ry[f] = sv_r.y
+    cache.sv_rz[f] = sv_r.z
+    let ref_normal_in_b = math.q_inv_rotate(q, box_face_normal(f))
+    let inc_face = find_incident_face(body_hull, ref_normal_in_b, sv)
+    let first = body_hull.faces[inc_face].edge
+    let mut edge = first
+    let mat = cache.mat
+    for i in 0u32 .. 4u32 {
+        let next = body_hull.edges[edge].next
+        let pt = shape.corner(body_hull.points, int.widen(body_hull.edges[next].origin))
+        cache.inc_rx[f][i] = (mat.cx.x * pt.x + mat.cy.x * pt.y) + mat.cz.x * pt.z
+        cache.inc_ry[f][i] = (mat.cx.y * pt.x + mat.cy.y * pt.y) + mat.cz.y * pt.z
+        cache.inc_rz[f][i] = (mat.cx.z * pt.x + mat.cy.z * pt.y) + mat.cz.z * pt.z
+        cache.inc_fid[f][i] = pack_feature(1u8, edge, 1u8, next)
+        edge = next
+    }
+    cache.inc_ready = cache.inc_ready | (1u32 << f)
+}
+
+fn collide_box_vs_box_fallback(
+    mut out: ClipManifold,
+    ch: math.Vec3,
+    h: math.Vec3,
+    rel: math.Transform,
+    mut cache: BoxVoxelCache,
+    mut cell_hull: shape.SmallHull,
+    mut body_hull: shape.SmallHull,
+    mut work: HullWork,
+) noalloc {
+    if !cache.hull_ready {
+        shape.resize_box_faces(mut body_hull, h)
+        cache.hull_ready = true
+    }
+    shape.resize_box_faces(mut cell_hull, ch)
+    collide_hulls_clipped(mut out, cell_hull, body_hull, rel, mut work)
+}
+
+// `collide_hulls_clipped` specialized for an axis-aligned canonical voxel box `Box(ch)` against
+// `Box(h)` at `rel`, caching per-`(q, h)` rotations and incident faces in `cache`. Falls back to
+// `collide_hulls_clipped` whenever B's face wins, a vertex approaches a side plane, or edge pairs
+// remain near.
+pkg fn collide_box_vs_box_clipped(
+    mut out: ClipManifold,
+    ch: math.Vec3,
+    h: math.Vec3,
+    rel: math.Transform,
+    mut cache: BoxVoxelCache,
+    mut cell_hull: shape.SmallHull,
+    mut body_hull: shape.SmallHull,
+    mut work: HullWork,
+) noalloc {
+    out.point_count = 0u32
+    out.normal = math.VEC3_AXIS_Y
+    let q = rel.q
+    let key_u: Simd[u32, 8] = simd.to_bits(simd.from([q.x, q.y, q.z, q.w, h.x, h.y, h.z, 1.0f32]))
+    let cached_u: Simd[u32, 8] = inline.lanes(cache.key, 0u64)
+    if simd.bitmask(simd.eq(key_u, cached_u)) != 255u64 {
+        fill_box_voxel_cache(mut cache, q, h, key_u)
+    }
+    let off_a: Eight = simd.from([ch.x, ch.x, ch.y, ch.y, ch.z, ch.z, 0.0f32, 0.0])
+    let lowest: Eight = simd.splat(-math.FLT_MAX)
+    let spec: Eight = simd.splat(math.SPECULATIVE_DISTANCE)
+    let lanes: Eight = simd.from([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let used = simd.lt(lanes, simd.splat(6.0f32))
+    // Query A's 6 axis-aligned faces directly without `eight_dot`.
+    let p_dot: Eight = simd
+        .from([-rel.p.x, rel.p.x, -rel.p.y, rel.p.y, -rel.p.z, rel.p.z, 0.0f32, 0.0])
+    let sep_a = simd.add(simd.sub(p_dot, off_a), inline.lanes(cache.supp_b, 0u64))
+    let ranked_a = simd.select(used, simd.select(simd.gt(sep_a, lowest), sep_a, lowest), lowest)
+    if simd.bitmask(simd.gt(ranked_a, spec)) != 0u64 {
+        return
+    }
+    let mut seps: Inline[f32, 8] = [0.0; 8]
+    inline.set_lanes(mut seps, 0u64, ranked_a)
+    let mut best_a = -math.FLT_MAX
+    let mut face_a_idx = 0u32
+    let mut above_a = simd.bitmask(simd.gt(ranked_a, simd.splat(best_a)))
+    while above_a != 0u64 {
+        let lane: u32 = int.trailing_zeros(above_a)
+        best_a = seps[lane]
+        face_a_idx = lane
+        above_a = simd.bitmask(simd.gt(ranked_a, simd.splat(best_a)))
+    }
+    // Query B's 6 faces using cached rotated normals.
+    let nb_x: Eight = inline.lanes(cache.nb_x, 0u64)
+    let nb_y: Eight = inline.lanes(cache.nb_y, 0u64)
+    let nb_z: Eight = inline.lanes(cache.nb_z, 0u64)
+    let supp_a = simd
+        .neg(simd.add(
+        simd.add(
+            simd.abs(simd.mul(nb_x, simd.splat(ch.x))),
+            simd.abs(simd.mul(nb_y, simd.splat(ch.y))),
+        ),
+        simd.abs(simd.mul(nb_z, simd.splat(ch.z))),
+    ))
+    let dot_nb = simd.add(
+        simd.add(simd.mul(nb_x, simd.splat(rel.p.x)), simd.mul(nb_y, simd.splat(rel.p.y))),
+        simd.mul(nb_z, simd.splat(rel.p.z)),
+    )
+    let sep_b = simd.add(simd.sub(simd.neg(dot_nb), inline.lanes(cache.off_b, 0u64)), supp_a)
+    let ranked_b = simd.select(used, simd.select(simd.gt(sep_b, lowest), sep_b, lowest), lowest)
+    if simd.bitmask(simd.gt(ranked_b, spec)) != 0u64 {
+        return
+    }
+    inline.set_lanes(mut seps, 0u64, ranked_b)
+    let mut best_b = -math.FLT_MAX
+    let mut above_b = simd.bitmask(simd.gt(ranked_b, simd.splat(best_b)))
+    while above_b != 0u64 {
+        let lane: u32 = int.trailing_zeros(above_b)
+        best_b = seps[lane]
+        above_b = simd.bitmask(simd.gt(ranked_b, simd.splat(best_b)))
+    }
+    if !float.ge(best_a + 1.0e-5, best_b) {
+        collide_box_vs_box_fallback(
+            mut out,
+            ch,
+            h,
+            rel,
+            mut cache,
+            mut cell_hull,
+            mut body_hull,
+            mut work,
+        )
+        return
+    }
+    if (cache.inc_ready & (1u32 << face_a_idx)) == 0u32 {
+        fill_box_inc_face(mut cache, q, h, face_a_idx, mut body_hull)
+    }
+    // Shift the 4 cached incident-face corners into A's frame.
+    let rx4: Four = inline.lanes(cache.inc_rx[face_a_idx], 0u64)
+    let ry4: Four = inline.lanes(cache.inc_ry[face_a_idx], 0u64)
+    let rz4: Four = inline.lanes(cache.inc_rz[face_a_idx], 0u64)
+    let px4: Four = simd.splat(rel.p.x)
+    let py4: Four = simd.splat(rel.p.y)
+    let pz4: Four = simd.splat(rel.p.z)
+    let x: Four = simd.add(rx4, px4)
+    let y: Four = simd.add(ry4, py4)
+    let z: Four = simd.add(rz4, pz4)
+    // Verify all 4 corners lie strictly inside A's 4 tangential side planes (accounting for
+    // 1-ULP side-plane normalization rounding). Otherwise fall back to general clipping.
+    let strictly_inside = if face_a_idx <= 1u32 {
+        let lim_y: Four = simd.splat(ch.y - 1.0e-4 * math.max_f32(ch.y, 1.0))
+        let lim_z: Four = simd.splat(ch.z - 1.0e-4 * math.max_f32(ch.z, 1.0))
+        simd.bitmask(simd.le(simd.abs(y), lim_y) & simd.le(simd.abs(z), lim_z)) == 15u64
+    } else if face_a_idx <= 3u32 {
+        let lim_x: Four = simd.splat(ch.x - 1.0e-4 * math.max_f32(ch.x, 1.0))
+        let lim_z: Four = simd.splat(ch.z - 1.0e-4 * math.max_f32(ch.z, 1.0))
+        simd.bitmask(simd.le(simd.abs(x), lim_x) & simd.le(simd.abs(z), lim_z)) == 15u64
+    } else {
+        let lim_x: Four = simd.splat(ch.x - 1.0e-4 * math.max_f32(ch.x, 1.0))
+        let lim_y: Four = simd.splat(ch.y - 1.0e-4 * math.max_f32(ch.y, 1.0))
+        simd.bitmask(simd.le(simd.abs(x), lim_x) & simd.le(simd.abs(y), lim_y)) == 15u64
+    }
+    if !strictly_inside {
+        collide_box_vs_box_fallback(
+            mut out,
+            ch,
+            h,
+            rel,
+            mut cache,
+            mut cell_hull,
+            mut body_hull,
+            mut work,
+        )
+        return
+    }
+    let ref_n = box_face_normal(face_a_idx)
+    let ref_off = box_face_offset(ch, face_a_idx)
+    let nx4: Four = simd.splat(ref_n.x)
+    let ny4: Four = simd.splat(ref_n.y)
+    let nz4: Four = simd.splat(ref_n.z)
+    let dot4 = simd.add(simd.add(simd.mul(nx4, x), simd.mul(ny4, y)), simd.mul(nz4, z))
+    let sep4 = simd.sub(dot4, simd.splat(ref_off))
+    let mut seps4: Inline[f32, 4] = [0.0; 4]
+    inline.set_lanes(mut seps4, 0u64, sep4)
+    let mut min_sep: f32 = math.FLT_MAX
+    for i in 0u32 .. 4u32 {
+        min_sep = math.min_f32(min_sep, seps4[i])
+    }
+    let mut sum = math.VEC3_ZERO
+    let mut sep_sum: f32 = 0.0
+    if float.lt(min_sep, math.SPECULATIVE_DISTANCE) {
+        let half4: Four = simd.splat(0.5f32)
+        let back: Four = simd.mul(half4, sep4)
+        let mut mx_a: Inline[f32, 4] = [0.0; 4]
+        let mut my_a: Inline[f32, 4] = [0.0; 4]
+        let mut mz_a: Inline[f32, 4] = [0.0; 4]
+        inline.set_lanes(mut mx_a, 0u64, simd.sub(x, simd.mul(back, nx4)))
+        inline.set_lanes(mut my_a, 0u64, simd.sub(y, simd.mul(back, ny4)))
+        inline.set_lanes(mut mz_a, 0u64, simd.sub(z, simd.mul(back, nz4)))
+        out.point_count = 4u32
+        out.normal = ref_n
+        let ifid = view cache.inc_fid[face_a_idx]
+        for k in 0u32 .. 4u32 {
+            let pt = math.v3(mx_a[k], my_a[k], mz_a[k])
+            let s = seps4[k]
+            out.points[k] = LocalManifoldPoint(point: pt, separation: s, feature_id: ifid[k])
+            sum = math.v3_add(sum, pt)
+            sep_sum += s
+        }
+    }
+    // Check whether any edge pair of A can separate the boxes by more than `least`.
+    let clip = clip_middle(out.point_count, sum, sep_sum, out.normal)
+    let past_clip = min_sep + math.LINEAR_SLOP
+    let least = if out.point_count == 0u32 {
+        math.min_f32(math.max_f32(best_a, best_b), past_clip)
+    } else {
+        past_clip
+    }
+    let reach = math.v3_len(rel.p) + math.v3_len(ch) + cache.h_len
+    let slack = reach * (shape.BOX_LOOSENESS + shape.BOX_LOOSENESS)
+    let limit = math.min_f32(least, math.SPECULATIVE_DISTANCE) - slack
+    let supp_pt = math.v3_add(
+        math.v3(cache.sv_rx[face_a_idx], cache.sv_ry[face_a_idx], cache.sv_rz[face_a_idx]),
+        rel.p,
+    )
+    let inner_b = if clip.found {
+        clip.on_b
+    } else {
+        math.tf_point(rel, math.VEC3_ZERO)
+    }
+    if box_edges_near(off_a, supp_pt, inner_b, limit, slack) != 0u64 {
+        collide_box_vs_box_fallback(
+            mut out,
+            ch,
+            h,
+            rel,
+            mut cache,
+            mut cell_hull,
+            mut body_hull,
+            mut work,
+        )
     }
 }
 
