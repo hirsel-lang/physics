@@ -1040,8 +1040,19 @@ pub fn capsule_inertia(mass: f32, a: Vec3, b: Vec3, radius: f32) -> Mat3 noalloc
     m3_mul(m3_mul(basis, diag), m3_transpose(basis))
 }
 
-// Fast floor to i32 (exact for coordinates within +/- 1e7).
+// Floor to i32 (exact for coordinates within +/- 1e7).
 pub fn floor_to_i32(x: f32) -> i32 noalloc {
+    // In this range adding 1.5 * 2^23 leaves the nearest whole number in the low bits.
+    if float.lt(abs_f32(x), 4194304.0) {
+        let y = x + 12582912.0
+        let near: i32 = int.truncate(float.to_bits32(y))
+        let down = if float.gt(y - 12582912.0, x) {
+            1i32
+        } else {
+            0i32
+        }
+        return near - 0x4b40_0000i32 - down
+    }
     let f = float.floor(x)
     let r: Result[i32, FloatError] = float.to_int(f)
     match r {

@@ -70,10 +70,234 @@ pub fn solid_neighbor_mask(grid: VoxelGrid, vx: i32, vy: i32, vz: i32) -> u32 no
     m
 }
 
+// The chunks that queries of one step looked up last: hashing a coordinate costs more than a small
+// shape's whole test, and the shapes of one body share a few chunks. Slot `at` holds the chunk whose
+// low coordinate bits are `at`. Valid while the grid stands still.
+type ChunkMemo {
+    held: u32,
+    at: Inline[voxel.ChunkCoord, 32],
+    slot: Inline[Option[u64], 32],
+    // Bounds of the solid voxels of the chunk, in whole bricks.
+    solid: Inline[Cells, 32],
+    // The neighbour bits of voxels, each at the low two bits of its coordinates: touching shapes ask
+    // for the same voxels.
+    known: u64,
+    voxels: Inline[Inline[i32, 4], 64],
+}
+
+// The cells from the low corner to the high corner, both included.
+type Cells {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+}
+
+const NO_CELLS: Cells = Cells(
+    min_x: 0i32,
+    min_y: 0i32,
+    min_z: 0i32,
+    max_x: -1i32,
+    max_y: -1i32,
+    max_z: -1i32,
+)
+
+const CHUNK_MEMO_EMPTY: ChunkMemo = ChunkMemo(
+    held: 0u32,
+    at: [voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32); 32],
+    slot: [None; 32],
+    solid: [NO_CELLS; 32],
+    known: 0,
+    voxels: [[0i32; 4]; 64],
+)
+
+fn memo_place(x: i32, y: i32, z: i32) -> u32 noalloc {
+    int.truncate((x & 3i32) | ((z & 3i32) << 2i32) | ((y & 1i32) << 4i32))
+}
+
+fn chunk_slot(grid: VoxelGrid, mut memo: ChunkMemo, x: i32, y: i32, z: i32) -> Option[u64] noalloc {
+    let i = memo_place(x, y, z)
+    let known = memo.at[i]
+    if (memo.held >> i) & 1u32 != 0u32 && known.x == x && known.y == y && known.z == z {
+        return memo.slot[i]
+    }
+    let c = voxel.ChunkCoord(x, y, z)
+    let found = voxel.world_chunk_slot(grid, c)
+    memo.held = memo.held | (1u32 << i)
+    memo.at[i] = c
+    memo.slot[i] = found
+    memo.solid[i] = match found {
+        Some(ci) => solid_cells(grid.chunks[ci], x * 32i32, y * 32i32, z * 32i32),
+        None => NO_CELLS,
+    }
+    found
+}
+
+// Bounds of the solid voxels of a chunk with its low corner at (x, y, z), in whole bricks.
+fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
+    if c.homogeneous_mat != voxel.HOMO_MIXED {
+        if c.homogeneous_mat == voxel.HOMO_AIR {
+            return NO_CELLS
+        }
+        return Cells(
+            min_x: x,
+            min_y: y,
+            min_z: z,
+            max_x: x + 31i32,
+            max_y: y + 31i32,
+            max_z: z + 31i32,
+        )
+    }
+    // Bit (by << 3) | bx of a layer is brick (bx, by).
+    let mut all = 0u64
+    let mut layers = 0u32
+    for bz in 0u32 .. 8u32 {
+        let layer = c.occ_l1[bz]
+        all = all | layer
+        if layer != 0u64 {
+            layers = layers | (1u32 << bz)
+        }
+    }
+    if c.occ_l2 == 0u8 || layers == 0u32 {
+        return NO_CELLS
+    }
+    let mut columns = all | (all >> 32u64)
+    columns = columns | (columns >> 16u64)
+    columns = (columns | (columns >> 8u64)) & 0xffu64
+    Cells(
+        min_x: x + brick_cell(int.trailing_zeros(columns)),
+        min_y: y + brick_cell(int.trailing_zeros(all) >> 3u32),
+        min_z: z + brick_cell(int.trailing_zeros(layers)),
+        max_x: x + brick_cell(63u32 - int.leading_zeros(columns)) + 3i32,
+        max_y: y + brick_cell((63u32 - int.leading_zeros(all)) >> 3u32) + 3i32,
+        max_z: z + brick_cell(31u32 - int.leading_zeros(layers)) + 3i32,
+    )
+}
+
+fn brick_cell(brick: u32) -> i32 noalloc {
+    int.truncate(brick << 2u32)
+}
+
+fn material_in(c: voxel.Chunk, vx: i32, vy: i32, vz: i32) -> u8 noalloc {
+    voxel.chunk_material(c, voxel.local_mod32(vx), voxel.local_mod32(vy), voxel.local_mod32(vz))
+}
+
+// `voxel.world_is_solid` through the memo.
+fn solid_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32) -> bool noalloc {
+    match chunk_slot(
+        grid,
+        mut memo,
+        voxel.floor_div32(vx),
+        voxel.floor_div32(vy),
+        voxel.floor_div32(vz),
+    ) {
+        Some(
+            ci,
+        ) => voxel.chunk_is_solid(
+            grid.chunks[ci],
+            voxel.local_mod32(vx),
+            voxel.local_mod32(vy),
+            voxel.local_mod32(vz),
+        ),
+        None => false,
+    }
+}
+
+// The neighbour bits of a solid voxel; those of a buried one for air.
+fn neighbors_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32) -> u32 noalloc {
+    let i: u32 = int.truncate((vx & 3i32) | ((vy & 3i32) << 2i32) | ((vz & 3i32) << 4i32))
+    let v = memo.voxels[i]
+    if (memo.known >> int.widen(i)) & 1u64 != 0u64 && v[0] == vx && v[1] == vy && v[2] == vz {
+        return int.truncate(v[3])
+    }
+    let Some(
+        ci,
+    ) = chunk_slot(
+        grid,
+        mut memo,
+        voxel.floor_div32(vx),
+        voxel.floor_div32(vy),
+        voxel.floor_div32(vz),
+    ) else {
+        return NEIGHBORS_ALL_SOLID
+    }
+    let lx: u32 = int.truncate(vx) & 31u32
+    let ly: u32 = int.truncate(vy) & 31u32
+    let lz: u32 = int.truncate(vz) & 31u32
+    let col = voxel.chunk_col_occ(grid.chunks[ci], int.widen(lx), int.widen(ly))
+    if (col >> lz) & 1u32 == 0u32 {
+        return NEIGHBORS_ALL_SOLID
+    }
+    neighbor_mask(grid, mut memo, ci, vx, vy, vz, lx, ly, lz, col)
+}
+
+// Whether a voxel of the range is solid.
+fn range_has_solid(grid: VoxelGrid, mut memo: ChunkMemo, r: VoxelQueryRange) -> bool noalloc {
+    let max_cx = voxel.floor_div32(r.max_vx)
+    let max_cy = voxel.floor_div32(r.max_vy)
+    let max_cz = voxel.floor_div32(r.max_vz)
+    let mut cy = voxel.floor_div32(r.min_vy)
+    while cy <= max_cy {
+        let mut cz = voxel.floor_div32(r.min_vz)
+        while cz <= max_cz {
+            let mut cx = voxel.floor_div32(r.min_vx)
+            while cx <= max_cx {
+                let found = chunk_slot(grid, mut memo, cx, cy, cz)
+                let near = memo.solid[memo_place(cx, cy, cz)]
+                if let Some(ci) = found {
+                    if cells_meet(r, near)
+                        && voxel.chunk_box_has_solid(
+                            grid.chunks[ci],
+                            int.widen(clamp_local(r.min_vx, cx * 32i32)),
+                            int.widen(clamp_local(r.min_vy, cy * 32i32)),
+                            int.widen(clamp_local(r.min_vz, cz * 32i32)),
+                            int.widen(clamp_local(r.max_vx, cx * 32i32) + 1u32),
+                            int.widen(clamp_local(r.max_vy, cy * 32i32) + 1u32),
+                            int.widen(clamp_local(r.max_vz, cz * 32i32) + 1u32),
+                        ) {
+                        return true
+                    }
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+        cy += 1i32
+    }
+    false
+}
+
+// `chunk_neighbor_mask` through the memo.
+fn neighbor_mask(
+    grid: VoxelGrid,
+    mut memo: ChunkMemo,
+    ci: u64,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    col: u32,
+) -> u32 noalloc {
+    let i = (lx & 3u32) | ((ly & 3u32) << 2u32) | ((lz & 3u32) << 4u32)
+    let v = memo.voxels[i]
+    if (memo.known >> int.widen(i)) & 1u64 != 0u64 && v[0] == vx && v[1] == vy && v[2] == vz {
+        return int.truncate(v[3])
+    }
+    let mask = chunk_neighbor_mask(grid, mut memo, ci, vx, vy, vz, lx, ly, lz, col)
+    memo.known = memo.known | (1u64 << int.widen(i))
+    memo.voxels[i] = [vx, vy, vz, int.truncate(mask)]
+    mask
+}
+
 // The neighbour mask of the solid voxel at local (lx, ly, lz) of chunk `ci`, read from the chunk's
 // own column words; only a voxel on a chunk face looks another chunk up.
 fn chunk_neighbor_mask(
     grid: VoxelGrid,
+    mut memo: ChunkMemo,
     ci: u64,
     vx: i32,
     vy: i32,
@@ -90,42 +314,42 @@ fn chunk_neighbor_mask(
         if ((voxel.chunk_col_occ(grid.chunks[ci], x + 1u64, y) >> lz) & 1u32) != 0u32 {
             m = m | 1u32
         }
-    } else if voxel.world_is_solid(grid, vx + 1i32, vy, vz) {
+    } else if solid_at(grid, mut memo, vx + 1i32, vy, vz) {
         m = m | 1u32
     }
     if lx > 0u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x - 1u64, y) >> lz) & 1u32) != 0u32 {
             m = m | 2u32
         }
-    } else if voxel.world_is_solid(grid, vx - 1i32, vy, vz) {
+    } else if solid_at(grid, mut memo, vx - 1i32, vy, vz) {
         m = m | 2u32
     }
     if ly < 31u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x, y + 1u64) >> lz) & 1u32) != 0u32 {
             m = m | 4u32
         }
-    } else if voxel.world_is_solid(grid, vx, vy + 1i32, vz) {
+    } else if solid_at(grid, mut memo, vx, vy + 1i32, vz) {
         m = m | 4u32
     }
     if ly > 0u32 {
         if ((voxel.chunk_col_occ(grid.chunks[ci], x, y - 1u64) >> lz) & 1u32) != 0u32 {
             m = m | 8u32
         }
-    } else if voxel.world_is_solid(grid, vx, vy - 1i32, vz) {
+    } else if solid_at(grid, mut memo, vx, vy - 1i32, vz) {
         m = m | 8u32
     }
     if lz < 31u32 {
         if ((col >> (lz + 1u32)) & 1u32) != 0u32 {
             m = m | 16u32
         }
-    } else if voxel.world_is_solid(grid, vx, vy, vz + 1i32) {
+    } else if solid_at(grid, mut memo, vx, vy, vz + 1i32) {
         m = m | 16u32
     }
     if lz > 0u32 {
         if ((col >> (lz - 1u32)) & 1u32) != 0u32 {
             m = m | 32u32
         }
-    } else if voxel.world_is_solid(grid, vx, vy, vz - 1i32) {
+    } else if solid_at(grid, mut memo, vx, vy, vz - 1i32) {
         m = m | 32u32
     }
     m
@@ -880,11 +1104,14 @@ pub fn voxel_query_range(
     xf: math.Transform,
     voxel_size_m: f32,
 ) -> VoxelQueryRange noalloc {
+    cells_of(math.aabb_inflate(shape.shape_aabb(kind, xf), QUERY_MARGIN), voxel_size_m)
+}
+
+// How far beyond its bounds a shape looks for voxels.
+pkg const QUERY_MARGIN: f32 = math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET
+
+fn cells_of(aabb: math.Aabb, voxel_size_m: f32) -> VoxelQueryRange noalloc {
     let inv_voxel_size = 1.0 / voxel_size_m
-    let aabb = math.aabb_inflate(
-        shape.shape_aabb(kind, xf),
-        math.SPECULATIVE_DISTANCE + math.VOXEL_REST_OFFSET,
-    )
     let min_vx = math.floor_to_i32(aabb.min.x * inv_voxel_size)
     let min_vy = math.floor_to_i32(aabb.min.y * inv_voxel_size)
     let min_vz = math.floor_to_i32(aabb.min.z * inv_voxel_size)
@@ -1118,10 +1345,6 @@ pub fn key_table_insert(
 // How far outside a member voxel's cell a contact may lie and still belong to it (parry: 1 cm).
 const MEMBER_TOLERANCE: f32 = 0.01
 
-fn floor_cell(x: f32, inv_voxel_size: f32) -> i32 noalloc {
-    math.floor_to_i32(x * inv_voxel_size)
-}
-
 fn neighbor_bits(
     is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
     vx: i32,
@@ -1150,38 +1373,113 @@ fn neighbor_bits(
     m
 }
 
-fn key_admits(lo: i32, hi: i32, dom_lo: i32, dom_hi: i32, v: i32) -> bool noalloc {
-    (lo == dom_lo || v == lo) && (hi == dom_hi || v == hi)
+// The cells of `from ..= to` on one axis that a query over `min ..= max` visits and that can have a
+// canonical shape from `lo` to `hi`: a side that stops short of the domain is the voxel's own.
+fn member_cells(
+    from: i32,
+    to: i32,
+    min: i32,
+    max: i32,
+    lo: i32,
+    hi: i32,
+    dom_lo: i32,
+    dom_hi: i32,
+) -> (i32, i32) noalloc {
+    let mut first = if from > min {
+        from
+    } else {
+        min
+    }
+    let mut last = if to < max {
+        to
+    } else {
+        max
+    }
+    if lo != dom_lo {
+        if lo < first || lo > last {
+            return (0i32, -1i32)
+        }
+        first = lo
+        last = lo
+    }
+    if hi != dom_hi {
+        if hi < first || hi > last {
+            return (0i32, -1i32)
+        }
+        first = hi
+        last = hi
+    }
+    (first, last)
+}
+
+// `math.floor_to_i32` of eight numbers.
+fn floor_eight(x: contact.Lane8) -> Inline[i32, 8] noalloc {
+    let mut out: Inline[i32, 8] = [0i32; 8]
+    let limit: contact.Lane8 = simd.splat(4194304.0f32)
+    if simd.bitmask(simd.lt(simd.abs(x), limit)) != 255u64 {
+        let mut one: Inline[f32, 8] = [0.0f32; 8]
+        inline.set_lanes(mut one, 0u64, x)
+        for i in 0u32 .. 8u32 {
+            out[i] = math.floor_to_i32(one[i])
+        }
+        return out
+    }
+    let big: contact.Lane8 = simd.splat(12582912.0f32)
+    let y = simd.add(x, big)
+    let near = simd.sub(y, big)
+    // Where the nearest whole number is above, the floor is one less.
+    let bits = simd.wrapping_add(simd.to_bits(y), simd.gt(near, x))
+    let mut raw: Inline[u32, 8] = [0u32; 8]
+    inline.set_lanes(mut raw, 0u64, bits)
+    for i in 0u32 .. 8u32 {
+        let v: i32 = int.truncate(raw[i])
+        out[i] = v - 0x4b40_0000i32
+    }
+    out
 }
 
 // The first voxel in range, in Y, Z, X order, whose cell grown by MEMBER_TOLERANCE holds `p` and
 // whose canonical shape is `k`. Points of a grown canonical shape that no member voxel holds lie
-// over air or over another shape's voxels, and are dropped.
+// over air or over another shape's voxels, and are dropped. `neighbors` gives the neighbour bits of a
+// solid voxel, and those of a buried one for air: no canonical shape is buried.
 fn member_voxel(
     r: VoxelQueryRange,
     inv_voxel_size: f32,
     k: VoxelKey,
     p: math.Vec3,
-    is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
+    neighbors: scoped fn(i32, i32, i32) -> u32 noalloc,
 ) -> Option[(i32, i32, i32)] noalloc {
-    let x0 = floor_cell(p.x - MEMBER_TOLERANCE, inv_voxel_size)
-    let x1 = floor_cell(p.x + MEMBER_TOLERANCE, inv_voxel_size)
-    let y0 = floor_cell(p.y - MEMBER_TOLERANCE, inv_voxel_size)
-    let y1 = floor_cell(p.y + MEMBER_TOLERANCE, inv_voxel_size)
-    let z0 = floor_cell(p.z - MEMBER_TOLERANCE, inv_voxel_size)
-    let z1 = floor_cell(p.z + MEMBER_TOLERANCE, inv_voxel_size)
+    let side: contact.Lane8 = simd
+        .from([
+        p.x - MEMBER_TOLERANCE,
+        p.y - MEMBER_TOLERANCE,
+        p.z - MEMBER_TOLERANCE,
+        0.0f32,
+        p.x + MEMBER_TOLERANCE,
+        p.y + MEMBER_TOLERANCE,
+        p.z + MEMBER_TOLERANCE,
+        0.0,
+    ])
+    let cells = floor_eight(simd.mul(side, simd.splat(inv_voxel_size)))
+    let (
+        x0,
+        x1,
+    ) = member_cells(cells[0], cells[4], r.min_vx, r.max_vx, k.lo_x, k.hi_x, r.dom_lo_x, r.dom_hi_x)
+    let (
+        y0,
+        y1,
+    ) = member_cells(cells[1], cells[5], r.min_vy, r.max_vy, k.lo_y, k.hi_y, r.dom_lo_y, r.dom_hi_y)
+    let (
+        z0,
+        z1,
+    ) = member_cells(cells[2], cells[6], r.min_vz, r.max_vz, k.lo_z, k.hi_z, r.dom_lo_z, r.dom_hi_z)
     let mut vy = y0
     while vy <= y1 {
         let mut vz = z0
         while vz <= z1 {
             let mut vx = x0
             while vx <= x1 {
-                if voxel_in_range(r, vx, vy, vz)
-                    && key_admits(k.lo_x, k.hi_x, r.dom_lo_x, r.dom_hi_x, vx)
-                    && key_admits(k.lo_y, k.hi_y, r.dom_lo_y, r.dom_hi_y, vy)
-                    && key_admits(k.lo_z, k.hi_z, r.dom_lo_z, r.dom_hi_z, vz)
-                    && is_solid(vx, vy, vz)
-                    && neighbor_bits(is_solid, vx, vy, vz) == k.mask {
+                if neighbors(vx, vy, vz) == k.mask {
                     return Some((vx, vy, vz))
                 }
                 vx += 1i32
@@ -1219,10 +1517,10 @@ pub fn add_canonical_contacts(
     xf: math.Transform,
     is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
 ) noalloc {
-    let mut cell_hull = shape.make_box_hull(math.VEC3_ZERO)
+    let mut cell = new_cell_work()
     add_cell_contacts(
         mut g,
-        mut cell_hull,
+        mut cell,
         r,
         voxel_size_m,
         k,
@@ -1230,14 +1528,35 @@ pub fn add_canonical_contacts(
         shape_hull,
         kind,
         xf,
-        is_solid,
+        fn(x: i32, y: i32, z: i32) -> u32 noalloc {
+            if is_solid(x, y, z) {
+                neighbor_bits(is_solid, x, y, z)
+            } else {
+                NEIGHBORS_ALL_SOLID
+            }
+        },
     )
 }
 
-// `add_canonical_contacts` with the canonical shape built in `cell_hull`, any box hull.
+// Where a canonical voxel shape is collided. The next one writes over it.
+type CellWork {
+    hull: shape.SmallHull,
+    clip: narrowphase.ClipManifold,
+    work: narrowphase.HullWork,
+}
+
+fn new_cell_work() -> CellWork noalloc {
+    CellWork(
+        hull: shape.make_box_hull(math.VEC3_ZERO),
+        clip: narrowphase.CLIP_MANIFOLD_EMPTY,
+        work: narrowphase.NO_WORK,
+    )
+}
+
+// `add_canonical_contacts` worked out in `cell`.
 fn add_cell_contacts(
     mut g: VoxelContactGroups,
-    mut cell_hull: shape.SmallHull,
+    mut cell: CellWork,
     r: VoxelQueryRange,
     voxel_size_m: f32,
     k: VoxelKey,
@@ -1245,7 +1564,7 @@ fn add_cell_contacts(
     shape_hull: shape.SmallHull,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    is_solid: scoped fn(i32, i32, i32) -> bool noalloc,
+    neighbors: scoped fn(i32, i32, i32) -> u32 noalloc,
 ) noalloc {
     g.narrowphase_tests += 1u32
     let size = voxel_size_m
@@ -1261,8 +1580,9 @@ fn add_cell_contacts(
     let cc = math.v3_scale(0.5, math.v3_add(bmin, bmax))
     let ch = math.v3_scale(0.5, math.v3_sub(bmax, bmin))
     let rel = math.Transform(p: math.v3_sub(xf.p, cc), q: xf.q)
-    shape.resize_box_hull(mut cell_hull, ch)
-    let cm = narrowphase.collide_hulls_unreduced(cell_hull, shape_hull, rel)
+    shape.resize_box_hull(mut cell.hull, ch)
+    narrowphase.collide_hulls_clipped(mut cell.clip, cell.hull, shape_hull, rel, mut cell.work)
+    let cm = view cell.clip
     if cm.point_count == 0u32 {
         return
     }
@@ -1323,22 +1643,25 @@ fn add_cell_contacts(
     }
     let axis_b = normal_axis_bucket(clamped_n)
     let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
-    let mut kept: Inline[
-        narrowphase.LocalManifoldPoint,
-        32,
-    ] = [narrowphase.LOCAL_MANIFOLD_POINT_ZERO; 32]
-    let mut kept_n: u32 = 0u32
+    // The first point that stays opens the group.
+    let mut opened = false
+    let mut gi = NO_GROUP
+    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
     if used_fallback {
         let on_voxel = math.v3_mul_sub(fb_pt, fb_sep, clamped_n)
-        if let Some((mx, my, mz)) = member_voxel(r, inv_voxel_size, k, on_voxel, is_solid) {
-            kept[
-                0
-            ] = narrowphase.LocalManifoldPoint(
-                point: fb_pt,
-                separation: fb_sep,
-                feature_id: pack_voxel_feature(mx, my, mz, axis_b, 0u32),
-            )
-            kept_n = 1u32
+        if let Some((mx, my, mz)) = member_voxel(r, inv_voxel_size, k, on_voxel, neighbors) {
+            gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
+            if gi != NO_GROUP {
+                push_group_point(
+                    mut g,
+                    gi,
+                    narrowphase.LocalManifoldPoint(
+                        point: fb_pt,
+                        separation: fb_sep,
+                        feature_id: pack_voxel_feature(mx, my, mz, axis_b, 0u32),
+                    ),
+                )
+            }
         }
     } else {
         let half_voxel = 0.5 * size
@@ -1354,7 +1677,9 @@ fn add_cell_contacts(
             }
             if float.le(pt_sep, math.SPECULATIVE_DISTANCE) {
                 let on_voxel = math.v3_mul_sub(pt, 0.5 * lp.separation, raw_n)
-                if let Some((mx, my, mz)) = member_voxel(r, inv_voxel_size, k, on_voxel, is_solid) {
+                if let Some(
+                    (mx, my, mz),
+                ) = member_voxel(r, inv_voxel_size, k, on_voxel, neighbors) {
                     let mut keep = true
                     if float.lt(lp.separation, 0.0) {
                         let fx: f32 = float.from_int(mx)
@@ -1377,32 +1702,26 @@ fn add_cell_contacts(
                         }
                     }
                     if keep {
-                        kept[
-                            kept_n
-                        ] = narrowphase.LocalManifoldPoint(
-                            point: pt,
-                            separation: pt_sep,
-                            feature_id: pack_voxel_feature(mx, my, mz, axis_b, i),
-                        )
-                        kept_n += 1u32
+                        if !opened {
+                            opened = true
+                            gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
+                        }
+                        if gi != NO_GROUP {
+                            push_group_point(
+                                mut g,
+                                gi,
+                                narrowphase.LocalManifoldPoint(
+                                    point: pt,
+                                    separation: pt_sep,
+                                    feature_id: pack_voxel_feature(mx, my, mz, axis_b, i),
+                                ),
+                            )
+                        }
                     }
                 }
             }
             i += 1u32
         }
-    }
-    if kept_n == 0u32 {
-        return
-    }
-    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
-    let gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-    if gi == NO_GROUP {
-        return
-    }
-    let mut j: u32 = 0u32
-    while j < kept_n {
-        push_group_point(mut g, gi, kept[j])
-        j += 1u32
     }
 }
 
@@ -1433,14 +1752,15 @@ fn clamp_local(v: i32, base: i32) -> u32 noalloc {
 }
 
 // Walks the occupancy pyramid over the query range and calls `visit` with each exposed solid voxel,
-// its solid-neighbour bits and its material. A capsule skips voxels out of reach of its axis.
+// its solid-neighbour bits and its chunk. A capsule skips voxels out of reach of its axis.
 fn scan_voxels(
     grid: VoxelGrid,
+    mut memo: ChunkMemo,
     voxel_size_m: f32,
     r: VoxelQueryRange,
     kind: shape.ShapeKind,
     xf: math.Transform,
-    visit: scoped fn(i32, i32, i32, u32, u8) noalloc,
+    visit: scoped fn(i32, i32, i32, u32, u64) noalloc,
 ) noalloc {
     let size = voxel_size_m
     let min_vx = r.min_vx
@@ -1486,9 +1806,7 @@ fn scan_voxels(
         while cz <= max_cz {
             let mut cx = min_cx
             while cx <= max_cx {
-                let Some(
-                    ci,
-                ) = voxel.world_chunk_slot(grid, voxel.ChunkCoord(x: cx, y: cy, z: cz)) else {
+                let Some(ci) = chunk_slot(grid, mut memo, cx, cy, cz) else {
                     cx += 1i32
                     continue
                 }
@@ -1613,8 +1931,9 @@ fn scan_voxels(
                                                 continue
                                             }
                                         }
-                                        let neighbors = chunk_neighbor_mask(
+                                        let neighbors = neighbor_mask(
                                             grid,
+                                            mut memo,
                                             ci,
                                             vx,
                                             vy,
@@ -1627,13 +1946,7 @@ fn scan_voxels(
                                         if neighbors == NEIGHBORS_ALL_SOLID {
                                             continue
                                         }
-                                        let mat = voxel.chunk_material(
-                                            grid.chunks[ci],
-                                            int.widen(lx),
-                                            int.widen(ly),
-                                            int.widen(lz),
-                                        )
-                                        visit(vx, vy, vz, neighbors, mat)
+                                        visit(vx, vy, vz, neighbors, ci)
                                     }
                                     lx += 1u32
                                 }
@@ -1674,13 +1987,14 @@ pub fn collide_shape_with_voxels(
 }
 
 // The working memory of a voxel query. A query resets the counts and overwrites every entry it
-// opens, so one scratch serves any number of queries.
+// opens, so one scratch serves any number of queries of a grid that nobody edits.
 pkg type VoxelScratch {
     groups: VoxelContactGroups,
     table: VoxelKeyTable,
     set: VoxelManifoldSet,
+    chunks: ChunkMemo,
     body_hull: shape.SmallHull,
-    cell_hull: shape.SmallHull,
+    cell: CellWork,
 }
 
 pkg fn new_voxel_scratch() -> VoxelScratch noalloc {
@@ -1688,8 +2002,9 @@ pkg fn new_voxel_scratch() -> VoxelScratch noalloc {
         groups: VOXEL_CONTACT_GROUPS_EMPTY,
         table: VOXEL_KEY_TABLE_EMPTY,
         set: VOXEL_MANIFOLD_SET_EMPTY,
+        chunks: CHUNK_MEMO_EMPTY,
         body_hull: shape.make_box_hull(math.VEC3_ZERO),
-        cell_hull: shape.make_box_hull(math.VEC3_ZERO),
+        cell: new_cell_work(),
     )
 }
 
@@ -1697,6 +2012,15 @@ fn reset_groups(mut g: VoxelContactGroups) noalloc {
     g.count = 0u32
     g.narrowphase_tests = 0u32
     g.guard_dropped = 0u32
+}
+
+fn cells_meet(r: VoxelQueryRange, c: Cells) -> bool noalloc {
+    r.min_vx <= c.max_x
+        && r.max_vx >= c.min_x
+        && r.min_vy <= c.max_y
+        && r.max_vy >= c.min_y
+        && r.min_vz <= c.max_z
+        && r.max_vz >= c.min_z
 }
 
 // `collide_shape_with_voxels` with its result in `scratch.set`.
@@ -1708,7 +2032,9 @@ pkg fn collide_shape_in_scratch(
     body_center: math.Vec3,
     mut scratch: VoxelScratch,
 ) noalloc {
-    if voxel.world_chunk_count(grid) == 0u64 {
+    // The range holds every cell the scan and the deep exit look at.
+    let r = voxel_query_range(kind, xf, voxel_size_m)
+    if voxel.world_chunk_count(grid) == 0u64 || !range_has_solid(grid, mut scratch.chunks, r) {
         scratch.set.count = 0u32
         scratch.set.narrowphase_tests = 0u32
         return
@@ -1723,8 +2049,10 @@ pkg fn collide_shape_in_scratch(
                 scratch.body_hull,
                 kind,
                 xf,
+                r,
+                mut scratch.chunks,
                 mut scratch.table,
-                mut scratch.cell_hull,
+                mut scratch.cell,
                 mut scratch.groups,
             )
         },
@@ -1736,14 +2064,24 @@ pkg fn collide_shape_in_scratch(
             h,
             kind,
             xf,
+            r,
+            mut scratch.chunks,
             mut scratch.table,
-            mut scratch.cell_hull,
+            mut scratch.cell,
             mut scratch.groups,
         ),
         shape.Sphere(..)
             | shape.Capsule(
                 ..,
-            ) => collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups),
+            ) => collide_round_voxels(
+            grid,
+            voxel_size_m,
+            kind,
+            xf,
+            r,
+            mut scratch.chunks,
+            mut scratch.groups,
+        ),
     }
     merge_or_deep_exit(scratch.groups, grid, voxel_size_m, kind, xf, body_center, mut scratch.set)
 }
@@ -1754,6 +2092,8 @@ fn collide_round_voxels(
     voxel_size_m: f32,
     kind: shape.ShapeKind,
     xf: math.Transform,
+    r: VoxelQueryRange,
+    mut memo: ChunkMemo,
     mut groups: VoxelContactGroups,
 ) noalloc {
     let half = 0.5 * voxel_size_m
@@ -1761,11 +2101,12 @@ fn collide_round_voxels(
     let mut wm = narrowphase.LOCAL_MANIFOLD_EMPTY
     scan_voxels(
         grid,
+        mut memo,
         voxel_size_m,
-        voxel_query_range(kind, xf, voxel_size_m),
+        r,
         kind,
         xf,
-        fn(vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+        fn(vx: i32, vy: i32, vz: i32, neighbors: u32, ci: u64) noalloc {
             add_ends_voxel_contacts(
                 mut groups,
                 half,
@@ -1774,7 +2115,7 @@ fn collide_round_voxels(
                 vz,
                 voxel_center(voxel_size_m, vx, vy, vz),
                 neighbors,
-                mat,
+                material_in(grid.chunks[ci], vx, vy, vz),
                 kind,
                 ends,
                 xf,
@@ -1791,26 +2132,41 @@ fn collide_hull_faces(
     sh: shape.SmallHull,
     kind: shape.ShapeKind,
     xf: math.Transform,
+    r: VoxelQueryRange,
+    mut memo: ChunkMemo,
     mut table: VoxelKeyTable,
-    mut cell_hull: shape.SmallHull,
+    mut cell: CellWork,
     mut groups: VoxelContactGroups,
 ) noalloc {
-    let r = voxel_query_range(kind, xf, voxel_size_m)
     let mut after = VOXEL_KEY_ZERO
     let mut have_after = false
     loop {
         table.count = 0u32
         table.overflow = false
+        // The last shape put in the table and its first voxel so far: most neighbours repeat it.
+        let mut last = VOXEL_KEY_ZERO
+        let mut first = (0i32, 0i32, 0i32)
+        let mut have_last = false
         scan_voxels(
             grid,
+            mut memo,
             voxel_size_m,
             r,
             kind,
             xf,
-            fn(vx: i32, vy: i32, vz: i32, neighbors: u32, mat: u8) noalloc {
+            fn(vx: i32, vy: i32, vz: i32, neighbors: u32, ci: u64) noalloc {
                 let k = voxel_key(r, vx, vy, vz, neighbors)
+                if have_last
+                    && voxel_key_cmp(k, last) == 0i32
+                    && !voxel_before(vx, vy, vz, first.0, first.1, first.2) {
+                    return
+                }
                 if !have_after || voxel_key_cmp(k, after) > 0i32 {
+                    let mat = material_in(grid.chunks[ci], vx, vy, vz)
                     key_table_insert(mut table, k, vx, vy, vz, mat)
+                    last = k
+                    first = (vx, vy, vz)
+                    have_last = true
                 }
             },
         )
@@ -1818,7 +2174,7 @@ fn collide_hull_faces(
         while ti < table.count {
             add_cell_contacts(
                 mut groups,
-                mut cell_hull,
+                mut cell,
                 r,
                 voxel_size_m,
                 table.keys[ti],
@@ -1826,8 +2182,8 @@ fn collide_hull_faces(
                 sh,
                 kind,
                 xf,
-                fn(x: i32, y: i32, z: i32) -> bool noalloc {
-                    voxel.world_is_solid(grid, x, y, z)
+                fn(x: i32, y: i32, z: i32) -> u32 noalloc {
+                    neighbors_at(grid, mut memo, x, y, z)
                 },
             )
             ti += 1u32
@@ -2591,7 +2947,15 @@ fn collide_round_into_batch(
         return
     }
     reset_groups(mut scratch.groups)
-    collide_round_voxels(grid, voxel_size_m, kind, xf, mut scratch.groups)
+    collide_round_voxels(
+        grid,
+        voxel_size_m,
+        kind,
+        xf,
+        voxel_query_range(kind, xf, voxel_size_m),
+        mut scratch.chunks,
+        mut scratch.groups,
+    )
     let mut any = false
     let mut gi: u32 = 0u32
     while gi < scratch.groups.count {

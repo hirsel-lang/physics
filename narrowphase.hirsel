@@ -2065,12 +2065,26 @@ pub fn collide_hulls_unreduced(
     hull_b: shape.SmallHull,
     xf_b_to_a: math.Transform,
 ) -> ClipManifold noalloc {
-    let mut cache = EMPTY_AXIS
-    let mut work = NO_WORK
-    let Some(faces) = hull_faces(hull_a, hull_b, xf_b_to_a, mut cache, mut work.planes) else {
-        return CLIP_MANIFOLD_EMPTY
-    }
     let mut out = CLIP_MANIFOLD_EMPTY
+    let mut work = NO_WORK
+    collide_hulls_clipped(mut out, hull_a, hull_b, xf_b_to_a, mut work)
+    out
+}
+
+// `collide_hulls_unreduced` into `out`, whose points past the count are left alone.
+pkg fn collide_hulls_clipped(
+    mut out: ClipManifold,
+    hull_a: shape.SmallHull,
+    hull_b: shape.SmallHull,
+    xf_b_to_a: math.Transform,
+    mut work: HullWork,
+) noalloc {
+    out.point_count = 0u32
+    out.normal = math.VEC3_AXIS_Y
+    let mut cache = EMPTY_AXIS
+    let Some(faces) = hull_faces(hull_a, hull_b, xf_b_to_a, mut cache, mut work.planes) else {
+        return
+    }
     let face_a = float.ge(faces.face_a_sep + 1.0e-5, faces.face_b_sep)
     let (count, clip_sep) = if face_a {
         face_clip_points(hull_a, hull_b, xf_b_to_a, faces.face_a, faces.support_b, mut work)
@@ -2122,15 +2136,15 @@ pub fn collide_hulls_unreduced(
     let Some(
         edges,
     ) = hull_edges(hull_a, hull_b, xf_b_to_a, faces, clip, least, mut cache, mut work) else {
-        return CLIP_MANIFOLD_EMPTY
+        out.point_count = 0u32
+        out.normal = math.VEC3_AXIS_Y
+        return
     }
     if let Some(ep) = hull_edge_contact(hull_a, hull_b, xf_b_to_a, edges, least) {
-        out = CLIP_MANIFOLD_EMPTY
         out.normal = edges.normal
         out.point_count = 1u32
         out.points[0] = ep
     }
-    out
 }
 
 // Box A vs Capsule B in frame A, as `collide_hull_capsule` on the box's hull.
