@@ -50,7 +50,7 @@ static void setup(Settings c) {
         ids[i] = b3CreateBody(id, &def);
         b3ShapeDef s = b3DefaultShapeDef();
         s.density = b.dynamic ? c.density : 1;
-        s.baseMaterial.friction = c.friction;
+        s.baseMaterial.friction = b.shape == TERRAIN ? .7f : c.friction;
         s.baseMaterial.restitution = c.restitution;
         float x = b.size[0], y = b.size[1];
         if (b.shape == MACHINE) {
@@ -61,7 +61,7 @@ static void setup(Settings c) {
                 b3BoxHull child = b3MakeOffsetBoxHull(x, y, b.size[2], center);
                 b3CreateHullShape(ids[i], &s, &child.base);
             }
-        } else if (b.shape == BOX) {
+        } else if (b.shape == BOX || b.shape == TERRAIN) {
             b3BoxHull box = b3MakeBoxHull(x, y, b.size[2]);
             b3CreateHullShape(ids[i], &s, &box.base);
         } else if (b.shape == SPHERE) {

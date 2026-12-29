@@ -186,7 +186,7 @@ static Check inspect(const Scene *s, const Snapshot *p, const Snapshot *h, Compa
     return x;
 }
 
-static int equivalent(const Scene *s, int m, Comparison pile, Check checks[3]) {
+static int equivalent(const Scene *s, int m, Comparison pile, double distance, Check checks[3]) {
     const Results *r = results+m, *h = results;
     int pass = r->stable && near(r->contacts,h->contacts,pile ? .10 : .01);
     for (int i = 0; i < 3; i++) {
@@ -199,7 +199,7 @@ static int equivalent(const Scene *s, int m, Comparison pile, Check checks[3]) {
             Check y = inspect(s,a,a,pile);
             pass &= fabs(x.top-y.top) <= .15 && fabs(x.kinetic-y.kinetic) <=
                     500 + .30*fmax(x.kinetic,y.kinetic);
-        } else pass &= x.error <= .01;
+        } else pass &= x.error <= distance;
     }
     return pass;
 }
@@ -235,9 +235,10 @@ static int report(FILE *out, const Scene *s, const char *name, int n) {
     Settings c = s->cfg;
     Comparison pile = !strcmp(name,"convex_pile") ? CONVEX_PILE :
                       !strcmp(name,"drop") ? DROP : POSITIONS;
+    double distance = !strcmp(name,"pressed") ? .10 : .01;
     int pass[4], ok = 1;
     Check checks[4][3];
-    for (int m=0;m<4;m++) ok &= pass[m] = equivalent(s,m,pile,checks[m]);
+    for (int m=0;m<4;m++) ok &= pass[m] = equivalent(s,m,pile,distance,checks[m]);
     fprintf(out,"{\"scene\":\"%s\",\"comparison\":\"%s\",\"equivalent\":%s,"
             "\"bodies\":%u,\"joints\":%u,\"hull_vertices\":%u,\"warmup_steps\":%u,\"steps\":%u,"
             "\"sleep\":%u,\"warm_start\":%u,\"continuous\":%u,\"substeps\":%u,\"dt\":%.9g,"
@@ -316,13 +317,13 @@ int main(int argc, char **argv) {
     fprintf(out,"\"hirsel_float_width\":%s,",strstr(getenv("float_arithmetic")," packed=0") ? "1" : "null");
     fprintf(out,"\"c_modes\":{\"scalar\":\"-DBOX3D_DISABLE_SIMD (scalar, groups of 4)\","
             "\"sse2\":\"b3SetSIMDWidth(4)\",\"avx2\":\"runtime detected 8\"},"
-            "\"tolerance\":{\"position_m\":0.01,\"mass_fraction\":0.00001,\"contact_sum_fraction\":0.01,"
+            "\"tolerance\":{\"position_m\":0.01,\"pressed_position_m\":0.1,\"mass_fraction\":0.00001,\"contact_sum_fraction\":0.01,"
             "\"drop\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
             "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":6,\"max_abs_xz\":2.75},"
             "\"convex_pile\":{\"contact_fraction\":0.10,\"height_m\":0.15,\"kinetic_fraction\":0.30,"
             "\"kinetic_floor_j\":500,\"min_y\":0.4,\"max_y\":16,\"max_abs_xz\":7}},\"scenes\":[");
     const char *scenes[]={"pyramid","drop","pendulums","convex","sparse","sleep","mixed","flyby","sweep","joint_grid","capsules",
-                          "large_pyramid","many_pyramids","convex_pile","large_grid","large_world","machines"};
+                          "large_pyramid","many_pyramids","convex_pile","large_grid","large_world","machines","pressed"};
     int ok=1;
     for (unsigned i=0;i<(argc==5?1:LEN(scenes));i++) {
         const char *name=argc==5 ? argv[4] : scenes[i];

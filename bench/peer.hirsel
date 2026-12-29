@@ -15,8 +15,41 @@ fn frame(p: physics.math.Vec3) -> physics.math.Transform {
     physics.math.Transform(p, q: physics.math.QUAT_IDENTITY)
 }
 
+// The boxes of the terrain follow the bodies, and are voxels of one metre here.
+fn terrain(b: Bytes) -> physics.voxel_collide.VoxelGrid {
+    let mut grid = physics.voxel_collide.empty_voxel_grid()
+    let records = 20u64 + 3 * int.widen(word(b, 2))
+    for k in bodies(b) .. int.widen(word(b, 0)) {
+        let at = vector(b, records + 11 * k + 2)
+        let size = vector(b, records + 11 * k + 8)
+        for x in cell(at.x - size.x) .. cell(at.x + size.x) {
+            for y in cell(at.y - size.y) .. cell(at.y + size.y) {
+                for z in cell(at.z - size.z) .. cell(at.z + size.z) {
+                    physics.voxel_collide.set_voxel(mut grid, x, y, z, 1u8)
+                }
+            }
+        }
+    }
+    physics.voxel_collide.rebuild_all_pyramids(mut grid)
+    grid
+}
+
+fn cell(x: f32) -> i32 {
+    physics.math.floor_to_i32(x)
+}
+
+// How many records come before those of the terrain.
+fn bodies(b: Bytes) -> u64 {
+    let records = 20u64 + 3 * int.widen(word(b, 2))
+    let mut n: u64 = int.widen(word(b, 0))
+    while n > 0 && word(b, records + 11 * (n - 1)) == 5 {
+        n -= 1
+    }
+    n
+}
+
 fn setup(b: Bytes) -> physics.World {
-    let n = word(b, 0)
+    let n: u32 = int.narrow(bodies(b))
     let mut cfg = physics.default_world_config(1.0)
     cfg.body_capacity = n
     let records = 20u64 + 3 * int.widen(word(b, 2))
@@ -108,6 +141,7 @@ fn setup(b: Bytes) -> physics.World {
         }
         at += 11
     }
+    at += 11 * int.widen(word(b, 0) - n)
     for _ in 0u32 .. word(b, 1) {
         let a = vector(b, at + 2)
         let _ = physics.add_spherical_joint(
@@ -134,7 +168,7 @@ fn put_vec(mut b: Bytes, v: physics.math.Vec3) {
     list.put_word_le(mut b, float.to_bits32(v.z))
 }
 
-fn checkpoint(w: physics.World) -> Bytes {
+fn checkpoint(w: physics.World, records: Bytes) -> Bytes {
     let mut b: Bytes = list.new()
     let mut awake = 0u32
     let mut points = 0u32
@@ -146,7 +180,7 @@ fn checkpoint(w: physics.World) -> Bytes {
     for i in 0u32 .. w.contacts.count {
         points += w.contacts.contacts.point_count[i]
     }
-    list.put_word_le(mut b, w.bodies.count)
+    list.put_word_le(mut b, word(records, 0))
     list.put_word_le(mut b, int.narrow::[u64, u32](list.len(w.spherical_joints)))
     list.put_word_le(mut b, awake)
     list.put_word_le(mut b, w.contacts.count)
@@ -171,7 +205,28 @@ fn checkpoint(w: physics.World) -> Bytes {
             },
         )
     }
+    let first = 20u64 + 3 * int.widen(word(records, 2))
+    for k in bodies(records) .. int.widen(word(records, 0)) {
+        list.put_word_le(mut b, 0u32)
+        put_vec(mut b, vector(records, first + 11 * k + 2))
+        for i in 0u32 .. 11u32 {
+            list.put_word_le(
+                mut b,
+                float.to_bits32(
+                    if i == 3 {
+                        1.0f32
+                    } else {
+                        0.0
+                    },
+                ),
+            )
+        }
+    }
     b
+}
+
+fn step(mut w: physics.World, grid: physics.voxel_collide.VoxelGrid, dt: f32) {
+    physics.step_world_with_voxels(mut w, grid, list.new(), list.new(), dt)
 }
 
 fn read_exact(input: Stdin, n: u64) -> Bytes waits {
@@ -195,32 +250,33 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, clock: Clock) -> Result[(), E
     let dt = real(b, 9)
     let t0 = host.mono_ns(clock)
     let mut w = setup(b)
+    let grid = terrain(b)
     let t1 = host.mono_ns(clock)
     for _ in 0u32 .. word(b, 3) {
-        physics.step_world(mut w, dt)
+        step(mut w, grid, dt)
     }
     let t2 = host.mono_ns(clock)
     send(out, t1 - t0)
     send(out, t2 - t1)
-    let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w)))
+    let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w, b)))
     let mut contacts = 0u64
     for _ in 0u32 .. 2u32 {
         let _ = read_exact(input, 1)
         let start = host.mono_ns(clock)
         if args.len(argv) > 1 {
             for _ in 0u32 .. word(b, 4) / 2 {
-                physics.step_world(mut w, dt)
+                step(mut w, grid, dt)
                 assert(w.contacts.count < w.contacts.capacity)
                 contacts += int.widen(w.contacts.count)
             }
         } else {
             for _ in 0u32 .. word(b, 4) / 2 {
-                physics.step_world(mut w, dt)
+                step(mut w, grid, dt)
             }
         }
         send(out, host.mono_ns(clock) - start)
         let _ = read_exact(input, 1)
-        let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w)))
+        let _ = result.unwrap(stdout.write_bytes(out, checkpoint(w, b)))
     }
     send(out, contacts)
     Ok(())

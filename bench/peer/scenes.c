@@ -103,6 +103,13 @@ void describe(Scene *s, const char *name) {
         floor_box(s, 64);
         for (int i = 0; i < 12; i++)
             add(s, (Body){MACHINE,1,{11.03f*(i%4-1.5f),.5f,15*(i/4-1)},{0,0,2},{.5f,.5f,.5f}});
+    } else if (!strcmp(name, "pressed")) {
+        s->cfg.friction = .05f;
+        add(s, (Body){MACHINE,1,{-5.5f,.5f,-8},{.1f,0,5},{.5f,.5f,.5f}});
+        add(s, (Body){MACHINE,1,{5.5f,.5f,-7.5f},{-.1f,0,5},{.5f,.5f,.5f}});
+        add(s, (Body){TERRAIN,0,{0,-.5f,0},{0},{32,.5f,32}});
+        add(s, (Body){TERRAIN,0,{-12,1.5f,0},{0},{1,1.5f,32}});
+        add(s, (Body){TERRAIN,0,{12,1.5f,0},{0},{1,1.5f,32}});
     } else if (!strcmp(name, "large_world")) {
         s->cfg.sleep = 1;
         s->cfg.warmup = 90;
