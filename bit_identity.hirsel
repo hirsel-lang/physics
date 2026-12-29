@@ -1046,6 +1046,47 @@ fn bits_voxel_queries() -> Result[(), ()] {
     Ok(())
 }
 
+// A step may keep the pairs of children that an earlier step found. A restored world looks for them
+// again, so a twin that restores itself before each step must stay the same.
+@test
+fn bits_kept_child_pairs_match_a_new_search() -> Result[(), ()] {
+    let mat = shape.default_material()
+    for seed in 1u32 .. 101u32 {
+        let mut w = new_world(solids_config(12))
+        let mut parts: List[shape.ChildShape] = list.new()
+        for k in 0u32 .. 12u32 {
+            let ball = shape.make_sphere(0.06, mat)
+            list.push(
+                mut parts,
+                attached(
+                    ball,
+                    random_v3(seed, 100 + 3 * k, v3(-0.8, -0.8, -0.8), v3(0.8, 0.8, 0.8)),
+                ),
+            )
+        }
+        let _ = create_compound_body(mut w, body.default_body_def(Static, parts[0].shape), parts)
+        // A capsule or hull without children, near enough to touch some of the time. Its first bounds
+        // are tighter than those of later steps.
+        let mut def = body.default_body_def(Dynamic, random_shape(seed, 3 + 2 * (seed % 2), mat))
+        def.rotation = random_rotation(seed, 44)
+        def.position = random_v3(seed, 48, v3(-0.8, -0.8, -0.8), v3(0.8, 0.8, 0.8))
+        let _ = create_body(mut w, def)
+        let mut twin = new_world(solids_config(12))
+        let mut snap = snapshot.new_snapshot_slot(w)
+        result.unwrap(snapshot.capture_into(mut snap, w))
+        snapshot.reserve_restore(mut twin, snap)
+        result.unwrap(snapshot.restore_snapshot(mut twin, snap))
+        for _ in 0u32 .. 4u32 {
+            result.unwrap(snapshot.capture_into(mut snap, twin))
+            result.unwrap(snapshot.restore_snapshot(mut twin, snap))
+            step_world(mut w, 1.0 / 60.0)
+            step_world(mut twin, 1.0 / 60.0)
+            assert(hash_world_sha256(w) == hash_world_sha256(twin))
+        }
+    }
+    Ok(())
+}
+
 // Random orientations and child geometries, including both sides of the
 // paired walk. Restore through an edit before recording each checkpoint.
 @test

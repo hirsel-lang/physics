@@ -15,6 +15,60 @@ pub type Eight {
 
 const NO_EIGHT: Eight = Eight(row: [0.0f32; 48])
 
+// Boxes too far away for any query.
+const FAR_EIGHT: Eight = Eight(
+    row: [
+        1.0e30f32,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+        -1.0e30,
+    ],
+)
+
 // The eights of one body's tree. The first ones hold its children in spatial order. Each level above
 // holds the bounds of the eights below, up to a level of at most `TOP` eights.
 pub type Tree {
@@ -51,6 +105,13 @@ pub type Solids {
     hits: List[u32],
     near: List[Eight],
     tops: List[Eight],
+    // Where each body was in the last search: the bounds of a body without children, else
+    // `BodyStore.turned` with the farthest that any point is from the centre of mass in the last lane.
+    anchors: List[Inline[f32, 8]],
+    // How far the bounds of any child may be from there before a pair can start or stop to overlap.
+    rooms: List[f32],
+    // The collision pass that bounds of children are current for.
+    pass: u64,
 }
 
 pkg fn new(cap: u32, limit: u32) -> Solids {
@@ -76,6 +137,9 @@ pkg fn new(cap: u32, limit: u32) -> Solids {
         hits: list.filled(hit_room(n), 0u32),
         near: list.filled(hit_room(n) / 8, NO_EIGHT),
         tops: list.filled(hit_room(n) / 8, NO_EIGHT),
+        anchors: list.filled(bodies, [0.0f32; 8]),
+        rooms: list.filled(bodies, 0.0f32),
+        pass: 0,
         spans: list.filled(bodies, EMPTY),
         ids: list.filled(n, 0u32),
         free,
@@ -113,6 +177,8 @@ pkg fn fits(solids: Solids, cap: u32, limit: u32) -> bool noalloc {
         && solids.grown <= limit
         && list.len(solids.bounds) == bodies
         && list.len(solids.trees) == bodies
+        && list.len(solids.anchors) == bodies
+        && list.len(solids.rooms) == bodies
         && list.len(solids.eights) == n
         && list.len(solids.hits) == hit_room(n)
         && list.len(solids.near) == hit_room(n) / 8
@@ -305,6 +371,13 @@ pkg fn pack(mut b: body.BodyStore) noalloc {
             continue
         }
         body.pack_pose(mut b, i)
+        if has_children(b, i) {
+            b.solids.anchors[i] = b.turned[i]
+            b.solids.anchors[i][7] = math.v3_len(b.sims.max_extent[i])
+        } else {
+            b.solids.anchors[i] = b.boxes[i]
+        }
+        b.solids.rooms[i] = math.FLT_MAX
         b.poses[i].ball = simd.splat(-1.0f32)
         b.poses[i].revision = if b.sims.flags[i] & body.BODY_FLAG_IS_FAST != 0 {
             body.NO_REVISION
@@ -544,28 +617,24 @@ fn dot8(a: contact.Wide8, b: contact.Wide8) -> contact.Lane8 noalloc {
     simd.add(simd.add(simd.mul(a.x, b.x), simd.mul(a.y, b.y)), simd.mul(a.z, b.z))
 }
 
-// The lanes whose box overlaps the box in the splats.
-fn overlaps(e: Eight, low: contact.Wide8, high: contact.Wide8) -> u64 noalloc {
+// How far each lane's box is from the box in the splats: the widest gap on any axis. Boxes that
+// overlap have none, and the least depth of the overlap comes out below zero.
+fn gaps(e: Eight, low: contact.Wide8, high: contact.Wide8) -> contact.Lane8 noalloc {
     let low_x: contact.Lane8 = inline.lanes(e.row, 0u64)
     let low_y: contact.Lane8 = inline.lanes(e.row, 8u64)
     let low_z: contact.Lane8 = inline.lanes(e.row, 16u64)
     let high_x: contact.Lane8 = inline.lanes(e.row, 24u64)
     let high_y: contact.Lane8 = inline.lanes(e.row, 32u64)
     let high_z: contact.Lane8 = inline.lanes(e.row, 40u64)
-    simd.bitmask(
-        simd.gt(low.x, high_x)
-            | simd.gt(low.y, high_y)
-            | simd.gt(low.z, high_z)
-            | simd.lt(high.x, low_x)
-            | simd.lt(high.y, low_y)
-            | simd.lt(high.z, low_z),
-    )
-        ^ 255u64
+    let x = simd.max(simd.sub(low.x, high_x), simd.sub(low_x, high.x))
+    let y = simd.max(simd.sub(low.y, high_y), simd.sub(low_y, high.y))
+    let z = simd.max(simd.sub(low.z, high_z), simd.sub(low_z, high.z))
+    simd.max(simd.max(x, y), z)
 }
 
 // The bounds of a child where its body is now, with the ordinary speculative margin.
 fn leaf_box(mut b: body.BodyStore, i: u32, s: u32, xf: math.Transform) -> math.Aabb noalloc {
-    let stamp = b.pose_step + 1
+    let stamp = b.solids.pass
     if b.poses[s].stamp == stamp {
         return body.body_aabb(b, s)
     }
@@ -573,7 +642,6 @@ fn leaf_box(mut b: body.BodyStore, i: u32, s: u32, xf: math.Transform) -> math.A
         shape.shape_aabb(b.shapes[s].kind, pose(b, s, xf)),
         math.SPECULATIVE_DISTANCE,
     )
-    b.poses[s] = b.poses[i]
     b.poses[s].stamp = stamp
     body.set_body_aabb(mut b, s, box)
     box
@@ -589,6 +657,9 @@ pkg type Found {
 fn keep(mut solids: Solids, mut found: Found, first: u32, s: u32, box: math.Aabb) noalloc {
     let k = found.count
     let g = first + k / 8
+    if k % 8 == 0 {
+        solids.near[g] = FAR_EIGHT
+    }
     solids.hits[first * 8 + k] = s
     put_box(mut solids.near[g], k % 8, box)
     found.bounds = if k == 0 {
@@ -678,9 +749,89 @@ fn add_pair(mut pairs: List[u64], mut n: u64, s: u32, t: u32) {
     n += 1
 }
 
+// The widest gap between the bounds of two bodies on any axis.
+fn body_gap(b: body.BodyStore, i: u32, j: u32) -> f32 noalloc {
+    let p = body.body_aabb(b, i)
+    let q = body.body_aabb(b, j)
+    math.v3_max_elem(math.v3_max(math.v3_sub(p.min, q.max), math.v3_sub(q.min, p.max)))
+}
+
+fn can_move(b: body.BodyStore, i: u32) -> bool noalloc {
+    let is_static = match b.metas.kind[i] {
+        Static => true,
+        Kinematic | Dynamic => false,
+    }
+    !is_static && !body.is_sleeping(b, i)
+}
+
+// The pairs of these bodies stay what they are until the bodies are `slack` closer or farther apart.
+fn note_room(mut b: body.BodyStore, i: u32, j: u32, slack: f32) noalloc {
+    let p = body.body_aabb(b, i)
+    let q = body.body_aabb(b, j)
+    let far = math
+        .v3_max_elem(math.v3_max(
+        math.v3_max(math.v3_abs(p.min), math.v3_abs(p.max)),
+        math.v3_max(math.v3_abs(q.min), math.v3_abs(q.max)),
+    ))
+    // What rounding can add to a bound, now and later.
+    let sure = slack - 64.0 * math.FLT_EPSILON * far
+    let mut room = 0.0f32
+    if float.gt(sure, 0.0) {
+        room = if can_move(b, i) && can_move(b, j) {
+            0.5 * sure
+        } else {
+            sure
+        }
+    }
+    b.solids.rooms[i] = math.min_f32(room, b.solids.rooms[i])
+    b.solids.rooms[j] = math.min_f32(room, b.solids.rooms[j])
+}
+
+// The lanes of a box that hold a coordinate.
+const CORNERS: u64 = 0x77
+
+// Whether no body has moved so far since the last search that it would find other pairs.
+pkg fn holds(b: body.BodyStore) -> bool noalloc {
+    for i in 0u32 .. b.count {
+        if !body.is_enabled(b, i) {
+            continue
+        }
+        let old: contact.Lane8 = inline.lanes(b.solids.anchors[i], 0u64)
+        if !has_children(b, i) {
+            // Its bounds can grow while it is at rest, so these are what has to stay near.
+            let now: contact.Lane8 = inline.lanes(b.boxes[i], 0u64)
+            let room: contact.Lane8 = simd.splat(b.solids.rooms[i])
+            let near = simd.lt(simd.max(simd.sub(now, old), simd.sub(old, now)), room)
+            if simd.bitmask(near) & CORNERS != CORNERS {
+                return false
+            }
+            continue
+        }
+        let now: contact.Lane8 = inline.lanes(b.turned[i], 0u64)
+        let d = simd.sub(now, old)
+        let mut square: Inline[f32, 8] = [0.0f32; 8]
+        inline.set_lanes(mut square, 0u64, simd.mul(d, d))
+        // Twice the chord between two unit quaternions bounds the way of a point at distance one.
+        let turn = 2.0 * float.sqrt(square[0] + square[1] + square[2] + square[3])
+        let shift = float.sqrt(square[4] + square[5] + square[6])
+        if !float.lt(shift + turn * b.solids.anchors[i][7], b.solids.rooms[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Boxes nearer than this are searched too, so that the pairs found hold while bodies move less.
+const MARGIN: f32 = math.SPECULATIVE_DISTANCE
+
 // The pairs of children whose bounds overlap. Only children that reach the other body can.
 fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u64) {
-    if i == j || body.is_apart(b.boxes[i], b.boxes[j]) {
+    if i == j {
+        return
+    }
+    let apart = body_gap(b, i, j)
+    if float.gt(apart, 0.0) {
+        note_room(mut b, i, j, apart)
         return
     }
     let (a, d) = if count(b, i) <= count(b, j) {
@@ -688,14 +839,16 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
     } else {
         (j, i)
     }
-    let target = body.body_aabb(b, d)
+    let target = math.aabb_inflate(body.body_aabb(b, d), MARGIN)
     let outer = find(mut b, a, target, 0)
     if outer.count == 0 {
+        note_room(mut b, i, j, MARGIN)
         return
     }
     let first = above(outer.count)
-    let inner = find(mut b, d, outer.bounds, first)
+    let inner = find(mut b, d, math.aabb_inflate(outer.bounds, MARGIN), first)
     if inner.count == 0 {
+        note_room(mut b, i, j, MARGIN)
         return
     }
     let last = above(inner.count)
@@ -703,10 +856,16 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
     let grouped = last > TOP
     if grouped {
         for g in 0u32 .. last {
+            if g % 8 == 0 {
+                b.solids.tops[g / 8] = FAR_EIGHT
+            }
             let box = box_of(b.solids.near[first + g], lanes_of(inner.count, g))
             put_box(mut b.solids.tops[g / 8], g % 8, box)
         }
     }
+    let zero: contact.Lane8 = simd.splat(0.0f32)
+    let margin: contact.Lane8 = simd.splat(MARGIN)
+    let mut slack = margin
     for k in 0u32 .. outer.count {
         let s = b.solids.hits[k]
         let box = box_at(b.solids.near[k / 8], k % 8)
@@ -714,15 +873,16 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
         let high = splat3(box.max)
         for h in 0u32 .. above(last) {
             let mut groups = if grouped {
-                overlaps(b.solids.tops[h], low, high) & valid(last, h)
+                simd.bitmask(simd.le(gaps(b.solids.tops[h], low, high), margin))
             } else {
                 valid(last, h)
             }
             while groups != 0 {
                 let g = h * 8 + int.trailing_zeros(groups)
                 groups &= groups - 1u64
-                let mut lanes = overlaps(b.solids.near[first + g], low, high)
-                    & valid(inner.count, g)
+                let gap = gaps(b.solids.near[first + g], low, high)
+                slack = simd.min(slack, simd.max(gap, simd.sub(zero, gap)))
+                let mut lanes = simd.bitmask(simd.gt(gap, zero)) ^ 255u64
                 while lanes != 0 {
                     let t = b.solids.hits[(first + g) * 8 + int.trailing_zeros(lanes)]
                     lanes &= lanes - 1u64
@@ -730,6 +890,16 @@ fn expand(mut b: body.BodyStore, i: u32, j: u32, mut pairs: List[u64], mut n: u6
                 }
             }
         }
+    }
+    note_room(mut b, i, j, simd.reduce_min(slack))
+}
+
+// The tests of a pair of children use the poses and the bounds of their bodies.
+pkg fn own_lanes(mut eight: contact.PairEight, place: u32, b: body.BodyStore) noalloc {
+    let half = (place & 1u32) << 2u32
+    for k in half .. half + 4 {
+        eight.body_a[k] = owner(b, eight.body_a[k])
+        eight.body_b[k] = owner(b, eight.body_b[k])
     }
 }
 

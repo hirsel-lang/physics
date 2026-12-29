@@ -392,6 +392,10 @@ pub fn remove_spherical_joint(mut w: World, id: joint.SphericalJointId) -> bool 
         j,
     )
     w.spherical_plan.current = false
+    // A walk over children does not note the pairs that the joint kept apart.
+    if w.bodies.solids.used != 0 {
+        w.contacts.walk.valid = false
+    }
     body.wake_index(mut w.bodies, j.body_a)
     body.wake_index(mut w.bodies, j.body_b)
     true
@@ -1104,6 +1108,13 @@ fn settle_groups(mut w: World, mut settled: u64) {
             mut w.contacts.walk.eights[e],
             w.contacts.pairs.rows,
         )
+        if w.bodies.solids.used != 0 {
+            compound.own_lanes(
+                mut w.contacts.walk.eights[e],
+                w.contacts.walk.fours[f].marks[contact.PLACE],
+                w.bodies,
+            )
+        }
     }
     // The groups of a new walk have their places in order.
     test_eights(
@@ -1690,11 +1701,19 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
         return
     }
     let any_fast = pool.walk.any_fast
+    let solid = bodies.solids.used != 0
     let mut moved = 0u64
     for f in 0u64 .. pool.walk.count {
         if pool.walk.fours[f].marks[contact.OUTDATED] != 0u32 {
             let e: u64 = int.widen(pool.walk.fours[f].marks[contact.PLACE] >> 1u32)
             contact.load_four(mut pool.walk.fours[f], mut pool.walk.eights[e], pool.pairs.rows)
+            if solid {
+                compound.own_lanes(
+                    mut pool.walk.eights[e],
+                    pool.walk.fours[f].marks[contact.PLACE],
+                    bodies,
+                )
+            }
         }
     }
     test_eights(
@@ -1715,7 +1734,8 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
             u32,
             8,
         ] = inline.lanes(pool.walk.verdicts[place >> 1u64].gaps, (place & 1u64) << 3u64)
-        let apart = (simd.bitmask(gaps) & BOUNDS) != 0u64
+        // The search for pairs of children knows how long they overlap.
+        let apart = !solid && (simd.bitmask(gaps) & BOUNDS) != 0u64
         if (
             any_fast
                 || apart
@@ -1732,7 +1752,7 @@ fn test_pairs(mut pool: contact.ContactPool, bodies: body.BodyStore) noalloc {
         }
     }
     pool.walk.moved_count = moved
-    if moved == 0u64 && pool.walk.count > 0u64 && !any_fast && !pool.walk.had_toi {
+    if moved == 0u64 && pool.walk.count > 0u64 && !any_fast && !pool.walk.had_toi && !solid {
         if pool.walk.safe_wait > 0u32 {
             pool.walk.safe_wait -= 1u32
         } else {
@@ -2010,7 +2030,11 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
     if w.contacts.walk.count > w.contacts.pairs.count * 5u64 / 16u64 + 4u64 {
         return false
     }
-    if w.contacts.walk.version != broadphase.pairs_version(w.broadphase) {
+    let renamed = w.contacts.walk.version != broadphase.pairs_version(w.broadphase)
+    if w.bodies.solids.used != 0 && (renamed || !compound.holds(w.bodies)) {
+        return false
+    }
+    if renamed {
         w.contacts.walk.all_safe = false
         if !find_misses(mut w, candidates) {
             return false
@@ -2132,8 +2156,8 @@ fn keeps_walk(mut w: World, candidates: u64) -> bool {
                 if (w.contacts.walk.fours[f].marks[contact.LANES] >> k & 1u32) == 0u32 {
                     continue
                 }
-                let i = w.contacts.walk.fours[f].body_a[k]
-                let j = w.contacts.walk.fours[f].body_b[k]
+                let i = compound.owner(w.bodies, w.contacts.walk.fours[f].body_a[k])
+                let j = compound.owner(w.bodies, w.contacts.walk.fours[f].body_b[k])
                 if !joint.spherical_pair_collides(w.spherical_joints, w.spherical_filtered, i, j) {
                     return false
                 }
@@ -2181,8 +2205,8 @@ fn renew_moved_groups(
         let at_arr = fours[f].at
         if any_fast {
             for k in 0u32 .. 4u32 {
-                let i = body_a[k]
-                let j = body_b[k]
+                let i = compound.owner(bodies, body_a[k])
+                let j = compound.owner(bodies, body_b[k])
                 if ((bodies.sims.flags[i] | bodies.sims.flags[j]) & body.BODY_FLAG_IS_FAST)
                     != 0u32 {
                     kept[k] = 0u32
@@ -2334,7 +2358,13 @@ fn collide_same_pairs(mut w: World) -> bool {
 // The same four-lane manifold walk, over the ordered collider pairs of this tick.
 // Its input is rebuilt from the body broad phase, so the miss buffer is available.
 fn walk_solids(mut w: World, found: Option[u64]) {
+    let revision = w.bodies.revision
     compound.pack(mut w.bodies)
+    for i in 0u32 .. w.bodies.count {
+        if body.is_enabled(w.bodies, i) {
+            contact.add_walk_body(mut w.contacts.walk, i, body.contact_revision(w.bodies, i))
+        }
+    }
     let count = compound.candidates(mut w.bodies, w.broadphase, found, mut w.contacts.walk.misses)
     let mut open = OpenFour(
         lanes: 0,
@@ -2364,8 +2394,8 @@ fn walk_solids(mut w: World, found: Option[u64]) {
         ) = contact.pair_slot(
             mut w.contacts.pairs,
             key,
-            w.bodies.poses[a].revision,
-            w.bodies.poses[b].revision,
+            w.bodies.poses[i].revision,
+            w.bodies.poses[j].revision,
         )
         let k = open.lanes
         open.body_a[k] = a
@@ -2381,6 +2411,7 @@ fn walk_solids(mut w: World, found: Option[u64]) {
         let sleep_i = body.is_sleeping(w.bodies, i)
         let sleep_j = body.is_sleeping(w.bodies, j)
         if sleep_i || sleep_j {
+            open.met_sleeper = true
             close_four(mut w, mut open)
             settle_groups(mut w, mut settled)
             if w.contacts.pairs.rows[row].point_count > 0 {
@@ -2400,12 +2431,20 @@ fn walk_solids(mut w: World, found: Option[u64]) {
     for f in 0u64 .. w.contacts.walk.count {
         count_four(mut w.contacts.walk.fours[f], w.contacts.pairs.rows)
     }
+    let complete = match found {
+        Some(_) => true,
+        None => false,
+    }
+    w.contacts.walk.valid = complete && !open.met_sleeper
+    w.contacts.walk.version = broadphase.pairs_version(w.broadphase)
+    w.contacts.walk.revision = revision
 }
 
 // Collide the pairs of bodies whose bounds overlap. False when they make the same contacts as in the
 // last step, with as many points each.
 fn collide_bodies(mut w: World) -> bool {
     let candidates = broadphase.update_pairs(mut w.broadphase, w.bodies)
+    w.bodies.solids.pass += 1
     if let Some(count) = candidates {
         if keeps_walk(mut w, count) {
             return collide_same_pairs(mut w)
