@@ -77,7 +77,7 @@ type ChunkMemo {
     held: u32,
     at: Inline[voxel.ChunkCoord, 32],
     slot: Inline[Option[u64], 32],
-    // Bounds of the solid voxels of the chunk, in whole bricks.
+    // Exact voxel bounds of the solid voxels of the chunk.
     solid: Inline[Cells, 32],
     // The neighbour bits of voxels, each at the low two bits of its coordinates: touching shapes ask
     // for the same voxels.
@@ -135,7 +135,7 @@ fn chunk_slot(grid: VoxelGrid, mut memo: ChunkMemo, x: i32, y: i32, z: i32) -> O
     found
 }
 
-// Bounds of the solid voxels of a chunk with its low corner at (x, y, z), in whole bricks.
+// Exact voxel bounds of the solid voxels of a chunk with its low corner at (x, y, z).
 fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
     if c.homogeneous_mat != voxel.HOMO_MIXED {
         if c.homogeneous_mat == voxel.HOMO_AIR {
@@ -150,6 +150,9 @@ fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
             max_z: z + 31i32,
         )
     }
+    if c.occ_l2 == 0u8 {
+        return NO_CELLS
+    }
     // Bit (by << 3) | bx of a layer is brick (bx, by).
     let mut all = 0u64
     let mut layers = 0u32
@@ -160,24 +163,200 @@ fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
             layers = layers | (1u32 << bz)
         }
     }
-    if c.occ_l2 == 0u8 || layers == 0u32 {
+    if layers == 0u32 {
         return NO_CELLS
     }
     let mut columns = all | (all >> 32u64)
     columns = columns | (columns >> 16u64)
     columns = (columns | (columns >> 8u64)) & 0xffu64
+    let min_bx = int.trailing_zeros(columns)
+    let max_bx = 63u32 - int.leading_zeros(columns)
+    let min_by = int.trailing_zeros(all) >> 3u32
+    let max_by = (63u32 - int.leading_zeros(all)) >> 3u32
+    let min_bz = int.trailing_zeros(layers)
+    let max_bz = 31u32 - int.leading_zeros(layers)
+    let min_lx = tighten_x_min(c, all, min_bx)
+    let max_lx = tighten_x_max(c, all, max_bx)
+    let min_ly = tighten_y_min(c, all, min_by)
+    let max_ly = tighten_y_max(c, all, max_by)
+    let lo_z_bits = brick_z_or(c, min_bz)
+    let hi_z_bits = if max_bz == min_bz {
+        lo_z_bits
+    } else {
+        brick_z_or(c, max_bz)
+    }
+    let min_lz = if lo_z_bits != 0u32 {
+        int.trailing_zeros(lo_z_bits)
+    } else {
+        min_bz << 2u32
+    }
+    let max_lz = if hi_z_bits != 0u32 {
+        31u32 - int.leading_zeros(hi_z_bits)
+    } else {
+        (max_bz << 2u32) + 3u32
+    }
     Cells(
-        min_x: x + brick_cell(int.trailing_zeros(columns)),
-        min_y: y + brick_cell(int.trailing_zeros(all) >> 3u32),
-        min_z: z + brick_cell(int.trailing_zeros(layers)),
-        max_x: x + brick_cell(63u32 - int.leading_zeros(columns)) + 3i32,
-        max_y: y + brick_cell((63u32 - int.leading_zeros(all)) >> 3u32) + 3i32,
-        max_z: z + brick_cell(31u32 - int.leading_zeros(layers)) + 3i32,
+        min_x: x + int.truncate(min_lx),
+        min_y: y + int.truncate(min_ly),
+        min_z: z + int.truncate(min_lz),
+        max_x: x + int.truncate(max_lx),
+        max_y: y + int.truncate(max_ly),
+        max_z: z + int.truncate(max_lz),
     )
 }
 
-fn brick_cell(brick: u32) -> i32 noalloc {
-    int.truncate(brick << 2u32)
+fn tighten_x_min(c: voxel.Chunk, all: u64, bx: u32) -> u32 noalloc {
+    let base: u64 = int.widen(bx << 2u32)
+    let mut c0 = 0u32
+    let mut c1 = 0u32
+    let mut c2 = 0u32
+    let mut by = 0u32
+    while by < 8u32 {
+        if ((all >> int.widen((by << 3u32) | bx)) & 1u64) != 0u64 {
+            let y0: u64 = int.widen(by << 2u32)
+            for dy in 0u64 .. 4u64 {
+                let row = ((y0 + dy) << 5u64) | base
+                c0 = c0 | c.occ_l0[row]
+                c1 = c1 | c.occ_l0[row + 1u64]
+                c2 = c2 | c.occ_l0[row + 2u64]
+            }
+            if c0 != 0u32 {
+                return bx << 2u32
+            }
+        }
+        by += 1u32
+    }
+    let off = if c0 != 0u32 {
+        0u32
+    } else if c1 != 0u32 {
+        1u32
+    } else if c2 != 0u32 {
+        2u32
+    } else {
+        3u32
+    }
+    (bx << 2u32) + off
+}
+
+fn tighten_x_max(c: voxel.Chunk, all: u64, bx: u32) -> u32 noalloc {
+    let base: u64 = int.widen(bx << 2u32)
+    let mut c3 = 0u32
+    let mut c2 = 0u32
+    let mut c1 = 0u32
+    let mut by = 0u32
+    while by < 8u32 {
+        if ((all >> int.widen((by << 3u32) | bx)) & 1u64) != 0u64 {
+            let y0: u64 = int.widen(by << 2u32)
+            for dy in 0u64 .. 4u64 {
+                let row = ((y0 + dy) << 5u64) | base
+                c3 = c3 | c.occ_l0[row + 3u64]
+                c2 = c2 | c.occ_l0[row + 2u64]
+                c1 = c1 | c.occ_l0[row + 1u64]
+            }
+            if c3 != 0u32 {
+                return (bx << 2u32) + 3u32
+            }
+        }
+        by += 1u32
+    }
+    let off = if c3 != 0u32 {
+        3u32
+    } else if c2 != 0u32 {
+        2u32
+    } else if c1 != 0u32 {
+        1u32
+    } else {
+        0u32
+    }
+    (bx << 2u32) + off
+}
+
+fn tighten_y_min(c: voxel.Chunk, all: u64, by: u32) -> u32 noalloc {
+    let mut row_bits = (all >> int.widen(by << 3u32)) & 0xffu64
+    let y0: u64 = int.widen(by << 2u32)
+    let mut r0 = 0u32
+    let mut r1 = 0u32
+    let mut r2 = 0u32
+    while row_bits != 0u64 {
+        let bx: u64 = int.widen(int.trailing_zeros(row_bits))
+        row_bits = row_bits & (row_bits - 1u64)
+        let x0 = bx << 2u64
+        for dx in 0u64 .. 4u64 {
+            let x = x0 + dx
+            r0 = r0 | c.occ_l0[(y0 << 5u64) | x]
+            r1 = r1 | c.occ_l0[((y0 + 1u64) << 5u64) | x]
+            r2 = r2 | c.occ_l0[((y0 + 2u64) << 5u64) | x]
+        }
+        if r0 != 0u32 {
+            return by << 2u32
+        }
+    }
+    let off = if r0 != 0u32 {
+        0u32
+    } else if r1 != 0u32 {
+        1u32
+    } else if r2 != 0u32 {
+        2u32
+    } else {
+        3u32
+    }
+    (by << 2u32) + off
+}
+
+fn tighten_y_max(c: voxel.Chunk, all: u64, by: u32) -> u32 noalloc {
+    let mut row_bits = (all >> int.widen(by << 3u32)) & 0xffu64
+    let y0: u64 = int.widen(by << 2u32)
+    let mut r3 = 0u32
+    let mut r2 = 0u32
+    let mut r1 = 0u32
+    while row_bits != 0u64 {
+        let bx: u64 = int.widen(int.trailing_zeros(row_bits))
+        row_bits = row_bits & (row_bits - 1u64)
+        let x0 = bx << 2u64
+        for dx in 0u64 .. 4u64 {
+            let x = x0 + dx
+            r3 = r3 | c.occ_l0[((y0 + 3u64) << 5u64) | x]
+            r2 = r2 | c.occ_l0[((y0 + 2u64) << 5u64) | x]
+            r1 = r1 | c.occ_l0[((y0 + 1u64) << 5u64) | x]
+        }
+        if r3 != 0u32 {
+            return (by << 2u32) + 3u32
+        }
+    }
+    let off = if r3 != 0u32 {
+        3u32
+    } else if r2 != 0u32 {
+        2u32
+    } else if r1 != 0u32 {
+        1u32
+    } else {
+        0u32
+    }
+    (by << 2u32) + off
+}
+
+fn brick_z_or(c: voxel.Chunk, bz: u32) -> u32 noalloc {
+    let z_mask = 0xfu32 << (bz << 2u32)
+    let mut layer = c.occ_l1[bz]
+    let mut acc = 0u32
+    while layer != 0u64 {
+        let idx = int.trailing_zeros(layer)
+        layer = layer & (layer - 1u64)
+        let x0: u64 = int.widen((idx & 7u32) << 2u32)
+        let y0: u64 = int.widen((idx >> 3u32) << 2u32)
+        for dy in 0u64 .. 4u64 {
+            let row = ((y0 + dy) << 5u64) | x0
+            acc = acc
+                | c.occ_l0[row]
+                | c.occ_l0[row + 1u64]
+                | c.occ_l0[row + 2u64]
+                | c.occ_l0[row + 3u64]
+        }
+        if (acc & z_mask) == z_mask {
+            return z_mask
+        }
+    }
+    acc & z_mask
 }
 
 fn material_in(c: voxel.Chunk, vx: i32, vy: i32, vz: i32) -> u8 noalloc {
@@ -2281,6 +2460,327 @@ fn collide_round_voxels(
     )
 }
 
+fn col_from_slot(grid: VoxelGrid, slot: Option[u64], lx: u64, ly: u64) -> u32 noalloc {
+    match slot {
+        Some(ci) => voxel.chunk_col_occ(grid.chunks[ci], lx, ly),
+        None => 0u32,
+    }
+}
+
+fn voxel_key_eq(a: VoxelKey, b: VoxelKey) -> bool noalloc {
+    a.lo_x == b.lo_x
+        && a.lo_y == b.lo_y
+        && a.lo_z == b.lo_z
+        && a.hi_x == b.hi_x
+        && a.hi_y == b.hi_y
+        && a.hi_z == b.hi_z
+        && a.mask == b.mask
+}
+
+// Collect the distinct canonical voxel shapes in one chunk overlapping `r`.
+fn scan_chunk_keys(
+    grid: VoxelGrid,
+    mut memo: ChunkMemo,
+    ci: u64,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    r: VoxelQueryRange,
+    after: VoxelKey,
+    have_after: bool,
+    mut table: VoxelKeyTable,
+    mut last: VoxelKey,
+    mut first_x: i32,
+    mut first_y: i32,
+    mut first_z: i32,
+    mut have_last: bool,
+) noalloc {
+    let base_vx = cx * 32i32
+    let base_vy = cy * 32i32
+    let base_vz = cz * 32i32
+    let x0 = clamp_local(r.min_vx, base_vx)
+    let y0 = clamp_local(r.min_vy, base_vy)
+    let z0 = clamp_local(r.min_vz, base_vz)
+    let x1 = clamp_local(r.max_vx, base_vx)
+    let y1 = clamp_local(r.max_vy, base_vy)
+    let z1 = clamp_local(r.max_vz, base_vz)
+    let chunk = view grid.chunks[ci]
+    let mut l1_xy = 0u64
+    let mut bz = z0 >> 2u32
+    while bz <= (z1 >> 2u32) {
+        l1_xy = l1_xy | chunk.occ_l1[bz]
+        bz += 1u32
+    }
+    if l1_xy == 0u64 {
+        return
+    }
+    let ci_xp = if x1 == 31u32 {
+        chunk_slot(grid, mut memo, cx + 1i32, cy, cz)
+    } else {
+        None
+    }
+    let ci_xm = if x0 == 0u32 {
+        chunk_slot(grid, mut memo, cx - 1i32, cy, cz)
+    } else {
+        None
+    }
+    let ci_yp = if y1 == 31u32 {
+        chunk_slot(grid, mut memo, cx, cy + 1i32, cz)
+    } else {
+        None
+    }
+    let ci_ym = if y0 == 0u32 {
+        chunk_slot(grid, mut memo, cx, cy - 1i32, cz)
+    } else {
+        None
+    }
+    let ci_zp = if z1 == 31u32 {
+        chunk_slot(grid, mut memo, cx, cy, cz + 1i32)
+    } else {
+        None
+    }
+    let ci_zm = if z0 == 0u32 {
+        chunk_slot(grid, mut memo, cx, cy, cz - 1i32)
+    } else {
+        None
+    }
+    let z_mask = (0xffff_ffffu32 >> (31u32 - (z1 - z0))) << z0
+    let mixed = chunk.homogeneous_mat == voxel.HOMO_MIXED
+    let l0 = view chunk.occ_l0
+    let mats = view chunk.materials
+    let bx0 = x0 >> 2u32
+    let bx1 = x1 >> 2u32
+    let x_bits = ((1u64 << int.widen(bx1 - bx0 + 1u32)) - 1u64) << int.widen(bx0)
+    let mut by = y0 >> 2u32
+    while by <= (y1 >> 2u32) {
+        let mut row = (l1_xy >> int.widen(by << 3u32)) & x_bits
+        let ly0 = if (by << 2u32) > y0 {
+            by << 2u32
+        } else {
+            y0
+        }
+        let ly1 = if (by << 2u32) + 3u32 < y1 {
+            (by << 2u32) + 3u32
+        } else {
+            y1
+        }
+        while row != 0u64 {
+            let bx: u32 = int.trailing_zeros(row)
+            row = row & (row - 1u64)
+            let lx0 = if (bx << 2u32) > x0 {
+                bx << 2u32
+            } else {
+                x0
+            }
+            let lx1 = if (bx << 2u32) + 3u32 < x1 {
+                (bx << 2u32) + 3u32
+            } else {
+                x1
+            }
+            let mut ly = ly0
+            while ly <= ly1 {
+                let ly_u: u64 = int.widen(ly)
+                let vy = base_vy + int.truncate(ly)
+                let row_off = ly_u << 5u64
+                let mut lx = lx0
+                while lx <= lx1 {
+                    let lx_u: u64 = int.widen(lx)
+                    let col = if mixed {
+                        l0[row_off | lx_u]
+                    } else {
+                        0xffff_ffffu32
+                    }
+                    let bits = col & z_mask
+                    if bits == 0u32 {
+                        lx += 1u32
+                        continue
+                    }
+                    let vx = base_vx + int.truncate(lx)
+                    let xp = if lx < 31u32 {
+                        if mixed {
+                            l0[row_off | (lx_u + 1u64)]
+                        } else {
+                            0xffff_ffffu32
+                        }
+                    } else {
+                        col_from_slot(grid, ci_xp, 0u64, ly_u)
+                    }
+                    let xm = if lx > 0u32 {
+                        if mixed {
+                            l0[row_off | (lx_u - 1u64)]
+                        } else {
+                            0xffff_ffffu32
+                        }
+                    } else {
+                        col_from_slot(grid, ci_xm, 31u64, ly_u)
+                    }
+                    let yp = if ly < 31u32 {
+                        if mixed {
+                            l0[((ly_u + 1u64) << 5u64) | lx_u]
+                        } else {
+                            0xffff_ffffu32
+                        }
+                    } else {
+                        col_from_slot(grid, ci_yp, lx_u, 0u64)
+                    }
+                    let ym = if ly > 0u32 {
+                        if mixed {
+                            l0[((ly_u - 1u64) << 5u64) | lx_u]
+                        } else {
+                            0xffff_ffffu32
+                        }
+                    } else {
+                        col_from_slot(grid, ci_ym, lx_u, 31u64)
+                    }
+                    let zp = (col >> 1u32)
+                        | (
+                            if (bits & 0x8000_0000u32) != 0u32
+                                && (col_from_slot(grid, ci_zp, lx_u, ly_u) & 1u32) != 0u32 {
+                                0x8000_0000u32
+                            } else {
+                                0u32
+                            }
+                        )
+                    let zm = (col << 1u32)
+                        | (
+                            if (bits & 1u32) != 0u32
+                                && (col_from_slot(grid, ci_zm, lx_u, ly_u) & 0x8000_0000u32)
+                                    != 0u32 {
+                                1u32
+                            } else {
+                                0u32
+                            }
+                        )
+                    let mut exposed = bits & ~(xp & xm & yp & ym & zp & zm)
+                    if exposed == 0u32 {
+                        lx += 1u32
+                        continue
+                    }
+                    let mut seen_z16 = 0u32
+                    while exposed != 0u32 {
+                        let bit = exposed & int.wrapping_sub(0u32, exposed)
+                        let lz: u32 = int.trailing_zeros(exposed)
+                        exposed = exposed ^ bit
+                        let vz = base_vz + int.truncate(lz)
+                        let mut neighbors = 0u32
+                        if (xp & bit) != 0u32 {
+                            neighbors = neighbors | 1u32
+                        }
+                        if (xm & bit) != 0u32 {
+                            neighbors = neighbors | 2u32
+                        }
+                        if (yp & bit) != 0u32 {
+                            neighbors = neighbors | 4u32
+                        }
+                        if (ym & bit) != 0u32 {
+                            neighbors = neighbors | 8u32
+                        }
+                        if (zp & bit) != 0u32 {
+                            neighbors = neighbors | 16u32
+                        }
+                        if (zm & bit) != 0u32 {
+                            neighbors = neighbors | 32u32
+                        }
+                        let vi = (lx & 3u32) | ((ly & 3u32) << 2u32) | ((lz & 3u32) << 4u32)
+                        memo.known = memo.known | (1u64 << int.widen(vi))
+                        memo.voxels[vi] = [vx, vy, vz, int.truncate(neighbors)]
+                        if (neighbors & 48u32) == 48u32 {
+                            let zb = 1u32 << (neighbors & 15u32)
+                            if (seen_z16 & zb) != 0u32 {
+                                continue
+                            }
+                            seen_z16 = seen_z16 | zb
+                        }
+                        let k = voxel_key(r, vx, vy, vz, neighbors)
+                        if have_last
+                            && voxel_key_eq(k, last)
+                            && !voxel_before(vx, vy, vz, first_x, first_y, first_z) {
+                            continue
+                        }
+                        if !have_after || voxel_key_cmp(k, after) > 0i32 {
+                            let mat = if mixed {
+                                mats[(ly_u << 10u64) | (lx_u << 5u64) | int.widen(lz)]
+                            } else {
+                                chunk.homogeneous_mat
+                            }
+                            key_table_insert(mut table, k, vx, vy, vz, mat)
+                            last = k
+                            first_x = vx
+                            first_y = vy
+                            first_z = vz
+                            have_last = true
+                        }
+                    }
+                    lx += 1u32
+                }
+                ly += 1u32
+            }
+        }
+        by += 1u32
+    }
+}
+
+// Collect the distinct canonical voxel shapes in `r` (after `after` when `have_after` is set)
+// using column-wide bitwise neighbour masks.
+fn scan_hull_keys(
+    grid: VoxelGrid,
+    mut memo: ChunkMemo,
+    r: VoxelQueryRange,
+    after: VoxelKey,
+    have_after: bool,
+    mut table: VoxelKeyTable,
+) noalloc {
+    let r_cells = scanned_cells(r)
+    let min_cx = voxel.floor_div32(r.min_vx)
+    let min_cy = voxel.floor_div32(r.min_vy)
+    let min_cz = voxel.floor_div32(r.min_vz)
+    let max_cx = voxel.floor_div32(r.max_vx)
+    let max_cy = voxel.floor_div32(r.max_vy)
+    let max_cz = voxel.floor_div32(r.max_vz)
+    let mut last = VOXEL_KEY_ZERO
+    let mut first_x = 0i32
+    let mut first_y = 0i32
+    let mut first_z = 0i32
+    let mut have_last = false
+    let mut cy = min_cy
+    while cy <= max_cy {
+        let mut cz = min_cz
+        while cz <= max_cz {
+            let mut cx = min_cx
+            while cx <= max_cx {
+                let Some(ci) = chunk_slot(grid, mut memo, cx, cy, cz) else {
+                    cx += 1i32
+                    continue
+                }
+                if !cells_meet(r_cells, memo.solid[memo_place(cx, cy, cz)]) {
+                    cx += 1i32
+                    continue
+                }
+                scan_chunk_keys(
+                    grid,
+                    mut memo,
+                    ci,
+                    cx,
+                    cy,
+                    cz,
+                    r,
+                    after,
+                    have_after,
+                    mut table,
+                    mut last,
+                    mut first_x,
+                    mut first_y,
+                    mut first_z,
+                    mut have_last,
+                )
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+        cy += 1i32
+    }
+}
+
 // The per-canonical-shape narrow phase of a box or hull, given as the hull `sh`.
 fn collide_hull_faces(
     grid: VoxelGrid,
@@ -2299,33 +2799,7 @@ fn collide_hull_faces(
     loop {
         table.count = 0u32
         table.overflow = false
-        // The last shape put in the table and its first voxel so far: most neighbours repeat it.
-        let mut last = VOXEL_KEY_ZERO
-        let mut first = (0i32, 0i32, 0i32)
-        let mut have_last = false
-        scan_voxels(
-            grid,
-            mut memo,
-            voxel_size_m,
-            r,
-            kind,
-            xf,
-            fn(vx: i32, vy: i32, vz: i32, neighbors: u32, ci: u64) noalloc {
-                let k = voxel_key(r, vx, vy, vz, neighbors)
-                if have_last
-                    && voxel_key_cmp(k, last) == 0i32
-                    && !voxel_before(vx, vy, vz, first.0, first.1, first.2) {
-                    return
-                }
-                if !have_after || voxel_key_cmp(k, after) > 0i32 {
-                    let mat = material_in(grid.chunks[ci], vx, vy, vz)
-                    key_table_insert(mut table, k, vx, vy, vz, mat)
-                    last = k
-                    first = (vx, vy, vz)
-                    have_last = true
-                }
-            },
-        )
+        scan_hull_keys(grid, mut memo, r, after, have_after, mut table)
         let mut ti: u32 = 0u32
         while ti < table.count {
             add_cell_contacts(
