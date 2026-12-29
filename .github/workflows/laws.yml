@@ -37,6 +37,7 @@ jobs:
         hirsel.ai/physics@1/physics/p5_compound_ray_and_projectile_ordinals
         hirsel.ai/physics@1/physics/p1_compound_partition_preserves_mass_and_rest_height
         hirsel.ai/physics@1/physics/p6_compound_replace_wake_filter_and_recycle
+        hirsel.ai/physics@1/physics/bits_kept_child_pairs_match_a_new_search
         hirsel.ai/physics@1/physics/bits_random_compounds_replay_through_edits
         hirsel.ai/physics@1/physics/p7_many_solids_one_body_without_allocations
         hirsel.ai/physics@1/physics/p6_compound_contacts_keep_each_child_through_restore
