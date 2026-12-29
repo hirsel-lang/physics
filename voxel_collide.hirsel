@@ -175,10 +175,10 @@ fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
     let max_by = (63u32 - int.leading_zeros(all)) >> 3u32
     let min_bz = int.trailing_zeros(layers)
     let max_bz = 31u32 - int.leading_zeros(layers)
-    let min_lx = tighten_x_min(c, all, min_bx)
-    let max_lx = tighten_x_max(c, all, max_bx)
-    let min_ly = tighten_y_min(c, all, min_by)
-    let max_ly = tighten_y_max(c, all, max_by)
+    let min_lx = tighten_xy(c, all, min_bx, false, false)
+    let max_lx = tighten_xy(c, all, max_bx, false, true)
+    let min_ly = tighten_xy(c, all, min_by, true, false)
+    let max_ly = tighten_xy(c, all, max_by, true, true)
     let lo_z_bits = brick_z_or(c, min_bz)
     let hi_z_bits = if max_bz == min_bz {
         lo_z_bits
@@ -205,134 +205,84 @@ fn solid_cells(c: voxel.Chunk, x: i32, y: i32, z: i32) -> Cells noalloc {
     )
 }
 
-fn tighten_x_min(c: voxel.Chunk, all: u64, bx: u32) -> u32 noalloc {
-    let base: u64 = int.widen(bx << 2u32)
-    let mut c0 = 0u32
-    let mut c1 = 0u32
-    let mut c2 = 0u32
-    let mut by = 0u32
-    while by < 8u32 {
-        if ((all >> int.widen((by << 3u32) | bx)) & 1u64) != 0u64 {
-            let y0: u64 = int.widen(by << 2u32)
-            for dy in 0u64 .. 4u64 {
-                let row = ((y0 + dy) << 5u64) | base
-                c0 = c0 | c.occ_l0[row]
-                c1 = c1 | c.occ_l0[row + 1u64]
-                c2 = c2 | c.occ_l0[row + 2u64]
-            }
-            if c0 != 0u32 {
-                return bx << 2u32
-            }
-        }
-        by += 1u32
+fn tighten_xy(c: voxel.Chunk, all: u64, brick: u32, is_y: bool, want_max: bool) -> u32 noalloc {
+    let mut bits = if is_y {
+        (all >> int.widen(brick << 3u32)) & 0xffu64
+    } else {
+        (all >> int.widen(brick)) & 0x0101_0101_0101_0101u64
     }
-    let off = if c0 != 0u32 {
+    let step: u64 = if is_y {
+        32u64
+    } else {
+        1u64
+    }
+    let cross: u64 = if is_y {
+        1u64
+    } else {
+        32u64
+    }
+    let o0 = if want_max {
+        3u64 * step
+    } else {
+        0u64
+    }
+    let o1 = if want_max {
+        2u64 * step
+    } else {
+        step
+    }
+    let o2 = if want_max {
+        step
+    } else {
+        2u64 * step
+    }
+    let brick_u: u64 = int.widen(brick)
+    let mut s0 = 0u32
+    let mut s1 = 0u32
+    let mut s2 = 0u32
+    while bits != 0u64 {
+        let tz: u64 = int.widen(int.trailing_zeros(bits))
+        bits = bits & (bits - 1u64)
+        let other = if is_y {
+            tz
+        } else {
+            tz >> 3u64
+        }
+        let base = if is_y {
+            (brick_u << 7u64) | (other << 2u64)
+        } else {
+            (other << 7u64) | (brick_u << 2u64)
+        }
+        for d in 0u64 .. 4u64 {
+            let row = base + d * cross
+            s0 = s0 | c.occ_l0[row + o0]
+            s1 = s1 | c.occ_l0[row + o1]
+            s2 = s2 | c.occ_l0[row + o2]
+        }
+        if s0 != 0u32 {
+            return (brick << 2u32)
+                + if want_max {
+                    3u32
+                } else {
+                    0u32
+                }
+        }
+    }
+    let off = if s0 != 0u32 {
         0u32
-    } else if c1 != 0u32 {
+    } else if s1 != 0u32 {
         1u32
-    } else if c2 != 0u32 {
+    } else if s2 != 0u32 {
         2u32
     } else {
         3u32
     }
-    (bx << 2u32) + off
-}
-
-fn tighten_x_max(c: voxel.Chunk, all: u64, bx: u32) -> u32 noalloc {
-    let base: u64 = int.widen(bx << 2u32)
-    let mut c3 = 0u32
-    let mut c2 = 0u32
-    let mut c1 = 0u32
-    let mut by = 0u32
-    while by < 8u32 {
-        if ((all >> int.widen((by << 3u32) | bx)) & 1u64) != 0u64 {
-            let y0: u64 = int.widen(by << 2u32)
-            for dy in 0u64 .. 4u64 {
-                let row = ((y0 + dy) << 5u64) | base
-                c3 = c3 | c.occ_l0[row + 3u64]
-                c2 = c2 | c.occ_l0[row + 2u64]
-                c1 = c1 | c.occ_l0[row + 1u64]
-            }
-            if c3 != 0u32 {
-                return (bx << 2u32) + 3u32
-            }
+    (brick << 2u32)
+        + if want_max {
+            3u32 - off
+        } else {
+            off
         }
-        by += 1u32
-    }
-    let off = if c3 != 0u32 {
-        3u32
-    } else if c2 != 0u32 {
-        2u32
-    } else if c1 != 0u32 {
-        1u32
-    } else {
-        0u32
-    }
-    (bx << 2u32) + off
-}
-
-fn tighten_y_min(c: voxel.Chunk, all: u64, by: u32) -> u32 noalloc {
-    let mut row_bits = (all >> int.widen(by << 3u32)) & 0xffu64
-    let y0: u64 = int.widen(by << 2u32)
-    let mut r0 = 0u32
-    let mut r1 = 0u32
-    let mut r2 = 0u32
-    while row_bits != 0u64 {
-        let bx: u64 = int.widen(int.trailing_zeros(row_bits))
-        row_bits = row_bits & (row_bits - 1u64)
-        let x0 = bx << 2u64
-        for dx in 0u64 .. 4u64 {
-            let x = x0 + dx
-            r0 = r0 | c.occ_l0[(y0 << 5u64) | x]
-            r1 = r1 | c.occ_l0[((y0 + 1u64) << 5u64) | x]
-            r2 = r2 | c.occ_l0[((y0 + 2u64) << 5u64) | x]
-        }
-        if r0 != 0u32 {
-            return by << 2u32
-        }
-    }
-    let off = if r0 != 0u32 {
-        0u32
-    } else if r1 != 0u32 {
-        1u32
-    } else if r2 != 0u32 {
-        2u32
-    } else {
-        3u32
-    }
-    (by << 2u32) + off
-}
-
-fn tighten_y_max(c: voxel.Chunk, all: u64, by: u32) -> u32 noalloc {
-    let mut row_bits = (all >> int.widen(by << 3u32)) & 0xffu64
-    let y0: u64 = int.widen(by << 2u32)
-    let mut r3 = 0u32
-    let mut r2 = 0u32
-    let mut r1 = 0u32
-    while row_bits != 0u64 {
-        let bx: u64 = int.widen(int.trailing_zeros(row_bits))
-        row_bits = row_bits & (row_bits - 1u64)
-        let x0 = bx << 2u64
-        for dx in 0u64 .. 4u64 {
-            let x = x0 + dx
-            r3 = r3 | c.occ_l0[((y0 + 3u64) << 5u64) | x]
-            r2 = r2 | c.occ_l0[((y0 + 2u64) << 5u64) | x]
-            r1 = r1 | c.occ_l0[((y0 + 1u64) << 5u64) | x]
-        }
-        if r3 != 0u32 {
-            return (by << 2u32) + 3u32
-        }
-    }
-    let off = if r3 != 0u32 {
-        3u32
-    } else if r2 != 0u32 {
-        2u32
-    } else if r1 != 0u32 {
-        1u32
-    } else {
-        0u32
-    }
-    (by << 2u32) + off
 }
 
 fn brick_z_or(c: voxel.Chunk, bz: u32) -> u32 noalloc {
@@ -384,13 +334,13 @@ fn solid_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32) -> 
     }
 }
 
-// The neighbour bits of a solid voxel; those of a buried one for air.
-fn neighbors_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32) -> u32 noalloc {
-    let i: u32 = int.truncate((vx & 3i32) | ((vy & 3i32) << 2i32) | ((vz & 3i32) << 4i32))
-    let v = memo.voxels[i]
-    if (memo.known >> int.widen(i)) & 1u64 != 0u64 && v[0] == vx && v[1] == vy && v[2] == vz {
-        return int.truncate(v[3])
-    }
+fn neighbors_at_miss(
+    grid: VoxelGrid,
+    mut memo: ChunkMemo,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+) -> u32 noalloc {
     let Some(
         ci,
     ) = chunk_slot(
@@ -410,6 +360,16 @@ fn neighbors_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32)
         return NEIGHBORS_ALL_SOLID
     }
     neighbor_mask(grid, mut memo, ci, vx, vy, vz, lx, ly, lz, col)
+}
+
+// The neighbour bits of a solid voxel; those of a buried one for air.
+fn neighbors_at(grid: VoxelGrid, mut memo: ChunkMemo, vx: i32, vy: i32, vz: i32) -> u32 noalloc {
+    let i: u32 = int.truncate((vx & 3i32) | ((vy & 3i32) << 2i32) | ((vz & 3i32) << 4i32))
+    let v = memo.voxels[i]
+    if (memo.known >> int.widen(i)) & 1u64 != 0u64 && v[0] == vx && v[1] == vy && v[2] == vz {
+        return int.truncate(v[3])
+    }
+    neighbors_at_miss(grid, mut memo, vx, vy, vz)
 }
 
 // Whether a voxel of the range is solid.
@@ -814,35 +774,27 @@ pub const VOXEL_CONTACT_GROUPS_EMPTY: VoxelContactGroups = VoxelContactGroups(
     ],
 )
 
-// Reduce a coplanar group to at most 4 points: Box3D's perimeter reduction, then the deepest point
-// in place of the shallowest kept one when the perimeter missed it. A round shape resting on
-// several voxels is deepest in the middle of its patch, not on its outline.
+// Reduce a coplanar group to at most 4 points using `work`: Box3D's perimeter reduction, then the
+// deepest point in place of the shallowest kept one when the perimeter missed it. A round shape
+// resting on several voxels is deepest in the middle of its patch, not on its outline.
 fn reduce_group_points(
     normal: math.Vec3,
     pts: Inline[narrowphase.LocalManifoldPoint, 16],
     cnt: u32,
+    mut work: narrowphase.HullWork,
 ) -> narrowphase.LocalManifold noalloc {
+    let mut reduced = narrowphase.LOCAL_MANIFOLD_EMPTY
     if cnt <= 4u32 {
-        let mut all = narrowphase.LOCAL_MANIFOLD_EMPTY
-        all.normal = normal
-        all.point_count = cnt
+        reduced.normal = normal
+        reduced.point_count = cnt
         let mut ai: u32 = 0u32
         while ai < cnt {
-            all.points[ai] = pts[ai]
+            reduced.points[ai] = pts[ai]
             ai += 1u32
         }
-        return all
+        return reduced
     }
-    let mut work: Inline[
-        narrowphase.LocalManifoldPoint,
-        32,
-    ] = [narrowphase.LOCAL_MANIFOLD_POINT_ZERO; 32]
-    let mut wi: u32 = 0u32
-    while wi < cnt {
-        work[wi] = pts[wi]
-        wi += 1u32
-    }
-    let mut reduced = narrowphase.reduce_manifold_points(normal, work, cnt)
+    narrowphase.reduce_points_16(normal, pts, cnt, mut work, mut reduced)
     if reduced.point_count == 0u32 {
         return reduced
     }
@@ -917,6 +869,18 @@ fn group_for_plane(
     fresh
 }
 
+fn compact_group(mut g: VoxelContactGroups, gi: u32) -> u32 noalloc {
+    let mut work = narrowphase.NO_WORK
+    let comp = reduce_group_points(g.normal[gi], g.pts[gi], g.pt_count[gi], mut work)
+    let mut k: u32 = 0u32
+    while k < comp.point_count {
+        g.pts[gi][k] = comp.points[k]
+        k += 1u32
+    }
+    g.pt_count[gi] = comp.point_count
+    comp.point_count
+}
+
 fn push_group_point(
     mut g: VoxelContactGroups,
     gi: u32,
@@ -924,14 +888,7 @@ fn push_group_point(
 ) noalloc {
     let mut cnt = g.pt_count[gi]
     if cnt >= 16u32 {
-        let comp = reduce_group_points(g.normal[gi], g.pts[gi], cnt)
-        let mut k: u32 = 0u32
-        while k < comp.point_count {
-            g.pts[gi][k] = comp.points[k]
-            k += 1u32
-        }
-        cnt = comp.point_count
-        g.pt_count[gi] = cnt
+        cnt = compact_group(mut g, gi)
     }
     if cnt < 16u32 {
         g.pts[gi][cnt] = pt
@@ -1165,60 +1122,6 @@ fn add_ends_voxel_contacts(
     }
 }
 
-// Reduce a coplanar group using `work` to avoid allocating temporary reduction buffers.
-fn reduce_group_points_in_work(
-    normal: math.Vec3,
-    pts: Inline[narrowphase.LocalManifoldPoint, 16],
-    cnt: u32,
-    mut work: narrowphase.HullWork,
-) -> narrowphase.LocalManifold noalloc {
-    let mut reduced = narrowphase.LOCAL_MANIFOLD_EMPTY
-    if cnt <= 4u32 {
-        reduced.normal = normal
-        reduced.point_count = cnt
-        let mut ai: u32 = 0u32
-        while ai < cnt {
-            reduced.points[ai] = pts[ai]
-            ai += 1u32
-        }
-        return reduced
-    }
-    narrowphase.reduce_points_16(normal, pts, cnt, mut work, mut reduced)
-    if reduced.point_count == 0u32 {
-        return reduced
-    }
-    let mut deepest: u32 = 0u32
-    let mut i: u32 = 1u32
-    while i < cnt {
-        if float.lt(pts[i].separation, pts[deepest].separation) {
-            deepest = i
-        }
-        i += 1u32
-    }
-    let mut shallowest: u32 = 0u32
-    let mut kept_min = reduced.points[0].separation
-    let mut k: u32 = 1u32
-    while k < reduced.point_count {
-        let sep = reduced.points[k].separation
-        if float.lt(sep, kept_min) {
-            kept_min = sep
-        }
-        if float.gt(sep, reduced.points[shallowest].separation) {
-            shallowest = k
-        }
-        k += 1u32
-    }
-    if float.lt(pts[deepest].separation, kept_min - DEEPEST_POINT_SLACK) {
-        if reduced.point_count < 4u32 {
-            reduced.points[reduced.point_count] = pts[deepest]
-            reduced.point_count = reduced.point_count + 1u32
-        } else {
-            reduced.points[shallowest] = pts[deepest]
-        }
-    }
-    reduced
-}
-
 // Reduce group `gi` to at most 4 contact points and write its merged manifold to `out`. Returns
 // false, leaving `out` alone, when no point is left. Points of `out` past its count are not cleared.
 fn merge_group(
@@ -1233,7 +1136,7 @@ fn merge_group(
     if cnt == 0u32 {
         return false
     }
-    let reduced = reduce_group_points_in_work(g.normal[gi], g.pts[gi], cnt, mut work)
+    let reduced = reduce_group_points(g.normal[gi], g.pts[gi], cnt, mut work)
     if reduced.point_count == 0u32 {
         return false
     }
@@ -1698,6 +1601,53 @@ fn floor_eight(x: contact.Lane8) -> Inline[u32, 8] noalloc {
     out
 }
 
+// `find_member_in` querying `grid` and `memo` directly without a callback, so it can inline into
+// the four-point box path.
+fn find_member_grid(
+    grid: VoxelGrid,
+    mut memo: ChunkMemo,
+    members: Cells,
+    x0_raw: i32,
+    x1_raw: i32,
+    y0_raw: i32,
+    y1_raw: i32,
+    z0_raw: i32,
+    z1_raw: i32,
+    mask: u32,
+) -> Option[(i32, i32, i32)] noalloc {
+    let x0 = higher(x0_raw, members.min_x)
+    let x1 = lower(x1_raw, members.max_x)
+    if x0 > x1 {
+        return None
+    }
+    let y0 = higher(y0_raw, members.min_y)
+    let y1 = lower(y1_raw, members.max_y)
+    if y0 > y1 {
+        return None
+    }
+    let z0 = higher(z0_raw, members.min_z)
+    let z1 = lower(z1_raw, members.max_z)
+    if z0 > z1 {
+        return None
+    }
+    let mut vy = y0
+    while vy <= y1 {
+        let mut vz = z0
+        while vz <= z1 {
+            let mut vx = x0
+            while vx <= x1 {
+                if neighbors_at(grid, mut memo, vx, vy, vz) == mask {
+                    return Some((vx, vy, vz))
+                }
+                vx += 1i32
+            }
+            vz += 1i32
+        }
+        vy += 1i32
+    }
+    None
+}
+
 // The first voxel of `members`, in Y, Z, X order, whose cell grown by MEMBER_TOLERANCE holds `p` and
 // whose neighbour bits are `mask`. Points of a grown canonical shape that no member voxel holds lie
 // over air or over another shape's voxels, and are dropped. `neighbors` gives the neighbour bits of a
@@ -1722,11 +1672,20 @@ fn member_voxel(
     ])
     let cells = floor_eight(simd.mul(side, simd.splat(inv_voxel_size)))
     let x0 = higher(int.truncate(cells[0]), members.min_x)
-    let y0 = higher(int.truncate(cells[1]), members.min_y)
-    let z0 = higher(int.truncate(cells[2]), members.min_z)
     let x1 = lower(int.truncate(cells[4]), members.max_x)
+    if x0 > x1 {
+        return None
+    }
+    let y0 = higher(int.truncate(cells[1]), members.min_y)
     let y1 = lower(int.truncate(cells[5]), members.max_y)
+    if y0 > y1 {
+        return None
+    }
+    let z0 = higher(int.truncate(cells[2]), members.min_z)
     let z1 = lower(int.truncate(cells[6]), members.max_z)
+    if z0 > z1 {
+        return None
+    }
     let mut vy = y0
     while vy <= y1 {
         let mut vz = z0
@@ -1743,6 +1702,233 @@ fn member_voxel(
         vy += 1i32
     }
     None
+}
+
+const CARDINAL_DIRS: Inline[
+    math.Vec3,
+    6,
+] = [
+    math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
+    math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
+    math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
+    math3d.Vec3(x: 0.0, y: -1.0, z: 0.0),
+    math3d.Vec3(x: 0.0, y: 0.0, z: 1.0),
+    math3d.Vec3(x: 0.0, y: 0.0, z: -1.0),
+]
+
+fn canonical_cell_box(k: VoxelKey, size: f32) -> (math.Vec3, math.Vec3) noalloc {
+    let lo_x: f32 = float.from_int(k.lo_x)
+    let lo_y: f32 = float.from_int(k.lo_y)
+    let lo_z: f32 = float.from_int(k.lo_z)
+    let hi_x: f32 = float.from_int(k.hi_x + 1i32)
+    let hi_y: f32 = float.from_int(k.hi_y + 1i32)
+    let hi_z: f32 = float.from_int(k.hi_z + 1i32)
+    let bmin = math3d.Vec3(x: lo_x * size, y: lo_y * size, z: lo_z * size)
+    let bmax = math3d.Vec3(x: hi_x * size, y: hi_y * size, z: hi_z * size)
+    (math.v3_scale(0.5, math.v3_add(bmin, bmax)), math.v3_scale(0.5, math.v3_sub(bmax, bmin)))
+}
+
+fn clamped_normal_in_range(
+    cn: math.Vec3,
+    supp: math.Vec3,
+    cc: math.Vec3,
+    ch: math.Vec3,
+) -> bool noalloc {
+    let ext = (ch.x * math.abs_f32(cn.x) + ch.y * math.abs_f32(cn.y)) + ch.z * math.abs_f32(cn.z)
+    let dot = ((supp.x - cc.x) * cn.x + (supp.y - cc.y) * cn.y) + (supp.z - cc.z) * cn.z
+    float.le(dot - ext - math.VOXEL_REST_OFFSET, math.SPECULATIVE_DISTANCE)
+}
+
+fn add_cell_fallback(
+    mut g: VoxelContactGroups,
+    r: VoxelQueryRange,
+    inv_voxel_size: f32,
+    k: VoxelKey,
+    mat_id: u8,
+    cc: math.Vec3,
+    ch: math.Vec3,
+    support: scoped fn(math.Vec3) -> math.Vec3 noalloc,
+    neighbors: scoped fn(i32, i32, i32) -> u32 noalloc,
+) noalloc {
+    let mut best_sep: f32 = -math.FLT_MAX
+    let mut clamped_n = math.VEC3_AXIS_Y
+    let mut fb_pt = cc
+    let mut di: u32 = 0u32
+    while di < 6u32 {
+        if (k.mask & (1u32 << di)) == 0u32 {
+            let d = CARDINAL_DIRS[di]
+            let sp = support(math.v3_neg(d))
+            let sep = math.v3_dot(math.v3_sub(sp, cc), d) -
+                math.v3_dot(ch, math.v3_abs(d)) -
+                math.VOXEL_REST_OFFSET
+            if float.gt(sep, best_sep) {
+                best_sep = sep
+                clamped_n = d
+                fb_pt = sp
+            }
+        }
+        di += 1u32
+    }
+    if !float.gt(best_sep, -math.FLT_MAX) || !float.le(best_sep, math.SPECULATIVE_DISTANCE) {
+        return
+    }
+    let axis_b = normal_axis_bucket(clamped_n)
+    let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
+    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
+    let members = member_cells(r, k)
+    let on_voxel = math.v3_mul_sub(fb_pt, best_sep, clamped_n)
+    if let Some((mx, my, mz)) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
+        let gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
+        if gi != NO_GROUP {
+            push_group_point(
+                mut g,
+                gi,
+                narrowphase.LocalManifoldPoint(
+                    point: fb_pt,
+                    separation: best_sep,
+                    feature_id: pack_voxel_feature(mx, my, mz, axis_b, 0u32),
+                ),
+            )
+        }
+    }
+}
+
+fn keep_penetrating_point(
+    size: f32,
+    back_off: math.Vec3,
+    raw_n: math.Vec3,
+    mx: i32,
+    my: i32,
+    mz: i32,
+    lsep: f32,
+    push_dir: math.Vec3,
+) -> bool noalloc {
+    let fx: f32 = float.from_int(mx)
+    let fy: f32 = float.from_int(my)
+    let fz: f32 = float.from_int(mz)
+    let bx = (fx + 0.5) * size - back_off.x - push_dir.x
+    let by = (fy + 0.5) * size - back_off.y - push_dir.y
+    let bz = (fz + 0.5) * size - back_off.z - push_dir.z
+    float.lt((bx * raw_n.x + by * raw_n.y) + bz * raw_n.z, lsep)
+}
+
+fn push_cell_contact(
+    mut g: VoxelContactGroups,
+    mut opened: bool,
+    mut gi: u32,
+    axis_b: u32,
+    plane_d: f32,
+    clamped_n: math.Vec3,
+    mat_id: u8,
+    mx: i32,
+    my: i32,
+    mz: i32,
+    pt: math.Vec3,
+    pt_sep: f32,
+    point_idx: u32,
+) noalloc {
+    if !opened {
+        opened = true
+        gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
+    }
+    if gi != NO_GROUP {
+        push_group_point(
+            mut g,
+            gi,
+            narrowphase.LocalManifoldPoint(
+                point: pt,
+                separation: pt_sep,
+                feature_id: pack_voxel_feature(mx, my, mz, axis_b, point_idx),
+            ),
+        )
+    }
+}
+
+fn add_cell_points_scalar(
+    mut g: VoxelContactGroups,
+    cm: narrowphase.ClipManifold,
+    r: VoxelQueryRange,
+    k: VoxelKey,
+    mat_id: u8,
+    size: f32,
+    inv_voxel_size: f32,
+    cc: math.Vec3,
+    ch: math.Vec3,
+    raw_n: math.Vec3,
+    clamped_n: math.Vec3,
+    support: scoped fn(math.Vec3) -> math.Vec3 noalloc,
+    neighbors: scoped fn(i32, i32, i32) -> u32 noalloc,
+) noalloc {
+    let axis_b = normal_axis_bucket(clamped_n)
+    let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
+    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
+    let members = member_cells(r, k)
+    let same_normal = float.ge(math.v3_dot(raw_n, clamped_n), 0.9999)
+    let half_voxel = 0.5 * size
+    let back_off = math3d.Vec3(
+        x: half_voxel * sign_f32(raw_n.x),
+        y: half_voxel * sign_f32(raw_n.y),
+        z: half_voxel * sign_f32(raw_n.z),
+    )
+    let mut opened = false
+    let mut gi = NO_GROUP
+    let mut have_push = false
+    let mut push_dir = math.VEC3_ZERO
+    let mut i: u32 = 0u32
+    while i < cm.point_count {
+        let lp = cm.points[i]
+        let pt = math.v3_add(lp.point, cc)
+        let pt_sep = if same_normal {
+            lp.separation - math.VOXEL_REST_OFFSET
+        } else {
+            math.v3_dot(math.v3_sub(pt, cc), clamped_n) - face_ext - math.VOXEL_REST_OFFSET
+        }
+        if float.le(pt_sep, math.SPECULATIVE_DISTANCE) {
+            let on_voxel = math.v3_mul_sub(pt, 0.5 * lp.separation, raw_n)
+            if let Some(
+                (mx, my, mz),
+            ) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
+                let mut keep = true
+                if float.lt(lp.separation, 0.0) {
+                    if !have_push {
+                        have_push = true
+                        push_dir = support(raw_n)
+                    }
+                    keep = keep_penetrating_point(
+                        size,
+                        back_off,
+                        raw_n,
+                        mx,
+                        my,
+                        mz,
+                        lp.separation,
+                        push_dir,
+                    )
+                    if !keep {
+                        g.guard_dropped += 1u32
+                    }
+                }
+                if keep {
+                    push_cell_contact(
+                        mut g,
+                        mut opened,
+                        mut gi,
+                        axis_b,
+                        plane_d,
+                        clamped_n,
+                        mat_id,
+                        mx,
+                        my,
+                        mz,
+                        pt,
+                        pt_sep,
+                        i,
+                    )
+                }
+            }
+        }
+        i += 1u32
+    }
 }
 
 fn sign_f32(x: f32) -> f32 noalloc {
@@ -1823,16 +2009,7 @@ fn add_cell_contacts(
     g.narrowphase_tests += 1u32
     let size = voxel_size_m
     let inv_voxel_size = 1.0 / size
-    let lo_x: f32 = float.from_int(k.lo_x)
-    let lo_y: f32 = float.from_int(k.lo_y)
-    let lo_z: f32 = float.from_int(k.lo_z)
-    let hi_x: f32 = float.from_int(k.hi_x + 1i32)
-    let hi_y: f32 = float.from_int(k.hi_y + 1i32)
-    let hi_z: f32 = float.from_int(k.hi_z + 1i32)
-    let bmin = math3d.Vec3(x: lo_x * size, y: lo_y * size, z: lo_z * size)
-    let bmax = math3d.Vec3(x: hi_x * size, y: hi_y * size, z: hi_z * size)
-    let cc = math.v3_scale(0.5, math.v3_add(bmin, bmax))
-    let ch = math.v3_scale(0.5, math.v3_sub(bmax, bmin))
+    let (cc, ch) = canonical_cell_box(k, size)
     let rel = math.Transform(p: math.v3_sub(xf.p, cc), q: xf.q)
     shape.resize_box_faces(mut cell.hull, ch)
     narrowphase.collide_hulls_clipped(mut cell.clip, cell.hull, shape_hull, rel, mut cell.work)
@@ -1843,148 +2020,47 @@ fn add_cell_contacts(
     let raw_n = cm.normal
     let mut have_clamped = false
     let mut clamped_n = raw_n
-    let mut used_fallback = false
-    let mut fb_sep: f32 = 0.0
-    let mut fb_pt = cc
     if let Some(cn) = clamp_normal_by_mask(k.mask, raw_n) {
-        // Measured from the support along the clamped normal, as in `clamp_voxel_contact_normal`.
-        let ext = math.v3_dot(ch, math.v3_abs(cn))
-        let supp = shape.shape_support(kind, xf, math.v3_neg(cn))
-        let sep = math.v3_dot(math.v3_sub(supp, cc), cn) - ext - math.VOXEL_REST_OFFSET
-        if float.le(sep, math.SPECULATIVE_DISTANCE) {
+        if clamped_normal_in_range(cn, shape.shape_support(kind, xf, math.v3_neg(cn)), cc, ch) {
             have_clamped = true
             clamped_n = cn
         }
     }
-    if !have_clamped && float.lt(cm.points[0].separation, 0.0) {
-        // Deep inside: the nearest face of the grown box that air exposes.
-        let dirs: Inline[
-            math.Vec3,
-            6,
-        ] = [
-            math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
-            math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
-            math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
-            math3d.Vec3(x: 0.0, y: -1.0, z: 0.0),
-            math3d.Vec3(x: 0.0, y: 0.0, z: 1.0),
-            math3d.Vec3(x: 0.0, y: 0.0, z: -1.0),
-        ]
-        let mut best_sep: f32 = -math.FLT_MAX
-        let mut di: u32 = 0u32
-        while di < 6u32 {
-            if (k.mask & (1u32 << di)) == 0u32 {
-                let d = dirs[di]
-                let sp = shape.shape_support(kind, xf, math.v3_neg(d))
-                let sep = math.v3_dot(math.v3_sub(sp, cc), d) -
-                    math.v3_dot(ch, math.v3_abs(d)) -
-                    math.VOXEL_REST_OFFSET
-                if float.gt(sep, best_sep) {
-                    best_sep = sep
-                    clamped_n = d
-                    fb_pt = sp
-                }
-            }
-            di += 1u32
-        }
-        if float.gt(best_sep, -math.FLT_MAX) && float.le(best_sep, math.SPECULATIVE_DISTANCE) {
-            have_clamped = true
-            used_fallback = true
-            fb_sep = best_sep
-        }
-    }
     if !have_clamped {
+        if float.lt(cm.points[0].separation, 0.0) {
+            add_cell_fallback(
+                mut g,
+                r,
+                inv_voxel_size,
+                k,
+                mat_id,
+                cc,
+                ch,
+                fn(dir: math.Vec3) -> math.Vec3 noalloc {
+                    shape.shape_support(kind, xf, dir)
+                },
+                neighbors,
+            )
+        }
         return
     }
-    let axis_b = normal_axis_bucket(clamped_n)
-    let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
-    // The first point that stays opens the group.
-    let mut opened = false
-    let mut gi = NO_GROUP
-    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
-    let members = member_cells(r, k)
-    if used_fallback {
-        let on_voxel = math.v3_mul_sub(fb_pt, fb_sep, clamped_n)
-        if let Some(
-            (mx, my, mz),
-        ) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
-            gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-            if gi != NO_GROUP {
-                push_group_point(
-                    mut g,
-                    gi,
-                    narrowphase.LocalManifoldPoint(
-                        point: fb_pt,
-                        separation: fb_sep,
-                        feature_id: pack_voxel_feature(mx, my, mz, axis_b, 0u32),
-                    ),
-                )
-            }
-        }
-    } else {
-        let half_voxel = 0.5 * size
-        let mut push_dir = math.VEC3_ZERO
-        let mut have_push = false
-        let mut i: u32 = 0u32
-        while i < cm.point_count {
-            let lp = cm.points[i]
-            let pt = math.v3_add(lp.point, cc)
-            let pt_sep = if float.ge(math.v3_dot(raw_n, clamped_n), 0.9999) {
-                lp.separation - math.VOXEL_REST_OFFSET
-            } else {
-                math.v3_dot(math.v3_sub(pt, cc), clamped_n) - face_ext - math.VOXEL_REST_OFFSET
-            }
-            if float.le(pt_sep, math.SPECULATIVE_DISTANCE) {
-                let on_voxel = math.v3_mul_sub(pt, 0.5 * lp.separation, raw_n)
-                if let Some(
-                    (mx, my, mz),
-                ) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
-                    let mut keep = true
-                    if float.lt(lp.separation, 0.0) {
-                        let fx: f32 = float.from_int(mx)
-                        let fy: f32 = float.from_int(my)
-                        let fz: f32 = float.from_int(mz)
-                        let vc = math3d.Vec3(
-                            x: (fx + 0.5) * size,
-                            y: (fy + 0.5) * size,
-                            z: (fz + 0.5) * size,
-                        )
-                        let back = math3d.Vec3(
-                            x: vc.x - half_voxel * sign_f32(raw_n.x),
-                            y: vc.y - half_voxel * sign_f32(raw_n.y),
-                            z: vc.z - half_voxel * sign_f32(raw_n.z),
-                        )
-                        if !have_push {
-                            have_push = true
-                            push_dir = shape.shape_support(kind, xf, raw_n)
-                        }
-                        let other_way = math.v3_dot(math.v3_sub(back, push_dir), raw_n)
-                        keep = float.lt(other_way, lp.separation)
-                        if !keep {
-                            g.guard_dropped += 1u32
-                        }
-                    }
-                    if keep {
-                        if !opened {
-                            opened = true
-                            gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-                        }
-                        if gi != NO_GROUP {
-                            push_group_point(
-                                mut g,
-                                gi,
-                                narrowphase.LocalManifoldPoint(
-                                    point: pt,
-                                    separation: pt_sep,
-                                    feature_id: pack_voxel_feature(mx, my, mz, axis_b, i),
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-            i += 1u32
-        }
-    }
+    add_cell_points_scalar(
+        mut g,
+        cm,
+        r,
+        k,
+        mat_id,
+        size,
+        inv_voxel_size,
+        cc,
+        ch,
+        raw_n,
+        clamped_n,
+        fn(dir: math.Vec3) -> math.Vec3 noalloc {
+            shape.shape_support(kind, xf, dir)
+        },
+        neighbors,
+    )
 }
 
 // Squared distance below which the box [lo, hi] on one axis cannot be nearer to a segment spanning
@@ -2868,154 +2944,6 @@ fn scan_hull_keys(
     }
 }
 
-// `shape.shape_support` specialized for a box without matching on `ShapeKind`.
-fn box_support(h: math.Vec3, xf: math.Transform, dir: math.Vec3) -> math.Vec3 noalloc {
-    let local_dir = math.q_inv_rotate(xf.q, dir)
-    let local_pt = math3d.Vec3(
-        x: if float.ge(local_dir.x, 0.0) {
-            h.x
-        } else {
-            -h.x
-        },
-        y: if float.ge(local_dir.y, 0.0) {
-            h.y
-        } else {
-            -h.y
-        },
-        z: if float.ge(local_dir.z, 0.0) {
-            h.z
-        } else {
-            -h.z
-        },
-    )
-    math.tf_point(xf, local_pt)
-}
-
-// `member_voxel` querying `grid` and `memo` directly without a closure callback.
-fn member_voxel_grid(
-    grid: VoxelGrid,
-    mut memo: ChunkMemo,
-    members: Cells,
-    inv_voxel_size: f32,
-    mask: u32,
-    p: math.Vec3,
-) -> Option[(i32, i32, i32)] noalloc {
-    let side: contact.Lane8 = simd
-        .from([
-        p.x - MEMBER_TOLERANCE,
-        p.y - MEMBER_TOLERANCE,
-        p.z - MEMBER_TOLERANCE,
-        0.0f32,
-        p.x + MEMBER_TOLERANCE,
-        p.y + MEMBER_TOLERANCE,
-        p.z + MEMBER_TOLERANCE,
-        0.0,
-    ])
-    let cells = floor_eight(simd.mul(side, simd.splat(inv_voxel_size)))
-    let x0 = higher(int.truncate(cells[0]), members.min_x)
-    let x1 = lower(int.truncate(cells[4]), members.max_x)
-    if x0 > x1 {
-        return None
-    }
-    let y0 = higher(int.truncate(cells[1]), members.min_y)
-    let y1 = lower(int.truncate(cells[5]), members.max_y)
-    if y0 > y1 {
-        return None
-    }
-    let z0 = higher(int.truncate(cells[2]), members.min_z)
-    let z1 = lower(int.truncate(cells[6]), members.max_z)
-    if z0 > z1 {
-        return None
-    }
-    let mut vy = y0
-    while vy <= y1 {
-        let mut vz = z0
-        while vz <= z1 {
-            let mut vx = x0
-            while vx <= x1 {
-                if neighbors_at(grid, mut memo, vx, vy, vz) == mask {
-                    return Some((vx, vy, vz))
-                }
-                vx += 1i32
-            }
-            vz += 1i32
-        }
-        vy += 1i32
-    }
-    None
-}
-
-// Cold fallback path of `add_box_cell_contacts` when the clamped normal is rejected while the
-// clipped manifold is penetrating.
-fn add_box_cell_fallback(
-    grid: VoxelGrid,
-    mut memo: ChunkMemo,
-    mut g: VoxelContactGroups,
-    r: VoxelQueryRange,
-    inv_voxel_size: f32,
-    k: VoxelKey,
-    mat_id: u8,
-    h: math.Vec3,
-    xf: math.Transform,
-    cc: math.Vec3,
-    ch: math.Vec3,
-) noalloc {
-    let dirs: Inline[
-        math.Vec3,
-        6,
-    ] = [
-        math3d.Vec3(x: 1.0, y: 0.0, z: 0.0),
-        math3d.Vec3(x: -1.0, y: 0.0, z: 0.0),
-        math3d.Vec3(x: 0.0, y: 1.0, z: 0.0),
-        math3d.Vec3(x: 0.0, y: -1.0, z: 0.0),
-        math3d.Vec3(x: 0.0, y: 0.0, z: 1.0),
-        math3d.Vec3(x: 0.0, y: 0.0, z: -1.0),
-    ]
-    let mut best_sep: f32 = -math.FLT_MAX
-    let mut clamped_n = math.VEC3_AXIS_Y
-    let mut fb_pt = cc
-    let mut di: u32 = 0u32
-    while di < 6u32 {
-        if (k.mask & (1u32 << di)) == 0u32 {
-            let d = dirs[di]
-            let sp = box_support(h, xf, math.v3_neg(d))
-            let sep = math.v3_dot(math.v3_sub(sp, cc), d) -
-                math.v3_dot(ch, math.v3_abs(d)) -
-                math.VOXEL_REST_OFFSET
-            if float.gt(sep, best_sep) {
-                best_sep = sep
-                clamped_n = d
-                fb_pt = sp
-            }
-        }
-        di += 1u32
-    }
-    if !float.gt(best_sep, -math.FLT_MAX) || !float.le(best_sep, math.SPECULATIVE_DISTANCE) {
-        return
-    }
-    let axis_b = normal_axis_bucket(clamped_n)
-    let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
-    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
-    let members = member_cells(r, k)
-    let on_voxel = math.v3_mul_sub(fb_pt, best_sep, clamped_n)
-    if let Some(
-        (mx, my, mz),
-    ) = member_voxel_grid(grid, mut memo, members, inv_voxel_size, k.mask, on_voxel) {
-        let gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-        if gi != NO_GROUP {
-            push_group_point(
-                mut g,
-                gi,
-                narrowphase.LocalManifoldPoint(
-                    point: fb_pt,
-                    separation: best_sep,
-                    feature_id: pack_voxel_feature(mx, my, mz, axis_b, 0u32),
-                ),
-            )
-        }
-    }
-}
-
 // `add_cell_contacts` specialized for a `Box(h)` colliding against canonical voxel shapes.
 fn add_box_cell_contacts(
     grid: VoxelGrid,
@@ -3034,16 +2962,7 @@ fn add_box_cell_contacts(
     g.narrowphase_tests += 1u32
     let size = voxel_size_m
     let inv_voxel_size = 1.0 / size
-    let lo_x: f32 = float.from_int(k.lo_x)
-    let lo_y: f32 = float.from_int(k.lo_y)
-    let lo_z: f32 = float.from_int(k.lo_z)
-    let hi_x: f32 = float.from_int(k.hi_x + 1i32)
-    let hi_y: f32 = float.from_int(k.hi_y + 1i32)
-    let hi_z: f32 = float.from_int(k.hi_z + 1i32)
-    let bmin = math3d.Vec3(x: lo_x * size, y: lo_y * size, z: lo_z * size)
-    let bmax = math3d.Vec3(x: hi_x * size, y: hi_y * size, z: hi_z * size)
-    let cc = math.v3_scale(0.5, math.v3_add(bmin, bmax))
-    let ch = math.v3_scale(0.5, math.v3_sub(bmax, bmin))
+    let (cc, ch) = canonical_cell_box(k, size)
     let rel = math.Transform(p: math.v3_sub(xf.p, cc), q: xf.q)
     narrowphase.collide_box_vs_box_clipped(
         mut cell.clip,
@@ -3063,53 +2982,43 @@ fn add_box_cell_contacts(
     let mut have_clamped = false
     let mut clamped_n = raw_n
     if let Some(cn) = clamp_normal_by_mask(k.mask, raw_n) {
-        let ext = math.v3_dot(ch, math.v3_abs(cn))
-        let supp = box_support(h, xf, math.v3_neg(cn))
-        let sep = math.v3_dot(math.v3_sub(supp, cc), cn) - ext - math.VOXEL_REST_OFFSET
-        if float.le(sep, math.SPECULATIVE_DISTANCE) {
+        if clamped_normal_in_range(cn, shape.box_support(h, xf, math.v3_neg(cn)), cc, ch) {
             have_clamped = true
             clamped_n = cn
         }
     }
     if !have_clamped {
         if float.lt(cm.points[0].separation, 0.0) {
-            add_box_cell_fallback(
-                grid,
-                mut memo,
+            add_cell_fallback(
                 mut g,
                 r,
                 inv_voxel_size,
                 k,
                 mat_id,
-                h,
-                xf,
                 cc,
                 ch,
+                fn(dir: math.Vec3) -> math.Vec3 noalloc {
+                    shape.box_support(h, xf, dir)
+                },
+                fn(vx: i32, vy: i32, vz: i32) -> u32 noalloc {
+                    neighbors_at(grid, mut memo, vx, vy, vz)
+                },
             )
         }
         return
     }
-    let axis_b = normal_axis_bucket(clamped_n)
-    let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
-    let mut opened = false
-    let mut gi = NO_GROUP
-    let plane_d = math.v3_dot(cc, clamped_n) + face_ext
-    let members = member_cells(r, k)
     let same_normal = float.ge(math.v3_dot(raw_n, clamped_n), 0.9999)
-    let half_voxel = 0.5 * size
-    let back_off_x = half_voxel * sign_f32(raw_n.x)
-    let back_off_y = half_voxel * sign_f32(raw_n.y)
-    let back_off_z = half_voxel * sign_f32(raw_n.z)
-    let pad = MEMBER_TOLERANCE + 0.005 * size
-    let m_min_x = float.from_int(members.min_x) * size - pad
-    let m_min_y = float.from_int(members.min_y) * size - pad
-    let m_min_z = float.from_int(members.min_z) * size - pad
-    let m_max_x = float.from_int(members.max_x + 1i32) * size + pad
-    let m_max_y = float.from_int(members.max_y + 1i32) * size + pad
-    let m_max_z = float.from_int(members.max_z + 1i32) * size + pad
-    let mut push_dir = math.VEC3_ZERO
-    let mut have_push = false
     if cm.point_count == 4u32 && same_normal {
+        let axis_b = normal_axis_bucket(clamped_n)
+        let face_ext = math.v3_dot(ch, math.v3_abs(clamped_n))
+        let plane_d = math.v3_dot(cc, clamped_n) + face_ext
+        let members = member_cells(r, k)
+        let half_voxel = 0.5 * size
+        let back_off = math3d.Vec3(
+            x: half_voxel * sign_f32(raw_n.x),
+            y: half_voxel * sign_f32(raw_n.y),
+            z: half_voxel * sign_f32(raw_n.z),
+        )
         let p0 = cm.points[0]
         let p1 = cm.points[1]
         let p2 = cm.points[2]
@@ -3121,37 +3030,29 @@ fn add_box_cell_contacts(
             f32,
             4,
         ] = simd.from([p0.separation, p1.separation, p2.separation, p3.separation])
-        let ccx4: Simd[f32, 4] = simd.splat(cc.x)
-        let ccy4: Simd[f32, 4] = simd.splat(cc.y)
-        let ccz4: Simd[f32, 4] = simd.splat(cc.z)
-        let ptx4: Simd[f32, 4] = simd.add(lx4, ccx4)
-        let pty4: Simd[f32, 4] = simd.add(ly4, ccy4)
-        let ptz4: Simd[f32, 4] = simd.add(lz4, ccz4)
-        let rest4: Simd[f32, 4] = simd.splat(math.VOXEL_REST_OFFSET)
-        let pt_sep4: Simd[f32, 4] = simd.sub(sep4, rest4)
-        let half4: Simd[f32, 4] = simd.splat(0.5f32)
-        let hsep4: Simd[f32, 4] = simd.mul(half4, sep4)
-        let rnx4: Simd[f32, 4] = simd.splat(raw_n.x)
-        let rny4: Simd[f32, 4] = simd.splat(raw_n.y)
-        let rnz4: Simd[f32, 4] = simd.splat(raw_n.z)
-        let ox4: Simd[f32, 4] = simd.sub(ptx4, simd.mul(hsep4, rnx4))
-        let oy4: Simd[f32, 4] = simd.sub(pty4, simd.mul(hsep4, rny4))
-        let oz4: Simd[f32, 4] = simd.sub(ptz4, simd.mul(hsep4, rnz4))
-        let spec4: Simd[f32, 4] = simd.splat(math.SPECULATIVE_DISTANCE)
-        let mnx4: Simd[f32, 4] = simd.splat(m_min_x)
-        let mxx4: Simd[f32, 4] = simd.splat(m_max_x)
-        let mny4: Simd[f32, 4] = simd.splat(m_min_y)
-        let mxy4: Simd[f32, 4] = simd.splat(m_max_y)
-        let mnz4: Simd[f32, 4] = simd.splat(m_min_z)
-        let mxz4: Simd[f32, 4] = simd.splat(m_max_z)
+        let ptx4: Simd[f32, 4] = simd.add(lx4, simd.splat(cc.x))
+        let pty4: Simd[f32, 4] = simd.add(ly4, simd.splat(cc.y))
+        let ptz4: Simd[f32, 4] = simd.add(lz4, simd.splat(cc.z))
+        let pt_sep4: Simd[f32, 4] = simd.sub(sep4, simd.splat(math.VOXEL_REST_OFFSET))
+        let hsep4: Simd[f32, 4] = simd.mul(simd.splat(0.5f32), sep4)
+        let ox4: Simd[f32, 4] = simd.sub(ptx4, simd.mul(hsep4, simd.splat(raw_n.x)))
+        let oy4: Simd[f32, 4] = simd.sub(pty4, simd.mul(hsep4, simd.splat(raw_n.y)))
+        let oz4: Simd[f32, 4] = simd.sub(ptz4, simd.mul(hsep4, simd.splat(raw_n.z)))
+        let pad = MEMBER_TOLERANCE + 0.005 * size
+        let m_min_x = float.from_int(members.min_x) * size - pad
+        let m_min_y = float.from_int(members.min_y) * size - pad
+        let m_min_z = float.from_int(members.min_z) * size - pad
+        let m_max_x = float.from_int(members.max_x + 1i32) * size + pad
+        let m_max_y = float.from_int(members.max_y + 1i32) * size + pad
+        let m_max_z = float.from_int(members.max_z + 1i32) * size + pad
         let mut ok_mask = simd.bitmask(
-            simd.le(pt_sep4, spec4)
-                & simd.ge(ox4, mnx4)
-                & simd.le(ox4, mxx4)
-                & simd.ge(oy4, mny4)
-                & simd.le(oy4, mxy4)
-                & simd.ge(oz4, mnz4)
-                & simd.le(oz4, mxz4),
+            simd.le(pt_sep4, simd.splat(math.SPECULATIVE_DISTANCE))
+                & simd.ge(ox4, simd.splat(m_min_x))
+                & simd.le(ox4, simd.splat(m_max_x))
+                & simd.ge(oy4, simd.splat(m_min_y))
+                & simd.le(oy4, simd.splat(m_max_y))
+                & simd.ge(oz4, simd.splat(m_min_z))
+                & simd.le(oz4, simd.splat(m_max_z)),
         )
         if ok_mask == 0u64 {
             return
@@ -3209,179 +3110,80 @@ fn add_box_cell_contacts(
         let cx_cells = floor_eight(simd.mul(xs8, inv8))
         let cy_cells = floor_eight(simd.mul(ys8, inv8))
         let cz_cells = floor_eight(simd.mul(zs8, inv8))
+        let mut opened = false
+        let mut gi = NO_GROUP
+        let mut have_push = false
+        let mut push_dir = math.VEC3_ZERO
         while ok_mask != 0u64 {
             let i: u32 = int.trailing_zeros(ok_mask)
             ok_mask = ok_mask & (ok_mask - 1u64)
-            let x0 = higher(int.truncate(cx_cells[i]), members.min_x)
-            let x1 = lower(int.truncate(cx_cells[i + 4u32]), members.max_x)
-            if x0 > x1 {
-                continue
-            }
-            let y0 = higher(int.truncate(cy_cells[i]), members.min_y)
-            let y1 = lower(int.truncate(cy_cells[i + 4u32]), members.max_y)
-            if y0 > y1 {
-                continue
-            }
-            let z0 = higher(int.truncate(cz_cells[i]), members.min_z)
-            let z1 = lower(int.truncate(cz_cells[i + 4u32]), members.max_z)
-            if z0 > z1 {
-                continue
-            }
-            let mut found_member = false
-            let mut mx = 0i32
-            let mut my = 0i32
-            let mut mz = 0i32
-            let mut vy = y0
-            while vy <= y1 && !found_member {
-                let mut vz = z0
-                while vz <= z1 && !found_member {
-                    let mut vx = x0
-                    while vx <= x1 {
-                        let mi: u32 = int.truncate(
-                            (vx & 3i32) | ((vy & 3i32) << 2i32) | ((vz & 3i32) << 4i32),
-                        )
-                        let mv = memo.voxels[mi]
-                        let nm: u32 = if ((memo.known >> int.widen(mi)) & 1u64) != 0u64
-                            && mv[0] == vx
-                            && mv[1] == vy
-                            && mv[2] == vz {
-                            int.truncate(mv[3])
-                        } else {
-                            neighbors_at(grid, mut memo, vx, vy, vz)
-                        }
-                        if nm == k.mask {
-                            mx = vx
-                            my = vy
-                            mz = vz
-                            found_member = true
-                            break
-                        }
-                        vx += 1i32
-                    }
-                    vz += 1i32
-                }
-                vy += 1i32
-            }
-            if !found_member {
+            let Some(
+                (mx, my, mz),
+            ) = find_member_grid(
+                grid,
+                mut memo,
+                members,
+                int.truncate(cx_cells[i]),
+                int.truncate(cx_cells[i + 4u32]),
+                int.truncate(cy_cells[i]),
+                int.truncate(cy_cells[i + 4u32]),
+                int.truncate(cz_cells[i]),
+                int.truncate(cz_cells[i + 4u32]),
+                k.mask,
+            ) else {
                 continue
             }
             let lsep = lsep_a[i]
             let mut keep = true
             if float.lt(lsep, 0.0) {
-                let fx: f32 = float.from_int(mx)
-                let fy: f32 = float.from_int(my)
-                let fz: f32 = float.from_int(mz)
-                let vc = math3d.Vec3(
-                    x: (fx + 0.5) * size,
-                    y: (fy + 0.5) * size,
-                    z: (fz + 0.5) * size,
-                )
-                let back = math3d.Vec3(
-                    x: vc.x - back_off_x,
-                    y: vc.y - back_off_y,
-                    z: vc.z - back_off_z,
-                )
                 if !have_push {
                     have_push = true
-                    push_dir = box_support(h, xf, raw_n)
+                    push_dir = shape.box_support(h, xf, raw_n)
                 }
-                let other_way = math.v3_dot(math.v3_sub(back, push_dir), raw_n)
-                keep = float.lt(other_way, lsep)
+                keep = keep_penetrating_point(size, back_off, raw_n, mx, my, mz, lsep, push_dir)
                 if !keep {
                     g.guard_dropped += 1u32
                 }
             }
             if keep {
-                if !opened {
-                    opened = true
-                    gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-                }
-                if gi != NO_GROUP {
-                    let pt_rec = narrowphase.LocalManifoldPoint(
-                        point: math3d.Vec3(x: ptx_a[i], y: pty_a[i], z: ptz_a[i]),
-                        separation: psep_a[i],
-                        feature_id: pack_voxel_feature(mx, my, mz, axis_b, i),
-                    )
-                    let cnt = g.pt_count[gi]
-                    if cnt < 16u32 {
-                        g.pts[gi][cnt] = pt_rec
-                        g.pt_count[gi] = cnt + 1u32
-                    } else {
-                        push_group_point(mut g, gi, pt_rec)
-                    }
-                }
+                push_cell_contact(
+                    mut g,
+                    mut opened,
+                    mut gi,
+                    axis_b,
+                    plane_d,
+                    clamped_n,
+                    mat_id,
+                    mx,
+                    my,
+                    mz,
+                    math3d.Vec3(x: ptx_a[i], y: pty_a[i], z: ptz_a[i]),
+                    psep_a[i],
+                    i,
+                )
             }
         }
         return
     }
-    let mut i: u32 = 0u32
-    while i < cm.point_count {
-        let lp = cm.points[i]
-        let pt = math.v3_add(lp.point, cc)
-        let pt_sep = if same_normal {
-            lp.separation - math.VOXEL_REST_OFFSET
-        } else {
-            math.v3_dot(math.v3_sub(pt, cc), clamped_n) - face_ext - math.VOXEL_REST_OFFSET
-        }
-        if float.le(pt_sep, math.SPECULATIVE_DISTANCE) {
-            let on_voxel = math.v3_mul_sub(pt, 0.5 * lp.separation, raw_n)
-            let in_box = float.ge(on_voxel.x, m_min_x)
-                && float.le(on_voxel.x, m_max_x)
-                && float.ge(on_voxel.y, m_min_y)
-                && float.le(on_voxel.y, m_max_y)
-                && float.ge(on_voxel.z, m_min_z)
-                && float.le(on_voxel.z, m_max_z)
-            if in_box {
-                if let Some(
-                    (mx, my, mz),
-                ) = member_voxel_grid(grid, mut memo, members, inv_voxel_size, k.mask, on_voxel) {
-                    let mut keep = true
-                    if float.lt(lp.separation, 0.0) {
-                        let fx: f32 = float.from_int(mx)
-                        let fy: f32 = float.from_int(my)
-                        let fz: f32 = float.from_int(mz)
-                        let vc = math3d.Vec3(
-                            x: (fx + 0.5) * size,
-                            y: (fy + 0.5) * size,
-                            z: (fz + 0.5) * size,
-                        )
-                        let back = math3d.Vec3(
-                            x: vc.x - back_off_x,
-                            y: vc.y - back_off_y,
-                            z: vc.z - back_off_z,
-                        )
-                        if !have_push {
-                            have_push = true
-                            push_dir = box_support(h, xf, raw_n)
-                        }
-                        let other_way = math.v3_dot(math.v3_sub(back, push_dir), raw_n)
-                        keep = float.lt(other_way, lp.separation)
-                        if !keep {
-                            g.guard_dropped += 1u32
-                        }
-                    }
-                    if keep {
-                        if !opened {
-                            opened = true
-                            gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
-                        }
-                        if gi != NO_GROUP {
-                            push_group_point(
-                                mut g,
-                                gi,
-                                narrowphase.LocalManifoldPoint(
-                                    point: pt,
-                                    separation: pt_sep,
-                                    feature_id: pack_voxel_feature(mx, my, mz, axis_b, i),
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        i += 1u32
-    }
+    add_cell_points_scalar(
+        mut g,
+        cm,
+        r,
+        k,
+        mat_id,
+        size,
+        inv_voxel_size,
+        cc,
+        ch,
+        raw_n,
+        clamped_n,
+        fn(dir: math.Vec3) -> math.Vec3 noalloc {
+            shape.box_support(h, xf, dir)
+        },
+        fn(vx: i32, vy: i32, vz: i32) -> u32 noalloc {
+            neighbors_at(grid, mut memo, vx, vy, vz)
+        },
+    )
 }
 
 // The per-canonical-shape narrow phase of a box.

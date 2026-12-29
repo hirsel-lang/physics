@@ -1930,6 +1930,30 @@ pub fn shape_mass_properties(s: Shape) -> MassProperties noalloc {
     }
 }
 
+fn box_support_local(h: math.Vec3, local_dir: math.Vec3) -> math.Vec3 noalloc {
+    math3d.Vec3(
+        x: if float.ge(local_dir.x, 0.0) {
+            h.x
+        } else {
+            -h.x
+        },
+        y: if float.ge(local_dir.y, 0.0) {
+            h.y
+        } else {
+            -h.y
+        },
+        z: if float.ge(local_dir.z, 0.0) {
+            h.z
+        } else {
+            -h.z
+        },
+    )
+}
+
+pkg fn box_support(h: math.Vec3, xf: math.Transform, dir: math.Vec3) -> math.Vec3 noalloc {
+    math.tf_point(xf, box_support_local(h, math.q_inv_rotate(xf.q, dir)))
+}
+
 // Support point of a convex shape in world space along direction `dir`.
 pub fn shape_support(kind: ShapeKind, xf: math.Transform, dir: math.Vec3) -> math.Vec3 noalloc {
     let local_dir = math.q_inv_rotate(xf.q, dir)
@@ -1950,23 +1974,7 @@ pub fn shape_support(kind: ShapeKind, xf: math.Transform, dir: math.Vec3) -> mat
             }
             math.v3_mul_add(base, cap.radius, u)
         },
-        Box(half_extents: h) => math3d.Vec3(
-            x: if float.ge(local_dir.x, 0.0) {
-                h.x
-            } else {
-                -h.x
-            },
-            y: if float.ge(local_dir.y, 0.0) {
-                h.y
-            } else {
-                -h.y
-            },
-            z: if float.ge(local_dir.z, 0.0) {
-                h.z
-            } else {
-                -h.z
-            },
-        ),
+        Box(half_extents: h) => box_support_local(h, local_dir),
         Hull(hull) => {
             let mut best_idx: u64 = 0
             let mut best_dot = math.v3_dot(corner(hull.points, 0), local_dir)
