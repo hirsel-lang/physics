@@ -3553,6 +3553,24 @@ fn batches_same(a: shape.StaticContactBatch, b: shape.StaticContactBatch) -> boo
     true
 }
 
+fn clip_manifolds_same(a: narrowphase.ClipManifold, b: narrowphase.ClipManifold) -> bool noalloc {
+    if a.point_count != b.point_count || !v3_same_bits(a.normal, b.normal) {
+        return false
+    }
+    let mut i: u32 = 0u32
+    while i < a.point_count {
+        let p = a.points[i]
+        let q = b.points[i]
+        if !v3_same_bits(p.point, q.point)
+            || float.to_bits32(p.separation) != float.to_bits32(q.separation)
+            || p.feature_id != q.feature_id {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
 fn stance_ordinal(s: character.Stance) -> u32 noalloc {
     match s {
         Stand => 0u32,
@@ -3622,8 +3640,16 @@ fn character_query_matches_brute_force() {
     let gravity = free.config.solver.gravity
     let mut touching: u32 = 0u32
     let mut moved: u32 = 0u32
+    let mut cell_hull = shape.make_box_hull(math.VEC3_ZERO)
+    let mut body_hull = shape.make_box_hull(math.VEC3_ZERO)
+    let mut ref_hull = shape.make_box_hull(math.VEC3_ZERO)
+    let mut clip_work = narrowphase.NO_WORK
+    let mut ref_work = narrowphase.NO_WORK
+    let mut clip_got = narrowphase.CLIP_MANIFOLD_EMPTY
+    let mut clip_want = narrowphase.CLIP_MANIFOLD_EMPTY
     let mut scene: u32 = 0u32
     while scene < 400u32 {
+        let mut box_scratch = voxel_collide.new_voxel_scratch()
         let size: f32 = if scene % 2u32 == 0u32 {
             0.25
         } else {
@@ -3655,30 +3681,149 @@ fn character_query_matches_brute_force() {
             )),
             eq_unit(r_pose >> 16u32, 314u32) * 0.01,
         )
+        let yaw_q = math.q_from_axis_angle(math.VEC3_AXIS_Y, eq_unit(r_pose >> 6u32, 628u32) * 0.01)
+        let rest_q = if scene % 5u32 == 0u32 {
+            math.QUAT_IDENTITY
+        } else if scene % 5u32 == 1u32 {
+            yaw_q
+        } else {
+            let small_angle: f32 = if scene % 5u32 == 2u32 {
+                1.0e-6
+            } else if scene % 5u32 == 3u32 {
+                1.0e-4
+            } else {
+                1.0e-3
+            }
+            let lean = math.q_from_axis_angle(
+                math
+                    .v3_normalize(math3d.Vec3(
+                    x: 1.0,
+                    y: 0.0,
+                    z: eq_unit(r_pose >> 2u32, 5u32) - 2.0,
+                )),
+                small_angle,
+            )
+            math.q_normalize(math.q_mul(yaw_q, lean))
+        }
+        let dy_floor: f32 = if scene % 3u32 == 0u32 {
+            -0.005
+        } else if scene % 3u32 == 1u32 {
+            0.0
+        } else {
+            0.005
+        }
+        let rest_h = math3d.Vec3(x: 0.2, y: 0.15, z: 0.25)
+        let rest_pos = math3d.Vec3(
+            x: (31.5 + eq_unit(r_pose >> 3u32, 4u32) * 0.35) * size,
+            y: rest_h.y + dy_floor,
+            z: (-0.5 + eq_unit(r_pose >> 5u32, 4u32) * 0.35) * size,
+        )
         let capsule: shape.ShapeKind = Capsule(character.character_capsule(
             math.VEC3_ZERO,
             character.CHAR_RADIUS,
             stance,
         ))
-        let slab: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: 0.3, y: 0.2, z: 0.45))
+        let slab_h = math3d.Vec3(x: 0.3, y: 0.2, z: 0.45)
+        let slab: shape.ShapeKind = Box(half_extents: slab_h)
         // Over the rough terrain the crate's box holds more than the 64 canonical shapes one scan
         // of the query keeps, so the query rescans for the rest.
         let crate_box: shape.ShapeKind = Box(half_extents: math3d.Vec3(x: 1.1, y: 0.6, z: 0.9))
-        let kinds: Inline[shape.ShapeKind, 4] = [capsule, capsule, slab, crate_box]
-        let turns: Inline[math.Quat, 4] = [math.QUAT_IDENTITY, tilt, tilt, tilt]
+        let rest_box: shape.ShapeKind = Box(half_extents: rest_h)
+        let kinds: Inline[shape.ShapeKind, 6] = [capsule, capsule, slab, crate_box, rest_box, slab]
+        let turns: Inline[math.Quat, 6] = [math.QUAT_IDENTITY, tilt, tilt, tilt, rest_q, rest_q]
+        let centers: Inline[
+            math.Vec3,
+            6,
+        ] = [
+            pos,
+            pos,
+            pos,
+            pos,
+            rest_pos,
+            math3d.Vec3(x: rest_pos.x, y: slab_h.y + dy_floor, z: rest_pos.z),
+        ]
         let mut qi: u32 = 0u32
-        while qi < 4u32 {
-            let xf = math.Transform(p: pos, q: turns[qi])
+        while qi < 6u32 {
+            let p = centers[qi]
+            let xf = math.Transform(p, q: turns[qi])
             let mut got = shape.STATIC_CONTACT_BATCH_EMPTY
-            voxel_collide.collide_shape_into_batch(grid, size, kinds[qi], xf, pos, mut got)
+            if qi >= 2u32 {
+                voxel_collide.collide_shape_in_scratch(
+                    grid,
+                    size,
+                    kinds[qi],
+                    xf,
+                    p,
+                    mut box_scratch,
+                )
+                voxel_collide.push_manifold_contacts(box_scratch.set, mut got)
+            } else {
+                voxel_collide.collide_shape_into_batch(grid, size, kinds[qi], xf, p, mut got)
+            }
             let mut want = shape.STATIC_CONTACT_BATCH_EMPTY
-            eq_oracle_contacts(grid, cells, vox, size, 1.0e9, kinds[qi], xf, pos, mut want)
+            eq_oracle_contacts(grid, cells, vox, size, 1.0e9, kinds[qi], xf, p, mut want)
             assert(batches_same(got, want))
             if want.count > 0u32 {
                 touching += 1u32
             }
             qi += 1u32
         }
+        // Also compare the box-vs-box narrow-phase shortcut directly against general hull clipping
+        // (including feature ids, cache reuse across changing half-extents, and a corner on or just
+        // past a tangential side plane).
+        let ch_x: f32 = if scene % 4u32 == 0u32 {
+            0.375
+        } else if scene % 4u32 == 1u32 {
+            0.625
+        } else if scene % 4u32 == 2u32 {
+            0.75
+        } else {
+            1.5
+        }
+        let ch = math3d.Vec3(x: ch_x, y: 0.5 * size, z: ch_x)
+        let dx_side: f32 = if scene % 3u32 == 0u32 {
+            0.0
+        } else if scene % 3u32 == 1u32 {
+            ch.x - rest_h.x
+        } else {
+            ch.x - rest_h.x + 1.0e-5
+        }
+        let rel_a = math.Transform(
+            p: math3d.Vec3(x: dx_side, y: ch.y + rest_h.y + dy_floor, z: 0.0),
+            q: rest_q,
+        )
+        narrowphase.collide_box_vs_box_clipped(
+            mut clip_got,
+            ch,
+            rest_h,
+            rel_a,
+            mut box_scratch.box_cache,
+            mut cell_hull,
+            mut body_hull,
+            mut clip_work,
+        )
+        shape.resize_box_faces(mut cell_hull, ch)
+        shape.resize_box_faces(mut ref_hull, rest_h)
+        narrowphase.collide_hulls_clipped(mut clip_want, cell_hull, ref_hull, rel_a, mut ref_work)
+        assert(clip_manifolds_same(clip_got, clip_want))
+        let rel_b = math.Transform(
+            p: math3d.Vec3(x: 0.0, y: ch.y + slab_h.y + dy_floor, z: 0.0),
+            q: rest_q,
+        )
+        narrowphase.collide_box_vs_box_clipped(
+            mut clip_got,
+            ch,
+            slab_h,
+            rel_b,
+            mut box_scratch.box_cache,
+            mut cell_hull,
+            mut body_hull,
+            mut clip_work,
+        )
+        shape.resize_box_faces(mut cell_hull, ch)
+        shape.resize_box_faces(mut ref_hull, slab_h)
+        narrowphase.collide_hulls_clipped(mut clip_want, cell_hull, ref_hull, rel_b, mut ref_work)
+        assert(clip_manifolds_same(clip_got, clip_want))
         let mut start = character.CHARACTER_DEFAULT
         start.active = true
         start.position = pos
