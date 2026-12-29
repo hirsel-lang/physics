@@ -2718,14 +2718,25 @@ fn generate_contacts(
                         continue
                     }
                     let sh = view w.bodies.shapes[s]
-                    voxel_collide.collide_shape_in_scratch(
-                        grid,
-                        w.config.voxel_size_m,
-                        sh.kind,
-                        compound.pose(w.bodies, s, body.body_transform(w.bodies, bi)),
-                        body.body_center(w.bodies, bi),
-                        mut scratch,
-                    )
+                    if many {
+                        voxel_collide.collide_near_shape(
+                            grid,
+                            w.config.voxel_size_m,
+                            sh.kind,
+                            compound.pose(w.bodies, s, body.body_transform(w.bodies, bi)),
+                            body.body_center(w.bodies, bi),
+                            mut scratch,
+                        )
+                    } else {
+                        voxel_collide.collide_shape_in_scratch(
+                            grid,
+                            w.config.voxel_size_m,
+                            sh.kind,
+                            compound.pose(w.bodies, s, body.body_transform(w.bodies, bi)),
+                            body.body_center(w.bodies, bi),
+                            mut scratch,
+                        )
+                    }
                     let mut mi: u32 = 0u32
                     while mi < scratch.set.count {
                         let mm = scratch.set.manifolds[mi]

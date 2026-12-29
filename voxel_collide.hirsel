@@ -1373,11 +1373,16 @@ fn neighbor_bits(
     m
 }
 
-// The cells of `from ..= to` on one axis that a query over `min ..= max` visits and that can have a
-// canonical shape from `lo` to `hi`: a side that stops short of the domain is the voxel's own.
-fn member_cells(
-    from: i32,
-    to: i32,
+// The cells that a query visits and that can have the canonical shape `k`.
+fn member_cells(r: VoxelQueryRange, k: VoxelKey) -> Cells noalloc {
+    let (min_x, max_x) = member_span(r.min_vx, r.max_vx, k.lo_x, k.hi_x, r.dom_lo_x, r.dom_hi_x)
+    let (min_y, max_y) = member_span(r.min_vy, r.max_vy, k.lo_y, k.hi_y, r.dom_lo_y, r.dom_hi_y)
+    let (min_z, max_z) = member_span(r.min_vz, r.max_vz, k.lo_z, k.hi_z, r.dom_lo_z, r.dom_hi_z)
+    Cells(min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+// One axis of `member_cells`: a side of the shape that stops short of the domain is the voxel's own.
+fn member_span(
     min: i32,
     max: i32,
     lo: i32,
@@ -1385,42 +1390,44 @@ fn member_cells(
     dom_lo: i32,
     dom_hi: i32,
 ) -> (i32, i32) noalloc {
-    let mut first = if from > min {
-        from
-    } else {
-        min
-    }
-    let mut last = if to < max {
-        to
-    } else {
-        max
-    }
+    let mut first = min
+    let mut last = max
     if lo != dom_lo {
-        if lo < first || lo > last {
-            return (0i32, -1i32)
-        }
-        first = lo
-        last = lo
+        first = higher(first, lo)
+        last = lower(last, lo)
     }
     if hi != dom_hi {
-        if hi < first || hi > last {
-            return (0i32, -1i32)
-        }
-        first = hi
-        last = hi
+        first = higher(first, hi)
+        last = lower(last, hi)
     }
     (first, last)
 }
 
-// `math.floor_to_i32` of eight numbers.
-fn floor_eight(x: contact.Lane8) -> Inline[i32, 8] noalloc {
-    let mut out: Inline[i32, 8] = [0i32; 8]
+fn higher(a: i32, b: i32) -> i32 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn lower(a: i32, b: i32) -> i32 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// `math.floor_to_i32` of eight numbers, as the bits of each.
+fn floor_eight(x: contact.Lane8) -> Inline[u32, 8] noalloc {
+    let mut out: Inline[u32, 8] = [0u32; 8]
     let limit: contact.Lane8 = simd.splat(4194304.0f32)
     if simd.bitmask(simd.lt(simd.abs(x), limit)) != 255u64 {
         let mut one: Inline[f32, 8] = [0.0f32; 8]
         inline.set_lanes(mut one, 0u64, x)
         for i in 0u32 .. 8u32 {
-            out[i] = math.floor_to_i32(one[i])
+            out[i] = int.truncate(math.floor_to_i32(one[i]))
         }
         return out
     }
@@ -1429,23 +1436,18 @@ fn floor_eight(x: contact.Lane8) -> Inline[i32, 8] noalloc {
     let near = simd.sub(y, big)
     // Where the nearest whole number is above, the floor is one less.
     let bits = simd.wrapping_add(simd.to_bits(y), simd.gt(near, x))
-    let mut raw: Inline[u32, 8] = [0u32; 8]
-    inline.set_lanes(mut raw, 0u64, bits)
-    for i in 0u32 .. 8u32 {
-        let v: i32 = int.truncate(raw[i])
-        out[i] = v - 0x4b40_0000i32
-    }
+    inline.set_lanes(mut out, 0u64, simd.wrapping_sub(bits, simd.splat(0x4b40_0000u32)))
     out
 }
 
-// The first voxel in range, in Y, Z, X order, whose cell grown by MEMBER_TOLERANCE holds `p` and
-// whose canonical shape is `k`. Points of a grown canonical shape that no member voxel holds lie
+// The first voxel of `members`, in Y, Z, X order, whose cell grown by MEMBER_TOLERANCE holds `p` and
+// whose neighbour bits are `mask`. Points of a grown canonical shape that no member voxel holds lie
 // over air or over another shape's voxels, and are dropped. `neighbors` gives the neighbour bits of a
 // solid voxel, and those of a buried one for air: no canonical shape is buried.
 fn member_voxel(
-    r: VoxelQueryRange,
+    members: Cells,
     inv_voxel_size: f32,
-    k: VoxelKey,
+    mask: u32,
     p: math.Vec3,
     neighbors: scoped fn(i32, i32, i32) -> u32 noalloc,
 ) -> Option[(i32, i32, i32)] noalloc {
@@ -1461,25 +1463,19 @@ fn member_voxel(
         0.0,
     ])
     let cells = floor_eight(simd.mul(side, simd.splat(inv_voxel_size)))
-    let (
-        x0,
-        x1,
-    ) = member_cells(cells[0], cells[4], r.min_vx, r.max_vx, k.lo_x, k.hi_x, r.dom_lo_x, r.dom_hi_x)
-    let (
-        y0,
-        y1,
-    ) = member_cells(cells[1], cells[5], r.min_vy, r.max_vy, k.lo_y, k.hi_y, r.dom_lo_y, r.dom_hi_y)
-    let (
-        z0,
-        z1,
-    ) = member_cells(cells[2], cells[6], r.min_vz, r.max_vz, k.lo_z, k.hi_z, r.dom_lo_z, r.dom_hi_z)
+    let x0 = higher(int.truncate(cells[0]), members.min_x)
+    let y0 = higher(int.truncate(cells[1]), members.min_y)
+    let z0 = higher(int.truncate(cells[2]), members.min_z)
+    let x1 = lower(int.truncate(cells[4]), members.max_x)
+    let y1 = lower(int.truncate(cells[5]), members.max_y)
+    let z1 = lower(int.truncate(cells[6]), members.max_z)
     let mut vy = y0
     while vy <= y1 {
         let mut vz = z0
         while vz <= z1 {
             let mut vx = x0
             while vx <= x1 {
-                if neighbors(vx, vy, vz) == k.mask {
+                if neighbors(vx, vy, vz) == mask {
                     return Some((vx, vy, vz))
                 }
                 vx += 1i32
@@ -1580,7 +1576,7 @@ fn add_cell_contacts(
     let cc = math.v3_scale(0.5, math.v3_add(bmin, bmax))
     let ch = math.v3_scale(0.5, math.v3_sub(bmax, bmin))
     let rel = math.Transform(p: math.v3_sub(xf.p, cc), q: xf.q)
-    shape.resize_box_hull(mut cell.hull, ch)
+    shape.resize_box_faces(mut cell.hull, ch)
     narrowphase.collide_hulls_clipped(mut cell.clip, cell.hull, shape_hull, rel, mut cell.work)
     let cm = view cell.clip
     if cm.point_count == 0u32 {
@@ -1647,9 +1643,12 @@ fn add_cell_contacts(
     let mut opened = false
     let mut gi = NO_GROUP
     let plane_d = math.v3_dot(cc, clamped_n) + face_ext
+    let members = member_cells(r, k)
     if used_fallback {
         let on_voxel = math.v3_mul_sub(fb_pt, fb_sep, clamped_n)
-        if let Some((mx, my, mz)) = member_voxel(r, inv_voxel_size, k, on_voxel, neighbors) {
+        if let Some(
+            (mx, my, mz),
+        ) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
             gi = group_for_plane(mut g, axis_b, plane_d, clamped_n, mat_id)
             if gi != NO_GROUP {
                 push_group_point(
@@ -1665,7 +1664,8 @@ fn add_cell_contacts(
         }
     } else {
         let half_voxel = 0.5 * size
-        let push_dir = shape.shape_support(kind, xf, raw_n)
+        let mut push_dir = math.VEC3_ZERO
+        let mut have_push = false
         let mut i: u32 = 0u32
         while i < cm.point_count {
             let lp = cm.points[i]
@@ -1679,7 +1679,7 @@ fn add_cell_contacts(
                 let on_voxel = math.v3_mul_sub(pt, 0.5 * lp.separation, raw_n)
                 if let Some(
                     (mx, my, mz),
-                ) = member_voxel(r, inv_voxel_size, k, on_voxel, neighbors) {
+                ) = member_voxel(members, inv_voxel_size, k.mask, on_voxel, neighbors) {
                     let mut keep = true
                     if float.lt(lp.separation, 0.0) {
                         let fx: f32 = float.from_int(mx)
@@ -1695,6 +1695,10 @@ fn add_cell_contacts(
                             y: vc.y - half_voxel * sign_f32(raw_n.y),
                             z: vc.z - half_voxel * sign_f32(raw_n.z),
                         )
+                        if !have_push {
+                            have_push = true
+                            push_dir = shape.shape_support(kind, xf, raw_n)
+                        }
                         let other_way = math.v3_dot(math.v3_sub(back, push_dir), raw_n)
                         keep = float.lt(other_way, lp.separation)
                         if !keep {
@@ -2140,6 +2144,31 @@ pkg fn collide_shape_in_scratch(
         scratch.set.narrowphase_tests = 0u32
         return
     }
+    collide_shape_in_range(grid, voxel_size_m, kind, xf, body_center, r, mut scratch)
+}
+
+// `collide_shape_in_scratch` for a shape that `boxes_near_solid` passed.
+pkg fn collide_near_shape(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+    mut scratch: VoxelScratch,
+) noalloc {
+    let r = voxel_query_range(kind, xf, voxel_size_m)
+    collide_shape_in_range(grid, voxel_size_m, kind, xf, body_center, r, mut scratch)
+}
+
+fn collide_shape_in_range(
+    grid: VoxelGrid,
+    voxel_size_m: f32,
+    kind: shape.ShapeKind,
+    xf: math.Transform,
+    body_center: math.Vec3,
+    r: VoxelQueryRange,
+    mut scratch: VoxelScratch,
+) noalloc {
     reset_groups(mut scratch.groups)
     match kind {
         Box(half_extents: h) => {
