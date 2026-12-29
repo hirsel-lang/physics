@@ -37,8 +37,8 @@ type Reach {
 pub opaque type Broadphase {
     records: List[Record],
     tracked: u32,
-    moving: math3d.dynamic_bvh.Tree,
-    fixed: math3d.dynamic_bvh.Tree,
+    moving: spatial.dynamic_bvh.Tree,
+    fixed: spatial.dynamic_bvh.Tree,
     // Changes with `fixed`. Never zero.
     fixed_version: u64,
     pairs: List[u64],
@@ -56,7 +56,7 @@ pub opaque type Broadphase {
     dirty: List[bool],
     edits: List[math3d.BvhItem],
     hits: List[u32],
-    stack: math3d.dynamic_bvh.Stack,
+    stack: spatial.dynamic_bvh.Stack,
     valid: bool,
     // The records of the awake bodies as they were at body revision `reach_seen`, while `reach_valid`.
     reach: List[Reach],
@@ -117,8 +117,8 @@ pkg fn new_broadphase(body_capacity: u32, pair_capacity: u32) -> Broadphase {
     Broadphase(
         records,
         tracked: 0u32,
-        moving: math3d.dynamic_bvh.new(body_capacity),
-        fixed: math3d.dynamic_bvh.new(body_capacity),
+        moving: spatial.dynamic_bvh.new(body_capacity),
+        fixed: spatial.dynamic_bvh.new(body_capacity),
         fixed_version: 1,
         pairs,
         pair_count: 0,
@@ -157,8 +157,8 @@ pkg fn no_broadphase() -> Broadphase noalloc {
     Broadphase(
         records: list.new(),
         tracked: 0u32,
-        moving: math3d.dynamic_bvh.empty(),
-        fixed: math3d.dynamic_bvh.empty(),
+        moving: spatial.dynamic_bvh.empty(),
+        fixed: spatial.dynamic_bvh.empty(),
         fixed_version: 1,
         pairs: list.new(),
         pair_count: 0,
@@ -515,8 +515,8 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         b.reach_valid = false
         b.version += 1
         b.pair_count = 0
-        math3d.dynamic_bvh.clear(mut b.moving)
-        math3d.dynamic_bvh.clear(mut b.fixed)
+        spatial.dynamic_bvh.clear(mut b.moving)
+        spatial.dynamic_bvh.clear(mut b.fixed)
         for i in 0u32 .. b.tracked {
             b.records[i].kind = ABSENT
         }
@@ -569,11 +569,11 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
         let old = b.records[i]
         if kind != old.kind {
             if old.kind == MOVING {
-                let h = option.unwrap(math3d.dynamic_bvh.handle(b.moving, i))
-                result.unwrap(math3d.dynamic_bvh.remove(mut b.moving, h))
+                let h = option.unwrap(spatial.dynamic_bvh.handle(b.moving, i))
+                result.unwrap(spatial.dynamic_bvh.remove(mut b.moving, h))
             } else if old.kind == FIXED {
-                let h = option.unwrap(math3d.dynamic_bvh.handle(b.fixed, i))
-                result.unwrap(math3d.dynamic_bvh.remove(mut b.fixed, h))
+                let h = option.unwrap(spatial.dynamic_bvh.handle(b.fixed, i))
+                result.unwrap(spatial.dynamic_bvh.remove(mut b.fixed, h))
             }
         }
         b.records[i].kind = kind
@@ -629,9 +629,9 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     } else {
         b.reach_valid = false
     }
-    if result.is_err(math3d.dynamic_bvh.set_many(mut b.moving, list.slice(b.edits, 0, moving)))
+    if result.is_err(spatial.dynamic_bvh.set_many(mut b.moving, list.slice(b.edits, 0, moving)))
         || result
-            .is_err(math3d.dynamic_bvh.set_many(
+            .is_err(spatial.dynamic_bvh.set_many(
             mut b.fixed,
             list.slice(b.edits, fixed, list.len(b.edits)),
         )) {
@@ -642,7 +642,7 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
     for c in 0u64 .. count {
         b.dirty[b.changed[c]] = true
     }
-    let all_moving = moving == math3d.dynamic_bvh.len(b.moving)
+    let all_moving = moving == spatial.dynamic_bvh.len(b.moving)
     let mut fresh = 0u64
     for c in 0u64 .. count {
         let i = b.changed[c]
@@ -656,9 +656,9 @@ pkg fn update_pairs(mut b: Broadphase, bodies: body.BodyStore) -> Option[u64] {
             }
             let box = math3d.Aabb(min: r.min, max: r.max)
             let found = if search_fixed {
-                result.unwrap(math3d.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack))
+                result.unwrap(spatial.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack))
             } else {
-                result.unwrap(math3d.dynamic_bvh.query_aabb(b.moving, box, mut b.hits, mut b.stack))
+                result.unwrap(spatial.dynamic_bvh.query_aabb(b.moving, box, mut b.hits, mut b.stack))
             }
             if search_fixed && found == 0 {
                 b.records[i].clear_in = b.fixed_version
@@ -816,7 +816,7 @@ pkg fn live_at(b: Broadphase, k: u64) -> u64 noalloc {
 pkg fn start_live(mut b: Broadphase, awake: u32) -> bool noalloc {
     b.live_valid = false
     b.live_count = 0
-    math3d.dynamic_bvh.len(b.moving) > int.widen(awake)
+    spatial.dynamic_bvh.len(b.moving) > int.widen(awake)
 }
 
 pkg fn add_live(mut b: Broadphase, at: u64) noalloc {
@@ -870,7 +870,7 @@ pkg fn find_fixed(mut b: Broadphase, i: u32, box: math.Aabb) -> Option[u64] noal
     if b.records[i].clear_in == b.fixed_version && is_inside(box, b.records[i]) {
         return Some(0)
     }
-    match math3d.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack) {
+    match spatial.dynamic_bvh.query_aabb(b.fixed, box, mut b.hits, mut b.stack) {
         Ok(count) => Some(count),
         Error(_) => None,
     }

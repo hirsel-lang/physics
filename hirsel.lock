@@ -11,9 +11,9 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/math3d@1", LockRow(
             kind: Published(
-                version: "1.1.3",
-                root: "sha256:f053aec54c1841be8546aae6d23070565a6ec2fdbcd16df1272fc8b696325346",
-                source: Git(url: "https://github.com/hirsel-lang/math3d", rev: "cc2508375311288584b0c6f162b583f59291e8d3"),
+                version: "1.2.0",
+                root: "sha256:06d942a37e7bd3895966fb983f8897b78e85ed382dda345f6844524d0d75a2f3",
+                source: Git(url: "https://github.com/hirsel-lang/math3d", rev: "465ac6463b82655a155464e1198d2e1ddda82da1"),
             ),
             edges: ["std@1"],
         )),
@@ -22,13 +22,21 @@ pkg_v1.Lock(
                 version: "1.13.0",
                 dir: ".",
             ),
-            edges: ["hirsel.ai/math3d@1", "hirsel.ai/voxel@1", "std@1"],
+            edges: ["hirsel.ai/math3d@1", "hirsel.ai/spatial@1", "hirsel.ai/voxel@1", "std@1"],
+        )),
+        ("hirsel.ai/spatial@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:275120595553be91be575421fde49a06b15d5f5a4a92dd085198e6484091ec25",
+                source: Git(url: "https://github.com/hirsel-lang/spatial", rev: "778d98da7c50897ea42c34175c81aa7341f2dfa6"),
+            ),
+            edges: ["hirsel.ai/math3d@1", "std@1"],
         )),
         ("hirsel.ai/voxel@1", LockRow(
             kind: Published(
                 version: "1.3.5",
-                root: "sha256:beb1e819e4fe1b4f2c813d4db41884440dfe379680b64ae221d47cda8906c05a",
-                source: Git(url: "https://github.com/hirsel-lang/voxel", rev: "3e08079cb201a97e22e6e436bc98d68d630b620f"),
+                root: "sha256:fdb29512cd67fb528e844486dad6af8652198a3f0919caa566a0168803aa0782",
+                source: Git(url: "https://github.com/hirsel-lang/voxel", rev: "d7a8ffa8011c0c6320a86ebb89fc0c21a63e92d0"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/math3d@1", "std@1"],
         )),
