@@ -27,7 +27,7 @@ pkg_v1.Package(
                 root: "sha256:06d942a37e7bd3895966fb983f8897b78e85ed382dda345f6844524d0d75a2f3",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/math3d",
-                    rev: "465ac6463b82655a155464e1198d2e1ddda82da1",
+                    rev: "20a4fe58317bad7bcf5570e1dd46022b93987639",
                     reference: None,
                     dir: None,
                 ),
