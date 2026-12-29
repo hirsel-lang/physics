@@ -34,10 +34,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/math3d",
                     major: 1,
-                    root: "sha256:06d942a37e7bd3895966fb983f8897b78e85ed382dda345f6844524d0d75a2f3",
+                    root: "sha256:26fe16634b7d0b8da217d287d95d135853515e545f850df9e474486726770e0d",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/math3d",
-                        rev: "20a4fe58317bad7bcf5570e1dd46022b93987639",
+                        rev: "7b6e08e08d795c0f2eb4312b7108759a023ff5cb",
                         reference: None,
                         dir: None,
                     ),
@@ -49,10 +49,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/spatial",
                     major: 1,
-                    root: "sha256:275120595553be91be575421fde49a06b15d5f5a4a92dd085198e6484091ec25",
+                    root: "sha256:4511da8b3183e42103fc365b066f5d7a8f99d331fb7df5fa29195fddfd41ac4d",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/spatial",
-                        rev: "70fd64da865cf24bd8b71045d6e2054e64292d89",
+                        rev: "95a451e74ed3b5f02534fe0a231cd5401be614a3",
                     ),
                     authority: [],
                 ),
@@ -62,10 +62,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/voxel",
                     major: 1,
-                    root: "sha256:fdb29512cd67fb528e844486dad6af8652198a3f0919caa566a0168803aa0782",
+                    root: "sha256:587f09164b8c4bf0af61d1b97184e4c8eccad324c2c120510ac999ef18e64a47",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/voxel",
-                        rev: "d7a8ffa8011c0c6320a86ebb89fc0c21a63e92d0",
+                        rev: "49686f92c6413b4e5972d996b3054aed125b2a69",
                     ),
                     authority: [],
                 ),
